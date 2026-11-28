@@ -440,7 +440,7 @@ operation lock / lease for TOCTOU).
      get the route only through a separately approved normal bundle
      install. Do not hand-write a closure event to work around a missing
      or older parameter.
-     In the 2026-11-29 check of installed bundle `95643d57`, the writer matched
+     In the 2026-11-28 check of installed bundle `95643d57`, the writer matched
      its manifest hash and exposed that parameter. Check the installed version
      again after a bundle change.
    - `done/request` is still request-like work. Do not use it as a

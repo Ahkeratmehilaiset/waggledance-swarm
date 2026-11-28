@@ -1,0 +1,12 @@
+{
+  "schema": "wd.host-paths.v1",
+  "machine_root": "C:\\WaggleDance",
+  "primary_repo_root": "C:\\WaggleDance\\repo",
+  "bridge_runtime_root": "C:\\WaggleDance\\bridge",
+  "bundle_store": "C:\\WaggleDance\\bundles",
+  "handshake_root": "C:\\WaggleDance\\handshake",
+  "lane_worktrees_root": "C:\\WaggleDance\\worktrees",
+  "git_executable": "C:\\WaggleDance\\tools\\git.exe",
+  "bridge_python_executable": "C:\\WaggleDance\\tools\\python.exe",
+  "codex_config_path": "C:\\WaggleDance\\config\\codex.toml"
+}

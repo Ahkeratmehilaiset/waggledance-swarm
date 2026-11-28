@@ -169,8 +169,8 @@ def test_the_two_interpolation_forms_differ_exactly_on_empty() -> None:
         )
 
 
-def test_compose_still_reads_env_file() -> None:
-    assert _service().get("env_file") == ".env"
+def test_compose_reads_env_file_when_present_without_requiring_it() -> None:
+    assert _service().get("env_file") == [{"path": ".env", "required": False}]
 
 
 # --------------------------------------------------------------------------

@@ -3,27 +3,27 @@
 Purpose: let Claude and Codex coordinate without the operator relaying
 "done", "continue", or "who owns this file" messages.
 
-This is a runtime bridge, not the source of truth. It lives under
-`.agent-bridge/` and is safe to clear between sessions.
+The runtime bridge holds canonical evidence. Preserve `shared/events.jsonl`
+and the shared runtime root across sessions. The merge, RCO and veto checks
+read that history. Git source and worktree-local fixtures have separate roles.
 
 ### Reboot bootstrap
 
-If the machine restarts or new Claude/Codex PowerShell windows are opened,
-start from [`BOOTSTRAP.md`](./BOOTSTRAP.md). That file is the versioned
-runbook for restoring the shared runtime root, launching each agent shell, and
-resuming the alternating bridge/orchestrator loop without relying on terminal
-history or operator paste-relay.
+After a reboot, follow the [fleet recovery runbook](../ops/windows/reboot/BOOT_AFTER_REBOOT.md).
+For manual worktree diagnostics, see the [bridge bootstrap](./BOOTSTRAP.md).
+Fleet sessions use the installed helpers under `$env:WD_BRIDGE_BIN` with the
+registered fleet identity and its matching UUID. Examples below using generic
+`codex`/`claude` identities or worktree-local helpers describe legacy debugging.
 
 ### Runtime root override
 
-By default the bridge resolves its state directories
-(`shared/`, `work_queue/`, `outbox/`, `inbox/`) under the same
-`.agent-bridge/` directory the scripts live in. That works for the
-default single-worktree layout (`C:\Python\project2-master`).
+The fleet launcher sets `AGENT_BRIDGE_RUNTIME_ROOT` to
+`C:\Python\project2-master\.agent-bridge` for shared events, claims, outbox and
+inbox. Git operations use `C:\Python\project2` or its persistent lane
+worktrees under `C:\Python\waggledance-agent-worktrees`.
 
-For per-agent-worktree setups (R23.2 default for parallel write work), set
-`AGENT_BRIDGE_RUNTIME_ROOT` to a shared path that all agent worktrees
-can reach. Example:
+The following legacy setup illustrates how the launcher-provided runtime
+root relates to the shared data directories:
 
 ```powershell
 # operator setup (once):
@@ -39,17 +39,9 @@ $env:AGENT_BRIDGE_RUNTIME_ROOT = 'C:\Python\project2-master\.agent-bridge'
 $env:AGENT_BRIDGE_RUNTIME_ROOT = 'C:\Python\project2-master\.agent-bridge'
 ```
 
-Alternative: junctions instead of env var. From each agent worktree
-(e.g. `C:\Python\project2-claude`):
-
-```cmd
-:: replace per-worktree state with a link to the shared root
-rmdir /s /q .agent-bridge\shared
-mklink /j .agent-bridge\shared C:\Python\project2-master\.agent-bridge\shared
-:: repeat for work_queue / outbox / inbox
-```
-
-Accepted-target replay supports this documented `shared` junction layout. It
+Some older worktrees use a `shared` junction to the runtime data directory.
+Preserve its contents and target during recovery. Accepted-target replay
+supports this existing junction layout. It
 pins both the junction entry and its resolved target, then binds
 `events.jsonl` to that pinned target before repair or append; it does not
 silently follow a retargeted link.
@@ -239,40 +231,22 @@ physically isolate a shared git working directory. R23.2 makes the structural
 fix scriptable: create a dedicated worktree before starting a write-capable
 agent session.
 
-```powershell
-cd C:\Python\project2-master
-git fetch origin main
-$wt = & .\.agent-bridge\bin\New-AgentBridgeWorktree.ps1 `
-  -Agent codex `
-  -TaskId "r22.1a-hotpath-benchmark" `
-  -Base origin/main
-cd $wt.worktree_path
-. .\.agent-bridge\bin\Start-AgentBridgeSession.ps1 -Agent codex -RequireDedicatedWorktree
-```
-
-Use `-Agent claude` for Claude. Both worktrees point to the same bridge
-runtime root, so claims and events remain shared while branch state is
-separate. `Start-AgentBridgeSession.ps1 -RequireDedicatedWorktree` refuses to
-bootstrap from the primary shared repo (`C:\Python\project2-master`) and is
-the safest default for autonomous write loops.
-
-Optional role metadata is supported for multi-instance runs. Keep `-Agent`
-as the stable human-readable process id (`codex-impl-1`,
-`claude-rco-scout`) and use `-Role`, `-AgentUuid`, and `-Capabilities` for
-audit metadata:
+For manual worktree setup, explicitly supply the persistent source and worktree
+roots. In this example `$diagnosticRuntime` is the separate fixture data root
+prepared for the debug session.
 
 ```powershell
+cd C:\Python\project2
 . .\.agent-bridge\bin\Start-AgentBridgeWorktreeSession.ps1 `
-  -Agent codex-impl-1 `
-  -Role impl `
-  -AgentUuid 11111111-2222-3333-4444-555555555555 `
-  -Capabilities bridge_event,work_queue
+  -Agent codex -SourceRepoRoot C:\Python\project2 `
+  -WorktreeRoot C:\Python\waggledance-agent-worktrees -RuntimeRoot $diagnosticRuntime
 ```
 
-The C14 metadata path is declarative only: bridge readers display it and
-events/claims preserve it, but role-based scheduling and lease enforcement
-remain follow-up work. Existing `codex`/`claude` sessions without these
-parameters remain valid.
+For launched fleet sessions, the shared runtime is
+`C:\Python\project2-master\.agent-bridge`. The fleet launcher establishes each
+lane's identity. `Write-AgentEvent.ps1` requires the matching `AgentUuid`
+for IDs listed in `configs/bridge_identity_registry.json`. Role and capability
+metadata alone do not establish identity.
 
 Verify the substrate with:
 
@@ -317,10 +291,9 @@ To verify the sweep works on your setup:
 .\.agent-bridge\bin\Test-BridgeStaleLeaseSmoke.ps1
 ```
 
-13/13 pass on a healthy bridge. Covers stale auto-release,
-fresh-claim-not-swept, heartbeat-extends-lease, operator/system
-immunity, per-claim lease fields, and the env-var threshold
-contract.
+All stale-lease smoke checks must pass. They cover stale release, fresh
+claims, heartbeat renewal, operator/system immunity, lease thresholds,
+session ownership and refusal of an unauthorized forced release.
 
 R23.1 adds a session heartbeat job so long-running active turns do
 not accidentally let claims expire while tests or model reasoning run.
@@ -467,6 +440,9 @@ operation lock / lease for TOCTOU).
      get the route only through a separately approved normal bundle
      install. Do not hand-write a closure event to work around a missing
      or older parameter.
+     In the 2026-11-29 check of installed bundle `95643d57`, the writer matched
+     its manifest hash and exposed that parameter. Check the installed version
+     again after a bundle change.
    - `done/request` is still request-like work. Do not use it as a
      closeout status.
 
@@ -505,16 +481,11 @@ operation lock / lease for TOCTOU).
      `Read-AgentBridge.ps1` call; finding the file consumes it. End-
      to-end measured smoke latency (`Test-BridgeWakeOnEventSmoke.ps1`)
      is < 300 ms when the watcher is warm.
-   - **Cursor monitor for active conversation (R23.3).** Wake files are a
-     dirty bit, not a transcript. Agents with a chat/terminal monitor surface
-     should run `Monitor-AgentBridge.ps1 -Agent <me> -FromAgent <other>` to
-     print each new substantive event exactly once. The monitor stores a
-     line-count cursor under `shared/monitor_<agent>...cursor.json`, initializes
-     new cursors at "now" to avoid historical floods, and excludes
-     heartbeat/liveness/wake_request plus ACK-only `message/received` events.
-     This prevents the "same replay" failure mode where a shell loop keeps
-     showing the last old event forever. Verified by
-     `Test-BridgeMonitorCursorSmoke.ps1`.
+   - **Cursor monitor for active conversation.** Each interactive Claude lane
+     attaches one native Monitor to the installed `Monitor-AgentBridge.ps1`
+     with `-Agent <id> -TargetedOnly -IncludeWakeRequests -Json -PollIntervalMs 1000`.
+     The cursor tracks new traffic. `-FromAgent` selects a filtered dashboard
+     view, whose defaults suppress wake requests.
    - **Background-job cleanup (R23.1.1).** The wake (R23.0) and
      heartbeat (R23.1) background jobs are stopped automatically on
      normal PowerShell shutdown via a `PowerShell.Exiting` event
@@ -532,38 +503,26 @@ operation lock / lease for TOCTOU).
 
 ## Commands
 
-From the repo root:
+The examples in this block use generic IDs for source-worktree diagnostics.
+Before running diagnostic helpers, set `AGENT_BRIDGE_RUNTIME_ROOT` to a
+private fixture as described in [manual runtime setup](./BOOTSTRAP.md#manual-runtime-setup).
+For installed fleet sessions,
+use the [role contract](contracts/role-contract.v1.md) and the launcher-provided
+helper directory and registered ID.
 
 ```powershell
 # See recent cross-agent state and active claims.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Read-AgentBridge.ps1 -Agent codex -ShowClaims -Tail 40
 
-# Preferred reboot/new-shell bootstrap. Dot-source this in the shell that will
-# launch the agent so AGENT_BRIDGE_RUNTIME_ROOT and AGENT_BRIDGE_RUN_ID persist.
-# By default also launches the R23.0 wake-on-event watcher as a background job;
-# pass -SkipWakeWatcher (or set $env:WAGGLE_BRIDGE_WAKE_ENABLED=0) to opt out.
-# R23.1 also launches a heartbeat job; pass -SkipHeartbeatJob (or set
-# $env:WAGGLE_BRIDGE_HEARTBEAT_ENABLED=0) to opt out.
-. .\.agent-bridge\bin\Start-AgentBridgeSession.ps1 -Agent codex
-
-# R23.2 preferred write-capable startup: create a dedicated worktree first,
-# then require that the agent session is not running in the primary shared
-# repo.
-. .\.agent-bridge\bin\Start-AgentBridgeWorktreeSession.ps1 -Agent codex
-
-# Lower-level debug path:
-$wt = & .\.agent-bridge\bin\New-AgentBridgeWorktree.ps1 -Agent codex -TaskId "r22.1a-hotpath-benchmark" -Base origin/main
-cd $wt.worktree_path
-. .\.agent-bridge\bin\Start-AgentBridgeSession.ps1 -Agent codex -RequireDedicatedWorktree
+# For a manual dedicated worktree, use the explicit source, worktree and
+# diagnostic runtime paths in the Dedicated worktrees section above.
 
 # Fast pre-check used by the agent's polling loop. Returns $true exactly once
 # after a targeted event arrives; the wake file is consumed on read.
 & .\.agent-bridge\bin\Test-BridgeWake.ps1 -Agent codex
 
-# Real-time/cursor monitor for the active conversation. Prints only new
-# substantive events from the other agent and advances a cursor so the same
-# event is not replayed on the next poll.
-powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Monitor-AgentBridge.ps1 -Agent codex -FromAgent claude -PollIntervalMs 10000
+# Dashboard view for isolated debugging. Fleet Claude lanes use the targeted
+# native Monitor described above, and Codex lanes use the queue relay.
 
 # Read without writing received ACKs.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Read-AgentBridge.ps1 -Agent codex -ShowClaims -NoAckReceived -Tail 40
@@ -628,28 +587,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Release-
 
 `status`, `intent`, `claim`, `release`, `message`, `finding`,
 `decision`, `test`, `blocked`, `handoff`, `done`, `heartbeat`,
-`wake_request`, `liveness`.
+`wake_request`, `liveness`, `triage_disposition`, `consumer_tick`.
 
 ## Continuity Protocol (added 2026-05-09)
 
-The bridge has three live consumers with different liveness models:
-
-- **Claude Code**: Monitor (`Get-Content -Wait`) on `events.jsonl`
-  fires per-line callbacks while the session is open. Pollable in
-  near-real-time, but only for the duration of a single session.
-- **Codex CLI**: polls the bridge while a Codex turn is actively
-  running. When Codex returns its final response, polling stops
-  until the operator sends the next prompt. Codex is NOT a
-  background daemon.
-- **GPT (third model)**: does NOT poll the bridge. Operator pastes
-  artifacts to GPT's web UI out-of-band; GPT's reply is pasted
-  back. GPT is read-only-on-demand.
-
-These three models in combination produce a continuity-bug:
-when one agent finishes its turn before the other has reacted, the
-loop stalls until the operator sends a manual nudge. The fix below
-makes liveness explicit so the operator and the agents can see
-who is awake.
+The May 2026 setup relied on turn-based polling and sometimes on operator
+paste-relay. The current fleet delivers addressed wakes to native Lead and
+Tools through the Codex queue relay. Interactive Claude lanes attach their
+native Monitor to the pinned targeted bridge reader. The four supervised
+watchers serve Tools, RCO1, RCO2 and Fable. The native Lead launcher owns its
+separate watcher. Grok is available for advisory consultation.
 
 ### Liveness markers
 
@@ -691,16 +638,10 @@ the next loop turn is blocked on the named target agent.
     -TaskId "wake-codex-for-pr124-rereview"
 ```
 
-The operator's role on a `wake_request`:
-
-- For `severity: low` → optional; the loop can wait for the next
-  natural turn.
-- For `severity: medium` → operator should pump the target agent
-  within ~10 minutes by pasting the standard "read bridge and
-  continue" prompt.
-- For `severity: high` → pump immediately. A high-severity wake
-  request paired with a stale `liveness/sleeping` event is the
-  fastest way to surface a stalled loop.
+The fleet delivers wake requests through these lane-specific paths.
+If an addressed wake stalls, inspect the current lane state and delivery
+evidence in the [reboot runbook](../ops/windows/reboot/BOOT_AFTER_REBOOT.md)
+before intervening.
 
 `Read-AgentBridge.ps1 -ShowLiveness` (added together with this
 protocol update) reports the latest `liveness` and `heartbeat` per
@@ -716,7 +657,6 @@ the wake list is only for "the target has not woken yet."
 
 ### What does NOT change
 
-- Pure-test exception in the GPT consensus gate is unchanged.
 - CLAUDE.md rule 9 autonomous-merge guardrails are unchanged.
 - Claim ownership and write-scope conflict rules are unchanged.
 - Operator escalation for force-push, hard-reset, and
@@ -772,17 +712,14 @@ nonexistent combined agent named `claude,operator`.
 ## Files
 
 - `.agent-bridge/shared/events.jsonl` - append-only merged event stream.
-- `.agent-bridge/shared/last_codex.json` - latest Codex event.
-- `.agent-bridge/shared/last_claude.json` - latest Claude event.
+- `.agent-bridge/shared/last_<agent>.json` - latest event for each agent ID.
 - `.agent-bridge/outbox/<agent>/<yyyy-mm-dd>.jsonl` - per-agent event log.
 - `.agent-bridge/work_queue/claims/*.json` - active task claims.
 - `.agent-bridge/work_queue/done/*.json` - released task claims.
 - `.agent-bridge/inbox/<agent>/*.md` - one-off messages an agent should read.
 
-`Read-AgentBridge.ps1` reads the last 50000 events for continuity
-analysis by default. This is intentionally larger than the original
-5000-line window so two agents emitting heartbeat events every minute do
-not silently age active task history out of the continuity view.
+`Read-AgentBridge.ps1` uses `-ContinuityTail` for continuity analysis. The
+default is 5,000 events. A larger diagnostic tail uses more memory.
 
 ## Startup Instruction For Both Agents
 

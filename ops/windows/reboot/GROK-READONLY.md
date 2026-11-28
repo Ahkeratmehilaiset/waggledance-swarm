@@ -200,11 +200,14 @@ and inclusion in the bundle do not establish successful Grok execution.
 
 ## Requester-bound results (G1)
 
-Lead brokers every consultation. `-RequestedBy <agent>` names the one other Bridge agent a
-consultation or `-ReadOnly` session is for: `codex-tools-1`, `claude-rco-1`, `claude-rco-2` or
-`fable-5`, in exact case. Lead itself, `grok-scout-1`, `operator`, any other value, and a requester
-without a consultation (`-Status`, `-Inventory`) are refused before the helper runs. The helper
-records `requested_by` in the reservation and in every lifecycle state. `answered` and `failed`
-then go to `codex-lead-1,<requester>` and carry `requested_by`, while `started` and `deferred`
-still go to `operator`. The requester receives an advisory result only: `authority_effect` stays
-`none`, and Lead remains the broker.
+Each lane submits its own consultation. Lead omits `-RequestedBy`. Other lanes
+identify the requester with its exact ID: `codex-tools-1`, `claude-rco-1`,
+`claude-rco-2`, `claude-rco-3` or `fable-5`. Tools relays through a free lane,
+which keeps `-RequestedBy codex-tools-1` on that consultation. The parameter
+applies to consultations and `-ReadOnly` sessions. `-Status` and `-Inventory`
+refuse it.
+
+The helper records `requested_by` in the reservation and lifecycle state.
+`answered` and `failed` go to `codex-lead-1,<requester>` and carry `requested_by`.
+`started` and `deferred` go to `operator`. Results remain advisory
+(`authority_effect=none`).

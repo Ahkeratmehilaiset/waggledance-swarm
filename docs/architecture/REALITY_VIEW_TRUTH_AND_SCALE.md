@@ -15,7 +15,7 @@ Per the 2026-04-27 verdict (carried forward unchanged):
 * `waggledance/ui/hologram/reality_view.py` ships 11 panels: `mission_queue_top`, `attention_focus`, `top_tensions`, `top_blind_spots`, `self_model_summary`, `world_model_summary`, `dream_queue`, `meta_proposal_queue`, `vector_tier_heat`, `cell_topology`, `builder_lane_status`.
 * The `_unavailable_panel(...)` helper is the explicit non-fabrication path. There is no placeholder-zero pattern in the source.
 * The existing render at `docs/runs/phase9_reality_view_render.json` shows 5/11 panels populated against Session B `self_model_snapshot`, 6/11 honestly unavailable.
-* The browser-visible page `web/hologram-brain-v6.html` is the served version; the Phase 9 HTTP route `waggledance/adapters/http/routes/hologram.py` serves it at `GET /hologram` and `GET /api/hologram/state`.
+* `GET /hologram` serves the browser page from `web/hologram-brain-v6.html`. `GET /api/hologram/state` returns the hologram state as JSON. Both endpoints are defined in the [hologram router](../../waggledance/adapters/http/routes/hologram.py).
 * Hex cell topology is **8 cells** (`general`, `thermal`, `energy`, `safety`, `seasonal`, `math`, `system`, `learning`), confirmed against `CLAUDE.md`, `schemas/solver_proposal.schema.json`, and `waggledance/core/hex_cell_topology.py`.
 * 21 dedicated tests in `tests/test_phase9_reality_view.py` enforce: panel construction from real artifacts, never-fabricate-when-input-absent invariant, no-secrets-in-snapshot, no-absolute-paths-in-snapshot, source safety.
 

@@ -28,7 +28,8 @@ for every other recipient. Existing exact-task and age rules remain in force.
 | Tools, existing supervised consumer | Its one canonical consumer | Run a bounded tick through the existing backend. |
 | Tools with `local_window` | The same supervisor-owned Tools parent | Run one bounded turn in its independent persistent thread; no additional headless consumer. |
 | Existing interactive Claude RCO1/RCO2/Fable | Native session scheduler | Native wake/backstop reads current bridge state; do not launch a twin. |
-| Existing interactive Codex Lead | Existing interactive session | Notification only; no verified external same-session turn adapter. |
+| Native Codex Lead or Tools with the bridge relay | Existing interactive session | The launcher queues a notification to the saved thread UUID. Queue acceptance records delivery. A completed turn requires separate evidence. |
+| Legacy interactive Codex Lead without a relay (September 14 recovery) | Existing interactive session | The wake sentinel alone only notified the operator. |
 | Managed startup without a conversation surface | Launcher-owned turn loop | Start one owned, bounded CLI child after validating occupancy. |
 | Managed Codex Lead with `local_window` | Launcher-owned conversation loop | Start a bounded turn in its one owned app-server thread when idle and automation is enabled. |
 
@@ -36,8 +37,7 @@ The managed runner must own a lane from startup. It must not take over an
 already-open interactive session, use `SendKeys`, inject approval responses, or
 run concurrent `codex exec resume` against a live interactive conversation.
 Preserving that conversation and changing its process ownership are different
-operations. A retained legacy interactive session remains visibly unsupported
-for external turn scheduling until a deliberate new managed startup.
+operations. A retained legacy session without a relay keeps its original wake behavior until a controlled relaunch.
 
 Native Claude scheduling should retain exactly one recurring lane backstop and
 the current dynamic one-shot wake. Those are two different jobs, not duplicate
@@ -60,12 +60,15 @@ The current launcher's scheduling instruction supersedes only legacy self-pacing
 sections of external role prompts (including mandatory every-turn rearming and
 durable-cron claims). It never supersedes role permissions or task authority.
 
-The operator-requested release configures the next Lead startup as
-`turn_mode: managed` with `conversation_surface: local_window`; native Claude
-lanes retain `interactive`; Tools selects its own `local_window` inside the
-existing supervisor-owned parent, replacing the headless tick loop. This takes
-effect only after validation and deployment of the matching bundle. The new Lead
-has a conversational control window with streamed replies, active-turn steering,
+The current [fleet manifest](../../ops/windows/reboot/wd-fleet.json) selects
+`interactive` / `none` for Lead and `native_terminal` for Tools. The native
+launcher uses `codex queue --thread` to deliver a bridge wake to the same
+conversation. Already-running sessions retain the capabilities of their launch
+generation. See the [native reboot runbook](../../ops/windows/reboot/BOOT_AFTER_REBOOT.md).
+
+The earlier `local_window` design used a managed Lead and replaced the Tools
+headless loop with a window in its supervisor-owned parent. In that configuration,
+Lead has a conversational control window with streamed replies, active-turn steering,
 interrupt and separate automation control. It is not merely a lifecycle display.
 Peer sessions remain separate; extra views do not multiply one thread's context.
 See [the conversation contract](BRIDGE_OPERATOR_CONVERSATION_V1.md) for the
@@ -98,8 +101,8 @@ launcher after shutdown. Do not infer ownership from a process name, remove an
 owner journal to force admission, or kill unrelated native sessions. A reboot
 may remove processes, but unresolved turn evidence still requires reconciliation.
 The status view distinguishes configured mode from observed mode and wake
-support. A retained interactive Lead stays externally unsupported even when
-the next-start configuration says managed; configuration is not a live turn.
+support. Check the running launcher's generation and relay evidence to determine
+whether that session can receive a queued wake.
 
 Managed Claude requires the guarded launcher to explicitly pass its existing
 interactive permission posture. The opted-in managed path uses the same CLI
@@ -179,8 +182,8 @@ Then verify launcher dry-run and package integrity. A new source implementation
 does not update an existing installed bundle. Live verification is a separate,
 controlled step: prove a real wake, one real turn and its checkpoint/result. For
 native Claude sessions, obtain configured and actually-fired backstop evidence
-from each session. For the retained interactive Lead, verify preservation and
-the explicit unsupported state; do not call that successful automatic waking.
+from each session. For a retained interactive Lead, verify its launch generation,
+thread and relay status. Record a legacy session without a relay as unsupported.
 
 Keep the ACK lifecycle fix and the process-runner change independently reviewable.
 Neither may alter merge-driver HOLD or turn a review into deployment authority.

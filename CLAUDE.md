@@ -31,6 +31,12 @@ See `docs/ops/rco3_registration_and_review.md` for the registration boundary.
    Work exclusively in `C:\Python\project2`. Never develop in `U:\`,
    `R:\`, any RAM-disk, `%TEMP%`, or a zip-extraction folder.
 
+   Fleet configuration at `65a90262` (2026-11-28) identifies
+   `C:\Python\project2\.git` as the common Git directory. Lead uses the
+   primary checkout. Tools, RCO1, RCO2 and Fable use their assigned persistent
+   C-drive worktrees linked to that same repository. The assignments are in
+   [the fleet manifest](ops/windows/reboot/wd-fleet.json).
+
 2. **GitHub is the primary history. Backups are secondary.**
    Zip backups are for disaster recovery only. They must not be used
    as the canonical repo. If you are ever asked to work from a zip,
@@ -386,6 +392,12 @@ the standing-signature path take effect in the gate only when a paired
 Until then, a merge the gate refuses stays refused; no session works around the
 gate.
 
+**Source status at `65a90262` (2026-11-28).** The opt-in RCO fallback code
+described below has landed. The gate defaults to legacy review with
+`grok_fallback=False`. Selecting the Rule 12 policy and enabling its Grok
+fallback requires an explicit invocation under the existing activation rules.
+See [the merge gate](tools/idle_consensus_auto_merge.py).
+
 **Code status update (2026-10-08, draft gate-code PR, not in effect until it
 merges).** The paired gate-code PR wires the Grok RCO slot only behind an
 opt-in switch: `review_policy=rule12` plus `grok_fallback` (the
@@ -489,6 +501,11 @@ production with more depth.
 * Runtime truth: the queueing helper lock and the `-RequestedBy` relay are
   the installed `edc18943` runtime (PRs #1767 and #1769). That helper code is
   not yet on `main`.
+
+  As of `65a90262` (2026-11-28), the queueing lock and requester relay are
+  both on `main`. The installed-generation observation above dates
+  from October. See [the helper](tools/wd_grok_helper.py) and
+  [the controlled entry point](ops/windows/reboot/Invoke-WdGrok.ps1).
 
 ### 14. Mind production fast path (operator decision 2026-11-10, permanent)
 

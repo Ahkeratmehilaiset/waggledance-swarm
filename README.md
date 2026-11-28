@@ -1,11 +1,44 @@
 # WaggleDance
 
-> Local-first AI runtime: solver-first routing over two hex topologies ([`docs/architecture/HEX_TOPOLOGIES.md`](docs/architecture/HEX_TOPOLOGIES.md)) with MAGMA-audited provenance; a multi-agent coding bridge whose merge gate binds approvals to the exact commit; and Mind, a local read-only index of the bridge work log. Offline profile S, opt-in cloud profile L.
+> Local-first AI runtime, built by its own multi-agent coding swarm. Claude Code and Codex sessions build, review and merge WaggleDance as one swarm through **Bridge** (one append-only log and a merge gate that binds every approval to the exact commit) and **Mind** (a local vector memory of that log). The runtime itself does solver-first routing over two hex topologies ([`docs/architecture/HEX_TOPOLOGIES.md`](docs/architecture/HEX_TOPOLOGIES.md)) with MAGMA-audited provenance. Offline profile S, opt-in cloud profile L.
 
 [![CI](https://github.com/Ahkeratmehilaiset/waggledance-swarm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Ahkeratmehilaiset/waggledance-swarm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Ahkeratmehilaiset/waggledance-swarm)](https://github.com/Ahkeratmehilaiset/waggledance-swarm/releases)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)]()
 [![License](https://img.shields.io/badge/license-Apache%202.0%20%2B%20BUSL%201.1-orange)](#license)
+
+## Why it is different
+
+**To our knowledge, you cannot get this elsewhere, not even as a paid product:** a working multi-agent coding layer you can fork, where Claude Code and Codex sessions build, review and merge as one swarm directly inside their own apps, with no orchestration service, gateway or extra API keys in between: just a local append-only log, a merge gate that checks every approval against the exact commit, and a local vector memory, on top of ordinary GitHub pull requests and CI (Windows today). The coding lanes need no extra API keys; the optional Grok helper is called through its own CLI and has no merge role.
+
+| 6 | 1,613 | 1 | 384 | 34,863 |
+|:-:|:-:|:-:|:-:|:-:|
+| agents: 3 Claude, 2 Codex, 1 Grok helper | merged pull requests | exact commit per approval | vector dimensions, computed locally | tests passed in CI |
+
+At v3.14.0, commit `65a90262`, 2026-11-28 (CI counts: [v3.14.0 release notes](https://github.com/Ahkeratmehilaiset/waggledance-swarm/releases/tag/v3.14.0)).
+
+**One swarm, one record.** Claude, Codex and Grok agents work as one swarm: two Codex lanes and one Claude lane build, two Claude lanes review, and a Grok helper gives second opinions on request, with no merge role. Bridge gives them one append-only log and one merge gate that checks every approval against the exact commit; Mind gives lanes a local, bounded recall of that log: one fixed question on a lane read, and one free-text question per session call. Gemini joins next as a second advisory helper. The goal is fully autonomous development with the strongest available coding agents: today the swarm builds, reviews and merges routine changes on its own, and the operator sets direction and signs protected changes, installs and public releases.
+
+**Mind in numbers.** One question of 1 to 512 characters per call; at most 3 rows per answer; 384-dimension vectors from multilingual-e5-small, computed on the host with no cloud calls; a 10 GiB memory budget, divided by 16 to give at most 640 MiB of source read eagerly (the refresh peak is not measured yet); and a per-row digest on every cached vector, so damage in up to 5 percent of rows is repaired by re-encoding only those rows.
+
+## Ask an AI about this repo
+
+New ideas are hard to ask about. Paste one of these prompts into Grok, ChatGPT, Claude or Gemini; each one points at files you can check yourself. The long master and competitor prompts, in 48 languages, are on the [project page](https://rakentaja.org/waggledance/en/).
+
+<details><summary>Ten ready prompts</summary>
+
+1. Investigate the solver-first routing of WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm) in waggledance/core/reasoning/solver_router.py and hybrid_router.py. Show one input a deterministic solver answers and one that falls back to the LLM, citing file and line. Answer in English.
+2. In WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm), read tools/check_rco_pass_present.py and tests/tools/test_check_rco_pass_present_head_authority.py. Why does a reviewer approval for one commit never count after a new push, and what does the merge gate do when the PR head moves? Quote the test that proves it. Answer in English.
+3. In WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm), read tools/check_bridge_changes_requested.py and tests/tools/test_check_bridge_changes_requested.py. How does one reviewer's typed veto block a merge even after the other reviewer passed? Name the test that proves it. Answer in English.
+4. Trace Mind, the local vector memory of the WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm) coding swarm, in tools/wd_mind_content_query_readonly.py, tools/wd_mind_full_runtime.py and tools/wd_bridge_mind_session.py: 384-dimension multilingual-e5-small vectors, at most 3 rows per answer, and how a 10 GiB budget divided by 16 gives the 640 MiB source limit. Cite file and line. Answer in English.
+5. In WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm), read tests/tools/test_wd_mind_vector_cache_damage.py and tests/tools/test_wd_mind_owner_cache_repair.py. How does Mind find a damaged vector row by its digest, when does it re-encode only those rows (at most 5 percent), and when does it rebuild? Answer in English.
+6. In WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm), read tests/phase10/test_truth_regression.py. Which public documentation claims are pinned to the code, and what fails if a doc claims a runtime path the code does not take? Answer in English.
+7. Why does WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm) have both a 7-cell and an 8-cell hex topology? Read docs/architecture/HEX_TOPOLOGIES.md and waggledance/core/hex_cell_topology.py, and trace one agent domain and one query to their consumers. Answer in English.
+8. Investigate the MAGMA architecture of WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm) in waggledance/core/magma/. How many layers do you find, how do the append-only audit trail and trust scores work, and where does an autonomous merge write its MAGMA receipt (tools/idle_consensus_auto_merge.py)? Answer in English.
+9. Investigate Dream Mode (waggledance/core/learning/night_learning_pipeline.py) and the specialist models in waggledance/core/ of WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm). For each, separate what is implemented, what is enabled by default and what is measured. Answer in English.
+10. Create a 1-page technical summary of WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm) for a decision-maker: the core idea (a solver-first local runtime, built by Claude and Codex coding agents with Grok as an advisory helper, an exact-commit merge gate and local vector memory), the top 3 strengths with file evidence, the top 3 risks, and what is not built yet. Answer in English.
+
+</details>
 
 ## Bridge and Mind
 
@@ -32,7 +65,7 @@ Each line names its date and its commit or round. Lines not rerun for this relea
 - **79× faster** 10 000-descriptor build (147.25 s → 1.86 s), R21.2 transaction batching, 2026-05-10.
 - **Axis B routing quality +26.19 percentage points** (0.5 → 0.7619 on the hex-aligned oracle, about 52.4 % relative), R22.2, 2026-05-10.
 - **221 ms** agent-coordination latency, down from a 270 s+ pull-only worst case, R23.0 wake-on-event substrate, 2026-05-10.
-- **CI at v3.13.0** (2026-11-26): 34,646 tests passed, 2,984 skipped (Linux, Python 3.13, both CI scopes; Windows-only tests are among the skipped; exact commit, command and run in the v3.13.0 release notes). The v3.14.0 count is in its release notes.
+- **CI at v3.14.0** (2026-11-28, commit `65a90262`): 34,863 tests passed, 3,007 skipped (Linux, Python 3.13, both CI scopes; Windows-only tests are among the skipped; runs in the [v3.14.0 release notes](https://github.com/Ahkeratmehilaiset/waggledance-swarm/releases/tag/v3.14.0)). v3.13.0 (2026-11-26): 34,646 passed, 2,984 skipped.
 
 **Profiles** (enforced by tests):
 
@@ -47,7 +80,7 @@ Each line names its date and its commit or round. Lines not rerun for this relea
 - **Not** a live Ollama group-call benchmark — Ollama not on PATH in measurement session
 - **Not** consciousness, **not** AGI, **not** "world's fastest", **not** cross-vendor ranking
 
-**Still alpha / not implemented:** real Anthropic / OpenAI HTTP adapters (only `dry_run_stub` and `claude_code_builder_lane` exercisable end-to-end); Stage-2 atomic flip (specified in `docs/architecture/STAGE2_CUTOVER_RFC.md` but not executed); actuator-side autonomy; federation; high-risk family auto-promotion; HTTP `/api/autonomy/query` route (the FastAPI route surface for query is not exposed; v3.8.0 is library/service-layer-stable, not HTTP-API-stable); production-grade Docker deployment story (see `docs/deployment/DOCKER_QUICKSTART.md`).
+**Still alpha / not implemented:** a real OpenAI adapter, and Anthropic/OpenAI adapters in the provider plane (Profile L's Anthropic SDK provider is `waggledance/core/bridge_llm/providers/anthropic.py`; in `waggledance/core/providers/` only `dry_run_stub` and `claude_code_builder_lane` are exercisable end-to-end); Stage-2 atomic flip (specified in `docs/architecture/STAGE2_CUTOVER_RFC.md` but not executed); actuator-side autonomy; federation; high-risk family auto-promotion; HTTP `/api/autonomy/query` route (the FastAPI route surface for query is not exposed; the query path is library/service-layer only, not HTTP-API-stable); production-grade Docker deployment story (see `docs/deployment/DOCKER_QUICKSTART.md`).
 
 **Consciousness?** No. The autonomy mechanisms here are engineering primitives (auto-growth, runtime harvest, capability-aware dispatch, hot-path cache), each mapped to a code path, persisted event, and regression test. WaggleDance does not claim to be conscious, sentient, aware, alive, or AGI. See `docs/github/REPOSITORY_PRESENTATION.md` for the external presentation summary and `docs/release/RELEASE_READINESS.md` for the alpha/release tag policy.
 
@@ -69,9 +102,9 @@ A locally-running cognitive runtime that decides things deterministically when i
 To keep the project honest:
 
 - **Not a chatbot wrapper.** A language model is consulted only when solvers and specialist models cannot resolve the query.
-- **Not auto-merging or auto-deploying.** No code path on a release branch performs `git push origin main`, `merge_to_main(...)`, or `promote_to_runtime(...)`. The atomic runtime flip is a separate, explicitly human-gated session.
-- **Not pretending the producer-side is on main.** The Phase 8.5 producer subsystems (curiosity organ, self-model snapshot, dream curriculum, hive proposes) are real but ship as separate PRs after the Phase 9 scaffold lands. The Phase 9 release contains the contracts and consumers, not the producers.
-- **Not finished.** This release lands the autonomy fabric scaffold + 16 phases of architecture, all green. Generative memory compression, parallel provider ensembles, predictive cache preheating, and a few other speculative variants are explicitly deferred to Phase 12+ with documented blockers.
+- **Not auto-deploying.** Changes reach main only through pull requests; the bridge merge gate (`tools/idle_consensus_auto_merge.py`) merges a PR only with head-exact approvals and green CI. No code path performs `git push origin main`, `merge_to_main(...)`, or `promote_to_runtime(...)`. The atomic runtime flip is a separate, explicitly human-gated session.
+- **Producer side on main since v3.9.0.** The Phase 8.5 producer subsystems (dream curriculum, self-model snapshot, reflective workspace, meta-learner) were ported to main in Phase 17A (PR #71); they produce advisory IR and do not change the runtime read path.
+- **Not finished.** The autonomy fabric scaffold (16 Phase 9 sub-phases) and later phases are on main; generative memory compression, parallel provider ensembles, predictive cache preheating, and a few other speculative variants remain deferred with documented blockers.
 
 ## Architecture
 
@@ -116,7 +149,7 @@ Subprocess invocation is gated for human review by default. The CLI emits an `ad
 
 ## Development agent bridge
 
-This repository is developed by a fleet of agents that coordinate through an append-only bridge event log (`.agent-bridge/`): Codex Lead and Tools lanes, Claude review (RCO1, RCO2) and implementation (Fable) lanes, and an advisory Grok lane. Every change lands through a pull request, and the merge gate decides which review route applies. The gate's default (legacy) route needs, among other conditions, Lead and Tools build votes, an independent RCO pass bound to the exact head, green required CI, no unretracted RCO veto, and an explicit operator signature for off-allowlist changes ([`CLAUDE.md`](CLAUDE.md), Rule 9a). When the Rule 12 review policy is selected, best-available consensus applies instead: one approval from the model family opposite to the implementer, an RCO pass from every eligible recognized RCO (with a Grok fallback), green required CI, no unretracted veto or finding from any recognized RCO, the charter checks, and a MAGMA receipt naming every slot holder ([`CLAUDE.md`](CLAUDE.md), Rule 12).
+This repository is developed by a fleet of agents that coordinate through an append-only bridge event log (`.agent-bridge/`): Codex Lead and Tools lanes, Claude review (RCO1, RCO2; a third recognized identity, RCO3, counts for vetoes and votes only once enrolled) and implementation (Fable) lanes, and an advisory Grok lane. Every change lands through a pull request, and the merge gate decides which review route applies. The gate's default (legacy) route needs, among other conditions, Lead and Tools build votes, an independent RCO pass bound to the exact head, green required CI, no unretracted RCO veto, and an explicit operator signature for off-allowlist changes ([`CLAUDE.md`](CLAUDE.md), Rule 9a). When the Rule 12 review policy is selected, best-available consensus applies instead: one approval from the model family opposite to the implementer, an RCO pass from every eligible recognized RCO (with a Grok fallback), green required CI, no unretracted veto or finding from any recognized RCO, the charter checks, and a MAGMA receipt naming every slot holder ([`CLAUDE.md`](CLAUDE.md), Rule 12).
 
 What the bridge enforces in code, not only in instructions:
 
@@ -145,11 +178,11 @@ After a reboot the operator restores the fleet from the installed reboot bundle 
 - **Vector identity** (`core/vector_identity/`): every persistent artifact has a 4-level dedup signature, an identity anchor (foundational anchors enter a candidate state first), and a chained provenance graph.
 - **Memory tiers** (`core/memory_tiers/`): hot / warm / cold / glacier with an access pattern tracker that counts uses but never rewrites meaning. Pinning engine auto-pins foundational entries; demoting a pinned entry to cold or glacier raises `TierViolation`.
 - **Invariant extractor** runs BEFORE deep tiering: extracts constraints, schemas, and relations so they survive demotion.
-- **Self-model layer** (Phase 8.5, ships as separate follow-up PR): scorecards, blind spots, workspace tensions, attention focus.
+- **Self-model layer** (`waggledance/core/magma/self_model.py`, on main since Phase 17A): scorecards, blind spots, workspace tensions, attention focus.
 
 ## Capsules and deployment
 
-The system is configured by capsule manifests, not hardcoded business logic. Active capsules:
+The system is configured by capsule manifests, not hardcoded business logic. Defined capsule kinds (`waggledance/core/capsules/`; manifests are built at runtime, none is shipped):
 
 - `factory_v1` — industrial telemetry, OEE/SPC, predictive maintenance
 - `cottage_v1` — off-grid heating, frost protection, energy management
@@ -170,7 +203,7 @@ cd waggledance-swarm
 docker compose up -d
 ```
 
-Dashboard: http://localhost:8000 | Reality View: http://localhost:8000/hologram
+Hologram view: http://localhost:8000/hologram | API docs: http://localhost:8000/docs
 
 ### Native
 
@@ -225,7 +258,7 @@ the in-memory store is reached **only by explicitly asking for it**.
 
 ## Reality View
 
-The `/hologram` page renders an 11-panel structured operator view. Each panel is one of:
+The 11-panel Reality View (`waggledance/ui/hologram/reality_view.py`) is rendered offline by `tools/render_hologram_reality.py`; the `/hologram` page shows the separate hologram brain view. Each Reality View panel is one of:
 
 - `available=true` with real items, OR
 - `available=false` with a structured `rationale_if_unavailable` string (e.g., `"vector_graph snapshot missing"`)
@@ -249,22 +282,22 @@ A real evidence render against Session B `self_model_snapshot` is committed at [
 The 14-stage promotion ladder at `waggledance/core/promotion/`:
 
 ```
-curiosity → tension → dream_target → meta_proposal → human_review
+curiosity → tension → dream_target → stochastic_external_proposal → deterministic_collapse → shadow_graph → replay → meta_proposal → human_review
   → post_campaign_runtime_candidate → canary_cell → limited_runtime → full_runtime
                                               ↘ archived (allowed from anywhere)
 ```
 
-The four runtime stages (post-campaign-runtime-candidate / canary-cell / limited-runtime / full-runtime) require a non-empty `human_approval_id` of the form `human:<reviewer>:<utc-iso>`. The promotion engine refuses transitions that don't carry one. `detect_bypass()` flags multi-step skips. `rollback_engine` requires the same human id when rolling back from a runtime stage.
+The four runtime stages (post-campaign-runtime-candidate / canary-cell / limited-runtime / full-runtime) require a non-empty `human_approval_id` (by convention `human:<reviewer>:<utc-iso>`; only non-empty is enforced). The promotion engine refuses transitions that don't carry one. `detect_bypass()` flags multi-step skips. `rollback_engine` requires the same human id when rolling back from a runtime stage.
 
 ## Final atomic runtime flip — separate session
 
-The Phase 9 release lands the scaffold. The actual atomic runtime flip — pointing the live runtime read path at the new code — is **not** part of this PR. It runs as a separate prompt (`Prompt 2`, see [`docs/architecture/PROMPT_2_INPUTS_AND_CONTRACTS.md`](docs/architecture/PROMPT_2_INPUTS_AND_CONTRACTS.md)) after:
+The actual atomic runtime flip — pointing the live runtime read path at the new code — is **not** executed. It runs as a separate operator session (`Prompt 2`, mechanism in [`docs/architecture/STAGE2_CUTOVER_RFC.md`](docs/architecture/STAGE2_CUTOVER_RFC.md), inputs in [`docs/architecture/PROMPT_2_INPUTS_AND_CONTRACTS.md`](docs/architecture/PROMPT_2_INPUTS_AND_CONTRACTS.md)) after:
 
-1. all Phase 8.5 follow-up PRs land on main
+1. the Phase 8.5 producer fabric is on main (done in v3.9.0, PR #71)
 2. the 400h gauntlet campaign is finished or frozen
 3. a signed approval artifact has been authored by a human reviewer
 
-The flip is a fast-forward `git push <release_branch>:main` with head-SHA protection, never a force-push.
+The flip is a single transactional row update in `control_plane.runtime_path_bindings`, specified in [`docs/architecture/STAGE2_CUTOVER_RFC.md`](docs/architecture/STAGE2_CUTOVER_RFC.md); it is not a `git push` to main.
 
 ## API
 
@@ -272,16 +305,16 @@ REST + WebSocket on port 8000. Key groups:
 
 | Group | Examples |
 |-------|----------|
-| Core | `POST /api/chat`, `GET /api/status`, `GET /api/heartbeat` |
+| Core | `POST /api/chat`, `GET /api/status`, `GET /health` |
 | Ops | `GET /api/ops` — live FlexHW tier + AutoThrottle telemetry |
 | Autonomy | `/api/autonomy/status`, `/api/autonomy/kpis`, `/api/autonomy/learning/run` |
-| Hologram / Reality View | `GET /api/hologram/state`, `GET /hologram` |
+| Hologram | `GET /api/hologram/state`, `GET /hologram` |
 | Storage | `GET /api/storage/health`, `POST /api/storage/wal-checkpoint` |
-| Introspection | `/api/magma/*`, `/api/graph/*`, `/api/trust/*`, `/api/cross-agent/*`, `/api/analytics/*` |
+| Introspection | `/api/magma/*`, `/api/graph/*`, `/api/trust/*`, `/api/cross/*`, `/api/analytics/*` |
 | Profiles | `GET /api/profiles` — `{active, configured, restart_required}` |
 | Feeds | `GET /api/feeds` — config-based sources with per-source freshness |
 | Learning | `/api/learning/state-machine`, `/api/capabilities/state` |
-| Sensors | `/api/sensors`, `/api/sensors/home`, `/api/sensors/camera/events` |
+| Sensors (legacy `python main.py` dashboard only) | `/api/sensors`, `/api/sensors/home`, `/api/sensors/camera/events` |
 | Hybrid | `/api/hybrid/status`, `/api/hybrid/topology`, `/api/hybrid/cells` — hex-cell FAISS retrieval |
 
 WebSocket at `ws://localhost:8000/ws` for real-time brain updates, chat streaming, alerts.
@@ -302,7 +335,7 @@ See [`docs/API.md`](docs/API.md) for the full reference.
 ## Testing
 
 ```bash
-# Phase 9 targeted suite (~7 s, 657 tests)
+# Phase 9 targeted suite (686 tests)
 python -m pytest tests/test_phase9_*.py -q
 
 # Full suite

@@ -12,7 +12,7 @@ the currently applied GitHub About text.
 
 Leave the currently applied repository description unchanged unless the
 operator explicitly asks for a metadata update. Live About text, read
-with `gh repo view` on 2026-11-29 (it matches the `README.md` tagline):
+with `gh repo view` on 2026-11-28 (it matched the `README.md` tagline before PR 2211):
 
 > Local-first AI runtime: solver-first routing over two hex topologies with MAGMA-audited provenance; a multi-agent coding bridge whose merge gate binds approvals to the exact commit; and Mind, a local read-only index of the bridge work log. Offline profile S, opt-in cloud profile L.
 
@@ -25,7 +25,7 @@ About text was changed; this file only mirrors the live text.
 
 ## Suggested Topics / Tags
 
-Current GitHub topics (14, read with `gh repo view` on 2026-11-29):
+Current GitHub topics (14, read with `gh repo view` on 2026-11-28):
 
 * `multi-agent`
 * `ollama`
@@ -83,7 +83,7 @@ provider behavior.
 ## Measured Claims (dated 2026-05-10)
 
 These are the local claim-audit numbers of 2026-05-10 (dated; not rerun).
-For the numbers rerun at v3.14.0 (commit `95643d57`: warm p99 0.020 ms
+For the numbers measured on 2026-11-27 at commit `95643d57` (the v3.14.0 runtime; warm p99 0.020 ms
 at 10k descriptors, 1745 agent objects spawned in 120 s) see the
 `README.md` section "Measured (dated)" and
 `docs/benchmarks/release-claim-evidence.md`:

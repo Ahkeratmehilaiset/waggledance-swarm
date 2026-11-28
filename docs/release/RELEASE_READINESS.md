@@ -221,7 +221,7 @@ The command is fail-closed. It must return `"decision": "pass"` before
 a stable tag, GitHub release, GHCR `:stable`, or GHCR `:latest`
 promotion is created. A soak artifact exists (`v3.12.0.json`,
 `result: pass` since #805, 2026-06-01); the gate decision is whatever
-`check_release_gate.py` prints (on 2026-11-29 it printed
+`check_release_gate.py` prints (on 2026-11-28 it printed
 `"decision": "hold"`).
 
 Optional evidence draft collection:
@@ -306,7 +306,7 @@ See `docs/deployment/DOCKER_QUICKSTART.md`.
 State after the R22.5 doc-surface cleanup (historical snapshot,
 2026-05; at v3.14.0 `README.md` is the v3.14.0 landing page and
 `REPOSITORY_PRESENTATION.md` mirrors the live About text as read on
-2026-11-29):
+2026-11-28):
 
 | Surface | Status |
 |---|---|

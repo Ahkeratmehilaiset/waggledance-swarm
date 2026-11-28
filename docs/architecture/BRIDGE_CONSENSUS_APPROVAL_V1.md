@@ -311,7 +311,7 @@ explicit per-PR signature on BOTH bootstrap PRs (see Bootstrap below). Until the
 the pre-existing rule stands: off-allowlist / high-scrutiny PRs require an
 explicit per-PR operator signature.**
 
-**Source update (2026-11-29).** Rule 12 superseded the June standing-sign
+**Source update (2026-11-28, at 65a90262).** Rule 12 superseded the June standing-sign
 bootstrap on October 6. The taxonomy listed as dormant in the original
 amendment below now supplies veto classifications to the changes-requested
 checker. See [Rule 9b and its supersession](../../CLAUDE.md) and the

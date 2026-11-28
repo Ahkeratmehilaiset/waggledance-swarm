@@ -1,5 +1,7 @@
 # Mindin ensimmäisen sisältöhaun asennus ja palautus
 
+> **Tila v3.14.0:ssa (2026-11-28):** tämä on 2026-11-25 tehdyn ensimmäisen asennuksen ohje ja kuittirunko. Sen jälkeen on asennettu myöhemmät junat, viimeksi ajonaikainen commit `95643d57` 2026-11-28 (manifesti DE6BA4FC, v3.14.0-julkaisutiedote), joten myöhempi palautus ei kohdistu bundleen `29a356a9`: käytä sen asennuksen tilannevedos-, commit- ja manifestikuitteja, josta palautetaan. Alla olevat apurien tarkisteet vastaavat yhä mainin tiedostoja `ops/windows/mind-operator`-hakemistossa.
+
 Operaattori tekee asennuksen ja palautuspäätöksen. Lead harjoittelee lopullisen paketin kopiossa, Tools tarkistaa resurssit ja fable-5 mittaa asennetun lukijan. Palautettava bundle on `29a356a99b79ca00a10b69edd080f2de4532693d` ja sen manifestin SHA-256 on `5A54839D79FDFBF0125281C35431C1A45F7EC1F3474054ABA4AE67F013DA942C`.
 
 ### Julkaisukuitti

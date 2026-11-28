@@ -11,36 +11,40 @@ the currently applied GitHub About text.
 ## Current GitHub About Text
 
 Leave the currently applied repository description unchanged unless the
-operator explicitly asks for a metadata update:
+operator explicitly asks for a metadata update. Live About text, read
+with `gh repo view` on 2026-11-29 (it matches the `README.md` tagline):
+
+> Local-first AI runtime: solver-first routing over two hex topologies with MAGMA-audited provenance; a multi-agent coding bridge whose merge gate binds approvals to the exact commit; and Mind, a local read-only index of the bridge work log. Offline profile S, opt-in cloud profile L.
+
+Earlier About text (R22/R23 era), kept as the record:
 
 > Local-first AI runtime that routes 10k+ solver descriptors at warm p99 0.05 ms (1000/1000 hits, zero fallback) and spawns 1004 live agent clones in 120 s. Hex-mesh routing, MAGMA-audited provenance, agent-bridge autonomy fabric. Profile S (fully offline) or Profile L (opt-in cloud). BUSL.
 
-The wording above is intentionally retained per operator instruction.
+The earlier wording was retained per operator instruction until the
+About text was changed; this file only mirrors the live text.
 
 ## Suggested Topics / Tags
 
-Current GitHub topics are aligned with the R22/R23 surface:
+Current GitHub topics (14, read with `gh repo view` on 2026-11-29):
 
 * `multi-agent`
 * `ollama`
 * `ai-runtime`
-* `iot`
 * `local-first`
 * `solver-first`
-* `autonomous-learning`
-* `chromadb`
-* `finnish-nlp`
 * `mqtt`
-* `opentelemetry`
 * `prometheus`
 * `pytorch`
 * `sklearn`
-* `smart-home`
 * `agent-bridge`
-* `busl-license`
-* `autogrowth`
-* `autonomy-fabric`
 * `hexagonal-topology`
+* `local-memory`
+* `retrieval`
+* `windows`
+
+The earlier R22/R23 topic set also carried `iot`, `autonomous-learning`,
+`chromadb`, `finnish-nlp`, `opentelemetry`, `smart-home`, `busl-license`,
+`autogrowth` and `autonomy-fabric`; those are no longer applied.
 
 Avoid topic or About wording that implies AGI, consciousness, raw model
 superiority, or cross-vendor ranking.
@@ -50,9 +54,11 @@ superiority, or cross-vendor ranking.
 WaggleDance is a local-first Python runtime for routing structured work
 through deterministic solvers before learned fallback. It ships a bounded
 six-family auto-growth lane, capability-aware routing through a SQLite
-control plane, MAGMA audit/provenance surfaces, and a two-agent bridge
-that lets Claude Code and Codex coordinate implementation, review, and
-release work without operator paste-relay. Profile S stays fully offline;
+control plane, MAGMA audit/provenance surfaces, and a multi-agent coding
+bridge: a swarm of Codex and Claude lanes, plus an advisory Grok helper,
+coordinates through one append-only event log, and the merge gate binds
+approvals to the exact commit. Mind is a local, read-only index of the
+bridge work log. Profile S stays fully offline;
 Profile L can opt into cloud LLM calls with PII redaction and fail-closed
 provider behavior.
 
@@ -74,10 +80,13 @@ provider behavior.
   slots into one structured English LLM call while keeping Finnish as an
   edge-language option.
 
-## Current Measured Claims
+## Measured Claims (dated 2026-05-10)
 
-These are the strongest public claims currently supported by local
-evidence:
+These are the local claim-audit numbers of 2026-05-10 (dated; not rerun).
+For the numbers rerun at v3.14.0 (commit `95643d57`: warm p99 0.020 ms
+at 10k descriptors, 1745 agent objects spawned in 120 s) see the
+`README.md` section "Measured (dated)" and
+`docs/benchmarks/release-claim-evidence.md`:
 
 * 10,000 synthetic solver descriptors: 1,000/1,000 capability hits,
   zero FIFO fallback, zero miss, warm p99 0.0497 ms.
@@ -97,8 +106,10 @@ evidence:
 
 * v3.11.0-r20-axis-b-activated-alpha is a prerelease. It is not promoted
   to v3.11.0 stable.
-* v3.12.0 stable is targeted for 2026-05-24 or later after the R22.5
-  soak and promotion gates.
+* v3.12.0 stable was never published. GitHub releases v3.13.0
+  (2026-11-26) and v3.14.0 (2026-11-28, Latest) were cut separately;
+  the v3.12.0 release gate in `docs/release/RELEASE_READINESS.md` is
+  unchanged.
 * Profile L cloud LLM use is opt-in and must pass the redaction and
   budget gates.
 * 2D topology is the current release shape. R25 3D / per-cell sharding
@@ -121,8 +132,8 @@ evidence:
 
 ## README / Release Mapping
 
-* `README.md` is the GitHub landing page and currently carries the
-  R22/R23 public positioning.
+* `README.md` is the GitHub landing page and carries the v3.14.0
+  public positioning (Bridge and Mind, measured numbers dated).
 * `CHANGELOG.md` is the chronological release and sprint ledger.
 * `docs/release/RELEASE_READINESS.md` is the release-state and gate
   summary.

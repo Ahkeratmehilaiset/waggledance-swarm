@@ -1,5 +1,7 @@
 # 02 — Pre-Flip Checklist
 
+> **Status at v3.14.0 (2026-11-28):** v3.6.0 (2026-04-27) snapshot; the checked boxes are historical and `main` has moved far past `a1c41528`. The Stage-2 cutover uses the trigger gates of `docs/architecture/STAGE2_CUTOVER_RFC.md` §3. This note approves nothing and executes nothing.
+
 All items must be `[x]` before the Prompt 2 session begins the flip. Any unchecked item aborts the flip cleanly.
 
 ## State (post-2026-04-27 reality)

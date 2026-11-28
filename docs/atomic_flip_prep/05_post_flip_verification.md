@@ -1,5 +1,7 @@
 # 05 — Post-Flip Verification
 
+> **Status at v3.14.0 (2026-11-28):** v3.6.0 / PR #51-specific template, superseded by `docs/architecture/STAGE2_CUTOVER_RFC.md` §4 (verification proofs) and §6 (rollback); never run the commands in this file. This note approves nothing and executes nothing.
+
 Run all of these within 5 minutes of the flip. Any failure triggers `06_rollback_procedure.md`.
 
 ## Step 1 — Confirm main has advanced to the expected SHA

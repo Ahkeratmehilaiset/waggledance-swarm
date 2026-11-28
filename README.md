@@ -149,7 +149,7 @@ Subprocess invocation is gated for human review by default. The CLI emits an `ad
 
 ## Development agent bridge
 
-This repository is developed by a fleet of agents that coordinate through an append-only bridge event log (`.agent-bridge/`): Codex Lead and Tools lanes, Claude review (RCO1, RCO2; a third recognized identity, RCO3, counts for vetoes and votes only once enrolled) and implementation (Fable) lanes, and an advisory Grok lane. Every change lands through a pull request, and the merge gate decides which review route applies. The gate's default (legacy) route needs, among other conditions, Lead and Tools build votes, an independent RCO pass bound to the exact head, green required CI, no unretracted RCO veto, and an explicit operator signature for off-allowlist changes ([`CLAUDE.md`](CLAUDE.md), Rule 9a). When the Rule 12 review policy is selected, best-available consensus applies instead: one approval from the model family opposite to the implementer, an RCO pass from every eligible recognized RCO (with a Grok fallback), green required CI, no unretracted veto or finding from any recognized RCO, the charter checks, and a MAGMA receipt naming every slot holder ([`CLAUDE.md`](CLAUDE.md), Rule 12).
+This repository is developed by a fleet of agents that coordinate through an append-only bridge event log (`.agent-bridge/`): Codex Lead and Tools lanes, Claude review (RCO1, RCO2; a third recognized identity, RCO3, whose vetoes always count and whose passes count only once it is enrolled) and implementation (Fable) lanes, and an advisory Grok lane. Every change lands through a pull request, and the merge gate decides which review route applies. The gate's default (legacy) route needs, among other conditions, Lead and Tools build votes, an independent RCO pass bound to the exact head, green required CI, no unretracted RCO veto, and an explicit operator signature for off-allowlist changes ([`CLAUDE.md`](CLAUDE.md), Rule 9a). When the Rule 12 review policy is selected, best-available consensus applies instead: one approval from the model family opposite to the implementer, an RCO pass from every eligible recognized RCO (with a Grok fallback), green required CI, no unretracted veto or finding from any recognized RCO, the charter checks, and a MAGMA receipt naming every slot holder ([`CLAUDE.md`](CLAUDE.md), Rule 12).
 
 What the bridge enforces in code, not only in instructions:
 
@@ -182,7 +182,7 @@ After a reboot the operator restores the fleet from the installed reboot bundle 
 
 ## Capsules and deployment
 
-The system is configured by capsule manifests, not hardcoded business logic. Defined capsule kinds (`waggledance/core/capsules/`; manifests are built at runtime, none is shipped):
+The system is configured by capsule manifests, not hardcoded business logic. Defined capsule kinds (`waggledance/core/capsules/`); domain capsule files for apiary, cottage, factory, gadget and home ship in `configs/capsules/` (read by `core/domain_capsule.py`):
 
 - `factory_v1` — industrial telemetry, OEE/SPC, predictive maintenance
 - `cottage_v1` — off-grid heating, frost protection, energy management

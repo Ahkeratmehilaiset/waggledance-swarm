@@ -11,7 +11,7 @@
   "environment": "rule15-helper",
   "environment_settings_sha256": "",
   "files": {
-    ".github/workflows/rule15-helper.yml": "d8e342f5ba30062056c224b82d210cfd25a2ea75",
+    ".github/workflows/rule15-helper.yml": "8ea5d380a3fed5c9764de7e0481435c0ca970d6c",
     "tools/rule15_helper_runner.py": "6c920e3158c642678d7473643b9d207c5c1789a8",
     "tools/rule15_helper_verify.py": "b59806ade5f318466485f2fc3ab251ca03a82a9a",
     "configs/rule15_helper_policy.json": "8ab6917f0a521be37c23cddd7d191e89d38d1551",

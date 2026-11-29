@@ -66,13 +66,15 @@ jobs:
       PR_HEAD: ${{ github.event.pull_request.head.sha }}
       REQUEST_LABEL: ${{ github.event.label.name }}
       REMOTE_URL: https://github.com/${{ github.repository }}.git
-      WORK: ${{ runner.temp }}/rule15
     steps:
       - name: Check out the default branch commit this run is defined by
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Work directory
+        run: echo "WORK=${RUNNER_TEMP}/rule15" >> "$GITHUB_ENV"
 
       - name: Runner files are the activated ones
         run: python3 -I tools/rule15_helper_verify.py selftest --repo-root .
@@ -187,13 +189,15 @@ jobs:
       PR_HEAD: ${{ github.event.pull_request.head.sha }}
       CLAIMED: ${{ contains(github.event.pull_request.labels.*.name, 'rule15-autonomous') }}
       REMOTE_URL: https://github.com/${{ github.repository }}.git
-      WORK: ${{ runner.temp }}/rule15
     steps:
       - name: Check out the default branch commit this run is defined by
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Work directory
+        run: echo "WORK=${RUNNER_TEMP}/rule15" >> "$GITHUB_ENV"
 
       - name: Decide the helper seat from repository-held evidence
         run: |

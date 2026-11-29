@@ -633,6 +633,22 @@ def test_workflow_takes_its_definition_from_the_default_branch_only(activation: 
         assert "${{" not in block, block[:80]
 
 
+def test_workflow_uses_each_context_only_where_github_provides_it() -> None:
+    """GitHub rejects the whole file when a context is used where it does not exist (seen on the first push:
+    the runner context in a job-level env block). Job-level and workflow-level env may use github, needs,
+    strategy, matrix, vars, secrets and inputs only; a job-level if may not use secrets, env, steps or runner."""
+    text = WORKFLOW.read_text(encoding="utf-8")
+    blocks = re.findall(r"(?m)^(?:    )?env:\n((?:(?:    )?  \S.*\n)+)", text)
+    assert len(blocks) == 3, len(blocks)                                 # workflow level and the two jobs
+    for block in blocks:
+        for context in re.findall(r"\$\{\{\s*(?:contains\()?([a-z]+)[.]", block):
+            assert context in {"github", "needs", "strategy", "matrix", "vars", "secrets", "inputs"}, (context, block)
+    for condition in re.findall(r"(?ms)^    if: >-\n(.*?)^    runs-on:", text):
+        assert not re.search(r"\b(secrets|env|steps|runner|job)[.]", condition), condition
+    # The work directory comes from the runner's own variable, set in a step.
+    assert text.count('run: echo "WORK=${RUNNER_TEMP}/rule15" >> "$GITHUB_ENV"') == 2
+
+
 def test_workflow_pins_every_action_and_matches_the_activation_manifest(activation: dict) -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     uses = re.findall(r"(?m)^\s+uses: (\S+)", text)

@@ -1,7 +1,9 @@
 # Third recognized RCO: Source recognition is not runtime enrollment
 
-Operator decision: 2026-10-21. This change is one (a)-class PR; its merge needs
-an explicit exact-head operator signature. Installation is a separate normal
+Operator decision: 2026-10-21. This change landed as one (a)-class PR, #1914
+(2026-10-22), whose merge needed an explicit exact-head operator signature;
+`claude-rco-3` is still not provisioned as a lane in the fleet config (there
+is no `claude-rco-3` lane in `ops/windows/reboot/wd-fleet.json`). Installation is a separate normal
 main-bundle decision. No installed bundle, launcher, live environment, key,
 session, worktree, process or measurement is changed merely by this Source PR.
 

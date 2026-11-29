@@ -1,5 +1,18 @@
 # Bridge v2 implementation status and ready queue (F0-F30)
 
+> Status at v3.14.0 (2026-11-28): historical snapshot of 2026-09-29/30; do
+> not use its tables as a current status or work queue. Most F-slice source
+> named here landed on main in #1810 (`c2595ad97`, 2026-10-09), for example
+> `configs/bridge_v2_activation.json`, `tools/bridge_v2_activation.py`,
+> `tools/bridge_lock_participants.py` and `tools/wd_bridge_doctor.py`, and
+> `configs/model_registry.json` is now `wd.model-registry.v2`. Activation is
+> still all OFF: every feature in `configs/bridge_v2_activation.json` has
+> `enabled: false` and its `signature` is null. "Installed" in the body means
+> installed at the time; the bundle installed on the host today cannot be
+> read from the repo. The map `docs/architecture/BRIDGE_V2_IMPLEMENTATION_MAP_20260928.md`
+> is not on main; it can be read at commit `c099c211` (origin branch
+> `fable-5/bridge-next-work-plan-20260928`).
+
 ## Provider-bound capacity source composition (2026-09-30 21:12Z)
 
 The prepared source composes Fable's frozen

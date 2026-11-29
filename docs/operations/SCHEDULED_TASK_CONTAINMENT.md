@@ -9,7 +9,11 @@ forms:
 - its hidden form, run through `C:\Python\wd_silent_launch.exe`.
 
 Any other action is "drifted" and stops the fleet start. With `-Apply`, the
-script rewrites an original form into the hidden form.
+script rewrites an original form into the hidden form. Under the standing
+Supervisor OFF (since 2026-09-30) the fleet restore runs only the read-only
+containment plan: its `-Apply` call in `start-wd-all.ps1` sits behind
+`if (-not $restoreSupervisorOff)`, and `$restoreSupervisorOff` is fixed to
+`$true`, so the restore mutates no scheduled task.
 
 ## The bridge pin on WD-AgentValue-Weekly
 
@@ -77,4 +81,7 @@ drifted: WD-AgentValue-Weekly".
 As a stopgap, the task was reset to the bare hidden form. The old definition is
 kept in `.codex-audit/WD-AgentValue-Weekly.before-20260927.xml` in the fable-5
 worktree. Once this change is deployed, the task can carry the pin again,
-pointing at the current bundle, with an empty working directory.
+pointing at the current bundle, with an empty working directory. Since
+Supervisor OFF the restore never runs `-Apply`, so re-pinning the task is a
+separate operator action. Whether the live task carries the pin now is host
+state and cannot be read from the repo.

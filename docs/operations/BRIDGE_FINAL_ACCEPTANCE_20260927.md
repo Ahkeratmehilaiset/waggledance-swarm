@@ -1,5 +1,17 @@
 # Bridge final acceptance: single-signature boundary
 
+> Status at v3.14.0 (2026-11-28): historical record, not a current
+> procedure. PR #1751 merged on 2026-09-28 (`c5f7c933c`). Supervisor OFF
+> (standing since 2026-09-30) supersedes the supervisor steps below: the
+> `WD-Supervisor` task stays Disabled and starts nothing; Tools and the
+> watchers start from one `wd_supervisor.ps1 -Apply -BridgeWorkersOnly` run
+> in the non-elevated fleet wrapper (`WdBridgeLimitedBootstrap.ps1`), and the
+> restore runs no scheduled-path supervisor proof
+> (`ops/windows/reboot/start-wd-all.ps1`).
+> The recognized RCO set is now `claude-rco-1`, `claude-rco-2` and
+> `claude-rco-3` (`tools/check_rco_pass_present.py`); `claude-rco-3` has no
+> lane in `ops/windows/reboot/wd-fleet.json`.
+
 Status: preparation, not approval or deployment authorization.
 
 The integration vehicle is PR #1751, `codex-lead-1/bridge-final-20260927`.

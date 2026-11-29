@@ -1,6 +1,7 @@
 # Cold-manifest manual execution approval emission
 
-This Source change adds an optional `-ManualExecutionApprovalRecordPath` to
+This Source change (merged as #1909, 2026-10-15) adds an optional
+`-ManualExecutionApprovalRecordPath` to
 `ops/windows/reboot/Deploy-WdRebootBundle.ps1`. It is not an activation, install,
 merge, restart or Stage-2 approval. Omission leaves the default manifest without
 `manual_execution`; the existing manual-execution admission guard still refuses.

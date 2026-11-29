@@ -40,5 +40,8 @@ same 2.1.282.
 
 The launchers cover every lane they start. Anything started some other way from
 an agent's tool shell is not covered, for example a terminal window, a Claude
-Code session or a script. Start the fleet from a shell the operator opened, such
-as `C:\Python\start-wd-all.ps1 -Auto` after a reboot.
+Code session or a script. Start the fleet from a non-elevated PowerShell the
+operator opened, such as `C:\Python\start-wd-all.ps1 -Auto` after a reboot. An
+`-Auto` started from an elevated shell refuses before changing anything; from a
+non-elevated shell it requests one UAC elevation for the restore and then starts
+the four bridge watchers and Tools itself.

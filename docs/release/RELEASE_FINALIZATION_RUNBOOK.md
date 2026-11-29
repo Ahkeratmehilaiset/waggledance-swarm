@@ -1,5 +1,7 @@
 # v3.12.0 Release Finalization Runbook
 
+> **Status at v3.14.0 (2026-11-28):** `v3.12.0.json` already has `result: pass` since #805 (2026-06-01), and `v3.12.0` stable was superseded by the GitHub releases `v3.13.0` and `v3.14.0` (Latest); do not execute Step 4 (tag or Docker promotion) without a fresh operator decision. `--history` is not used in this post-S collection (`docs/release/RELEASE_EVIDENCE_COMMIT_CONTRACT.md`).
+
 This runbook is the exact mechanical sequence to flip
 `docs/runs/release_soak_evidence/v3.12.0.json` from `result=hold` to
 `result=pass` once the soak window completes, and to verify the release
@@ -30,7 +32,7 @@ Before running the re-collect, confirm all four:
    - `silent_failures` ⇒ `0`. `error_log_clean` ⇒ `true`.
    - `started_at_utc` ⇒ `"2026-05-10T00:00:00Z"`. `target_version` ⇒
      `"v3.12.0"`. `schema_version` ⇒ `"waggledance.release_soak.v1"`.
-   - Only `result` (currently `"hold"`), `ended_at_utc`, `commit`, and
+   - Only `result` (already `"pass"` since #805, 2026-06-01), `ended_at_utc`, `commit`, and
      `duration_hours` should change at finalization.
 4. **Operator decision packs are signed.** Verify
    `docs/operator_inbox/torch-cuda-vs-cpu.yaml` and
@@ -54,9 +56,12 @@ python tools/collect_soak_evidence.py \
   --commit <subject-sha> \
   --ended-at-utc 2026-05-24T00:00:00Z \
   --use-local-artifacts \
-  --output docs/runs/release_soak_evidence/v3.12.0.json \
-  --history docs/runs/release_soak_evidence/v3.12.0_history.jsonl
+  --output docs/runs/release_soak_evidence/v3.12.0.json
 ```
+
+Do not pass `--history`: `v3.12.0_history.jsonl` is a frozen input of
+the soak-log audit, and `docs/release/RELEASE_EVIDENCE_COMMIT_CONTRACT.md`
+forbids the history output in the post-S envelope collection.
 
 `--use-local-artifacts` derives the six status fields, `silent_failures`,
 `error_log_clean`, and `docker_stable_policy` from the canonical artifact
@@ -119,8 +124,9 @@ ones and what they mean:
 ## Step 3 — Land the evidence update via PR
 
 The new `v3.12.0.json` lands via a PR (Rule 6, PR-only — no direct
-push to `main`). PR scope: only the two evidence files (`v3.12.0.json`,
-`v3.12.0_history.jsonl`). RCO by the peer agent before merge. The
+push to `main`). PR scope: only paths in the fixed output set of
+`docs/release/RELEASE_EVIDENCE_COMMIT_CONTRACT.md` (here the envelope
+`v3.12.0.json`; never `v3.12.0_history.jsonl`). RCO by the peer agent before merge. The
 PR's own CI must be green; the head must match at merge
 (`gh pr merge --squash --match-head-commit=<head>`). Per
 `#587` semantics, the PR's storing commit is allowed to differ from

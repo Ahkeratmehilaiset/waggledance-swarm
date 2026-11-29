@@ -4,6 +4,7 @@
 **Date:** 2026-05-04
 **Branch:** `phase17c/local-ollama-baseline`
 **Anchor:** `v3.9.2-local-ollama-baseline-alpha` candidate (PRERELEASE only). v3.8.0 remains GitHub Latest. v3.9.0-producer-fabric-alpha and v3.9.1-local-efficiency-benchmark-alpha remain Pre-release.
+**Release-line note:** release-line statements are as of 2026-05-04; the current release is in CHANGELOG.md.
 
 This document publishes the raw measured numbers produced by `tools/run_phase17c_local_ollama_baseline.py` on `phase17c/local-ollama-baseline`. It is an **engineering** record. It does not assert WaggleDance is faster, more efficient, more correct, or otherwise superior to any named external system. The harness measures only what runs locally on this host with one already-installed Ollama model.
 

@@ -56,7 +56,7 @@ The cutover MAY NOT execute until **every** entry in this list is verified by au
 
 * `core/faiss_store.py` — replace `_DEFAULT_FAISS_DIR = ... "data" / "faiss"` with `PathResolver.resolve(LogicalPathKind.FAISS_ROOT)`.
 * `waggledance/bootstrap/container.py` — `FaissRegistry()` instantiation reads through `PathResolver`.
-* `waggledance/core/learning/hybrid_retrieval_service.py` and any other service that composes `FaissRegistry`.
+* `waggledance/application/services/hybrid_retrieval_service.py` and any other service that composes `FaissRegistry`.
 * `core/hex_cell_topology` — any hex-cell FAISS retrieval composer.
 * Every subsystem listed in `LICENSE-CORE.md` that owns a runtime read of vector content.
 

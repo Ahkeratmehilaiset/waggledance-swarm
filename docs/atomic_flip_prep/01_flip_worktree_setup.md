@@ -1,5 +1,7 @@
 # 01 — Flip Worktree Setup
 
+> **Status at v3.14.0 (2026-11-28):** v3.6.0-era git-flip template, superseded by `docs/architecture/STAGE2_CUTOVER_RFC.md` §1 (the cutover is a control-plane row update, not a `git push <release>:main`), §4 and §6; never run the commands in this file. This note approves nothing and executes nothing.
+
 The atomic flip runs in an **isolated worktree** dedicated to the flip operation. The release worktree (`C:/python/project2-master/`) and the primary repo (`C:/python/project2/`) MUST NOT be the active flip surface.
 
 ## Setup

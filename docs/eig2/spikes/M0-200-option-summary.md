@@ -5,6 +5,8 @@ Peer review: Codex
 Status: M0 deliverable per ownership split agreed in bridge thread `eig2-m0-ownership-split-2026-05-11`
 Date: 2026-05-11
 
+Note (2026-11-28): the `.codex-audit/` artifacts cited here are local, untracked session files and are not in the repository.
+
 Purpose: capture the 200-option cold rehearsal exercise (Claude 100 + Codex 100) that produced the EIG2-M0 binding rule-set R10–R19, the convergent ship-list, and the seven meta-insights M1–M7. Future ADRs reference this doc instead of duplicating the analysis.
 
 Source artifacts (verbatim, archived):

@@ -2,24 +2,35 @@
 
 ## Setup
 
-1. Clone the repo and install dependencies:
-   ```bash
-   git clone https://github.com/Ahkeratmehilaiset/waggledance-swarm.git
-   cd waggledance-swarm
-   pip install -r requirements.txt
-   ```
+Clone the repo and install the base dependencies.
 
-2. Install Ollama and pull required models:
-   ```bash
-   ollama pull phi4-mini
-   ollama pull nomic-embed-text
-   ollama pull all-minilm
-   ```
+```bash
+git clone https://github.com/Ahkeratmehilaiset/waggledance-swarm.git
+cd waggledance-swarm
+python -m pip install -r requirements.txt
+```
 
-3. Validate the environment:
-   ```bash
-   python tools/waggle_restore.py
-   ```
+### Stub quick start
+
+Run the stub from the checkout without Ollama or ChromaDB.
+
+```bash
+python -m waggledance.adapters.cli.start_runtime --stub
+```
+
+### Production setup
+
+Install the ChromaDB extra for the default persistent vector store. Install
+Ollama, pull the four models used by the environment validator, then run it.
+
+```bash
+python -m pip install ".[chroma]"
+ollama pull phi4-mini
+ollama pull llama3.2:1b
+ollama pull nomic-embed-text
+ollama pull all-minilm
+python tools/waggle_restore.py
+```
 
 ## Running Tests
 
@@ -36,9 +47,12 @@ python -m pytest tests/unit/ tests/unit_core/ tests/unit_app/ tests/contracts/ -
 # Integration
 python -m pytest tests/integration/ -v
 
-# All pytest suites
+# Combined unit, core, application, contract and integration subset
 python -m pytest tests/unit/ tests/unit_core/ tests/unit_app/ tests/contracts/ tests/integration/ -q
 ```
+
+CI runs the full `tests/` tree and a separate Mind selection. The exact commands
+are in the [CI workflow](.github/workflows/ci.yml).
 
 ### Compile check:
 ```bash
@@ -71,14 +85,9 @@ python -m waggledance.adapters.cli.start_runtime           # production mode
 
 ## Adding Agents
 
-1. Create a YAML file in `configs/agents/`:
-   ```yaml
-   id: my_agent
-   name: My Agent
-   domain: general
-   tags: [my_tag]
-   profile: ALL
-   ```
+1. Create `agents/<id>/core.yaml`. Use the directory name as `header.agent_id`,
+   set `header.agent_name`, and list the supported `profiles`. See the
+   [air quality agent](agents/air_quality/core.yaml) for a working example.
 2. Add routing keywords in `core/hive_routing.py` under `WEIGHTED_ROUTING`
 3. Write tests in `tests/`
 
@@ -109,7 +118,10 @@ In stub mode:
 
 ## Pull Requests
 
-- Run all tests before submitting
+- Run `python tools/select_affected_tests.py --changed-from-git origin/main`
+  for committed branch changes, or use `--files <changed paths>` for local edits.
+  Run the selected pytest files before submitting. If the selector prints
+  `FULL SUITE`, run the full CI test selection locally.
 - Keep PRs focused on a single concern
 - Include test coverage for new features
 - Update CHANGELOG.md for user-visible changes

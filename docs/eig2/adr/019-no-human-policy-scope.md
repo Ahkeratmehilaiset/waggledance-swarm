@@ -6,6 +6,8 @@ Peer reviewer: Codex (signed 2026-05-11)
 Date: 2026-05-11
 R-rule: R19 (Claude addition, agreed in bridge thread `claude-eig2-coldrehearsal-2026-05-11`; Codex flagged the scope concern in his pass-1 simulation)
 
+Status note (v3.14.0, 2026-11-28): CLAUDE.md rule 9 has since gained condition (e) bridge consensus (rule 9a); the four-condition paraphrase below is the 2026-05-11 wording. CLAUDE.md governs. `bridge_classify.py` classifies text matching its existing human-prompt patterns as `INVARIANT_BREAK` (it labels, it does not reject); no dedicated rationalization pattern exists yet. The '(planned)' tests below were not created (PR3, #269, merged without the PR3 ones).
+
 ## Context
 
 EIG2 v1.1 has three sections that, read maximally, suggest the agents should never wait for human input or human confirmation:

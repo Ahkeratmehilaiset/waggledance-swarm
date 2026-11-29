@@ -6,6 +6,7 @@
 **Freshness metadata:** `snapshot_date=2026-05-06`; `freshness_audit_date=2026-07-07`; `prior_freshness_audit_date=2026-06-20`; `max_age_days=14`; `status=historical_stale`; `fresh_for_planning=false`; `priority_rows=G,J,L`; `priority_rows_snapshot_date=2026-05-06`; `priority_rows_freshness_audit_date=2026-07-07`; `priority_rows_fresh_for_planning=false`; `historical_labels_until_refreshed=true`.
 **Branch lineage:** `phase18f/incremental-gap-replay` (Phase 18F at `c1ddded1`; 18E at `6c6ca859`; 18C at `e9aa1de1`; 18B at `b408b14a`; 18A at `4554b24a`; 17D at `d0704efe`; 17C at `db5d7db1`; 17B at `f4d0a4a4`; 17A on `main` at `c726995c`)
 **Anchor:** `v3.10.4-incremental-gap-replay-alpha` candidate (PRERELEASE only; v3.8.0 remains GitHub Latest; v3.9.0/v3.9.1/v3.9.2/v3.9.3/v3.10.0/v3.10.1/v3.10.2/v3.10.3 alphas remain the previous Pre-releases).
+**Release-line note:** release-line statements are as of 2026-05-06; the current release is in CHANGELOG.md.
 **New evidence since the prior matrix header (Phase 18F):** the runtime-gap replay path is now cursor-incremental on the existing `runtime_gap_signals` table with replay state in `schema_meta`, no schema change, no allowlist widening, no new dispatcher, and no model/cloud/builder calls. The Phase 18F proof records cursor advancement, no-op replay idempotency, post-cursor learning in all six allowlisted families, strict malformed-row rejection, RuntimeGapDetector bridge validation, and `LOCKED_NOT_RUN` concurrency behavior. Release decision evidence reports Phase 18F targeted tests 46/46 PASS, targeted carry-forward suite 297/297 PASS, Docker `--network none` Phase 18F + 18E + 18C + 18B + 18A verification PASS, and `release_gate_pass = true`. Axis M remains the only row advanced by Phase 18E/18F. Detailed run reports: `docs/benchmarks/RUNTIME_GAP_REPLAY_2026.md`, `docs/benchmarks/INCREMENTAL_RUNTIME_GAP_REPLAY_2026.md`, and `docs/runs/phase18f_incremental_gap_replay_2026_05_06/release_decision.md`.
 
 This is an **engineering** document. It does not market WaggleDance. It enumerates the comparison axes most often used to assess local-first cognitive runtimes, states one factual claim per axis, points to a reproducible artifact in this repo, and labels the claim with one of:
@@ -33,13 +34,15 @@ The 2026-06-11 audit also found current V12 non-upgrading refresh inputs outside
 
 Refresh priority is: measured rows G, J, and L first; then PROVEN rows A-H, M, N, and O via targeted reruns or explicit carry-forward evidence. The 2026-05-20/21 competitor-axis pilot artifacts are fresher but are not yet integrated into these matrix labels.
 
+On 2026-11-27 the Axis G workload was rerun at `95643d57` (10,000 descriptors, 1000/1000 hits, warm p99 0.0204 ms, first pass p99 6.8742 ms) and a 50,000-descriptor run is dated 2026-05-10; both are recorded in `docs/benchmarks/release-claim-evidence.md`. This note does not change any label.
+
 ## Axes
 
 ### A. Deterministic routing — solver-first, LLM-last
 
 * **Claim:** Every query in the inner loop is dispatched first to a deterministic solver. LLM fallback is a documented later layer, not the default.
 * **Evidence artifacts:** `waggledance/core/autonomy_growth/runtime_query_router.py` (`route()`); existing main proofs (Phase 15 hint, Phase 16A upstream, Phase 16B P2 full restart) all complete with `provider_jobs_delta = 0` and `builder_jobs_delta = 0`. Phase 17A's solver scale proof asserts every sampled query hits the capability-lookup path (`auto_promoted_solver` source); zero FIFO fallback; zero gap-emitted misses.
-* **Reproduce:** `python tools/run_solver_scale_proof.py --descriptors 10000 --lookup-pass-count 1000`
+* **Reproduce:** `python -I -B -X utf8 tools/run_solver_scale_proof.py --source-commit <clean HEAD sha> --descriptors 10000 --lookup-pass-count 1000 --db <fresh path outside the repo> --out-dir <fresh dir>` (since #1671 the source commit is required; see docs/benchmarks/release-claim-evidence.md)
 * **Label:** **PROVEN.**
 * **Strengthening path:** add a Reality View histogram of `lookup_by_source` over 1 hour of synthetic traffic; publish.
 
@@ -88,7 +91,7 @@ Refresh priority is: measured rows G, J, and L first; then PROVEN rows A-H, M, N
 * **Measured Phase 17A (Docker `--network none` run):** lookup p50 = 0.47 ms, p95 = 0.94 ms, p99 = 1.17 ms on the same host inside `waggledance:phase17a` (`v3.9.0-producer-fabric-alpha-rc`).
 * **Measured Phase 17B (host run, this session):** lookup p50 = 4.33 ms, p95 = 10.98 ms, p99 = 14.39 ms; `release_gate_pass = true`; 1000/1000 hits via `auto_promoted_solver` source.
 * **Honesty caveat:** these are **synthetic** descriptors used only to exercise the data path at scale. The canonical proof corpus is the 128-seed library (Phase 17A P5 expansion). The synthetic descriptors and the canonical corpus are clearly separated in the proof artifacts and labelled `is_synthetic_scale=true, not_canonical_corpus=true`.
-* **Reproduce:** `python tools/run_solver_scale_proof.py --descriptors 10000 --lookup-pass-count 1000` or via the aggregator `python tools/run_phase17b_local_efficiency_benchmark.py --skip-ollama --scale-descriptors 10000 --scale-lookups 1000`.
+* **Reproduce:** `python -I -B -X utf8 tools/run_solver_scale_proof.py --source-commit <clean HEAD sha> --descriptors 10000 --lookup-pass-count 1000 --db <fresh path outside the repo> --out-dir <fresh dir>` (since #1671 the source commit is required; see docs/benchmarks/release-claim-evidence.md) or via the aggregator `python tools/run_phase17b_local_efficiency_benchmark.py --skip-ollama --scale-descriptors 10000 --scale-lookups 1000`.
 * **Label:** **MEASURED this session.** **PROVEN** that the data path works (no FIFO fallback, no miss, capability-lookup-only). The 10,000 number itself is a measured ceiling, not an architectural maximum.
 * **Strengthening path:** rerun on a fresh GitHub Actions Linux runner (different hardware) and publish the spread; rerun at 50,000 descriptors and report the build/lookup curve.
 
@@ -109,7 +112,7 @@ Refresh priority is: measured rows G, J, and L first; then PROVEN rows A-H, M, N
 ### J. LLM / MoE fallback as a hybrid
 
 * **Claim:** The deterministic solver-first runtime can interoperate with an external LLM (Ollama, Anthropic, OpenAI) as a fallback layer. The architecture is provider-pluggable.
-* **Evidence:** `waggledance/adapters/llm/ollama_adapter.py` (real adapter); `waggledance/adapters/llm/dry_run_stub.py` (always-on offline stub); the solver router has a documented fallback step *after* solvers + specialists. Phase 11–17A proofs explicitly do not invoke the LLM lane (provider delta = 0). Phase 17B introduced an optional Ollama latency probe (`scenario F`) but defaulted to `SKIPPED` for `--network none` safety. Phase 17C upgraded that probe to a measured 30-prompt deterministic baseline against **one** already-installed local model (`gemma4:e4b`). **Phase 17D extends the probe to a panel of N already-installed local models with R repeats per model** — see `tools/run_phase17d_local_model_sweep.py` and `docs/benchmarks/LOCAL_OLLAMA_MODEL_SWEEP_2026.md`. The probe still never pulls a model and never calls a cloud API; subprocess output is scanned for pull/download substrings and the harness aborts on a hit.
+* **Evidence:** `waggledance/adapters/llm/ollama_adapter.py` (real adapter); `waggledance/adapters/llm/stub_llm_adapter.py` (offline stub adapter; `dry_run_stub` provider type in `waggledance/core/providers/provider_contracts.py`); the solver router has a documented fallback step *after* solvers + specialists. Phase 11–17A proofs explicitly do not invoke the LLM lane (provider delta = 0). Phase 17B introduced an optional Ollama latency probe (`scenario F`) but defaulted to `SKIPPED` for `--network none` safety. Phase 17C upgraded that probe to a measured 30-prompt deterministic baseline against **one** already-installed local model (`gemma4:e4b`). **Phase 17D extends the probe to a panel of N already-installed local models with R repeats per model** — see `tools/run_phase17d_local_model_sweep.py` and `docs/benchmarks/LOCAL_OLLAMA_MODEL_SWEEP_2026.md`. The probe still never pulls a model and never calls a cloud API; subprocess output is scanned for pull/download substrings and the harness aborts on a hit.
 * **Measured Phase 17C (host run, gemma4:e4b only, 30 deterministic prompts):** `prompts_succeeded = 30 / 30`, `median_latency_seconds = 0.7866`, `p95_latency_seconds = 17.5538`, `mean_latency_seconds = 2.5539`, `total_seconds = 76.6193`.
 * **Measured Phase 17D (host run, 4-model panel, 3 repeats, 30 prompts each = 360 prompts total):**
   * `gemma4:e4b` (9.6 GB): 90 / 90 ok, p50 / p95 / p99 = 784.7 / 18328.7 / 20415.8 ms, mean 2661.2 ms, stddev 4888.2 ms, CoV 0.0285.
@@ -154,7 +157,7 @@ Refresh priority is: measured rows G, J, and L first; then PROVEN rows A-H, M, N
 ### O. Benchmark artifact externalization / schema validation
 
 * **Claim:** Phase 17B / 17C / 17D benchmark artifacts are exportable as a versioned, machine-readable bundle with strict JSON Schemas, claim ledger, release lineage, SHA-256 checksums, and a stdlib-only validator.
-* **Evidence:** Phase 18A bundle at `docs/runs/phase18a_benchmark_externalization_2026_05_05/export_bundle/`. 7 schema files under `schemas/benchmarks/v1/`. Exporter at `tools/run_phase18a_benchmark_externalization.py`. Validator at `tools/validate_phase18a_benchmark_bundle.py` (no `jsonschema` pip dependency). 15-test unit suite at `tests/benchmarks/test_phase18a_benchmark_externalization.py` covering happy path + adversarial fixtures (missing file, checksum mismatch, unknown label, unresolved evidence, raw stdout leakage, ranking-substring injection, provider-delta drift). Docker `--network none` export + validate exits 0.
+* **Evidence:** Phase 18A bundle at `docs/runs/phase18a_benchmark_externalization_2026_05_05/export_bundle/`. 7 schema files under `schemas/benchmarks/v1/`. Exporter at `tools/run_phase18a_benchmark_externalization.py`. Validator at `tools/validate_phase18a_benchmark_bundle.py` (no `jsonschema` pip dependency). a unit suite (15 tests at Phase 18A; 23 at v3.14.0) at `tests/benchmarks/test_phase18a_benchmark_externalization.py` covering happy path + adversarial fixtures (missing file, checksum mismatch, unknown label, unresolved evidence, raw stdout leakage, ranking-substring injection, provider-delta drift). Docker `--network none` export + validate exits 0.
 * **Reproduce:** `python tools/run_phase18a_benchmark_externalization.py --validate` then `python tools/validate_phase18a_benchmark_bundle.py --bundle-dir docs/runs/phase18a_benchmark_externalization_2026_05_05/export_bundle`.
 * **Label:** **PROVEN this session.**
 * **Strengthening path:** publish the bundle as a release asset on the v3.10.0-benchmark-schema-alpha GitHub release; add a CI job that re-runs `--validate` on every PR.
@@ -177,7 +180,7 @@ Refresh priority is: measured rows G, J, and L first; then PROVEN rows A-H, M, N
 | L. Edge resource use | MEASURED (image size); INFERRED (Pi class) |
 | M. Autonomous learning lane | PROVEN with persisted, idempotent, cursor-incremental runtime-gap replay, RuntimeGapDetector bridge, measured feedback loop, and runtime dispatch of mined solver specs within six-family allowlist (Phase 18F); NOT CLAIMED for high-risk families; builder-handoff PROVEN as quarantined contract, NOT CLAIMED as automatic builder promotion |
 | N. High-risk safety gate | PROVEN as refusal contract |
-| O. Benchmark artifact externalization / schema validation | PROVEN this session (Phase 18A bundle + stdlib-only validator + 15 tests + Docker `--network none`) |
+| O. Benchmark artifact externalization / schema validation | PROVEN this session (Phase 18A bundle + stdlib-only validator + 15 tests at Phase 18A + Docker `--network none`) |
 
 ## What is NOT in this matrix (master prompt rule 16)
 

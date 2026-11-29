@@ -3,73 +3,56 @@
 This document describes the current Docker truth boundary for
 WaggleDance.
 
-Current release posture:
-
-* Latest stable GitHub release remains `v3.8.0`.
-* Latest R21 prerelease image is
-  `ghcr.io/ahkeratmehilaiset/waggledance:v3.11.0-r20-axis-b-activated-alpha`.
-* R22/R23 changes are on main as stable-candidate substrate, with no
-  `pyproject.toml` version bump.
-* v3.12.0 stable is targeted for 2026-05-24 or later, after R22.5 soak
-  and promotion gates pass.
-* Docker Hub is not used yet. GHCR is the primary registry.
+Build from the checkout you intend to run. A Git release tag, the image
+digest, and the package version reported by `/version` identify different
+things. The image source defines the package version in `pyproject.toml`.
+Use a digest from a release receipt when selecting a published image.
 
 ## Prerequisites
 
-* Docker Engine 24+ or Docker Desktop 4.29+.
-* No cloud account is required for Profile S / offline proofs.
-* Optional Ollama integration expects an already-running host Ollama
-  service at `OLLAMA_HOST=http://host.docker.internal:11434`.
-* Profile L cloud use is opt-in and requires provider credentials plus
-  the redaction/budget gates.
+* Docker Engine with the Compose v2.24 or newer plugin, or Docker Desktop
+  with that Compose version. Check with `docker compose version`.
+* The CPU quickstart needs no local `.env`, model, GPU or provider account.
+* Build requires access to the base image and its package repositories.
 
-## Build Locally
+## CPU quickstart
+
+From the checkout, run the same Compose command as the Ubuntu Docker smoke:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.no-llm.yml up --build --wait --wait-timeout 120
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/version
+```
+
+Open [the hologram view](http://127.0.0.1:8000/hologram) or
+[the API docs](http://127.0.0.1:8000/docs) on the same host.
+`/health` reports process liveness. `/ready` reports component readiness
+and can return HTTP 503. The no-LLM overlay starts `--stub`, which
+substitutes the model adapter and uses an in-memory vector store. Use
+this path for an installation smoke or demo.
+
+Stop the CPU quickstart with:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.no-llm.yml down
+```
+
+## Build the image
 
 ```bash
 docker build -t waggledance:local .
 ```
 
-The Dockerfile uses `python:3.13-slim` and installs the Linux-portable
-CI dependency subset from `requirements-ci.txt`. The Windows/CUDA lock
-file (`requirements.lock.txt`) is not the Docker install source.
+The single-stage image uses `python:3.13-slim` and installs
+`requirements-ci.txt`. It runs `python -m waggledance.adapters.cli.start_runtime`.
+The Windows/CUDA lock file is not the Docker install source.
 
-## Run The Current Web Runtime
-
-```bash
-docker run --rm -p 8000:8000 waggledance:local
-```
-
-The current Dockerfile default command is:
-
-```bash
-python start_waggledance.py
-```
-
-That boots the legacy/hexagonal web runtime and dashboard. The R22.5
-release-surface audit noted that the Dockerfile CMD, docker-compose
-command, and `pyproject.toml` console script are not yet fully
-canonicalized. This is not treated as a current release blocker, but it
-must be resolved before the v3.12.0 stable Docker surface is finalized.
-
-## Pull The R21 Prerelease Image
-
-```bash
-docker pull ghcr.io/ahkeratmehilaiset/waggledance:v3.11.0-r20-axis-b-activated-alpha
-```
-
-Smoke Profile S behavior:
-
-```bash
-docker run --rm -e WAGGLE_PROFILE=small \
-  ghcr.io/ahkeratmehilaiset/waggledance:v3.11.0-r20-axis-b-activated-alpha \
-  python -c "import sys; from waggledance.core.bridge_llm import BridgeLLMClient, BridgeLLMRedactor; leaked=[n for n in ('anthropic','openai','ollama') if n in sys.modules]; assert not leaked, leaked; assert not BridgeLLMClient.disabled('profile_s').is_enabled(); assert BridgeLLMRedactor().redact('alice@example.org').applied; print('SMOKE_OK')"
-```
-
-Expected output:
-
-```text
-SMOKE_OK
-```
+The Ubuntu Docker smoke also boots this module with `--stub` in a standalone
+container with networking disabled and verifies its HTTP responses from
+inside the container. It checks `/version` against `pyproject.toml` and
+verifies that synthetic local audit and bridge files are absent from the
+image.
 
 ## Reproduce Solver Scale Locally
 
@@ -128,14 +111,39 @@ This benchmark is a bottleneck detector. It does not prove sharding or
 * single-hot cross-branch p99: 29.5368 ms (2.806x degradation)
 * adversarial cold-flood p99: 128.5763 ms (12.217x degradation)
 
-## Compose
+## Compose with Ollama
+
+Plain `docker compose up -d` now starts only WaggleDance. It uses the
+production command and an external Ollama service. Configure `OLLAMA_HOST`
+for a service and models reachable from the container. The default
+`http://host.docker.internal:11434` uses Docker's host gateway mapping.
+On Linux, ensure Ollama listens on an interface the container can reach.
+
+To start the bundled CPU Ollama service, add the Ollama overlay:
 
 ```bash
-docker compose up -d
+docker compose -f docker-compose.yml -f docker-compose.ollama.yml up -d ollama
+docker compose -f docker-compose.yml -f docker-compose.ollama.yml exec ollama ollama pull phi4-mini
+docker compose -f docker-compose.yml -f docker-compose.ollama.yml exec ollama ollama pull llama3.2:1b
+docker compose -f docker-compose.yml -f docker-compose.ollama.yml exec ollama ollama pull nomic-embed-text
+docker compose -f docker-compose.yml -f docker-compose.ollama.yml exec ollama ollama pull all-minilm
+docker compose -f docker-compose.yml -f docker-compose.ollama.yml up -d --build
 ```
 
-Compose boots the current web runtime. It is not the stable R22.5
-promotion workflow and does not move `:latest`.
+The model names above are the runtime's default prerequisites. Supply the
+models configured in your environment if you override those defaults. The
+Ollama service accepts requests on the Compose network. It has no
+published host port.
+
+With an NVIDIA runtime already configured for Docker, use the same
+commands with `-f docker-compose.gpu.yml` added after the Ollama overlay
+and before the command. The GPU overlay adds NVIDIA device reservations.
+The Ubuntu CPU smoke validates both overlay configurations and boots the
+no-LLM path. It does not start the optional Ollama variants or pull models.
+
+The Compose base reads `.env` when present. For a deployment using the
+default image, keep the non-persistent backend or build a derived Chroma
+image as described below.
 
 ### Vector backend under Compose
 
@@ -180,14 +188,21 @@ To run Chroma in Docker, build a derived image that adds the extra from
 the **checkout** (not the package index, so you install the code you are
 actually running):
 
-```dockerfile
+```bash
+docker build -t waggledance:chroma - <<'DOCKERFILE'
 FROM waggledance:local
 RUN pip install --no-cache-dir .[chroma]
+DOCKERFILE
+
+docker run --rm -p 127.0.0.1:8000:8000 \
+  --add-host host.docker.internal:host-gateway \
+  -e WAGGLE_VECTOR_BACKEND=chroma -e CHROMA_DIR=/app/data/chroma_data \
+  -v waggledance-chroma:/app/data waggledance:chroma
 ```
 
-```bash
-WAGGLE_VECTOR_BACKEND=chroma docker compose up -d
-```
+This optional recipe starts the production runtime and expects reachable
+Ollama. The base Compose file builds the stock image. Running it with
+`WAGGLE_VECTOR_BACKEND=chroma` does not select the derived image.
 
 **Where the store lands.** The runtime default `CHROMA_DIR` is
 `./chroma_data`, which under `WORKDIR /app` resolves to `/app/chroma_data`
@@ -205,7 +220,9 @@ is `chroma`, and on the stock image that **fail-closes** at startup. Pass
 the backend explicitly:
 
 ```bash
-docker run --rm -p 8000:8000 -e WAGGLE_VECTOR_BACKEND=inmemory waggledance:local
+docker run --rm -p 127.0.0.1:8000:8000 \
+  --add-host host.docker.internal:host-gateway \
+  -e WAGGLE_VECTOR_BACKEND=inmemory waggledance:local
 ```
 
 ## Profiles
@@ -217,10 +234,7 @@ docker run --rm -p 8000:8000 -e WAGGLE_VECTOR_BACKEND=inmemory waggledance:local
 
 ## Known Limits
 
-* Stable Docker `:latest` still points at the existing stable line until
-  R22.5 promotion explicitly moves it.
-* Docker Hub is not configured.
-* The canonical v3.12.0 Docker entrypoint is still an R22.5 decision.
+* Project image publication targets GHCR.
 * ARM builds are not verified.
 * Persistent runtime volumes are operator-managed; the default container
   filesystem is ephemeral.

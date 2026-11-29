@@ -8,7 +8,7 @@
 
 This charter defines the conditions under which an idle-protocol soft or hard consensus event may be **automatically promoted to a merged pull request** without operator presence in the loop.
 
-The companion `tools/idle_consensus_to_pr.py` (Slice 5, follow-on PR) is the only tool authorized to perform this promotion. The charter document itself defines:
+`tools/idle_consensus_to_pr.py` evaluates the consensus and candidate diff against the charter and reports eligibility for the draft-PR step. At merge time, `tools/idle_consensus_auto_merge.py` checks the PR status and merge gates. It reports the proposed command by default and invokes it only with `--apply` after the gates pass. The charter defines:
 
 1. The **allowlist** of file paths an autonomous merge may modify.
 2. The **denylist** of file paths an autonomous merge must refuse (DRAFT PR remains for operator review).

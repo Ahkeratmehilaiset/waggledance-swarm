@@ -1,5 +1,7 @@
 # WaggleDance Refactor — Master Sprint Plan v2.3
 
+> Historical sprint plan (refactor v2.3, completed 2026-03-14). Its branch and merge steps are superseded by the root CLAUDE.md PR and merge rules.
+
 ## AUTHORITATIVE SOURCE NOTICE
 
 **This file is the single source of truth for the refactor sprint.**

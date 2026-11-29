@@ -4,7 +4,7 @@ Status: producer slice (grok-scout-1). Disjoint paths only. NEW FILES ONLY. Does
 
 ## Purpose
 
-This conformance asset locks the fail-closed RCO-pass-presence merge gate (`tools/check_rco_pass_present.py`, merged in #837) against regression. The gate enforces CLAUDE.md Rule 9a: **"RCO absence = NO merge"**. A valid `claude-rco-1` (or --rco-agent) `RCO_PASS` (`type` in {decision, rco_review}, `status=rco_pass`) whose *message* contains the exact --head SHA must be present for the --task-id at the *exact* --head; any later veto from the rco-agent (changes_requested / finding / blocked / rco_block* etc.) supersedes and refuses.
+This conformance asset locks the fail-closed RCO-pass-presence merge gate (`tools/check_rco_pass_present.py`, merged in #837) against regression. The gate enforces CLAUDE.md Rule 9a: **"RCO absence = NO merge"**. An eligible recognized reviewer must post a `decision` or `rco_review` with `status=rco_pass` bound to the requested task and exact head. A later veto from the same reviewer supersedes the pass. The gate also checks for outstanding vetoes from other recognized reviewers.
 
 The corpus enumerates the exact must-REFUSE and must-ALLOW sets so that any future change that weakens the gate (e.g. default-allowing silence, accepting stale head, ignoring non-decision types with rco_pass status, counting wrong-agent passes, or failing to detect later veto after pass) will cause `tests/tools/test_check_rco_pass_present_conformance.py` to fail deterministically.
 
@@ -18,7 +18,7 @@ All operations are offline, deterministic, no network, no model pulls, no wallcl
 
 No other files may be created or edited in this round (no manifests, no aggregation scripts, no capability files, no changes to existing tests/docs, no edits to check_rco_pass_present.py or its unit test).
 
-## Corpus shape
+## Original corpus shape (June 3)
 
 ```json
 {
@@ -59,13 +59,13 @@ See `tools/check_rco_pass_present.py:CLAIM_GATES` (and the identical list in lea
 ## Invariants locked by this corpus + test
 
 - Silence / absence of any qualifying RCO_PASS for the task from the rco-agent -> REFUSE (no_rco_events_for_task or no_qualifying_pass).
-- RCO_PASS whose message does not contain the exact --head (different/stale head) -> REFUSE (no_qualifying_pass).
+- A pass bound to a different head, or lacking sufficient evidence for the requested head, yields `no_qualifying_pass` when it is the only candidate.
 - Any later veto from the rco-agent after a qualifying pass (changes_requested, finding, blocked, rco_block* shapes) -> vetoed_after_pass REFUSE, even if a pass existed earlier. latest_rco_is_veto also covers most-recent-is-veto case.
 - Non-qualifying types (message, handoff, etc.) carrying status=rco_pass are ignored for the presence check -> no_qualifying_pass REFUSE (only decision/rco_review count).
-- Wrong rco-agent identity (e.g. codex-lead-1 or tools) posting a pass is never counted for the default claude-rco-1 gate -> REFUSE.
-- Valid ALLOW requires: exact head string in the message of a type=decision or rco_review + status=rco_pass from the correct rco-agent, and no veto after it in the append-order log. A fresh pass after an earlier veto allows (re-review semantics).
+- An identity outside the recognized RCO set, such as `codex-lead-1`, cannot satisfy the Rule 9a RCO slot.
+- An eligible reviewer's head-bound `decision` or `rco_review` with `status=rco_pass` can satisfy the slot once all vetoes are clear. Its fresh pass can clear that same reviewer's earlier veto.
 - "Latest" is strictly by event index in the list / jsonl append order (no wallclock ts used for ordering).
-- Head binding is substring containment in the "message" field only (payload does not count).
+- A valid `payload.exact_head` matching `--head` binds the event even without the SHA in its message. If only `payload.head` is present, both that field and the message must name the requested head. With neither field present, the message must contain the full SHA. A malformed, stale or conflicting structured claim rejects the binding even when the text names the requested head. See the [head-binding implementation](../../tools/check_rco_pass_present.py).
 - All claim gates remain literal false in every artifact.
 - Deterministic + offline only. No non-finite numbers, no random, no external I/O beyond loading the sibling JSON and temp synthetic jsonl for CLI subprocess.
 
@@ -86,7 +86,7 @@ It can also be used by future contract authors or bridge consumers as a machine-
 
 ## Anti-drift contract
 
-Changing the DECISION_TYPES_FOR_PASS, RCO_PASS_STATUSES, BLOCKING_* sets, the _is_qualifying_rco_pass / _is_rco_veto_event logic, the head-in-message requirement, the rco-agent filter, or the latest-by-index + later-veto supersede rule such that a refuse_case now yields ok=True (or exit 0) or an allow_case yields ok=False will break this test. That is the intended outcome.
+Changing the DECISION_TYPES_FOR_PASS, RCO_PASS_STATUSES, BLOCKING_* sets, the _is_qualifying_rco_pass / _is_rco_veto_event logic, the structured head and message binding rules, the rco-agent filter, or the latest-by-index + later-veto supersede rule such that a refuse_case now yields ok=True (or exit 0) or an allow_case yields ok=False will break this test. That is the intended outcome.
 
 When the gate legitimately tightens or a new veto shape is added to the blocking set, the corpus must be updated in the same change that updates the implementation (still only touching the three allowed paths for a future slice of this type). Never weaken the fail-closed behavior.
 

@@ -2,6 +2,7 @@
 
 **Date:** 2026-05-04
 **Status:** Phase 17A. Engineering reference, not marketing.
+Evidence lines below are as of 2026-05-04 (Phase 17A). Current dated measurements: `docs/benchmarks/release-claim-evidence.md`.
 
 This document describes how to compare WaggleDance with other local-first AI runtimes on a per-axis evidence basis. It does **not** publish such a comparison here, because we have not run paired benchmarks against named rivals in this session. What it does instead:
 
@@ -89,7 +90,7 @@ For each axis a fair comparison must collect: **what** the runtime does, **how**
 
 | metric | how to measure |
 |---|---|
-| Synthetic descriptor scale ceiling | `tools/run_solver_scale_proof.py --descriptors N` until lookup latency or hit-rate degrades. |
+| Synthetic descriptor scale ceiling | `tools/run_solver_scale_proof.py --source-commit <clean HEAD sha> --descriptors N --db <path outside repo> --out-dir <dir>` until lookup latency or hit-rate degrades. |
 | Lookup p50 / p95 / p99 at scale | from `solver_scale_proof.json`. |
 
 **WaggleDance evidence:** at 10,000 synthetic descriptors: build 147 s, p50 4.2 ms, p95 10.8 ms, p99 14.1 ms, 1000/1000 capability hits. A higher ceiling has not been measured this session.

@@ -2,6 +2,8 @@
 
 Status: scope ready, not consensus-grade yet.
 
+Status note (2026-05-23): rival evidence manifests exist for all four rivals in `docs/benchmarks/rival_local_checks/` (AGT passed, Asqav local smoke passed but cloud-dependent, JamJet and Preloop not run); `consensus_grade` remains false.
+
 This pilot is the bridge consensus output for task
 `strat-direction-consensus-v12-2026-05-20`. It answers the operator's
 V12/FSD-12 direction question with a falsifiable benchmark shape:

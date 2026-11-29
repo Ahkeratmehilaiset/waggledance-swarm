@@ -38,10 +38,10 @@ Status: M0 complete 2026-05-11T21:00:25Z. PR #263, #265, #266, #267, #268, and #
 | 035 | L45 | Stability score | Claude | Codex | **accepted** substrate-only | PR #311 -> main `702170b` | `main` / 035-stability-score-trust-signal.md |
 | 036 | L47 | Latency consistency trust signal | Claude | Codex | **accepted** substrate-only | PR #312 -> main `ca31ede` | `main` / 036-latency-consistency-trust-signal.md |
 | 037 | L49 | Temporal trust decay | Claude | Codex | **accepted** substrate-only | PR #313 -> main `caf2120` | `main` / 037-temporal-trust-decay.md |
-| 038 | L2 | Tunnel overlay sparse audited graph | Claude | Codex | **accepted** substrate-only | PR #314 -> main `e6189f8` | `main` / 038-tunnel-overlay.md |
+| 038 | L2 | Tunnel overlay sparse audited graph | Claude | Codex | **accepted** substrate implementation (in-memory registry, PR #1227; router/mining wiring deferred) | PR #314 -> main `e6189f8` | `main` / 038-tunnel-overlay.md |
 | 039 | L4 | Multi-cell candidate set portfolio routing | Claude | Codex | **accepted** substrate-only | PR #316 -> main `03cc30f` | `main` / 039-multi-cell-candidate-portfolio.md |
 | 040 | L5 | Negative tunnels | Claude | Codex | **accepted** substrate-only | PR #317 -> main `b619c8e` | `main` / 040-negative-tunnels.md |
-| 041 | L54-reframed | Capability factory lazy binding | Claude | Codex | **accepted** substrate-only | PR #318 -> main `d6bddc9` | `main` / 041-capability-factory-lazy-binding.md |
+| 041 | L54-reframed | Capability factory lazy binding | Claude | Codex | **accepted** implemented (PR #340 -> main `f8a68ec`) | PR #318 -> main `d6bddc9` | `main` / 041-capability-factory-lazy-binding.md |
 | 042 | L3 | Tunnel co-occurrence learning | Claude | Codex | **accepted** substrate-only | PR #319 -> main `d4f109d` | `main` / 042-tunnel-co-occurrence-mining.md |
 | 043 | L6 | Curiosity-gradient routing | Claude | Codex | **accepted** substrate-only | PR #320 -> main `8a7cd2f` | `main` / 043-curiosity-gradient-routing.md |
 | 044 | L7 | Temporal tunnel layers | Claude | Codex | **accepted** substrate-only | PR #321 -> main `e9e44e5` | `main` / 044-temporal-tunnel-layers.md |
@@ -53,7 +53,7 @@ Status: M0 complete 2026-05-11T21:00:25Z. PR #263, #265, #266, #267, #268, and #
 | 050 | L26 | Domain-bridging incentive for cross-domain solvers | Claude | Codex | **accepted** substrate-only | PR #327 -> main `c0635f1` | `main` / 050-domain-bridging-incentive.md |
 | 051 | L27 | Solver retirement | Claude | Codex | **accepted** substrate-only | PR #328 -> main `43d537f` | `main` / 051-solver-retirement.md |
 | 052 | L28 | Multi-objective promotion | Claude | Codex | **accepted** substrate-only | PR #329 -> main `6fa7e44` | `main` / 052-multi-objective-promotion.md |
-| 053 | L30 | Operator-feedback amplifier | Claude | Codex | **accepted** substrate-only | PR #330 -> main `742ff46` | `main` / 053-operator-feedback-amplifier.md |
+| 053 | L30 | Operator-feedback amplifier | Claude | Codex | **accepted** scheduler-preflight landing (planner PR #903, preflight PR #907; bridge writer and scheduler enqueue deferred) | PR #330 -> main `742ff46` | `main` / 053-operator-feedback-amplifier.md |
 | 054 | L32 | Queue + backpressure for compact-card writes | Claude | Codex | **accepted** substrate-only | PR #331 -> main `21e6e94` | `main` / 054-queue-backpressure-compact-card.md |
 | 055 | L38 | Profile-aware budgets | Claude | Codex | **accepted** substrate-only | PR #332 -> main `ef7b5d8` | `main` / 055-profile-aware-budgets.md |
 | 056 | L39 | GC tuning per profile | Claude | Codex | **accepted** substrate-only | PR #333 -> main `76e3f0a` | `main` / 056-gc-tuning-per-profile.md |

@@ -38,7 +38,7 @@ Each bin has independent candidate pipelines so deep-gap candidates do not crowd
 ### Storage / Scheduler
 
 * `runtime_gap_signal.confidence_bin` is a new optional field on the existing signal record. Default `borderline` for backward compat.
-* `autogrowth_scheduler` reads per-bin candidate budget from `configs/autogrowth_budgets.yaml`. Each bin gets `bin_candidates_per_tick=10` by default.
+* `autogrowth_scheduler` will read per-bin candidate budget from `configs/autogrowth_budgets.yaml` (file to be created with the implementation). Each bin gets `bin_candidates_per_tick=10` by default.
 * Bin budgets are operator-tunable per profile.
 
 ### Operational

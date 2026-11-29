@@ -57,7 +57,8 @@ environment/anchor; this retains the existing host trust boundary and does not
 claim to prevent an agent from acting directly on the shared GitHub account.
 
 The default deployer does not emit this activation record. This PR changes
-neither the deployer nor any installed bundle. Approved activation metadata
+neither the deployer nor any installed bundle. Optional emission was added later
+in #1909; see `bridge_manual_execution_activation_emission.md`. Approved activation metadata
 materialization and its externally anchored manifest must be prepared in a
 separately authorized staging/deployment workflow. Never patch a live pinned
 bundle or replace an inherited pin to obtain the capability.
@@ -128,7 +129,8 @@ capability does not introduce another replay or signing protocol.
 
 ## Bootstrap and tests
 
-This (a)-class capability PR remains draft until the operator decides otherwise.
+This (a)-class capability PR merged as #1828 (2026-10-10); activation is the
+separate, operator-decided step described above. The rules it merged under:
 Its author cannot independently approve it. Require a non-author build review,
 independent recognized RCO_PASS, exact-head green CI and no active recognized
 blocking finding, then present the operator one exact head/tree/consensus

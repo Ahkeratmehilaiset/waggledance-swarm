@@ -40,8 +40,8 @@ The artifact must keep these fields false:
 - `external_writes_applied`
 
 The measurement label is `MEASURED_LOCAL_ONLY`; it must not be upgraded to a
-proven or safe claim by this slice. Shared manifest aggregation is intentionally
-deferred to a later serialized change.
+proven or safe claim by this slice. The WD Image #1 manifest aggregates this
+artifact as benchmark-contract evidence only (#852); the claim gate stays false.
 
 ## Reproduce
 

@@ -130,7 +130,7 @@ This is the seam the future Stage-2 cutover (currently MODEL_D_AMBIGUOUS per `20
 
 ## Scalability targets
 
-* `solvers`: tested to 50k rows in 5 seconds insertion + index lookup under 5ms (see `tests/storage/test_control_plane_scale.py`).
+* The `solvers` regression test inserts 50,000 rows across ten families. Its time limits are under 30 seconds for the bulk insert, under one second for the row count, and under 50 milliseconds for one lookup by name. See [`test_count_solvers_at_50k_within_budget`](../../tests/storage/test_control_plane.py).
 * `capability_dependencies`: graph with ~10 deps per capability and 5k capabilities = 50k edges; transitive-closure queries stay sub-second on SQLite WAL.
 * `provider_jobs`: append-mostly; rotate to a separate file annually if needed (one log file per year is sufficient for any reasonable workload).
 * `runtime_path_bindings`: tiny by definition; the unique index on `(logical_name, path_kind, is_active)` keeps deactivate-then-insert correct.

@@ -1,7 +1,7 @@
 # WaggleDance: reboot recovery
 
 Tools cold-start validation rejects an unresolved previous owner or local
-`.pending` journal before CLI updates and supervisor startup. Preserve that
+`.pending` journal before CLI updates and lane startup. Preserve that
 evidence and reconcile the interrupted attempt before restarting; a readiness
 timeout does not establish that the previous work completed.
 
@@ -22,11 +22,10 @@ approval. Unknown, ambiguous or changed identities still block startup. An
 external runner upgrade that changes its approved path needs a reviewed manifest
 update, not a broader process exemption.
 
-Apply checks `codex update` and `claude update` independently, before starting
-fleet workers. A live native process defers only its own provider's update;
-`-SkipCliUpdate` explicitly skips both. Status is recorded per provider as
-`updated`, `deferred_live_sessions`, or `operator_skipped`; an updater error logs
-`failed` and aborts restore. No active process is stopped to enable an update.
+Apply checks Codex, Claude Code and Grok CLI updates before starting fleet
+workers. A live native process can defer its provider's update. `-SkipCliUpdate`
+skips the updates. A Codex or Claude update failure stops restore. A Grok-only
+update failure is recorded and the other lanes continue.
 This does not reorder unrelated Windows autostarts: an external job that already
 started can legitimately defer its provider's update.
 
@@ -40,12 +39,10 @@ The single-command reboot entry point is:
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\Python\start-wd-all.ps1 -Auto
 ```
 
-`-Auto` runs the byte-inert DryRun first and proceeds to Apply only when that
-preflight returns successfully. It is the recommended operator command after
-Windows sign-in. It may be launched from an ordinary PowerShell. The verified
-wrapper requests one Windows UAC elevation before preflight when Task Scheduler
-changes require Administrator rights; accept that prompt to continue. An
-already elevated PowerShell does not prompt again.
+Run `-Auto` from a non-elevated PowerShell after Windows sign-in. The wrapper
+requests UAC elevation for fleet preflight and restore. After a successful
+DryRun and Apply, the original Limited process bootstraps Tools and the four
+supervised bridge watchers. Starting `-Auto` in an elevated shell is refused.
 
 Cold-start preflight resolves each native lane's saved conversation before CLI
 updates or scheduler changes. Lead uses its reconciled recorded Codex thread ID
@@ -173,7 +170,7 @@ including wrappers whose process command line omits `-ManifestPath`. CLI binary
 changes after launch or other identity mismatches still require a controlled
 handoff; a launch plan must never guess that a conflicting process is disposable.
 
-Each elevated `-Auto` run keeps a transcript under
+The elevated child of `-Auto` keeps a transcript under
 `C:\Python\wd-reboot-runtime\elevated-auto`. If the elevated process fails, the
 parent PowerShell prints the transcript tail and its exact path.
 
@@ -183,35 +180,27 @@ Its non-mutating verification mode is:
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\Python\start-wd-all.ps1 -DryRun
 ```
 
-For a manual two-step recovery, run `-DryRun` and then `-Apply`. With no mode
-switch the launcher defaults to byte-inert DryRun. After a successful restore,
-leave each agent's conversation window open. Lead and Tools use standard Codex
-terminals, and RCO1, RCO2 and Fable
-retain their native interactive windows.
-Their contexts are independent, not multiple views of Lead. Tools and exactly
-five real-time bridge watchers are reconciled through `WD-Supervisor`; the Tools
-window never creates an additional consumer alongside its existing parent.
+Without a mode switch the launcher defaults to byte-inert DryRun. Direct
+`-Apply` omits the Limited bootstrap for Tools and the four watchers. Use the non-elevated `-Auto`
+wrapper for the complete restore. Leave the native windows open after recovery.
+Lead and Tools use separate Codex conversations. RCO1, RCO2 and Fable each
+use their own Claude conversation. The native Lead launcher owns its watcher.
 
 Legacy Tools local-window readiness v2 reports verified transport availability separately
 from native checkpoint progress. An open window is not evidence of useful work.
 In legacy headless mode, readiness v1 follows the first tick, which can take
 several minutes. During the bounded readiness wait, `-Auto` prints progress every
 30 seconds. A present but unattested record is a launcher/process-identity problem.
-The colored read-only bridge monitor opens after successful fleet restoration;
-use `-NoBridgeConversation` only when deliberately opting out of that extra view.
+The colored read-only bridge monitor is requested before worker startup.
+Use `-NoBridgeConversation` only when deliberately opting out of that extra view.
 This separate colored monitor is the default operational bridge view. The bridge
 tab inside either conversation GUI is currently an unconnected placeholder, not
-an integrated monitor. Closing the Tools window stops only its consumer; because
-the supervisor is returned to Disabled/HOLD after restore, it stays stopped until
-a later deliberate supervisor run.
+an integrated monitor. Closing the Tools window ends that Tools session.
 
-The elevated restore never launches the five bridge watchers or Tools
-directly. It demand-starts the exact `RunLevel=Limited` WD-Supervisor task once,
-waits for that scheduled path to finish successfully, and returns the task to
-Disabled/HOLD while the interactive lanes are restored. This keeps every
-supervisor-owned process visible to later Limited supervisor runs and prevents
-an elevated/Limited duplicate-generation race. The task is enabled permanently
-only after the complete fleet and bridge baseline have passed verification.
+Restore requires the `WD-Supervisor` scheduled task to be Disabled throughout.
+The non-elevated wrapper calls `WdBridgeLimitedBootstrap.ps1` after the elevated
+restore returns. The helper runs `wd_supervisor.ps1 -Apply -BridgeWorkersOnly`
+and verifies Tools and the watchers for Tools, RCO1, RCO2 and Fable.
 
 Only for legacy interactive Lead configurations without `native_resume_policy`, after the
 `codex-lead-1` lane has completed its bridge-bootstrap
@@ -229,7 +218,7 @@ DryRun verifies the prompt-watcher script and reports whether it would keep or
 launch the single Lead watcher. A non-canonical Lead watcher or more than one
 watcher targeting `codex-lead-1` is an ambiguous conflict and stops recovery
 before CLI updates or process launches. The prompt watcher is separate from the
-five supervisor-managed real-time bridge watchers. The native Lead default
+four supervised bridge watchers. The native Lead default
 does not launch this UI approval watcher; a pre-existing watcher blocks the
 Lead startup until it is deliberately closed through a controlled handoff.
 Failure to materialize a
@@ -245,24 +234,16 @@ reconciliation mutex blocks watcher and Tools reconciliation and fails the
 launcher before CLI or Grok mutation. The supervisor still enforces the
 merge-driver HOLD before returning that conflict.
 
-The command performs a whole-fleet preflight before opening a window. An exact
-`WD-Supervisor` task held Disabled by a controlled deployment remains Disabled
-through DryRun. Apply uses only the bounded Limited bootstrap described above
-before it is enabled after the entire fleet has been verified. Apply updates
-Codex and Claude Code with their supported `update`
-commands before starting a new Tools or interactive agent, resolves the
-authenticated Grok CLI's current provider-default model, and resumes each
-verified persistent C-drive worktree at its current branch and HEAD. The
-committed branch/HEAD remains a recorded deployment baseline. Recovery never
+The restore checks the fleet before launching workers. Apply checks Codex,
+Claude Code and Grok CLI updates, resolves the Grok CLI's provider-default
+model when available, and resumes each verified persistent C-drive worktree at
+its current branch and HEAD. The committed branch/HEAD remains a recorded
+deployment baseline. Recovery never
 fetches, checks out, resets, creates a branch, or creates a replacement
 worktree.
 
-The explicit runtime choices are:
-
-- Lead: `gpt-6-astra`, Codex mode `xhigh`;
-- Tools: `gpt-5.6-terra`, effort `high`;
-- RCO1 and RCO2: Claude `sonnet`, effort `max`;
-- Fable: Claude `fable`, effort `max`.
+The fleet manifest selects native model and effort for Lead, Tools, RCO1, RCO2
+and Fable. Operators select the model in the native UI or user settings.
 
 Lead's local conversation explicitly preserves its approved full-access/never
 workflow through the pinned `existing_interactive` permission setting. This is
@@ -290,6 +271,8 @@ The dated `WD_CURRENT_REBOOT_STATE_20260725.md` is retained as historical
 evidence but is no longer a default startup input. Startup reads the current
 pointer, compact lane state, live bridge next action/claims, fleet roles, lane
 prompt, and `WD_SWARM_PARALLEL_POLICY_V1.md` before considering old handoffs.
+The launcher also requests a bounded Mind status read. Its result is advisory
+(`authority=none`), and refusal of that read lets the lane continue.
 
 The parallel policy keeps independent work moving on separate axes: Lead owns
 core integration, Tools owns tooling/tests/docs, RCO1 and RCO2 perform
@@ -300,6 +283,22 @@ bridge identity but may parallelize read-only discovery and file-disjoint test
 processes inside one tick; only its parent consumer claims work and emits bridge
 events. Existing evidence is reused only when SHA, relevant files, command,
 configuration, and material environment inputs match exactly.
+
+The pinned parallel policy records an earlier source state. The queueing Grok
+lock and requester binding are on main since PR #1810. The review fallback
+exists in source and defaults off. An ordinary advisory consultation grants
+no vote. DUAL-RCO means two distinct eligible recognized reviewers. RCO1 and
+RCO2 are provisioned here, while RCO3 is recognized but unprovisioned.
+
+The hook installer example in the pinned policy lists only the lane options.
+`Install-WdClaudeCapacityHooks.ps1` also requires the worktree, manifest path,
+manifest SHA-256 and expected settings SHA-256. It reports a plan unless
+`-Apply` is specified.
+
+The near-term sequence in `WD_SWARM_TARGET_STATE_V1.md` dates to 2026-08-21.
+The launcher now checks canonical append per lane and verifies the installed
+commit-addressed bundle. The bridge SLO and 100 real queries require separate
+measurement evidence.
 
 Read-only fleet parallelism/status view after restore:
 
@@ -328,11 +327,11 @@ Use the pinned Raw reader for full payloads; report errors instead of bypassing
 it with direct log reads. Process presence and configured schedules alone are
 not proof that messages reach a model turn.
 
-`start-wd-all.ps1 -Auto` now finishes with `Test-WdBridgeResponsiveness.ps1`.
-It sends a fresh bounded request to Tools, RCO1, RCO2 and Fable through the
+A successful `-Auto` reports process-current Tools and watchers.
+`Test-WdBridgeResponsiveness.ps1` is the separate response check. It sends a fresh bounded request to Tools, RCO1, RCO2 and Fable through the
 canonical bridge and verifies full-payload correlation, a computed answer,
 UUID and current session/run within five minutes. Missing/invalid replies
-fail the restore instead of reporting a fully working fleet. The result is
+fail the response check. The result is
 `C:\Python\wd-reboot-runtime\bridge-functionality-current.json`; each run
 first replaces any old success with a non-passing checking record. Lead's
 native terminal identity is verified separately; Grok is not polled or charged.
@@ -376,8 +375,8 @@ waiting for a peer or CI does not finish that task or disable the lane. Missing
 or invalid receipts and ambiguous/crashed turns still require reconciliation
 before another model turn.
 The default Lead is now `interactive` with `conversation_surface: none`.
-It opens the standard Codex terminal at `gpt-6-astra` / `xhigh`; `/model` can
-change the model and reasoning level inside that terminal. No custom Lead
+It opens the standard Codex terminal with its saved or default model and
+reasoning level. The operator can change them with `/model`. No custom Lead
 window or UI approval watcher starts. Native permissions preserve the previously
 approved `danger-full-access` / `never` posture.
 
@@ -482,7 +481,7 @@ Each lane also writes one `target_state_manifested` status event and one
 unaddressed `append_canary` for that reboot run through the manifest-hashed
 writer. The canary must complete within five seconds. The launcher preserves
 the frozen canonical prefix and requires the pre-existing spool inventory to
-remain byte-exact before it enables and demand-starts `WD-Supervisor`. Failure
+remain byte-exact through restore. `WD-Supervisor` stays Disabled. Failure
 to append either event prevents that lane from launching.
 
 The Grok provider default is the authoritative, non-hard-coded choice available
@@ -502,10 +501,10 @@ Every reboot bundle carries the bridge communication code that lanes execute
 after launch, so no session depends on a worktree-relative or mutable helper:
 
 - `tools-bootstrap\.agent-bridge\bin\*` (all bridge PowerShell helpers);
-- `tools-bootstrap\tools\*.py`, `tools-bootstrap\waggledance\core\*.py` and
-  `tools-bootstrap\configs\*.json` listed in `bridge-code-files.json`;
-- `tools-bootstrap\python-wheels\*.whl`, the exact dependency closure
-  (pydantic and its four dependencies) pinned by version and sha256;
+- the `tools`, `waggledance`, `configs`, `sandbox`, `schemas` and `docs` files
+  listed under `python_files` in `bridge-code-files.json`;
+- `tools-bootstrap\python-wheels\*.whl`, the manifest's ten version- and
+  SHA-256-pinned wheels, including pydantic, jsonschema and their dependencies;
 - `tools-bootstrap\python-site\`, those wheels extracted without bytecode.
 
 Every file is hashed in `deployment-manifest.json`. `BridgeCodeContext.ps1`
@@ -644,7 +643,7 @@ disabled. Neither the launcher nor the supervisor contains an enable path for
 it.
 
 Watcher replacement creates a durable identity- and generation-bound marker
-before the first stop. The marker is removed only after all five watchers pass
+before the first stop. The marker is removed only after all four watchers pass
 post-reconcile verification. If a marker remains, stop and inspect it; do not
 delete it merely to make the launcher proceed. A pre-existing admission,
 marker, or mutex conflict blocks the planned watcher and Tools mutations, but
@@ -653,10 +652,9 @@ dominant HOLD invariant. A stop, launch, or post-verification failure can leave
 a partial roll-forward state plus its durable marker; the next step is
 inspection, not blind marker deletion.
 
-The launcher is roll-forward, not process-transactional. If a later CLI, Grok,
-handshake, or terminal-launch step fails after the supervisor has converged the
-watchers and Tools, leave the verified helpers running, fix the reported cause,
-and repeat `-DryRun` followed by `-Apply`. Do not bulk-replay bridge spool files
+An interrupted restore can leave verified workers running. Preserve the
+verified processes and evidence, resolve the reported cause, then repeat
+`-Auto` from a non-elevated PowerShell. Do not bulk-replay bridge spool files
 as part of reboot recovery.
 
 `-DryRun` performs read-only probes only: no CLI update, cache write, bridge

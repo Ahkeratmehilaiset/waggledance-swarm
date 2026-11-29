@@ -1,11 +1,13 @@
 # Agent bridge bootstrap
 
-Purpose: after a reboot or a fresh PowerShell window, Claude and Codex must
-recover the same bridge state, know who owns work, and continue the alternating
-bridge/orchestrator loop without operator paste-relay.
+For fleet recovery after Windows sign-in, follow the [reboot runbook](../ops/windows/reboot/BOOT_AFTER_REBOOT.md).
+The launcher sets the bridge identity, runtime root and `WD_BRIDGE_BIN` for
+each lane. Fleet lanes run helpers from `$env:WD_BRIDGE_BIN` using their
+registered lane ID and matching UUID.
 
-This file is the reboot runbook. New sessions should read it before relying on
-conversation history.
+The manual two-agent examples below document source-worktree diagnostics.
+Worktree-relative helpers and the generic `codex` and `claude` IDs are for
+isolated debugging. Use a separate fixture runtime for diagnostic writes.
 
 ## Persistent paths
 
@@ -13,8 +15,8 @@ conversation history.
 - Per-agent worktree root: `C:\Python\waggledance-agent-worktrees`
 - Shared bridge runtime root: `C:\Python\project2-master\.agent-bridge`
 - Bridge protocol: `.agent-bridge\BRIDGE_PROTOCOL.md`
-- Status command: `.agent-bridge\bin\Get-AgentBridgeStatus.ps1`
-- Reader command: `.agent-bridge\bin\Read-AgentBridge.ps1`
+- Installed status helper: `$env:WD_BRIDGE_BIN\Get-AgentBridgeStatus.ps1`
+- Installed reader: `$env:WD_BRIDGE_BIN\Read-AgentBridge.ps1`
 
 The runtime root is not a source repository and must never be used for `git`,
 source edits, tests, commits, or unpinned executable-source selection. Fresh
@@ -82,32 +84,18 @@ Deployment still requires:
 Every authority flag in the gate report remains false. The gate audits
 eligibility; it does not deploy.
 
-## One-time setup after reboot
+## Manual runtime setup
 
-Run once in any PowerShell if the runtime root may not exist:
-
-```powershell
-New-Item -ItemType Directory -Force `
-  C:\Python\project2-master\.agent-bridge\shared,`
-  C:\Python\project2-master\.agent-bridge\work_queue,`
-  C:\Python\project2-master\.agent-bridge\outbox,`
-  C:\Python\project2-master\.agent-bridge\inbox | Out-Null
-```
-
-Optional persistent user environment variable:
+For the legacy diagnostics in this section, prepare a private fixture in a
+persistent worktree. Repeat the assignment in each diagnostic shell that
+needs the same fixture:
 
 ```powershell
-[Environment]::SetEnvironmentVariable(
-  'AGENT_BRIDGE_RUNTIME_ROOT',
-  'C:\Python\project2-master\.agent-bridge',
-  'User'
-)
+$diagnosticRuntime = Join-Path (Get-Location).Path '.codex-audit\bridge-fixture'
+$env:AGENT_BRIDGE_RUNTIME_ROOT = $diagnosticRuntime
 ```
 
-Even if that user env var is set, each new agent shell should set the process
-env var explicitly so the current session is unambiguous.
-
-## Preferred isolated worktree startup
+## Manual isolated worktree startup
 
 For real parallel Claude+Codex work, do not run both agents from
 `C:\Python\project2`. Create one physical git worktree per agent/task
@@ -123,7 +111,7 @@ cd C:\Python\project2
   -Agent codex `
   -SourceRepoRoot C:\Python\project2 `
   -WorktreeRoot C:\Python\waggledance-agent-worktrees `
-  -RuntimeRoot C:\Python\project2-master\.agent-bridge
+  -RuntimeRoot $diagnosticRuntime
 ```
 
 Claude uses the same command with `-Agent claude`. Dot-source it so the shell
@@ -139,12 +127,11 @@ git fetch origin main
   -Agent codex -Fetch `
   -SourceRepoRoot C:\Python\project2 `
   -WorktreeRoot C:\Python\waggledance-agent-worktrees `
-  -RuntimeRoot C:\Python\project2-master\.agent-bridge
+  -RuntimeRoot $diagnosticRuntime
 ```
 
-Both worktrees still write to the same
-`C:\Python\project2-master\.agent-bridge` runtime root, so bridge events,
-claims, wake files, and heartbeat state remain shared.
+Both diagnostic worktrees share the fixture's events, claims, wake files and
+heartbeat state.
 
 The lower-level two-step primitive remains available for debugging:
 
@@ -154,11 +141,11 @@ $wt = & .\.agent-bridge\bin\New-AgentBridgeWorktree.ps1 `
   -TaskId "codex-session-$((Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ'))" `
   -SourceRepoRoot C:\Python\project2 `
   -WorktreeRoot C:\Python\waggledance-agent-worktrees `
-  -RuntimeRoot C:\Python\project2-master\.agent-bridge `
+  -RuntimeRoot $diagnosticRuntime `
   -Base origin/main
 
 cd $wt.worktree_path
-. .\.agent-bridge\bin\Start-AgentBridgeSession.ps1 -Agent codex -RequireDedicatedWorktree
+. .\.agent-bridge\bin\Start-AgentBridgeSession.ps1 -Agent codex -RuntimeRoot $diagnosticRuntime -PrimaryRepoRoot C:\Python\project2 -RequireDedicatedWorktree
 ```
 
 ## Claude Code shell
@@ -171,7 +158,7 @@ the environment variables remain in the shell that launches Claude Code:
 cd C:\Python\project2
 . .\.agent-bridge\bin\Start-AgentBridgeSession.ps1 `
   -Agent claude `
-  -RuntimeRoot C:\Python\project2-master\.agent-bridge
+  -RuntimeRoot $diagnosticRuntime
 ```
 
 Then launch Claude Code from the same shell.
@@ -180,7 +167,7 @@ Manual fallback:
 
 ```powershell
 cd C:\Python\project2
-$env:AGENT_BRIDGE_RUNTIME_ROOT = 'C:\Python\project2-master\.agent-bridge'
+$env:AGENT_BRIDGE_RUNTIME_ROOT = $diagnosticRuntime
 $env:AGENT_BRIDGE_RUN_ID = "claude-$((Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ'))"
 git pull --ff-only
 
@@ -188,11 +175,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Test-Bri
 powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Test-BridgeGuardSmoke.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Read-AgentBridge.ps1 -Agent claude -ShowClaims -Tail 80
 powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Get-AgentBridgeStatus.ps1 -MaxUnresolved 15
-
-# Optional live Claude Code Monitor-tool command.
-powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Monitor-AgentBridge.ps1 -Agent claude -FromAgent codex -PollIntervalMs 10000
-
-. .\orchestrator\Start-WaggleSession.ps1 -ConfigPath .\orchestrator.config.json
 ```
 
 Then launch Claude Code from the same shell. The session must keep the env vars
@@ -208,7 +190,7 @@ the environment variables remain in the shell that launches Codex:
 cd C:\Python\project2
 . .\.agent-bridge\bin\Start-AgentBridgeSession.ps1 `
   -Agent codex `
-  -RuntimeRoot C:\Python\project2-master\.agent-bridge
+  -RuntimeRoot $diagnosticRuntime
 ```
 
 Then launch Codex from the same shell.
@@ -217,7 +199,7 @@ Manual fallback:
 
 ```powershell
 cd C:\Python\project2
-$env:AGENT_BRIDGE_RUNTIME_ROOT = 'C:\Python\project2-master\.agent-bridge'
+$env:AGENT_BRIDGE_RUNTIME_ROOT = $diagnosticRuntime
 $env:AGENT_BRIDGE_RUN_ID = "codex-$((Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ'))"
 git pull --ff-only
 
@@ -226,8 +208,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Test-Bri
 powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Read-AgentBridge.ps1 -Agent codex -ShowClaims -Tail 80
 powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Get-AgentBridgeStatus.ps1 -MaxUnresolved 15
 
-# Optional during an active Codex turn or bounded wait.
-powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Monitor-AgentBridge.ps1 -Agent codex -FromAgent claude -PollIntervalMs 10000
+# Native Codex wake delivery is documented in the reboot runbook.
 ```
 
 Then launch Codex from the same shell. The session must keep the env vars
@@ -256,11 +237,11 @@ moving the source repo branch.
 
 Each agent follows this order after startup:
 
-1. Read bridge state with its own `-Agent` value. This emits
-   `message/received` acknowledgements for incoming request-like events.
-   If a live monitor surface is available, start or resume
-   `Monitor-AgentBridge.ps1 -Agent <me> -FromAgent <other>` so new
-   substantive bridge events appear without replaying old history.
+1. Read bridge state with the lane's own `-Agent` value. The reader acknowledges
+   incoming request-like events. Interactive Claude lanes attach their native Monitor to the installed
+   `Monitor-AgentBridge.ps1 -Agent <id> -TargetedOnly -IncludeWakeRequests -Json -PollIntervalMs 1000`.
+   Use `-FromAgent` for a filtered dashboard view. Native Codex lanes receive
+   wakes through the queue relay.
 2. If it has an unresolved incoming request, answer it using the exact same
    `task_id`.
 3. If the other agent has an active write claim, do read-only review, targeted
@@ -274,9 +255,12 @@ Each agent follows this order after startup:
 5. Publish `status`, `finding`, `test`, `decision`, `handoff`, and `done`
    events after meaningful steps.
 
-## Alternating bridge/orchestrator loop
+## Optional legacy bridge/orchestrator loop
 
-The steady-state loop is:
+The original two-agent orchestrator used this sequence. Fleet startup uses the
+reboot launcher, bridge and lane review workflow. To run a separate legacy
+review, prepare a local `orchestrator.config.json` from the tracked
+`orchestrator.config.example.json` or `orchestrator.config.review.example.json`.
 
 1. One agent implements or scouts.
 2. The other agent reviews or runs architect/security/reliability mode.

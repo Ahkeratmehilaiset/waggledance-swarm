@@ -52,11 +52,12 @@ they are stricter, they win.
 
 ## Models
 
-- Start on the native/default model and effort that your launcher selects. Do not change
-  the model or effort, buy capacity or bypass a provider limit.
+- Start with the launcher's native/default model and effort. The operator may select either
+  in user-level settings. A lane must never change its own model or effort, buy capacity or
+  bypass a provider limit.
 - Provider capacity, quota and account identity stay unknown until observed; a reported
   effort level motivates placement but is never evidence of runtime model identity.
-- A model or profile change happens only through the signed lane-profile process.
+- Other lane-profile changes follow the signed lane-profile process.
 
 ## Claims
 

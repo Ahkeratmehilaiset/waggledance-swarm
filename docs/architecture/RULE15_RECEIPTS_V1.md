@@ -104,8 +104,11 @@ support that release.
 
 ### What a release needs
 
-`release_refusals(receipt, actual_base, actual_head, required_checks,
+`release_refusals(receipt, actual_base, actual_head, actual_change,
+installed, roster_providers, first_registration_sha256, required_checks,
 source_digests, earlier)` returns an empty list only when all of this holds.
+Every argument after the receipt is a fact the caller establishes by itself,
+never a value copied from the receipt.
 
 1. The receipt and the registration inside it are well formed and sealed.
 2. `actual_base` and `actual_head`, read by the caller immediately before
@@ -127,7 +130,9 @@ source_digests, earlier)` returns an empty list only when all of this holds.
 8. For an amendment, every provider that was asked for a review has a
    counted pass. Asked are the requested reviewers and every alternate that
    got a request. A build seat that wrote the change, or is recused in the
-   registration, concurs and is not asked for a review.
+   registration, concurs and is not asked for a review. On a large step the
+   pass must come from a runner seat of that provider: a lane pass does not
+   answer for its platform.
 9. No negative answer is open (next section).
 10. For each counted runner seat the helper result is claimed, enabled, not
     blocked and without anomalies; the seat of that provider is a pass
@@ -148,6 +153,27 @@ source_digests, earlier)` returns an empty list only when all of this holds.
     and build seat, every pass and every retraction from anyone, every
     check and the scan. A recorded source that was not re-read supports
     nothing.
+14. The change as the caller derives it now is the registered one.
+    `actual_change` carries the change manifest digest, the full diff digest
+    and byte count, and one row of path, scope and class per changed path,
+    computed from base and head under the installed scope policy and
+    classifier. The rows must equal the registered ones exactly, in
+    spelling, case and number; their order is free. The classifier on the
+    base branch reports one class for a whole set of paths and no scope, so
+    the caller computes the scope and the class of each path by itself. A
+    default class is not a scope label.
+15. The classifier, policy, envelope and roster that are installed now
+    (`installed`, four digests) are the registered ones.
+16. `roster_providers`, the provider of each identity as the signed
+    installed roster resolves it, gives every listed reviewer the provider
+    that the registration names. A model, a proxy or one more lane of the
+    same provider is not another provider.
+17. The receipts start at `first_registration_sha256`: the first
+    registration that the caller's own receipt history names for this
+    repository and pull request. Without an earlier registration that is
+    this registration's own digest. A registration that leaves out its
+    predecessors is refused this way even when no earlier receipt is
+    supplied.
 
 ### Negative answers
 
@@ -260,7 +286,7 @@ limit is read from it.
 Shown by the tests, on synthetic records: the refusals listed above, each
 with a passing twin; that the canonical form equals the MAGMA one; that the
 module imports only the standard library; that nothing else in the
-repository names it. A separate mutation run changed 44 checks of the module
+repository names it. A separate mutation run changed 58 checks of the module
 one at a time, and each change made a test fail.
 
 Not shown, and not in this part:
@@ -286,6 +312,14 @@ Not shown, and not in this part:
   ending a trial at its deadline and restoring the previous policy belong to
   the deploy part. `amendment_refusals` only refuses a step after the
   deadline; it does not end anything.
+- **Three runner providers.** A large step needs runner passes from three
+  providers. The helper policy on the runner branch names two at the time
+  of writing, so under that policy no large step can be released. A lane
+  pass cannot fill the third seat.
+- **The caller's own facts.** Deriving the path rows, reading the installed
+  digests, resolving the roster and finding the first registration in a
+  receipt history that lanes cannot alter belong to the gate part. These
+  checks only compare what the caller hands over.
 - **A second pass from one identity.** Two explicit passes under one
   registration are refused as ambiguous. The way forward is a new
   registration, which asks again.

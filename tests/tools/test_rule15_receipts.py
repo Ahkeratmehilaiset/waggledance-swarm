@@ -144,10 +144,25 @@ def receipt(reg: dict | None = None, change=None, helpers: tuple[str, ...] = ("g
 def facts(record: dict, **changes: object) -> dict:
     digests = [entry["source_sha256"] for key in ("requests", "responses", "attribution") for entry in record[key]]
     digests += [check["source_sha256"] for check in record["ci"]["checks"]] + [record["veto_scan"]["output_sha256"]]
-    values = {"actual_base": record["registration"]["base"], "actual_head": record["registration"]["head"],
+    reg = record["registration"]
+    chain = changes.get("earlier")
+    oldest = chain[-1] if type(chain) is list and chain and type(chain[-1]) is dict else record
+    first = oldest.get("registration", {}).get("registration_sha256", reg["registration_sha256"])
+    values = {"actual_base": reg["base"], "actual_head": reg["head"],
+              "actual_change": copy.deepcopy({key: reg[key] for key in ("change_manifest_sha256", "diff_sha256",
+                                                                          "diff_bytes", "paths")}),
+              "installed": {key: reg[key] for key in ("classifier_sha256", "policy_sha256", "envelope_sha256",
+                                                      "roster_sha256")},
+              "roster_providers": {entry["identity"]: entry["provider"] for entry in reg["reviewers"]},
+              "first_registration_sha256": first,
               "required_checks": [["tests", "ci-app"], ["rule15-helper-seat", "ci-app"]], "source_digests": digests}
     values.update(changes)
     return values
+
+
+def changed(record: dict, name: str, **values: object) -> dict:
+    """The caller fact `name` of `record` with some of its values replaced."""
+    return {name: {**facts(record)[name], **values}}
 
 
 def refusals(record: dict, **changes: object) -> list[str]:
@@ -411,10 +426,74 @@ def test_actual_base_and_head_must_be_the_registered_ones():
     {"actual_head": "main"}, {"actual_base": None}, {"required_checks": [["tests"]]}, {"required_checks": "tests"},
     {"required_checks": [["tests", 1]]}, {"required_checks": [[" tests", "ci-app"]]},
     {"required_checks": [("tests", "ci-app")]}, {"source_digests": "all"}, {"source_digests": [1]},
-    {"earlier": "none"},
+    {"earlier": "none"}, {"actual_change": None}, {"actual_change": {}}, {"installed": {}}, {"installed": []},
+    {"roster_providers": []}, {"roster_providers": {"Bad Name": "alpha"}}, {"roster_providers": {"lane-lead": 1}},
+    {"first_registration_sha256": "first"}, {"first_registration_sha256": None},
+    {"actual_change": {"diff_bytes": 0}}, {"actual_change": {"diff_bytes": True}}, {"actual_change": {"paths": "all"}},
+    {"actual_change": {"paths": [["docs/a.md"]]}}, {"actual_change": {"paths": [{"path": "docs/a.md", "scope": "x"}]}},
+    {"actual_change": {"paths": [{"path": "docs/a.md", "scope": "x", "class": 1}]}},
+    {"actual_change": {"diff_sha256": "abc"}}, {"installed": {"policy_sha256": "now"}},
+    {"installed": {"extra_sha256": "0" * 64}},
 ])
 def test_unusable_caller_facts_are_refused(changes):
-    assert refusals(receipt(), **changes) == ["the caller's facts are not usable"]
+    record = receipt()
+    for name in ("actual_change", "installed"):                 # a part of a fact replaces that part only
+        if type(changes.get(name)) is dict and changes[name]:
+            changes = changed(record, name, **changes[name])
+    assert refusals(record, **changes) == ["the caller's facts are not usable"]
+
+
+def rows(*entries: tuple[str, str, str]) -> list[dict]:
+    return [{"path": path, "scope": scope, "class": kind} for path, scope, kind in entries]
+
+
+A_ROW, B_ROW = ("docs/a.md", "rule15.bridge-list", "b"), ("tools/b.py", "rule15.bridge-list", "b")
+
+
+@pytest.mark.parametrize("values, text", [
+    ({"change_manifest_sha256": sha("other manifest")}, "change manifest read now"),
+    ({"diff_sha256": sha("other diff")}, "full diff read now"),
+    ({"diff_bytes": 1235}, "size of the full diff read now"),
+    ({"paths": rows(A_ROW)}, "path, scope and class rows"),
+    ({"paths": rows(A_ROW, B_ROW, ("tools/c.py", "rule15.bridge-list", "b"))}, "path, scope and class rows"),
+    ({"paths": rows(A_ROW, B_ROW, B_ROW)}, "path, scope and class rows"),
+    ({"paths": rows(A_ROW, ("tools/B.py", "rule15.bridge-list", "b"))}, "path, scope and class rows"),
+    ({"paths": rows(A_ROW, ("tools/b.py", "rule15.mind-list", "b"))}, "path, scope and class rows"),
+    ({"paths": rows(A_ROW, ("tools/b.py", "rule15.bridge-list", "a"))}, "path, scope and class rows"),
+])
+def test_the_change_the_caller_reads_now_must_be_the_registered_one(values, text):
+    record = receipt()
+    problems = refusals(record, **changed(record, "actual_change", **values))
+    assert says(problems, text) and len(problems) == 1, problems
+
+
+def test_the_caller_may_give_its_path_rows_in_any_order():
+    record = receipt()
+    assert refusals(record, **changed(record, "actual_change", paths=rows(B_ROW, A_ROW))) == []
+
+
+@pytest.mark.parametrize("key", ["classifier_sha256", "policy_sha256", "envelope_sha256", "roster_sha256"])
+def test_what_is_installed_now_must_be_what_was_registered(key):
+    record = receipt()
+    problems = refusals(record, **changed(record, "installed", **{key: sha("installed later")}))
+    assert problems == [f"the installed {key[:-7]} is not the registered one"]
+
+
+def test_the_installed_roster_must_give_every_reviewer_its_registered_provider():
+    record = receipt()
+    roster = facts(record)["roster_providers"]
+    assert refusals(record, roster_providers={**roster, "lane-elsewhere": "delta"}) == []
+    renamed = refusals(record, roster_providers={**roster, "helper-gamma": "beta"})
+    assert renamed == ["the installed roster does not give helper-gamma the provider gamma"]
+    unknown = {identity: provider for identity, provider in roster.items() if identity != "reviewer-three"}
+    assert says(refusals(record, roster_providers=unknown), "does not give reviewer-three the provider beta")
+
+
+def test_a_concept_source_is_a_recusal_reason():
+    reason = registration(recusals=[{"identity": "lane-designer", "reason": "concept_source"}])
+    assert receipts.registration_problems(reason) == []
+    other = registration(recusals=[{"identity": "lane-designer", "reason": "friend"}])
+    assert says(receipts.registration_problems(other), "recusals[0].reason is not valid")
 
 
 def test_a_wait_is_a_well_formed_record_and_never_a_release():
@@ -710,6 +789,18 @@ def test_on_a_large_step_only_runner_seats_count_as_platforms():
     assert says(refusals(lanes_only), "1 platforms are counted; 3 are needed from runner seats on a large step")
 
 
+def test_on_a_large_step_a_lane_pass_does_not_answer_for_its_platform():
+    seats = reviewers() + [runner_seat("alpha"), runner_seat("delta")]        # beta has lanes and no runner seat
+    reg = registration(amendment_kind="large_step", amendment_registration_sha256=sha("declaration"), reviewers=seats)
+    def runner_platforms(fields):
+        fields["verdict"]["platforms"] = ["alpha", "delta", "gamma"]
+
+    problems = refusals(receipt(reg, helpers=("alpha", "delta", "gamma"), change=runner_platforms))
+    assert problems == ["an amendment needs a pass from every asked platform; beta has none from a runner seat"]
+    small = registration(amendment_kind="small_step", reviewers=seats)
+    assert refusals(receipt(small, helpers=("alpha", "delta", "gamma"))) == []
+
+
 def ci(**values: object):
     def change(fields):
         fields["ci"].update(values)
@@ -802,6 +893,17 @@ def test_a_carried_negative_must_be_the_exact_open_one():
     before = earlier_receipt()
     other_head = [{**CARRIED[0], "head": MID_HEAD}]
     assert says(refusals(receipt(successor(before, other_head)), earlier=[before]), "was not carried over")
+
+
+def test_the_receipts_must_start_at_the_first_registration_the_caller_knows():
+    record = receipt()
+    text = "do not start at the first registration"
+    assert says(refusals(record, first_registration_sha256=sha("an earlier registration")), text)
+    first = earlier_receipt()
+    later = receipt(successor(first, CARRIED), change=both(ask_three, PASS_THREE))
+    assert refusals(later, earlier=[first]) == []
+    own = later["registration"]["registration_sha256"]
+    assert says(refusals(later, earlier=[first], first_registration_sha256=own), text)
 
 
 def test_a_negative_cannot_be_dropped_through_a_registration_in_between():
@@ -1322,7 +1424,8 @@ def test_the_release_check_takes_the_earlier_receipts(tmp_path, capsys):
     first = earlier_receipt()
     middle = receipt(successor(first, [], head=MID_HEAD), change=wait)
     last = receipt(successor(middle, []))
-    arguments = ["release", write(tmp_path / "now.json", last), "--facts", write(tmp_path / "facts.json", facts(last)),
+    known = facts(last, first_registration_sha256=first["registration"]["registration_sha256"])
+    arguments = ["release", write(tmp_path / "now.json", last), "--facts", write(tmp_path / "facts.json", known),
                  "--earlier", write(tmp_path / "middle.json", middle),
                  "--earlier", write(tmp_path / "first.json", first)]
     assert receipts.main(arguments) == 1

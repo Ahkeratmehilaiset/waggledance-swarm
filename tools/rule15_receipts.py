@@ -48,7 +48,7 @@ ROLES = ("build_lead", "build_tools", "rco", "helper")
 BUILD_ROLES = ("build_lead", "build_tools")
 STANDINGS = ("requested", "alternate")
 RECUSAL_REASONS = ("author", "wrote", "proposed", "advised", "design_source", "measurement_source",
-                   "unknown_eligibility")
+                   "concept_source", "unknown_eligibility")
 PATH_CLASSES = ("a", "b")
 AMENDMENT_KINDS = ("tightening", "small_step", "large_step")
 REQUEST_KINDS = ("bridge", "helper")
@@ -83,6 +83,8 @@ _REGISTRATION_KEYS = {
     "roster_sha256", "amendment_kind", "amendment_registration_sha256", "author", "reviewers", "recusals",
     "supersedes_receipt_sha256", "carried_negatives", "created_utc", "registration_sha256"}
 _PATH_KEYS = {"path", "scope", "class"}
+_CHANGE_KEYS = {"change_manifest_sha256", "diff_sha256", "diff_bytes", "paths"}
+_INSTALLED_KEYS = ("classifier_sha256", "policy_sha256", "envelope_sha256", "roster_sha256")
 _REVIEWER_KEYS = {"identity", "provider", "role", "standing"}
 _RECUSAL_KEYS = {"identity", "reason"}
 _NEGATIVE_KEYS = {"identity", "provider", "head", "source_sha256"}
@@ -668,9 +670,11 @@ def _evidence_refusals(receipt: dict) -> list[str]:
         named = {entry["identity"] for entry in reg["reviewers"] if entry["standing"] == "requested"}
         named |= {request["identity"] for request in receipt["requests"]}
         asked = {frozen[identity]["provider"] for identity in named - not_independent(reg) if identity in frozen}
-        passed = {reviewer["provider"] for reviewer in counted}
+        # On a large step a platform's pass is a runner pass: a lane pass does not answer for its provider.
+        passed = {reviewer["provider"] for reviewer in voices}
         for provider in sorted(asked - passed):
-            refusals.append(f"an amendment needs a pass from every asked platform; {provider} has none")
+            refusals.append(f"an amendment needs a pass from every asked platform; {provider} has none"
+                            + (" from a runner seat" if large_step else ""))
     if receipt["ci"]["head"] != reg["head"]:
         refusals.append("the recorded checks are for another head")
     scan = receipt["veto_scan"]
@@ -690,7 +694,7 @@ def receipt_problems(receipt: object) -> list[str]:
     return problems
 
 
-def _succession_refusals(receipt: dict, earlier: list) -> list[str]:
+def _succession_refusals(receipt: dict, earlier: list, first_registration_sha256: str) -> list[str]:
     """Why the open negatives of the superseded registrations are not all accounted for."""
     refusals: list[str] = []
     current = receipt
@@ -713,14 +717,43 @@ def _succession_refusals(receipt: dict, earlier: list) -> list[str]:
     if current["registration"]["supersedes_receipt_sha256"]:
         refusals.append("the receipt of a superseded registration was not supplied, so its open negatives cannot "
                         "be checked")
+    elif current["registration"]["registration_sha256"] != first_registration_sha256:
+        refusals.append("the receipts do not start at the first registration that the caller's own history names "
+                        "for this pull request")
     return refusals
 
 
-def release_refusals(receipt: object, *, actual_base: object, actual_head: object, required_checks: object,
-                     source_digests: object, earlier: object = None) -> list[str]:
+def _change_ok(value: object) -> bool:
+    return (type(value) is dict and set(value) == _CHANGE_KEYS
+            and _is_text(value["change_manifest_sha256"], SHA256_HEX) and _is_text(value["diff_sha256"], SHA256_HEX)
+            and _is_count(value["diff_bytes"], 1) and type(value["paths"]) is list
+            and all(type(row) is dict and set(row) == _PATH_KEYS and all(type(row[key]) is str for key in row)
+                    for row in value["paths"]))
+
+
+def _installed_ok(value: object) -> bool:
+    return (type(value) is dict and set(value) == set(_INSTALLED_KEYS)
+            and all(_is_text(value[key], SHA256_HEX) for key in _INSTALLED_KEYS))
+
+
+def _roster_ok(value: object) -> bool:
+    return type(value) is dict and all(_is_text(identity, IDENTITY) and _is_text(provider, PROVIDER)
+                                       for identity, provider in value.items())
+
+
+def release_refusals(receipt: object, *, actual_base: object, actual_head: object, actual_change: object,
+                     installed: object, roster_providers: object, first_registration_sha256: object,
+                     required_checks: object, source_digests: object, earlier: object = None) -> list[str]:
     """Why this receipt does not support a release right now. Empty only when nothing contradicts one.
 
     actual_base, actual_head: the two commits as the caller reads them immediately before the merge.
+    actual_change: the change manifest digest, the full diff digest and byte count, and one {path, scope, class}
+        row per changed path, as the caller derives them from base and head under the installed scope policy and
+        classifier. Never copied from the receipt.
+    installed: the digests of the classifier, policy, envelope and roster that are installed now.
+    roster_providers: identity -> provider, as the signed installed roster resolves them.
+    first_registration_sha256: the first registration that the caller's own receipt history names for this
+        repository and pull request. It is this registration's own digest when no earlier one exists.
     required_checks: [name, app] of every check the installed policy requires at the head.
     source_digests: the digests of the sources (bridge events, helper rows, check runs, scan output) that the
         caller re-read from their trusted stores for this decision. A recorded source that is not among them
@@ -733,7 +766,9 @@ def release_refusals(receipt: object, *, actual_base: object, actual_head: objec
             and type(required_checks) is list
             and all(type(check) is list and len(check) == 2 and _is_text(check[0], CHECK_NAME)
                     and _is_text(check[1], LABEL) for check in required_checks)
-            and _are_texts(source_digests, SHA256_HEX) and type(earlier) is list):
+            and _are_texts(source_digests, SHA256_HEX) and type(earlier) is list
+            and _change_ok(actual_change) and _installed_ok(installed) and _roster_ok(roster_providers)
+            and _is_text(first_registration_sha256, SHA256_HEX)):
         return ["the caller's facts are not usable"]
     problems = _receipt_shape(receipt) or _binding_problems(receipt)
     if problems:
@@ -744,6 +779,19 @@ def release_refusals(receipt: object, *, actual_base: object, actual_head: objec
         refusals.append("the receipt records a wait, not a release")
     if actual_base != reg["base"] or actual_head != reg["head"]:
         refusals.append("the actual base or head is not the registered one")
+    for key, what in (("change_manifest_sha256", "change manifest"), ("diff_sha256", "full diff"),
+                      ("diff_bytes", "size of the full diff")):
+        if actual_change[key] != reg[key]:
+            refusals.append(f"the {what} read now is not the registered one")
+    if sorted(actual_change["paths"], key=lambda row: row["path"]) != reg["paths"]:
+        refusals.append("the caller's own path, scope and class rows are not the registered ones")
+    for key in _INSTALLED_KEYS:
+        if installed[key] != reg[key]:
+            refusals.append(f"the installed {key[:-7]} is not the registered one")
+    for entry in reg["reviewers"]:
+        if roster_providers.get(entry["identity"]) != entry["provider"]:
+            refusals.append(f"the installed roster does not give {entry['identity']} the provider "
+                            f"{entry['provider']}")
     recorded = {(check["name"], check["app"]): check for check in receipt["ci"]["checks"]}
     for name, app in required_checks:
         check = recorded.get((name, app))
@@ -767,7 +815,7 @@ def release_refusals(receipt: object, *, actual_base: object, actual_head: objec
     for what, digest in cited:
         if digest not in known:
             refusals.append(f"{what} cites a source that was not re-read for this decision")
-    return refusals + _succession_refusals(receipt, earlier)
+    return refusals + _succession_refusals(receipt, earlier, first_registration_sha256)
 
 
 def build_receipt(registration: dict, **fields: object) -> dict:

@@ -7272,7 +7272,9 @@ def test_deployed_wrappers_preserve_named_parameters() -> None:
     reason="Windows PowerShell is unavailable",
 )
 def test_generated_wrappers_forward_switches_and_named_values(tmp_path: Path) -> None:
-    target = tmp_path / "target.ps1"
+    bundle = tmp_path / "Fleet Ty\u00f6"
+    bundle.mkdir()
+    target = bundle / "target.ps1"
     target.write_text(
         """
 [CmdletBinding()]
@@ -7300,7 +7302,7 @@ $global:LASTEXITCODE = 7
         + "\n",
         encoding="utf-8",
     )
-    agent_target = tmp_path / "agent-target.ps1"
+    agent_target = bundle / "agent-target.ps1"
     agent_target.write_text(
         """
 [CmdletBinding()]
@@ -7318,7 +7320,7 @@ param(
         + "\n",
         encoding="utf-8",
     )
-    tools_target = tmp_path / "tools-target.ps1"
+    tools_target = bundle / "tools-target.ps1"
     tools_target.write_text(
         """
 [CmdletBinding()]
@@ -7336,7 +7338,7 @@ param(
         + "\n",
         encoding="utf-8",
     )
-    deployment_manifest = tmp_path / "deployment-manifest.json"
+    deployment_manifest = bundle / "deployment-manifest.json"
     deployment_manifest.write_text('{"schema_version":1}\n', encoding="utf-8")
 
     deploy = str(REBOOT / "Deploy-WdRebootBundle.ps1").replace("'", "''")
@@ -7449,7 +7451,7 @@ foreach ($path in @('{fleet_wrapper}', '{agent_wrapper}', '{tools_wrapper}')) {{
         "Set-WdWrapperWindowsPowerShellModulePath"
     ) < fleet_wrapper_text.index("Get-FileHash -LiteralPath $manifestPath")
     poisoned_environment = os.environ.copy()
-    poisoned_environment["PSModulePath"] = str(tmp_path / "missing-modules")
+    poisoned_environment["PSMODULEPATH"] = str(tmp_path / "missing-modules")
     poisoned = subprocess.run(
         [
             WINDOWS_POWERSHELL,
@@ -7469,6 +7471,39 @@ foreach ($path in @('{fleet_wrapper}', '{agent_wrapper}', '{tools_wrapper}')) {{
     )
     assert poisoned.returncode == 0, poisoned.stderr
     assert "fable-5" in poisoned.stdout
+    mixed_environment = {
+        **os.environ,
+        "PSMODULEPATH": os.pathsep.join((
+            str(tmp_path / "PowerShell 7" / "Modules"),
+            str(Path(WINDOWS_POWERSHELL).parent / "Modules"),
+        )),
+    }
+    preflight = subprocess.run(
+        [
+            WINDOWS_POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+            "RemoteSigned", "-File", fleet_wrapper.replace("''", "'"),
+            "-RunId", "mixed-preflight", "-DryRun",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=mixed_environment,
+        timeout=60,
+    )
+    assert preflight.returncode == 0, preflight.stderr
+    assert "mixed-preflight" in preflight.stdout
+    # Verify the supported fixture entry point still checks the same manifest bytes.
+    original_manifest = deployment_manifest.read_bytes()
+    deployment_manifest.write_bytes(original_manifest + b"\n")
+    try:
+        refused = subprocess.run(
+            preflight.args, check=False, capture_output=True, text=True,
+            env=mixed_environment, timeout=60,
+        )
+        assert refused.returncode != 0
+        assert "deployment manifest integrity mismatch" in refused.stderr
+    finally:
+        deployment_manifest.write_bytes(original_manifest)
     result = _run_powershell(
         f"""
 $ErrorActionPreference = 'Stop'

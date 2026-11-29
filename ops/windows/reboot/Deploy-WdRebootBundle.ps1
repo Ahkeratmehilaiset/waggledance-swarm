@@ -1277,7 +1277,13 @@ foreach (`$key in `$PSBoundParameters.Keys) {
     } else {
         '& $target @PSBoundParameters'
     }
-    $escapedTarget = $Target.Replace("'", "''")
+    $targetExpression = "'" + $Target.Replace("'", "''") + "'"
+    if ($Target -cmatch '[^\x00-\x7F]') {
+        # Windows PowerShell reads BOM-less scripts in its ANSI code page.
+        # Keep the generated target expression ASCII while preserving the path.
+        $encodedTarget = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Target))
+        $targetExpression = "[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$encodedTarget'))"
+    }
     # A grok launcher reports 1 unless the bundle publishes a code: a check that refuses before
     # the bundle runs must not leave an in-process caller's earlier 0 in $LASTEXITCODE.
     $wrapperPreamble = if ($WrapperKind -ceq 'grok') {
@@ -1308,7 +1314,7 @@ function Set-WdWrapperWindowsPowerShellModulePath {
     `$env:PSModulePath = @(`$roots) -join [IO.Path]::PathSeparator
 }
 Set-WdWrapperWindowsPowerShellModulePath
-`$target = '$escapedTarget'
+`$target = $targetExpression
 `$manifestPath = Join-Path (Split-Path -Parent `$target) 'deployment-manifest.json'
 if (-not (Test-Path -LiteralPath `$target -PathType Leaf)) {
     throw "WD reboot bundle entry point is missing: `$target"
@@ -1330,7 +1336,7 @@ if ('$WrapperKind' -cne 'library') {
     # loudly; no older bundle is ever tried. The pointer is a recorded operator input, not authentication.
     `$statePath = Join-Path (Split-Path -Parent `$PSCommandPath) 'WD_REBOOT_STATE_CURRENT.json'
     `$state = `$null
-    try { `$state = Get-Content -LiteralPath `$statePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { `$state = `$null }
+    try { `$state = Get-Content -LiteralPath `$statePath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { `$state = `$null }
     if (
         `$null -eq `$state -or
         [string]`$state.source_commit -cne '$ExpectedFinalCommit' -or

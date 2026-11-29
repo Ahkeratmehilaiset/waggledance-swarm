@@ -41,6 +41,7 @@ def run_host_test(path, script, **overrides):
             "WD_TEST_HOST_REBOOT": str(REBOOT),
             "WD_TEST_HOST_JSON": str(path),
             **overrides,
+            "PSMODULEPATH": str(Path(POWERSHELL).parent / "Modules"),
         },
         capture_output=True,
         encoding="utf-8",
@@ -66,6 +67,24 @@ def config_path(tmp_path):
 
 def example():
     return json.loads((REBOOT / "wd-host.example.json").read_text(encoding="utf-8"))
+
+
+def test_host_fixture_loads_hash_command_from_windows_modules(config_path, monkeypatch):
+    native_modules = Path(POWERSHELL).parent / "Modules"
+    foreign_modules = config_path.parent / "PowerShell 7" / "Modules"
+    monkeypatch.setenv("PSMODULEPATH", os.pathsep.join(map(str, (foreign_modules, native_modules))))
+    command = r"""
+$ErrorActionPreference = 'Stop'
+$hash = Get-Command Get-FileHash -ErrorAction Stop
+$hash.Module.Path
+$env:PSModulePath
+"""
+    result = run_host_test(config_path, command)
+
+    assert result.returncode == 0, result.stderr
+    module_path, search_path = result.stdout.strip().splitlines()
+    assert Path(module_path).is_relative_to(native_modules)
+    assert str(foreign_modules) not in search_path.split(os.pathsep)
 
 
 def test_missing_config_returns_exact_legacy_values_without_writing(config_path):
@@ -178,6 +197,7 @@ def test_config_path_beneath_junction_is_refused(config_path):
             **os.environ,
             "WD_TEST_HOST_LINK": str(junction),
             "WD_TEST_HOST_TARGET": str(target),
+            "PSMODULEPATH": str(Path(POWERSHELL).parent / "Modules"),
         },
         capture_output=True,
         text=True,

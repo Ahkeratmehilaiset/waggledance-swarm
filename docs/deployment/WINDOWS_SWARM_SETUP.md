@@ -18,8 +18,10 @@ to the ignored `wd-host.json` at the checkout root. If you already have that
 file, keep it and edit the existing paths.
 
 ```powershell
-$wdHostConfigPath = Join-Path (Get-Location).Path 'wd-host.json'
-Copy-Item -LiteralPath '.\ops\windows\reboot\wd-host.example.json' -Destination $wdHostConfigPath -NoClobber
+$wdCheckout = (Get-Location).Path
+$wdHostExamplePath = Join-Path $wdCheckout 'ops\windows\reboot\wd-host.example.json'
+$wdHostConfigPath = Join-Path $wdCheckout 'wd-host.json'
+[IO.File]::Copy($wdHostExamplePath, $wdHostConfigPath, $false)
 ```
 
 Set all nine path fields in the example for your machine. Keep the schema

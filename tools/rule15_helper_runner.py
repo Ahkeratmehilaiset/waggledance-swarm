@@ -1,7 +1,7 @@
 """Rule 15 helper runner: asks one third-platform helper for a full-diff review of one change.
 
 Status: BUILD PART, INACTIVE. Rule 15 is not in force. This module runs only from the pinned workflow
-`.github/workflows/rule15-helper-review.yml` on `main`; it is never run on a lane host and no lane text
+`.github/workflows/rule15-helper.yml` on `main`; it is never run on a lane host and no lane text
 reaches the helper through it.
 
 What it does, in order (contract: docs/architecture/RULE15_HELPER_RUNNER_V1.md):
@@ -11,8 +11,9 @@ What it does, in order (contract: docs/architecture/RULE15_HELPER_RUNNER_V1.md):
    is run) and derives the change from the two trees: the change manifest (every changed path with both
    blob ids) and the rendered unified diff.
 3. It refuses to send (outcome "refused", no request leaves the runner) when any path is outside the
-   helper scope, matches a never-send pattern, is binary, a symbolic link or a submodule, when the diff
-   holds credential-like text, or when the diff is larger than the limit. The diff is never truncated.
+   helper scope, when any part of a path (a directory name or the file name) matches a never-send name,
+   when a file is binary, a symbolic link or a submodule, when the diff holds credential-like text or
+   personal data, or when the diff is larger than the limit. The diff is never truncated.
 4. It builds the request from the fixed template and the full diff. The request is immutable: its digest
    covers provider, model, template, base, head, both change digests and the generation settings.
 5. A substantive answer (pass, negative, or a received answer that is not a valid verdict) is final for
@@ -28,26 +29,29 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 import urllib.error
 import urllib.request
 
 POLICY_SCHEMA = "wd.rule15.helper-policy.v1"
 ROW_SCHEMA = "wd.rule15.helper-row.v1"
 VERDICT_PREFIX = "RULE15-HELPER-VERDICT:"
+# Any line that looks like a verdict line, whatever its case or its separators. An answer that holds two
+# such lines is ambiguous and is never a pass, even when one of them is the exact line.
+VERDICT_LIKE = re.compile(r"(?i)rule\W{0,3}15\W{0,3}helper\W{0,3}verdict")
 SUBSTANTIVE = ("pass", "negative", "invalid")       # final for one provider at one head
 RETRYABLE = ("transport_failure",)                  # may be sent again with the same request digest
 OUTCOMES = SUBSTANTIVE + RETRYABLE + ("refused",)
 APIS = ("openai-chat", "gemini-generate-content")
 COMMIT_ID = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
-_POLICY_KEYS = {"schema", "sendable_path_patterns", "never_send_path_patterns", "content_refusal_patterns",
+_POLICY_KEYS = {"schema", "sendable_path_patterns", "never_send_name_patterns", "content_refusal_patterns",
                 "limits", "generation", "providers", "template_path", "template_sha256"}
 _LIMIT_KEYS = {"max_files", "max_diff_bytes", "max_attempts", "timeout_seconds", "max_response_bytes"}
 _GENERATION_KEYS = {"temperature", "max_output_tokens"}
@@ -105,6 +109,17 @@ def _pattern_list(name: str, value: object) -> list[str]:
     return value
 
 
+def _name_pattern_list(name: str, value: object) -> list[str]:
+    if not isinstance(value, list) or not value or not all(isinstance(p, str) and p for p in value):
+        raise PolicyError(f"{name} must be a non-empty list of non-empty strings")
+    if len({p.lower() for p in value}) != len(value):
+        raise PolicyError(f"{name} holds a duplicate")
+    for pattern in value:
+        if "/" in pattern or "\\" in pattern or "**" in pattern or not pattern.strip("*") or not pattern.isascii():
+            raise PolicyError(f"{name}: pattern {pattern!r} is not a pattern for one part of a path")
+    return value
+
+
 def validate_policy(policy: object) -> dict:
     """Return the policy unchanged when its shape is exact; raise PolicyError otherwise.
 
@@ -114,7 +129,7 @@ def validate_policy(policy: object) -> dict:
     if policy["schema"] != POLICY_SCHEMA:
         raise PolicyError(f"policy schema must be {POLICY_SCHEMA}")
     _pattern_list("sendable_path_patterns", policy["sendable_path_patterns"])
-    _pattern_list("never_send_path_patterns", policy["never_send_path_patterns"])
+    _name_pattern_list("never_send_name_patterns", policy["never_send_name_patterns"])
     rules = policy["content_refusal_patterns"]
     if not isinstance(rules, list) or not rules:
         raise PolicyError("content_refusal_patterns must be a non-empty list")
@@ -215,6 +230,21 @@ def path_matches(path: str, patterns: list[str]) -> bool:
     return any(pattern_to_regex(p).fullmatch(path) for p in patterns)
 
 
+def never_send_part(path: str, patterns: list[str]) -> str | None:
+    """The first part of `path` (a directory name or the file name) that a never-send name matches.
+
+    Case is ignored: the lane hosts treat `MEMORY/` and `memory/` as one directory, and a name such as
+    `Get-WdMindSecret.ps1` is as much a never-send name as `secret.txt`. Every part is tested, so a file
+    with an ordinary name below a directory called `secrets` or `private` is never sent either.
+    """
+    regexes = [re.compile("".join("[^/]*" if ch == "*" else re.escape(ch) for ch in p), re.IGNORECASE)
+               for p in patterns]
+    for part in path.split("/"):
+        if any(regex.fullmatch(part) for regex in regexes):
+            return part
+    return None
+
+
 def path_shape_problem(path: str) -> str | None:
     """A path the runner will not try to classify. None when the shape is ordinary."""
     if not path or path != path.strip():
@@ -225,6 +255,9 @@ def path_shape_problem(path: str) -> str | None:
         return "path has an empty, '.' or '..' part"
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
         return "path has a control character"
+    if not path.isascii():
+        # A letter that only looks like an ASCII letter would pass a name pattern unseen.
+        return "path has a character outside ASCII"
     return None
 
 
@@ -244,7 +277,7 @@ def classify_entries(entries: list[dict], policy: dict) -> list[dict]:
         problem = path_shape_problem(path)
         if problem:
             refusals.append({"path": path, "reason": "unclassifiable_path", "detail": problem})
-        elif path_matches(path, policy["never_send_path_patterns"]):
+        elif never_send_part(path, policy["never_send_name_patterns"]) is not None:
             refusals.append({"path": path, "reason": "never_send_path"})
         elif not path_matches(path, policy["sendable_path_patterns"]):
             refusals.append({"path": path, "reason": "outside_helper_scope"})
@@ -324,19 +357,31 @@ def _git(repo: Path, *args: str, timeout: int = 300) -> bytes:
                            "-c", "core.fsmonitor=false", *args],
                           capture_output=True, env=env, timeout=timeout, check=False)
     if done.returncode != 0:
-        raise RunnerError(f"git {args[0]} failed with exit {done.returncode}")
+        command = next((arg for arg in args if not arg.startswith("-")), "")
+        raise RunnerError(f"git {command} failed with exit {done.returncode}")
     return done.stdout
 
 
+def read_entries(repo: Path, base: str, head: str) -> list[dict]:
+    """The changed paths between two commits, from the two trees alone. Nothing is rendered."""
+    return parse_raw_tree_diff(_git(repo, "diff-tree", "-r", "-z", "--no-renames", "--full-index", base, head))
+
+
 def read_change(repo: Path, base: str, head: str) -> dict:
-    """Derive the change between two commits that are present in `repo` (a bare repository)."""
-    raw = _git(repo, "diff-tree", "-r", "-z", "--no-renames", "--full-index", base, head)
-    entries = parse_raw_tree_diff(raw)
-    numstat = _git(repo, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", base, head)
+    """Derive the change between two commits that are present in `repo` (a bare repository).
+
+    A bare repository reads no attribute file by itself, so the attributes of the head commit are named
+    as the source: a file that the repository declares binary or not diffable is then reported as binary
+    here, as it is everywhere else, and its content is not rendered.
+    """
+    entries = read_entries(repo, base, head)
+    attributes = "--attr-source=" + head
+    numstat = _git(repo, attributes, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+                   base, head)
     binary = sorted(rec.split(b"\t", 2)[2].decode("utf-8") for rec in numstat.split(b"\0")
                     if rec.startswith(b"-\t-\t"))
-    diff = _git(repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--full-index",
-                "--diff-algorithm=myers", "-U3", base, head)
+    diff = _git(repo, attributes, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+                "--full-index", "--diff-algorithm=myers", "-U3", base, head)
     return {"entries": entries, "binary_paths": binary, "diff": diff}
 
 
@@ -390,10 +435,11 @@ def parse_answer(text: str, head: str, diff_sha256: str) -> tuple[str, str]:
 
     A pass needs exactly one verdict line in the whole answer, as its last non-empty line, quoting the
     head and the digest of the diff that was sent. Anything else that mentions a verdict is invalid: a
-    second verdict line, a wrong head or digest, extra words on the line, or a verdict that is not last.
+    second verdict line in any case or spelling, a wrong head or digest, extra words on the line, or a
+    verdict that is not last.
     """
     lines = [line.strip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
-    verdict_lines = [line for line in lines if VERDICT_PREFIX in line]
+    verdict_lines = [line for line in lines if VERDICT_PREFIX in line or VERDICT_LIKE.search(line)]
     if not verdict_lines:
         return "invalid", "no verdict line"
     if len(verdict_lines) != 1:
@@ -488,7 +534,14 @@ def read_provider_answer(provider: dict, raw: bytes) -> dict:
 
 
 def http_post(url: str, headers: dict, body: bytes, timeout: int, max_bytes: int) -> tuple[int, bytes]:
-    """POST and return (status, body). Raises OSError on a transport failure. No redirect is followed."""
+    """POST and return (status, body). No redirect is followed.
+
+    Raises OSError (or an http.client exception) when no complete response arrived: that is a transport
+    failure and may be retried. A body that ends before its declared length is such a failure too; without
+    this check it would be read as a short answer and recorded as final. A body longer than `max_bytes` is
+    returned with one byte more than the limit, so the caller can see that an answer did arrive and was
+    too large.
+    """
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):  # noqa: D401 - a redirect would carry the key elsewhere
             return None
@@ -499,10 +552,11 @@ def http_post(url: str, headers: dict, body: bytes, timeout: int, max_bytes: int
         with opener.open(request, timeout=timeout) as response:
             data = response.read(max_bytes + 1)
             status = response.status
+            declared = response.headers.get("Content-Length")
     except urllib.error.HTTPError as exc:
         return exc.code, b""
-    if len(data) > max_bytes:
-        raise OSError("response larger than max_response_bytes")
+    if len(data) <= max_bytes and declared is not None and declared.strip().isdigit() and len(data) < int(declared):
+        raise OSError("the response ended before its declared length")
     return status, data
 
 
@@ -548,6 +602,9 @@ def prepare(*, policy: dict, policy_sha256: str, provider_key: str, base: str, h
             refusals.append({"path": "", "reason": "diff_too_large"})
         elif count_diff_headers(diff) != len(entries):
             refusals.append({"path": "", "reason": "rendered_diff_incomplete"})
+        elif b"\0" in diff:
+            # Git calls a file binary from its first bytes only; a NUL further in is still not text.
+            refusals.append({"path": "", "reason": "diff_holds_nul_byte"})
         else:
             refusals += scan_content(diff, policy)
     if refusals:
@@ -590,11 +647,15 @@ def send(row: dict, *, policy: dict, template: bytes, change: dict, api_key: str
     try:
         status, raw = post(url, headers, body, policy["limits"]["timeout_seconds"],
                            policy["limits"]["max_response_bytes"])
-    except (OSError, TimeoutError) as exc:
+    except (OSError, TimeoutError, http.client.HTTPException) as exc:
+        # A dropped or cut connection and a malformed HTTP reply are transport failures: no answer arrived.
         return done("transport_failure", "no response: " + type(exc).__name__)
     row["http_status"] = status
     if status != 200:
         return done("transport_failure", f"provider returned HTTP {status}")
+    if len(raw) > policy["limits"]["max_response_bytes"]:
+        # An answer did arrive. It is not kept and it is final, like any other answer that is not a verdict.
+        return done("invalid", "the response is larger than the limit")
     row["response_sha256"], row["response_bytes"] = sha256_hex(raw), len(raw)
     answer = read_provider_answer(provider, raw)
     row["response_model"] = answer["model"][:120]
@@ -606,6 +667,20 @@ def send(row: dict, *, policy: dict, template: bytes, change: dict, api_key: str
     if outcome != "invalid":
         row["verdict_line"] = expected_verdict_lines(row["head"], row["diff_sha256"])[outcome]
     return done(outcome, reason, raw)
+
+
+def repeats_recorded_refusal(row: dict, prior_rows: list[dict]) -> bool:
+    """True when an earlier row already records this same refusal for this provider at this head.
+
+    Such a row is not written again. Every request label would otherwise add one row, and a head with more
+    rows than the verifier reads can no longer obtain a seat; a refusal that is already on record adds
+    nothing. Rows of requests that were sent are always written.
+    """
+    if row.get("outcome") != "refused" or row.get("sent"):
+        return False
+    return any(old.get("provider") == row["provider"] and old.get("head") == row["head"]
+               and old.get("outcome") == "refused" and old.get("refusal_class") == row["refusal_class"]
+               and old.get("reason") == row["reason"] for old in prior_rows if isinstance(old, dict))
 
 
 def head_subject(head: str) -> bytes:
@@ -673,11 +748,16 @@ def main(argv: list[str] | None = None) -> int:
         if row["outcome"] != "ready" or row["request_sha256"] != args.expect_request_sha256:
             raise RunnerError("the request is not the one that prepare announced; nothing was sent")
         row, raw = send(row, policy=policy, template=template, change=change, api_key=api_key)
-    if row["outcome"] != "ready":
+    record = row["outcome"] != "ready" and not repeats_recorded_refusal(row, prior["rows"])
+    if record:
         write_outputs(Path(args.out_dir), row, raw, change)
-    print(json.dumps({k: row[k] for k in ("provider", "base", "head", "outcome", "refusal_class", "reason",
-                                          "attempt", "sent", "request_sha256", "change_manifest_sha256",
-                                          "diff_sha256", "diff_bytes")}, sort_keys=True))
+    shown = ["provider", "base", "head", "attempt", "sent", "request_sha256", "change_manifest_sha256",
+             "diff_sha256", "diff_bytes"]
+    if args.mode == "prepare":
+        shown += ["outcome", "refusal_class", "reason"]
+    # After a request was sent, the answer is not printed here: the run log shows it only once the row
+    # is attested, so that no reader of the log learns the answer before it is on record.
+    print(json.dumps(dict({k: row[k] for k in shown}, record=record), sort_keys=True))
     return 0
 
 

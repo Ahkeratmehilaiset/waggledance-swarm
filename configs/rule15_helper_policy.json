@@ -28,49 +28,31 @@
     "tests/tools/test_bridge_runtime_source_drift_report.py",
     "tests/tools/test_bridge_wake_telemetry.py"
   ],
-  "never_send_path_patterns": [
-    "**/.env",
-    "**/.env.*",
-    "**/*.env",
-    "**/*.pem",
-    "**/*.key",
-    "**/*.pfx",
-    "**/*.p12",
-    "**/*.kdbx",
-    "**/*credential*",
-    "**/*secret*",
-    "**/id_rsa*",
-    "**/id_ed25519*",
-    "**/*.bin",
-    "**/*.npy",
-    "**/*.npz",
-    "**/*.sqlite",
-    "**/*.sqlite3",
-    "**/*.db",
-    "**/*.jsonl",
-    "**/*.parquet",
-    "**/*.zip",
-    "**/*.7z",
-    "**/*.gz",
-    "**/memory/**",
-    "**/MEMORY.md",
-    "**/.codex-audit/**",
-    "**/*private*",
-    "**/*evaluation*",
-    "**/*gold*",
-    "**/*question_set*",
-    "**/*questions*",
+  "never_send_name_patterns": [
     ".env",
     ".env.*",
     "*.env",
+    ".envrc",
+    ".netrc",
+    "_netrc",
+    ".npmrc",
+    ".pypirc",
+    ".gitattributes",
     "*.pem",
     "*.key",
     "*.pfx",
     "*.p12",
     "*.kdbx",
+    "*.ppk",
+    "*.jks",
+    "*.keystore",
     "*credential*",
     "*secret*",
+    "*password*",
+    "*passwd*",
     "id_rsa*",
+    "id_dsa*",
+    "id_ecdsa*",
     "id_ed25519*",
     "*.bin",
     "*.npy",
@@ -79,13 +61,16 @@
     "*.sqlite3",
     "*.db",
     "*.jsonl",
+    "*.ndjson",
+    "*.csv",
+    "*.tsv",
     "*.parquet",
     "*.zip",
     "*.7z",
     "*.gz",
-    "memory/**",
+    "memory",
     "MEMORY.md",
-    ".codex-audit/**",
+    ".codex-audit",
     "*private*",
     "*evaluation*",
     "*gold*",
@@ -95,27 +80,55 @@
   "content_refusal_patterns": [
     {
       "id": "private_key_block",
-      "regex": "-----BEGIN [A-Z0-9 ]*PRIVATE KEY"
+      "regex": "-----BEGIN [A-Z0-9 ]*PRIVATE KEY|PuTTY-User-Key-File-[0-9]"
     },
     {
       "id": "github_token",
-      "regex": "(?<![A-Za-z0-9_])(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}|(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{40,}"
+      "regex": "(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}|(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{40,}"
     },
     {
       "id": "provider_key",
-      "regex": "(?<![A-Za-z0-9_-])(sk-[A-Za-z0-9]{20,}|sk-(proj|ant)-[A-Za-z0-9_-]{20,}|xai-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,})"
+      "regex": "(?<![A-Za-z0-9-])(?:sk-[A-Za-z0-9_-]{20,}|xai-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|hf_[A-Za-z0-9]{30,})"
     },
     {
       "id": "aws_access_key",
-      "regex": "(?<![A-Z0-9])(AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])"
+      "regex": "(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])"
+    },
+    {
+      "id": "oauth_or_chat_token",
+      "regex": "ya29\\.[0-9A-Za-z_-]{20,}|xox[abeoprs]-[0-9A-Za-z-]{10,}"
+    },
+    {
+      "id": "json_web_token",
+      "regex": "eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}"
     },
     {
       "id": "bearer_value",
       "regex": "(?i)(?<![a-z])bearer[ \\t]+[A-Za-z0-9._~+/-]{24,}"
     },
     {
+      "id": "basic_auth_value",
+      "regex": "(?i)authorization[\"']?[ \\t]*[:=][ \\t]*[\"']?basic[ \\t]+[A-Za-z0-9+/=]{8,}"
+    },
+    {
+      "id": "url_with_password",
+      "regex": "[A-Za-z][A-Za-z0-9+.-]*://[^/\\s:@\"']+:[^/\\s@\"']+@"
+    },
+    {
       "id": "windows_user_profile",
-      "regex": "(?i)(?<![a-z])[a-z]:[\\\\/]+users[\\\\/]+(?!public[\\\\/]|default[\\\\/]|runneradmin[\\\\/])[^\\\\/ \\t\\r\\n\"'<>|*?%${}()]+[\\\\/]"
+      "regex": "(?i)(?<![a-z])[a-z]:[\\\\/]+users[\\\\/]+(?!(?:public|default|runneradmin)(?![A-Za-z0-9._-]))[^\\\\/\\s\"'<>|*?%${}()]"
+    },
+    {
+      "id": "posix_view_of_user_profile",
+      "regex": "(?i)(?<![A-Za-z0-9._-])/(?:mnt/)?[a-z]/users/(?!(?:public|default|runneradmin)(?![A-Za-z0-9._-]))[^\\\\/\\s\"'<>|*?%${}()]"
+    },
+    {
+      "id": "appdata_path",
+      "regex": "(?i)[\\\\/]appdata[\\\\/]"
+    },
+    {
+      "id": "email_address",
+      "regex": "(?<![A-Za-z0-9._%+-])(?!git@)[A-Za-z0-9._%+-]+@(?!users\\.noreply\\.github\\.com(?![A-Za-z0-9.-])|noreply\\.|example\\.(?:com|org|net)(?![A-Za-z0-9.-]))[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.(?:com|org|net|edu|gov|fi|se|no|dk|ee|de|uk|fr|es|it|nl|eu|us|ca|au|jp|io|ai|dev|app|me|info|co|invalid)(?![A-Za-z0-9-])"
     }
   ],
   "limits": {

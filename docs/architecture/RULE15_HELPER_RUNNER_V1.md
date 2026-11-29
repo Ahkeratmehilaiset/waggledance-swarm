@@ -14,7 +14,7 @@ decision belong to the gate part and are not here.
 
 | File | Role |
 |---|---|
-| `.github/workflows/rule15-helper.yml` | The only place the runner executes. Trigger `pull_request_target` only, so the definition always comes from the default branch. |
+| `.github/workflows/rule15-helper.yml` | The only place the runner executes. Trigger `pull_request_target` only, so the definition always comes from the default branch. Only the pinned files are checked out. |
 | `tools/rule15_helper_runner.py` | Reads the change, refuses what may not be sent, sends one request, classifies the answer, writes the row. |
 | `tools/rule15_helper_verify.py` | Reads the rows back from the repository and decides the helper seats. |
 | `configs/rule15_helper_policy.json` | What may be sent, to which provider and model, with which limits. |
@@ -32,8 +32,9 @@ so a change to any pinned file without the manifest fails CI.
 The label `rule15-helper:xai` or `rule15-helper:google` is added to a pull
 request from this repository into the default branch. The `review` job then:
 
-1. Checks out the default-branch commit the run is defined by. It never checks
-   out or runs pull request code.
+1. Checks out the pinned files, and nothing else, of the default-branch
+   commit the run is defined by. It never checks out or runs pull request
+   code.
 2. Confirms that its own files are the activated ones (`selftest`).
 3. Reads the settings of the environment that holds the provider key and ends
    unless they are the activated ones and serve the default branch alone
@@ -44,14 +45,20 @@ request from this repository into the default branch. The `review` job then:
    compares the two trees there. There is no working tree.
 6. Refuses the change unless every changed path is inside the helper scope and
    outside every never-send class (`prepare`). A refusal is a row with outcome
-   `refused`; nothing is sent.
+   `refused`; nothing is sent. A refusal that an earlier row already records
+   is not written again.
 7. Announces the attempt as a check run on the head commit, **before** sending.
 8. Sends one request: the fixed template with the full diff. Nothing written by
    a lane is part of it.
-9. Classifies the answer and attests the row.
+9. Classifies the answer and attests the row. The run log shows the answer
+   only after the row is attested.
+
+One request at a time is made for one provider and one head commit, whichever
+pull request asked: a second run waits and then finds the first one's row.
 
 The `seat` job runs after it, and on every other pull request event, and
-decides the helper seats from what the repository holds.
+decides the helper seats of the head commit from what the repository holds. It
+is never skipped, because a skipped job counts as a passed check.
 
 Rule 15 r10 describes the runner as fetching the diff "through the API". This
 build fetches the two commits by the Git protocol instead, because the compare
@@ -65,13 +72,21 @@ The runner refuses the whole change, and records why, when any of these holds:
 
 - a changed path is outside `sendable_path_patterns` (the Mind-class list and
   the nine Bridge files of the rule; a rename counts with both names);
-- a changed path matches `never_send_path_patterns` (content rows, memory
-  notes, evaluation material, key and credential files, data files, archives);
-- a path has a shape the runner cannot classify;
-- a changed entry is a symbolic link, a submodule or a binary file;
-- the diff contains text matching `content_refusal_patterns` (key blocks,
-  repository, provider and cloud tokens, bearer values, a Windows user
-  profile path);
+- any part of a changed path, a directory name or the file name, matches one
+  of `never_send_name_patterns` (content rows, memory notes, evaluation
+  material, key and credential files, data files, archives, attribute files).
+  Case is ignored, so `MEMORY/note.md`, `secrets/x.py` and
+  `Get-WdMindSecret.ps1` are refused like `memory/note.md` and `secret.txt`;
+- a path has a shape the runner cannot classify, or a character outside ASCII;
+- a changed entry is a symbolic link, a submodule or a binary file, including
+  a file that the repository's attributes at the head declare binary or not
+  diffable;
+- the rendered diff holds a NUL byte;
+- the diff contains text matching `content_refusal_patterns`: key blocks;
+  repository, provider, cloud and chat tokens; web tokens; bearer and basic
+  authorization values; a URL with a password; a user profile path in its
+  Windows, Git Bash or WSL form; an `AppData` path; an e-mail address other
+  than a no-reply or example one;
 - the change is empty, has more files than `max_files`, or the diff is larger
   than `max_diff_bytes`. An oversized diff is refused, never shortened.
 
@@ -110,16 +125,17 @@ RULE15-HELPER-VERDICT: NEGATIVE head=<head> diff_sha256=<digest>
 ```
 
 A received answer that is anything else is `invalid`: cut off, another model
-than the policy names, a second verdict line, a wrong head or digest, extra
-words on the line. `pass`, `negative` and `invalid` are substantive and final
-for that provider and that head. Only `transport_failure` (no response, or a
-status other than 200) may be retried, with the same request digest, up to
-`max_attempts`.
+than the policy names, a second line that looks like a verdict in any case or
+spelling, a wrong head or digest, extra words on the line, or an answer larger
+than `max_response_bytes`. `pass`, `negative` and `invalid` are substantive
+and final for that provider and that head. Only `transport_failure` (no
+response, a connection cut inside the response, or a status other than 200)
+may be retried, with the same request digest, up to `max_attempts`.
 
 ## What makes a row count
 
-The verifier trusts no file, label, comment, commit status or anything a lane
-host shows. For a head it:
+As evidence of a helper answer the verifier trusts no file, label, comment,
+commit status or anything a lane host shows. For a head it:
 
 1. Lists the attestations under the head subject in the repository's
    attestation store and verifies them with `gh attestation verify`, pinned to
@@ -135,8 +151,12 @@ host shows. For a head it:
 A `pass` fills the seat only when, in addition:
 
 - at the signing commit every pinned file is the activated blob;
-- the repository still holds the workflow run that signed it, and its path,
-  trigger and commit are the expected ones;
+- the repository still holds the workflow run that signed it, its path and
+  trigger are the expected ones, and its record names this head. (GitHub's
+  record of a run on this trigger names the head of the pull request; the
+  default-branch commit that defined the run is in the signing certificate.
+  Read on three runs of one public repository on 2026-11-29, not yet on a
+  run of this workflow.);
 - it was produced under the activated environment settings;
 - base, head and change manifest are the ones the verifier computed itself;
 - policy, template, provider configuration and answering model are the
@@ -155,23 +175,40 @@ does not list yet. The verifier reads again a bounded number of times
 ## Seat result and the gate
 
 `rule15_helper_verify.py check` writes schema `wd.rule15.helper-seat.v1`:
-`base`, `head`, `change_manifest_sha256`, `claimed`, one entry per provider in
-`seats` (`platform`, `state`, `reason`, `rows`, `evidence`), `anomalies`,
-`blocked`, `counted_platforms` and `ok`. `state` is `pass`, `open`, `negative`
-or `anomaly`. `counted_platforms` is empty whenever `blocked` is true, and each
-platform appears in it at most once. `evidence` names, for each substantive
-row, the run, the signing commit and the digests, so that a receipt can cite
-its source.
+`base`, `head`, `change_manifest_sha256`, `claimed`, `enabled`, one entry per
+provider in `seats` (`platform`, `state`, `reason`, `rows`, `evidence`),
+`anomalies`, `blocked`, `counted_platforms` and `ok`. `state` is `pass`,
+`open`, `negative` or `anomaly`. `counted_platforms` is empty whenever
+`blocked` is true or `enabled` is false, and each platform appears in it at
+most once. `evidence` names, for each substantive row, the run, the signing
+commit and the digests, so that a receipt can cite its source.
 
-`ok` is true when the pull request makes no claim, or when it claims and at
-least one platform is counted. The claim is the label `rule15-autonomous`.
+`check` has no default for the claim or the switch; a caller that leaves
+either out gets a usage error, never a result.
+
+- `--claimed true|auto|false`. The claim is the label `rule15-autonomous`,
+  and it belongs to the head commit: with `auto` the verifier asks the
+  repository whether any open pull request whose head is this commit carries
+  the label. A second pull request at the same commit without the label
+  therefore cannot report success for it. A listing that cannot be read is an
+  error, never "not claimed".
+- `--enabled true|false`. The operator's switch, as the caller read it. With
+  `false` no seat is counted, whatever rows exist: the one switch stops new
+  requests and the use of earlier answers alike.
+
+`ok` is true when no open pull request at the head claims, or when one claims
+and at least one platform is counted. For a head that nobody claims the result
+is `ok` even when the evidence could not be read (the result then carries
+`unread` and counts nothing); with the switch off the evidence of such a head
+is not read at all. For a claimed head every read error fails the check.
 
 What the gate part must do, because this part cannot:
 
 - Run the verifier itself, from its pinned installed copy, with
-  `--claimed true`, immediately before a merge, and use `counted_platforms`.
-  The label is writable by lanes and a check run concluded before the label
-  was added says nothing about a claim.
+  `--claimed true` and with `--enabled` set to the value of the repository
+  variable as the gate itself read it, immediately before a merge, and use
+  `counted_platforms`. The label is writable by lanes and a check run
+  concluded before the label was added says nothing about a claim.
 - Confirm that the required check `rule15-helper-seat` on the head comes from
   this workflow path on the default branch and from the repository's CI app.
   A required status check is matched by app and name, not by workflow file.
@@ -201,13 +238,22 @@ Each step is the operator's act. Until all are done the runner is inert.
    repositories unless a policy allows it.
 4. Create the labels `rule15-helper:xai`, `rule15-helper:google` and
    `rule15-autonomous`.
-5. Set the repository variable `RULE15_HELPER_ENABLED` to `true`.
+5. Set the repository variable `RULE15_HELPER_ENABLED` to `true`. Setting it
+   to anything else later stops the route: no request is sent and no helper
+   seat is counted, also for answers that were given while it was on.
 6. Only after step 3 and after the workflow is on `main`: require the status
    check `rule15-helper-seat` on `main`, with its source set to GitHub Actions.
    Required earlier, it would leave every pull request waiting.
 7. Show that every lane credential lacks administrator rights and write
    access to workflows, Actions, attestations, variables, environments and
-   secrets. Rule 15 names this as an activation prerequisite.
+   secrets. Rule 15 names this as an activation prerequisite. Show the same
+   for workflow tokens: the repository's default workflow permission is
+   read-only (it is today: read on 2026-11-29 as
+   `default_workflow_permissions: read`), or every workflow that runs pull
+   request code declares read-only permissions. `ci.yml` and `tests.yml`
+   declare none and run pull request code, so with a read-write default the
+   test code of a pull request could delete a row, rename an announced
+   attempt and create a check named like the seat check.
 8. Record the controls the rule lists: one successful live run; a same-named
    job from a lane branch that does not satisfy the gate; a commit status and
    an attestation issued with a lane login that do not count.
@@ -217,16 +263,27 @@ Each step is the operator's act. Until all are done the runner is inert.
 Shown by tests in this repository (`tests/tools/test_rule15_helper_runner.py`,
 `tests/tools/test_rule15_helper_verify.py`), with a stand-in provider and a
 stand-in GitHub CLI: classification and refusals; the change read from two
-real commits without a checkout; answer parsing; finality and retry; every
-condition on a counted pass; the two-record cross-check; the workflow's
+real commits without a checkout, including files that the repository
+declares binary; answer parsing; finality and retry; the runner's command
+line from a local remote to the written row; the HTTP call against a local
+server (a cut reply, an oversized one, a redirect); every condition on a
+counted pass; the two-record cross-check; the claim read per commit; the
+switch; that neither script runs another file beside it; the workflow's
 trigger, pins, permissions and step order.
+
+A separate read for defects by a fresh session of the author's own model
+(2026-11-29) found fifteen points; the ones that were defects are fixed and
+tested here, and the rest are in the limits below. That read is a quality
+pass by the same model, not an independent review.
 
 Not exercised, because nothing is activated: a live workflow run; the
 `actions/attest` step with these inputs; the JSON that `gh attestation verify`
 prints; the two provider APIs; the environment API (the repository has no
-environment today); the event policy. The first live control run is where
+environment today); the event policy; the record and the check runs of a run
+of this workflow; the sparse checkout. The first live control run is where
 these are shown, and a difference there fails closed: no row, or a row that
-does not count.
+does not count. Use a throwaway head for it: an `invalid` answer is final and
+three transport failures use up a head.
 
 Known limits:
 
@@ -235,14 +292,34 @@ Known limits:
   change, but a helper can be talked into a pass by text in a diff.
 - A provider that answers under another model name than the policy has gives
   an `invalid` answer, which is final for that head.
+- **A new head is a new request.** Finality is per helper and head, as the
+  rule says. Any new commit, an empty one included, lets the same helper be
+  asked again, and its earlier negative binds only the earlier head. A
+  helper's answers vary between requests, so a negative can be asked again at
+  the cost of one commit. This part does not close that, and binding the
+  answer to the unchanged diff would not either (one changed line makes a new
+  diff). It is an open point for the rule and the gate: for example the
+  earlier negatives of the same pull request shown to the helper, or counted
+  and limited by the gate.
 - An announced attempt whose row is lost (a cancelled or failed run) leaves
   the head blocked. The answer is unknown, so this is intended; the way on is
   a new head.
-- A credential with attestation or Actions write access can delete a row or a
-  run. That removes a pass or blocks the head. It cannot create a pass.
+- A credential or a workflow token with attestation, checks or Actions write
+  access can delete a row, rename an announced attempt or cancel a run. That
+  removes a pass or blocks the head, and with both records of a negative gone
+  the head can be asked again. It cannot create a pass. Activation step 7 is
+  what excludes it.
+- The required check is one name on one commit, and several runs can report
+  it (one per pull request at that commit, one per event). Each run decides
+  for the commit, not for its own pull request, but GitHub shows the latest.
+  The gate's own run of the verifier immediately before the merge is the
+  decision; the check is the second layer.
 - `python3`, `git` and `gh` come from the GitHub-hosted runner image and are
-  not pinned by digest.
+  not pinned by digest. Git 2.40 or later is needed (the attributes of the
+  head are named as the attribute source); an older Git ends the run.
 - More than 100 attestations under one head subject make the verifier stop.
+  A refusal that is already on record is not written again, so request labels
+  alone do not reach that number.
 - Personal data is recognized only as far as the listed path and text
   patterns reach. The main protection is the scope itself: code and tests of
   the listed paths, and nothing else, can be sent.
@@ -250,7 +327,7 @@ Known limits:
   request without the claim label it passes by itself; if it fails there, the
   cause is the job, not the change, and the job is run again.
 - Rows are attested in a public repository: digests, counts, model ids and
-  run facts are public. The raw answer is kept as a workflow artifact. Neither
-  holds the diff.
+  run facts are public. The row does not hold the diff. The raw answer is
+  kept as a workflow artifact, and an answer can quote lines of the diff.
 - A change of any pinned file voids passes signed under the earlier files.
   Pull requests that hold such a pass need a new head.

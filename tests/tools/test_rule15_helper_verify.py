@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -54,7 +55,7 @@ def activation() -> dict:
 
 
 def git_blob_id(data: bytes) -> str:
-    return hashlib.sha1(b"blob %d" % len(data) + bytes(1) + data).hexdigest()  # noqa: S324 - Git object id
+    return hashlib.sha1(b"blob %d" % len(data) + bytes(1) + data, usedforsecurity=False).hexdigest()  # Git object id
 
 
 def change_for(body: str = "+x = 1\n") -> dict:
@@ -225,11 +226,11 @@ def test_a_pass_under_other_environment_settings_or_without_its_run_does_not_cou
     other["runner"]["environment_settings_sha256"] = "0" * 64
     unnamed = copy.deepcopy(row)
     del unnamed["runner"]["environment_settings_sha256"]
-    for changed in (other, unnamed, dict(row, runner="github-hosted")):
+    for changed in (other, unnamed):
         seat = decide(policy, activation, [item(changed, activation)])["seats"]["xai"]
         assert seat["state"] == "open" and "activated environment settings" in seat["reason"]
     # The run that signed the pass was deleted, or is not this workflow's run: the pass is gone with it.
-    gone = verify.run_problems(None, good_cert(activation), REPOSITORY, activation)
+    gone = verify.run_problems(None, HEAD, REPOSITORY, activation)
     seat = decide(policy, activation, [item(row, activation, run_problems=gone)])["seats"]["xai"]
     assert seat["state"] == "open" and "does not hold the workflow run" in seat["reason"]
     unread = item(row, activation)
@@ -503,18 +504,21 @@ def test_environment_mode_prints_the_digest_and_what_would_end_a_run(activation:
 
 def test_run_record_must_be_this_repositorys_run_of_the_pinned_workflow(activation: dict) -> None:
     cert = good_cert(activation)
-    record = {"path": activation["workflow_path"], "event": "pull_request_target", "head_sha": SIGNER,
+    # GitHub's record of a run on this trigger names the head of the pull request (seen on three runs of
+    # one public repository), not the default-branch commit that defined the workflow.
+    record = {"path": activation["workflow_path"], "event": "pull_request_target", "head_sha": HEAD,
               "repository": REPOSITORY}
-    assert verify.run_problems(record, cert, REPOSITORY, activation) == []
-    assert verify.run_problems(None, cert, REPOSITORY, activation)
+    assert cert["buildSignerDigest"] == SIGNER != HEAD
+    assert verify.run_problems(record, HEAD, REPOSITORY, activation) == []
+    assert verify.run_problems(None, HEAD, REPOSITORY, activation)
     for key, value in (("path", ".github/workflows/ci.yml"), ("event", "workflow_dispatch"), ("head_sha", "9" * 40),
-                       ("repository", "someone-else/example-repo")):
-        assert verify.run_problems(dict(record, **{key: value}), cert, REPOSITORY, activation), key
+                       ("head_sha", SIGNER), ("repository", "someone-else/example-repo")):
+        assert verify.run_problems(dict(record, **{key: value}), HEAD, REPOSITORY, activation), key
 
 
 def test_run_is_read_from_the_repository_by_the_id_in_the_certificate(activation: dict) -> None:
     cert = good_cert(activation)
-    record = {"path": activation["workflow_path"], "event": "pull_request_target", "head_sha": SIGNER,
+    record = {"path": activation["workflow_path"], "event": "pull_request_target", "head_sha": HEAD,
               "repository": REPOSITORY}
     gh = FakeGh(run=record)
     assert verify.read_run(REPOSITORY, cert, gh) == record
@@ -626,6 +630,11 @@ def test_workflow_takes_its_definition_from_the_default_branch_only(activation: 
     # It never checks out the pull request: every checkout names the commit the run is defined by.
     assert re.findall(r"(?m)^\s+ref: (.+)$", text) == ["${{ github.sha }}", "${{ github.sha }}"]
     assert "persist-credentials: true" not in text and "pull_request.head.ref" not in text
+    # Only the pinned files and their manifest are on the runner, in both jobs.
+    listed = re.findall(r"(?m)^          sparse-checkout: \|\n((?:            /.*\n)+)", text)
+    wanted = sorted(["/" + path for path in activation["files"]] + ["/" + verify.ACTIVATION_PATH])
+    assert len(listed) == 2 and all(sorted(block.split()) == wanted for block in listed), listed
+    assert text.count("sparse-checkout-cone-mode: false") == 2
     # The environment is checked before earlier rows are read, and both before anything is prepared.
     assert text.index("verify.py runner-facts ") < text.index("verify.py prior ") < text.index("runner.py prepare ")
     # Event text reaches a shell only through environment variables.
@@ -673,8 +682,185 @@ def test_workflow_gives_the_provider_keys_to_the_review_job_only(activation: dic
     assert "github.event.pull_request.head.repo.full_name == github.repository &&" in review_if
     assert "github.event.pull_request.base.ref == github.event.repository.default_branch" in review_if
     assert "||" not in review_if.replace("== 'rule15-helper:xai' || github.event.label.name == 'rule15-helper:google'", "")
-    # The seat job never depends on the setting alone: a claimed pull request is always evaluated.
-    seat_if = " ".join(seat.split("    if: >-", 1)[1].split("    runs-on:", 1)[0].split())
-    assert seat_if == ("always() && (vars.RULE15_HELPER_ENABLED == 'true' || "
-                       "contains(github.event.pull_request.labels.*.name, 'rule15-autonomous'))")
-    assert "CLAIMED: ${{ contains(github.event.pull_request.labels.*.name, 'rule15-autonomous') }}" in seat
+    # Each provider key reaches only the two steps that need it, and only for its own provider.
+    for provider, name in (("xai", "RULE15_HELPER_XAI_API_KEY"), ("google", "RULE15_HELPER_GOOGLE_API_KEY")):
+        assert review.count(f"{name}: ${{{{ steps.facts.outputs.provider == '{provider}' && secrets.{name} || '' }}}}") == 2
+    assert review.count("secrets.") == 4
+    # The repository token is given to the steps that call the API, never to a whole job.
+    for block in re.findall(r"(?m)^    env:\n((?:      \S.*\n)+)", text):
+        assert "GH_TOKEN" not in block, block
+    for step in ("Runner files are the activated ones", "Prepare (nothing is sent)", "Send the request once"):
+        body = text.split(f"      - name: {step}\n", 1)[1].split("      - name: ", 1)[0]
+        assert "GH_TOKEN" not in body and "github.token" not in body, step
+    # One request at a time for one provider and one head commit, whichever pull request asked.
+    assert not re.search(r"(?m)^concurrency:", text)
+    assert ("    concurrency:\n      group: rule15-helper-${{ github.event.label.name }}-"
+            "${{ github.event.pull_request.head.sha }}\n      cancel-in-progress: false\n") in review
+    # The seat job is never skipped (a skipped job counts as a passed check) and never decides the claim or
+    # the switch by itself: both go to the verifier, which has no default for either.
+    assert "\n    if: always()\n" in seat and "if: >-" not in seat
+    assert "LABELLED: ${{ contains(github.event.pull_request.labels.*.name, 'rule15-autonomous') }}" in seat
+    assert "SWITCH: ${{ vars.RULE15_HELPER_ENABLED }}" in seat
+    assert 'if [ "$LABELLED" = "true" ]; then claimed=true; else claimed=auto; fi' in seat
+    assert 'if [ "$SWITCH" = "true" ]; then enabled=true; else enabled=false; fi' in seat
+    assert '--claimed "$claimed" --enabled "$enabled"' in seat and "pull-requests: read" in seat
+    # The answer is not shown in the run log before the row is attested.
+    assert text.index("uses: actions/attest@") < text.index('output[title]=helper attempt: ${outcome}')
+
+
+# ---------------------------------------------------------------------------------------------------
+# fixes after the first defect read (2026-11-29)
+# ---------------------------------------------------------------------------------------------------
+
+
+def test_a_row_with_a_field_of_the_wrong_type_is_unusable_and_never_raises(policy: dict, activation: dict) -> None:
+    for key, value in (("provider", ["xai"]), ("request_sha256", ["r"]), ("runner", "github-hosted"),
+                       ("http_status", 200.0), ("refusals", "x"), ("attempt", True), ("model", None),
+                       ("diff_bytes", "12"), ("sent", 1)):
+        row = make_row(policy)
+        row[key] = value
+        assert verify.row_shape_problems(row) == ["row has a field of the wrong type"], key
+        result = decide(policy, activation, [item(row, activation)], runs=[])
+        assert result["blocked"] is True and result["counted_platforms"] == [] and result["ok"] is False, key
+        prior = verify.prior_from_evidence(policy=policy, activation=activation, head=HEAD,
+                                           verified=[item(row, activation)], unverified=0, check_runs=[])
+        assert prior["rows"] == [] and prior["anomalies"], key
+
+
+def test_a_malformed_verification_entry_is_an_unusable_row_not_a_crash(policy: dict, activation: dict, tmp_path: Path) -> None:
+    for bad in ({"verificationResult": {"statement": None, "signature": None}},
+                {"verificationResult": None}, "text", None,
+                {"verificationResult": {"statement": {"subject": "x", "predicate": 3}, "signature": {"certificate": []}}},
+                {"verificationResult": {"statement": {"subject": [None, {"digest": None}, {"digest": {"sha256": 7}}]}}}):
+        items = verify.verified_attestations(REPOSITORY, activation, HEAD, tmp_path, FakeGh(entries=[bad]))
+        assert len(items) == 1 and items[0]["cert_problems"] and items[0]["cert"] == {}, bad
+        assert decide(policy, activation, items, runs=[])["blocked"] is True
+
+
+def test_the_claim_belongs_to_the_commit_not_to_one_pull_request(activation: dict) -> None:
+    label = activation["claim_label"]
+
+    def listing(*pulls: dict) -> FakeGh:
+        return FakeGh(runs="".join(json.dumps(pull) + "\n" for pull in pulls))
+
+    mine = {"state": "open", "head": HEAD, "labels": ["documentation"]}
+    sibling = {"state": "open", "head": HEAD, "labels": ["x", label]}
+    gh = listing(mine, sibling)
+    # This pull request does not carry the label; another open one at the same commit does.
+    assert verify.claimed_by_open_pull_request(REPOSITORY, HEAD, label, gh) is True
+    assert gh.calls[0][-1] == f"repos/{REPOSITORY}/commits/{HEAD}/pulls?per_page=100" and "--paginate" in gh.calls[0]
+    for others in ((mine,), (dict(sibling, state="closed"),), (dict(sibling, head="e" * 40),), ()):
+        assert verify.claimed_by_open_pull_request(REPOSITORY, HEAD, label, listing(*others)) is False, others
+    # A listing that cannot be read is never read as "not claimed".
+    with pytest.raises(verify.VerifyError):
+        verify.claimed_by_open_pull_request(REPOSITORY, HEAD, label, lambda args: (1, "", "gh: Server Error (HTTP 502)"))
+    for unreadable in ('{"state": "open"}\n', "not json\n", '{"state": "open", "head": "x", "labels": 5}\n'):
+        with pytest.raises(verify.VerifyError):
+            verify.claimed_by_open_pull_request(REPOSITORY, HEAD, label, FakeGh(runs=unreadable))
+
+
+def test_with_the_switch_off_no_seat_is_counted_whatever_rows_exist(policy: dict, activation: dict) -> None:
+    row = make_row(policy)
+
+    def decided(*, claimed: bool, enabled: bool) -> dict:
+        return verify.evaluate(policy=policy, policy_sha256=POLICY_SHA, activation=activation, base=BASE, head=HEAD,
+                               manifest_sha256=MANIFEST, verified=[item(row, activation)], unverified=0,
+                               check_runs=attempt_runs(row), claimed=claimed, enabled=enabled)
+
+    on = decided(claimed=True, enabled=True)
+    assert (on["ok"], on["enabled"], on["counted_platforms"]) == (True, True, ["xAI"])
+    off = decided(claimed=True, enabled=False)
+    assert off["seats"]["xai"]["state"] == "pass"            # the row is still shown as what it is
+    assert (off["ok"], off["enabled"], off["counted_platforms"]) == (False, False, [])
+    assert decided(claimed=False, enabled=False)["ok"] is True
+    assert "off (no seat is counted)" in verify.summary_markdown(off)
+
+
+CHECK = ["check", "--repo-root", str(ROOT), "--repository", REPOSITORY, "--remote-url", "https://host.invalid/r.git",
+         "--base", BASE, "--head", HEAD]
+
+
+def test_check_has_no_default_for_the_claim_or_the_switch(tmp_path: Path) -> None:
+    for given in (["--enabled", "true"], ["--claimed", "true"], ["--claimed", "auto"], []):
+        with pytest.raises(SystemExit) as stop:
+            verify.main(CHECK + ["--work-dir", str(tmp_path)] + given)
+        assert stop.value.code == 2, given
+
+
+def test_check_never_fails_an_unclaimed_head_and_fails_a_claimed_one_closed(activation: dict, tmp_path: Path,
+                                                                            monkeypatch) -> None:
+    out = tmp_path / "seat.json"
+    argv = CHECK + ["--work-dir", str(tmp_path / "work"), "--out", str(out)]
+    monkeypatch.setattr(verify, "load_activation", lambda repo_root: activation)
+    monkeypatch.setattr(verify, "working_tree_problems", lambda repo_root, activation: [])
+
+    def must_not_read(*args, **kwargs):
+        raise AssertionError("the evidence must not be read")
+
+    def unreadable(*args, **kwargs):
+        raise runner.RunnerError("git fetch failed with exit 128")
+
+    # Nobody claims and the switch is off: ok, and nothing is fetched or read.
+    monkeypatch.setattr(verify, "claimed_by_open_pull_request", lambda repository, head, label: False)
+    monkeypatch.setattr(runner, "fetch_commits", must_not_read)
+    assert verify.main(argv + ["--claimed", "auto", "--enabled", "false"]) == 0
+    seat = json.loads(out.read_text(encoding="utf-8"))
+    assert (seat["ok"], seat["claimed"], seat["counted_platforms"], seat["unread"]) == (True, False, [], "the helper switch is off")
+    # Nobody claims, the switch is on, the repository cannot be read: reported, not failed.
+    monkeypatch.setattr(runner, "fetch_commits", unreadable)
+    assert verify.main(argv + ["--claimed", "auto", "--enabled", "true"]) == 0
+    seat = json.loads(out.read_text(encoding="utf-8"))
+    assert seat["unread"] == "RunnerError" and seat["counted_platforms"] == [] and "not read" in verify.summary_markdown(seat)
+    # Another open pull request at this commit claims: the same unreadable repository now fails closed.
+    monkeypatch.setattr(verify, "claimed_by_open_pull_request", lambda repository, head, label: True)
+    with pytest.raises(runner.RunnerError):
+        verify.main(argv + ["--claimed", "auto", "--enabled", "true"])
+    # So does the label on this pull request, with the switch on or off.
+    monkeypatch.setattr(verify, "claimed_by_open_pull_request", must_not_read)
+    for switch in ("true", "false"):
+        with pytest.raises(runner.RunnerError):
+            verify.main(argv + ["--claimed", "true", "--enabled", switch])
+    # A claim that cannot be read is never "not claimed".
+    def no_listing(repository, head, label):
+        raise verify.VerifyError("the pull requests of the head commit could not be listed")
+
+    monkeypatch.setattr(verify, "claimed_by_open_pull_request", no_listing)
+    with pytest.raises(verify.VerifyError):
+        verify.main(argv + ["--claimed", "auto", "--enabled", "false"])
+
+
+def test_check_counts_an_attested_pass_only_while_the_switch_is_on(policy: dict, activation: dict, tmp_path: Path,
+                                                                    monkeypatch) -> None:
+    row, out = make_row(policy), tmp_path / "seat.json"
+    argv = CHECK + ["--work-dir", str(tmp_path / "work"), "--out", str(out), "--claimed", "true"]
+    rendered = []
+    monkeypatch.setattr(verify, "load_activation", lambda repo_root: activation)
+    monkeypatch.setattr(verify, "working_tree_problems", lambda repo_root, activation: [])
+    monkeypatch.setattr(runner, "load_policy", lambda path: (policy, POLICY_SHA))
+    monkeypatch.setattr(runner, "fetch_commits", lambda repo, url, commits: None)
+    monkeypatch.setattr(runner, "read_entries", lambda repo, base, head: CHANGE["entries"])
+    monkeypatch.setattr(runner, "read_change", lambda *args: rendered.append(args))
+    monkeypatch.setattr(verify, "gather", lambda *args, **kwargs: ([item(row, activation)], 0, attempt_runs(row)))
+    assert verify.main(argv + ["--enabled", "true"]) == 0
+    seat = json.loads(out.read_text(encoding="utf-8"))
+    assert seat["counted_platforms"] == ["xAI"] and seat["change_manifest_sha256"] == MANIFEST
+    assert verify.main(argv + ["--enabled", "false"]) == 1
+    assert json.loads(out.read_text(encoding="utf-8"))["counted_platforms"] == []
+    assert rendered == []            # the seat is decided from the two trees; no diff is rendered for it
+
+
+def test_the_scripts_run_no_file_beside_them_except_the_pinned_runner(tmp_path: Path) -> None:
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("rule15_helper_runner.py", "rule15_helper_verify.py"):
+        shutil.copyfile(ROOT / "tools" / name, tools / name)
+    marker = tmp_path / "ran.txt"
+    planted = f"open({str(marker)!r}, 'w').write('x')\nraise SystemExit(9)\n"
+    # Names of standard modules that the two scripts import. A file of such a name beside them must not run.
+    for name in ("hashlib.py", "base64.py", "json.py", "email.py", "datetime.py", "tempfile.py", "argparse.py"):
+        (tools / name).write_text(planted, encoding="utf-8")
+    for script in ("rule15_helper_verify.py", "rule15_helper_runner.py"):
+        done = subprocess.run([sys.executable, "-I", str(tools / script), "--help"], capture_output=True, text=True,
+                              timeout=120, check=False)
+        assert done.returncode == 0 and "--repo-root" in done.stdout, (script, done.stderr[-400:])
+        assert not marker.exists(), script

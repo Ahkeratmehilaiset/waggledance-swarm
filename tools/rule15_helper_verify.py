@@ -3,17 +3,20 @@
 Status: BUILD PART, INACTIVE. Rule 15 is not in force. Contract: docs/architecture/RULE15_HELPER_RUNNER_V1.md.
 
 It runs in the job `rule15-helper-seat` of `.github/workflows/rule15-helper.yml` (a required check once the
-rule is active) and in the review job before a request is sent. It never trusts a file, a comment, a label,
-a commit status or anything a lane host shows. A helper row counts only when all of this holds:
+rule is active) and in the review job before a request is sent. As evidence of a helper answer it never
+trusts a file, a comment, a label, a commit status or anything a lane host shows. (The claim label is read
+for one purpose only: to decide whether a pass is required at this head. It can demand a pass and can never
+stand in for one.) A helper row counts only when all of this holds:
 
 1. GitHub's attestation store lists it under the head's subject digest, and `gh attestation verify`
    accepts its signature for this repository, for the pinned workflow path, signed from the default branch
    on a GitHub-hosted runner.
 2. The signing certificate (issued from the run's own identity token, not writable by the workflow) shows
    the default branch, the trigger and a run of this repository.
-3. For a pass: at the signing commit every pinned runner file is byte for byte the activated one; the row
-   binds this base, this head and the change manifest that the verifier computed itself; the policy and
-   the template are the current ones; and the verdict line is exact.
+3. For a pass: at the signing commit every pinned runner file is byte for byte the activated one; the
+   repository still holds the run that signed it, and that run's record names this head; the row binds
+   this base, this head and the change manifest that the verifier computed itself; the policy and the
+   template are the current ones; and the verdict line is exact.
 4. The second record agrees: every attempt that the runner announced as a check run on the head commit has
    its attested row, and every sent row has its check run. A missing counterpart is an anomaly.
 
@@ -23,6 +26,7 @@ One negative, or one anomaly, leaves every helper seat at that head unfilled.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -32,11 +36,17 @@ import sys
 import tempfile
 import time
 
-try:
-    from tools import rule15_helper_runner as runner
-except ImportError:  # run as a script in isolated mode: the package root is not on the path
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import rule15_helper_runner as runner  # noqa: E402  (same directory; both files are pinned together)
+if __package__:  # imported as a module of the package (the tests)
+    from . import rule15_helper_runner as runner
+else:
+    # Run as a script. The runner is loaded from the one file beside this one and the import path is left
+    # as it is: adding this directory to it would let any file here with the name of a standard module
+    # (hashlib.py, json.py) run in its place, and only the two scripts are pinned.
+    _spec = importlib.util.spec_from_file_location("rule15_helper_runner",
+                                                   Path(__file__).resolve().parent / "rule15_helper_runner.py")
+    runner = importlib.util.module_from_spec(_spec)
+    sys.modules[_spec.name] = runner
+    _spec.loader.exec_module(runner)
 
 ACTIVATION_SCHEMA = "wd.rule15.helper-activation.v1"
 SEAT_SCHEMA = "wd.rule15.helper-seat.v1"
@@ -163,18 +173,35 @@ def environment_problems(settings: dict, activation: dict) -> list[str]:
     return problems
 
 
-def run_problems(run: object, cert: dict, repository: str, activation: dict) -> list[str]:
-    """Why the repository's own record of a workflow run does not back a row that the run signed. Pure."""
+def run_problems(run: object, head: str, repository: str, activation: dict) -> list[str]:
+    """Why the repository's own record of a workflow run does not back a row that the run signed. Pure.
+
+    The record of a run on this trigger names the head commit of the pull request as its `head_sha` (seen
+    on three runs of one public repository), not the default-branch commit that defined the workflow; that
+    commit is in the signing certificate. So the record must name the head that the row is about.
+    """
     if not isinstance(run, dict):
         return ["the repository does not hold the workflow run that signed the row"]
     want = {"path": activation["workflow_path"], "event": activation["trigger"],
-            "head_sha": cert.get("buildSignerDigest"), "repository": repository}
+            "head_sha": head, "repository": repository}
     return [f"the workflow run's {key} is not the expected value" for key, value in want.items() if run.get(key) != value]
+
+
+_ROW_TEXT_KEYS = ("schema", "provider", "platform", "api", "endpoint", "model", "base", "head",
+                  "change_manifest_sha256", "diff_sha256", "policy_sha256", "template_sha256", "request_sha256",
+                  "outcome", "refusal_class", "reason", "response_sha256", "response_model", "verdict_line",
+                  "started_utc", "finished_utc")
+_ROW_NUMBER_KEYS = ("changed_paths", "diff_bytes", "attempt", "http_status", "response_bytes")
 
 
 def row_shape_problems(row: object) -> list[str]:
     if not isinstance(row, dict) or set(row) != _ROW_KEYS:
         return ["row does not have exactly the expected keys"]
+    if (not all(isinstance(row[key], str) for key in _ROW_TEXT_KEYS)
+            or not all(isinstance(row[key], int) and not isinstance(row[key], bool) for key in _ROW_NUMBER_KEYS)
+            or not isinstance(row["sent"], bool) or not isinstance(row["refusals"], list)
+            or not isinstance(row["runner"], dict)):
+        return ["row has a field of the wrong type"]
     problems = []
     if row["schema"] != runner.ROW_SCHEMA:
         problems.append("row has another schema")
@@ -186,9 +213,7 @@ def row_shape_problems(row: object) -> list[str]:
     for key in ("change_manifest_sha256", "diff_sha256", "policy_sha256", "template_sha256"):
         if not runner.SHA256_HEX.fullmatch(str(row[key])):
             problems.append(f"row {key} is not a sha256")
-    if not isinstance(row["sent"], bool) or isinstance(row["attempt"], bool) or not isinstance(row["attempt"], int):
-        problems.append("row sent/attempt have the wrong type")
-    elif row["sent"] != (row["outcome"] != "refused") or row["sent"] != (row["attempt"] >= 1):
+    if row["sent"] != (row["outcome"] != "refused") or row["sent"] != (row["attempt"] >= 1):
         problems.append("row sent, attempt and outcome disagree")
     return problems
 
@@ -201,7 +226,7 @@ def pass_problems(item: dict, *, policy: dict, policy_sha256: str, activation: d
     if not item["signer_current"]:
         problems.append("the runner files at the signing commit are not the activated ones")
     problems += item.get("run_problems", ["the workflow run that signed the pass was not read"])
-    facts = row["runner"] if isinstance(row["runner"], dict) else {}
+    facts = row["runner"]
     if (not activation["environment_settings_sha256"]
             or facts.get("environment_settings_sha256") != activation["environment_settings_sha256"]):
         problems.append("the pass was not produced under the activated environment settings")
@@ -244,12 +269,16 @@ def evidence_of(item: dict) -> dict:
 
 
 def evaluate(*, policy: dict, policy_sha256: str, activation: dict, base: str, head: str, manifest_sha256: str,
-             verified: list[dict], unverified: int, check_runs: list[dict], claimed: bool) -> dict:
+             verified: list[dict], unverified: int, check_runs: list[dict], claimed: bool,
+             enabled: bool = True) -> dict:
     """Decide the helper seats at one base and head. Pure.
 
     verified: rows that `gh attestation verify` accepted, each {"row", "cert_problems", "signer_current"}.
     unverified: how many attestations the store lists for the head subject beyond the verified ones.
     check_runs: check runs on the head commit, each {"name", "external_id", "app"}.
+    claimed: some open pull request at this head claims an autonomous release.
+    enabled: the operator's switch for the helper route is on. With the switch off no seat is counted,
+             whatever rows exist: the one switch stops requests and the use of earlier answers alike.
     """
     anomalies: list[str] = []
     if unverified:
@@ -301,9 +330,10 @@ def evaluate(*, policy: dict, policy_sha256: str, activation: dict, base: str, h
     if unknown:
         anomalies.append("rows name a provider that the policy does not have")
     blocked = bool(anomalies) or any(seat["state"] in ("negative", "anomaly") for seat in seats.values())
-    counted = [] if blocked else sorted(seat["platform"] for seat in seats.values() if seat["state"] == "pass")
+    counted = ([] if blocked or not enabled
+               else sorted(seat["platform"] for seat in seats.values() if seat["state"] == "pass"))
     return {"schema": SEAT_SCHEMA, "base": base, "head": head, "change_manifest_sha256": manifest_sha256,
-            "claimed": claimed, "seats": seats, "anomalies": anomalies, "blocked": blocked,
+            "claimed": claimed, "enabled": enabled, "seats": seats, "anomalies": anomalies, "blocked": blocked,
             "counted_platforms": counted, "ok": (not claimed) or bool(counted)}
 
 
@@ -360,14 +390,18 @@ def verified_attestations(repository: str, activation: dict, head: str, work_dir
         raise VerifyError("the verification output is not JSON") from exc
     if not isinstance(entries, list):
         raise VerifyError("the verification output is not a list")
+    def part(value: object, key: str, kind: type) -> object:
+        """value[key] when value is an object and the entry has the wanted type; an empty one otherwise."""
+        found = value.get(key) if isinstance(value, dict) else None
+        return found if isinstance(found, kind) else kind()
+
     items = []
     for entry in entries:
-        result = entry.get("verificationResult", {}) if isinstance(entry, dict) else {}
-        statement = result.get("statement", {}) if isinstance(result, dict) else {}
-        signature = result.get("signature", {}) if isinstance(result, dict) else {}
-        cert = signature.get("certificate") if isinstance(signature, dict) else None
-        subjects = statement.get("subject", []) if isinstance(statement, dict) else []
-        digests = {s.get("digest", {}).get("sha256") for s in subjects if isinstance(s, dict)}
+        result = part(entry, "verificationResult", dict)
+        statement = part(result, "statement", dict)
+        cert = part(result, "signature", dict).get("certificate")
+        digests = {part(subject, "digest", dict).get("sha256") for subject in part(statement, "subject", list)}
+        digests = {digest for digest in digests if isinstance(digest, str)}
         problems = certificate_problems(cert, repository, activation)
         if statement.get("predicateType") != activation["predicate_type"]:
             problems.append("statement has another predicate type")
@@ -453,8 +487,35 @@ def gather(repository: str, activation: dict, head: str, remote_url: str, bare_r
         if not item["cert_problems"]:
             item["signer_current"] = signer_is_current(bare_repo, remote_url, item["cert"].get("buildSignerDigest", ""), activation)
             if isinstance(item["row"], dict) and item["row"].get("outcome") == "pass":
-                item["run_problems"] = run_problems(read_run(repository, item["cert"], gh), item["cert"], repository, activation)
+                item["run_problems"] = run_problems(read_run(repository, item["cert"], gh), head, repository, activation)
     return verified, max(0, listed - len(verified)), list_check_runs(repository, head, gh)
+
+
+def claimed_by_open_pull_request(repository: str, head: str, label: str, gh=run_gh) -> bool:
+    """True when any open pull request of this repository whose head is this commit carries the claim label.
+
+    The seat belongs to the commit, not to the pull request whose event started the run: a second pull
+    request at the same commit without the label would otherwise report success on that commit. A listing
+    that cannot be read raises, so that an unreadable claim is never read as "not claimed".
+    """
+    code, out, _ = gh(["api", "--paginate", "--jq",
+                       ".[] | {state: .state, head: .head.sha, labels: [.labels[].name]}",
+                       f"repos/{repository}/commits/{head}/pulls?per_page=100"])
+    if code != 0:
+        raise VerifyError("the pull requests of the head commit could not be listed")
+    claimed = False
+    for line in out.splitlines():
+        if line.strip():
+            try:
+                pull = json.loads(line)
+                state, pull_head, labels = pull["state"], pull["head"], pull["labels"]
+                if not isinstance(state, str) or not isinstance(pull_head, str) or not isinstance(labels, list):
+                    raise TypeError("a field of the listing has the wrong type")
+            except (ValueError, KeyError, TypeError) as exc:
+                raise VerifyError("the pull request listing is not readable") from exc
+            if state == "open" and pull_head == head and label in labels:
+                claimed = True
+    return claimed
 
 
 def has_anomaly(result: dict) -> bool:
@@ -492,14 +553,24 @@ def summary_markdown(result: dict) -> str:
     lines = ["### Rule 15 helper seat", "",
              f"- base `{result['base']}`", f"- head `{result['head']}`",
              f"- change manifest sha256 `{result['change_manifest_sha256']}`",
-             f"- claimed: {'yes' if result['claimed'] else 'no'}",
+             f"- claimed by an open pull request at this head: {'yes' if result['claimed'] else 'no'}",
+             f"- helper switch: {'on' if result['enabled'] else 'off (no seat is counted)'}",
              f"- counted platforms: {', '.join(result['counted_platforms']) or 'none'}",
              f"- result: {'ok' if result['ok'] else 'NOT ok'}", "", "| provider | platform | state | reason |",
              "|---|---|---|---|"]
     for key, seat in sorted(result["seats"].items()):
         lines.append(f"| {key} | {seat['platform']} | {seat['state']} | {seat['reason']} |")
     lines += [""] + [f"- anomaly: {text}" for text in result["anomalies"]]
+    if result.get("unread"):
+        lines.append(f"- the evidence was not read ({result['unread']}); no open pull request at this head claims")
     return "\n".join(lines) + "\n"
+
+
+def unread_result(*, base: str, head: str, enabled: bool, reason: str) -> dict:
+    """The seat result of a head that nobody claims, when the evidence was not read. Counts nothing."""
+    return {"schema": SEAT_SCHEMA, "base": base, "head": head, "change_manifest_sha256": "", "claimed": False,
+            "enabled": enabled, "seats": {}, "anomalies": [], "blocked": False, "counted_platforms": [],
+            "ok": True, "unread": reason}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -511,10 +582,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--remote-url", default="")
     parser.add_argument("--base", default="")
     parser.add_argument("--head", default="")
-    parser.add_argument("--claimed", choices=("true", "false"), default="false")
+    parser.add_argument("--claimed", choices=("true", "false", "auto"), default=None,
+                        help="check: required. true = claimed; auto = claimed when any open pull request at "
+                             "this head carries the claim label; false = this caller decides it is not claimed")
+    parser.add_argument("--enabled", choices=("true", "false"), default=None,
+                        help="check: required. The operator's switch for the helper route, as the caller read it")
     parser.add_argument("--work-dir", default="")
     parser.add_argument("--out", default="")
     args = parser.parse_args(argv)
+    if args.mode == "check" and (args.claimed is None or args.enabled is None):
+        # No default: a caller that leaves the claim out would get "ok" for a head with no helper pass.
+        parser.error("check needs --claimed and --enabled")
     repo_root = Path(args.repo_root)
     activation = load_activation(repo_root)
     policy, policy_sha256 = runner.load_policy(repo_root / args.policy)
@@ -550,32 +628,54 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.repository or not args.remote_url or not runner.COMMIT_ID.fullmatch(args.head) or not args.work_dir:
         raise VerifyError("repository, remote url, head and work dir are required")
-    with tempfile.TemporaryDirectory() as scratch:
-        bare = Path(scratch) / "evidence.git"
-        commits = [args.head] if args.mode == "prior" else [args.base, args.head]
-        runner.fetch_commits(bare, args.remote_url, commits)
-        work_dir = Path(args.work_dir)
-        work_dir.mkdir(parents=True, exist_ok=True)
-        if args.mode == "prior":
-            def decide(evidence: tuple) -> dict:
-                return prior_from_evidence(policy=policy, activation=activation, head=args.head,
-                                           verified=evidence[0], unverified=evidence[1], check_runs=evidence[2])
-        else:
-            change = runner.read_change(bare, args.base, args.head)
-            manifest_sha256 = runner.sha256_hex(runner.change_manifest(change["entries"]))
+    enabled = args.enabled == "true"
+    claimed = args.claimed == "true"
+    if args.mode == "check" and args.claimed == "auto":
+        # Raises when the listing cannot be read: an unreadable claim is never "not claimed".
+        claimed = claimed_by_open_pull_request(args.repository, args.head, activation["claim_label"])
 
-            def decide(evidence: tuple) -> dict:
-                return evaluate(policy=policy, policy_sha256=policy_sha256, activation=activation, base=args.base,
-                                head=args.head, manifest_sha256=manifest_sha256, verified=evidence[0],
-                                unverified=evidence[1], check_runs=evidence[2], claimed=args.claimed == "true")
-        result = settled(lambda: decide(gather(args.repository, activation, args.head, args.remote_url, bare, work_dir)))
-        code = 0
-        if args.mode == "check":
-            code = 0 if result["ok"] else 1
-            summary = os.environ.get("GITHUB_STEP_SUMMARY")
-            if summary:
-                with open(summary, "a", encoding="utf-8") as handle:
-                    handle.write(summary_markdown(result))
+    def read_and_decide() -> dict:
+        with tempfile.TemporaryDirectory() as scratch:
+            bare = Path(scratch) / "evidence.git"
+            commits = [args.head] if args.mode == "prior" else [args.base, args.head]
+            runner.fetch_commits(bare, args.remote_url, commits)
+            work_dir = Path(args.work_dir)
+            work_dir.mkdir(parents=True, exist_ok=True)
+            if args.mode == "prior":
+                def decide(evidence: tuple) -> dict:
+                    return prior_from_evidence(policy=policy, activation=activation, head=args.head,
+                                               verified=evidence[0], unverified=evidence[1], check_runs=evidence[2])
+            else:
+                # The manifest needs the two trees only; nothing is rendered here.
+                manifest_sha256 = runner.sha256_hex(runner.change_manifest(runner.read_entries(bare, args.base, args.head)))
+
+                def decide(evidence: tuple) -> dict:
+                    return evaluate(policy=policy, policy_sha256=policy_sha256, activation=activation,
+                                    base=args.base, head=args.head, manifest_sha256=manifest_sha256,
+                                    verified=evidence[0], unverified=evidence[1], check_runs=evidence[2],
+                                    claimed=claimed, enabled=enabled)
+            return settled(lambda: decide(gather(args.repository, activation, args.head, args.remote_url, bare, work_dir)))
+
+    code = 0
+    if args.mode == "check" and not claimed:
+        # Nobody claims this head, so nothing can be released on this result. With the switch off the
+        # evidence is not read at all; with it on, a read that fails is reported and does not fail a
+        # pull request that asks for nothing.
+        if not enabled:
+            result = unread_result(base=args.base, head=args.head, enabled=False, reason="the helper switch is off")
+        else:
+            try:
+                result = read_and_decide()
+            except (VerifyError, runner.RunnerError, OSError, subprocess.SubprocessError) as exc:
+                result = unread_result(base=args.base, head=args.head, enabled=True, reason=type(exc).__name__)
+    else:
+        result = read_and_decide()
+    if args.mode == "check":
+        code = 0 if result["ok"] else 1
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as handle:
+                handle.write(summary_markdown(result))
     if args.out:
         Path(args.out).write_bytes(runner.canonical_json(result) + b"\n")
     print(json.dumps(result, sort_keys=True)[:4000])

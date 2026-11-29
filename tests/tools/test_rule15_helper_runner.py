@@ -6,11 +6,14 @@ fetch them the way the runner does. Every refusal has a twin that is accepted fr
 from __future__ import annotations
 
 import copy
+import http.client
+import http.server
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 
 import pytest
 
@@ -140,6 +143,8 @@ def test_template_must_match_the_pinned_digest(policy: dict, tmp_path: Path) -> 
     "tools/wd_mind_query.py", "tools/wd_bridge_mind_session.py", "tests/tools/test_mind_status.py",
     "sandbox/mind/step1/a/b.py", "ops/windows/reboot/Get-WdMindStatus.ps1", "tools/bridge_wake_telemetry.py",
     "docs/architecture/BRIDGE_OBSERVABILITY_V1.md",
+    # A never-send name must match a whole part of the path; these only hold such a word inside another.
+    "tools/wd_mind_memory_reader.py", "sandbox/mind/step1/memory_index.py", "sandbox/mind/environment.py",
 ])
 def test_paths_inside_the_scope_are_sendable(policy: dict, path: str) -> None:
     assert runner.classify_entries([entry(path)], policy) == []
@@ -159,6 +164,31 @@ def test_paths_inside_the_scope_are_sendable(policy: dict, path: str) -> None:
     ("sandbox/mind/../../etc/passwd", "unclassifiable_path"),
     ("sandbox\\mind\\x.py", "unclassifiable_path"),
     ("sandbox/mind/a\tb.py", "unclassifiable_path"),
+    ("tools/wd_mind_s\u0435cret.py", "unclassifiable_path"),          # a Cyrillic letter that looks like "e"
+    # A never-send name anywhere in the path, as a directory or as part of a file name, in any case.
+    ("sandbox/mind/secrets/prod_token.txt", "never_send_path"),
+    ("sandbox/mind/credentials/api.json", "never_send_path"),
+    ("sandbox/mind/private/rows.txt", "never_send_path"),
+    ("sandbox/mind/evaluation/set1.json", "never_send_path"),
+    ("sandbox/mind/gold/answers.json", "never_send_path"),
+    ("sandbox/mind/questions/q1.md", "never_send_path"),
+    ("sandbox/mind/MEMORY/note.md", "never_send_path"),
+    ("sandbox/mind/memory.md", "never_send_path"),
+    ("sandbox/mind/Secret.txt", "never_send_path"),
+    ("configs/mind/API_SECRET.json", "never_send_path"),
+    ("sandbox/mind/.ENV", "never_send_path"),
+    ("sandbox/mind/server.PEM", "never_send_path"),
+    ("sandbox/mind/rows.JSONL", "never_send_path"),
+    ("ops/windows/reboot/Get-WdMindSecret.ps1", "never_send_path"),
+    ("ops/windows/reboot/Get-WdMindCredential.ps1", "never_send_path"),
+    ("ops/windows/reboot/Invoke-WdMindEvaluation.ps1", "never_send_path"),
+    ("sandbox/mind/.envrc", "never_send_path"),
+    ("sandbox/mind/.netrc", "never_send_path"),
+    ("sandbox/mind/id_ecdsa", "never_send_path"),
+    ("sandbox/mind/key.ppk", "never_send_path"),
+    ("sandbox/mind/rows.ndjson", "never_send_path"),
+    ("sandbox/mind/rows.csv", "never_send_path"),
+    ("sandbox/mind/.gitattributes", "never_send_path"),              # so attributes are the same at base and head
 ])
 def test_paths_outside_the_scope_are_refused(policy: dict, path: str, reason: str) -> None:
     refusals = runner.classify_entries([entry(path)], policy)
@@ -209,6 +239,25 @@ def test_a_rendered_diff_that_lacks_a_file_is_refused(policy: dict) -> None:
     ("+aws = 'AKIA" + "ABCD1234" * 2 + "'\n", "aws_access_key"),
     ("+h = {'Authorization': 'Bearer " + "q" * 30 + "'}\n", "bearer_value"),
     ("+p = r'C:\\Users\\someone\\AppData\\x'\n", "windows_user_profile"),
+    ("+p = 'C:\\Users\\someone'\n", "windows_user_profile"),                  # no separator after the name
+    ("+p = 'C:\\Users\\Some One\\x'\n", "windows_user_profile"),            # a name with a space
+    ("+p = 'D:/users/publicity/x'\n", "windows_user_profile"),                  # not the shared profile
+    ("+p = '/c/Users/someone/x'\n", "posix_view_of_user_profile"),
+    ("+p = '/mnt/c/Users/someone/x'\n", "posix_view_of_user_profile"),
+    ("+p = '%X%\\AppData\\Local\\x'\n", "appdata_path"),
+    ("+k = 'sk-svcacct-" + "aB3_" * 6 + "'\n", "provider_key"),
+    ("+k = 'sk-or-v1-" + "aB3" * 8 + "'\n", "provider_key"),
+    ("+k = 'KEY_xai-" + "Z9" * 12 + "'\n", "provider_key"),                     # an underscore before the key
+    ("+k = 'hf_" + "aB3" * 11 + "'\n", "provider_key"),
+    ("+t = 'TOKEN_ghp_" + "a1B2" * 9 + "'\n", "github_token"),
+    ("+t = 'ya29." + "aB3-" * 6 + "'\n", "oauth_or_chat_token"),
+    ("+t = 'xoxb-" + "12345-" * 3 + "'\n", "oauth_or_chat_token"),
+    ("+t = 'eyJ" + "a" * 12 + ".eyJ" + "b" * 12 + "." + "c" * 12 + "'\n", "json_web_token"),
+    ("+h = {'Authorization': 'Basic " + "dXNlcjpwYXNz" + "'}\n", "basic_auth_value"),
+    ("+u = 'https://user:hunter2@host.invalid/x'\n", "url_with_password"),
+    ("+k = 'PuTTY-User-Key-File-3: ssh-ed25519'\n", "private_key_block"),
+    ("+m = 'first.last@company.invalid'\n", "email_address"),
+    ("+m = 'Name <n.n@mail.sub-domain.fi>'\n", "email_address"),
 ])
 def test_credential_like_text_is_never_sent(policy: dict, line: str, rule: str) -> None:
     row = prepared(policy, change_for(["tools/wd_mind_query.py"], body=line))
@@ -219,6 +268,13 @@ def test_credential_like_text_is_never_sent(policy: dict, line: str, rule: str) 
 @pytest.mark.parametrize("line", [
     "+p = r'C:\\Users\\Public\\x'\n", "+note = 'bearer of bad news'\n", "+skip = 'sk-learn'\n",
     "+path = 'C:/work/checkout/tools'\n", "+ghp = 'ghp_short'\n",
+    "+p = 'C:\\Users\\Default\\x'\n", "+p = 'C:\\Users\\runneradmin'\n", "+p = 'C:\\Users\\<name>\\x'\n",
+    "+p = '/c/Users/Public/x'\n", "+p = '$HOME/AppData'\n", "+r = 'git@github.com:owner/repo.git'\n",
+    "+m = '1234+bot@users.noreply.github.com'\n", "+m = 'someone@example.com'\n",
+    "+u = 'https://host.invalid:8443/x'\n", "+d = '@pytest.mark.parametrize'\n", "+a = 'actions/checkout@v7'\n",
+    "+note = 'basic characterization of the authorization flow'\n",
+    # Matrix products without spaces are not addresses.
+    "+s = q@m.T\n", "+s = a@b.conj()\n", "+s = left@right.transpose(0, 1)\n", "+s = x@y.community\n",
 ])
 def test_ordinary_text_near_those_patterns_is_sendable(policy: dict, line: str) -> None:
     assert prepared(policy, change_for(["tools/wd_mind_query.py"], body=line))["outcome"] == "ready"
@@ -269,7 +325,11 @@ def test_answer_needs_one_exact_verdict_line_as_the_last_line() -> None:
                  lines["pass"].replace(digest, "f" * 64),
                  lines["pass"] + " (with reservations)",
                  "I would say " + lines["pass"],
-                 lines["pass"].replace("PASS", "pass")):
+                 lines["pass"].replace("PASS", "pass"),
+                 # A second line that looks like a verdict in another case or spelling makes the answer ambiguous.
+                 lines["negative"].lower() + "\n" + lines["pass"],
+                 "rule15 helper verdict - negative\n" + lines["pass"],
+                 "RULE 15\u2010HELPER\u2010VERDICT: NEGATIVE\n" + lines["pass"]):
         assert runner.parse_answer(text, HEAD, digest)[0] == "invalid", text
 
 
@@ -297,8 +357,77 @@ def test_send_classifies_negative_cut_off_wrong_model_and_transport(policy: dict
     assert sent(policy, change, chat_answer(lines["pass"], model="another-model"))[0]["outcome"] == "invalid"
     assert sent(policy, change, b"<html>busy</html>")[0]["outcome"] == "invalid"
     for failure in (sent(policy, change, b"", status=503)[0], sent(policy, change, TimeoutError())[0],
-                    sent(policy, change, OSError("reset"))[0]):
+                    sent(policy, change, OSError("reset"))[0],
+                    # A connection that is cut inside the reply, and a reply that is not HTTP: no answer arrived.
+                    sent(policy, change, http.client.IncompleteRead(b"half"))[0],
+                    sent(policy, change, http.client.BadStatusLine("x"))[0]):
         assert (failure["outcome"], failure["sent"], failure["response_sha256"]) == ("transport_failure", True, "")
+    # An answer larger than the limit did arrive: it is final, and it is not kept.
+    limit = policy["limits"]["max_response_bytes"]
+    big, raw, _ = sent(policy, change, b"x" * (limit + 1))
+    assert (big["outcome"], big["response_sha256"], big["response_bytes"], raw) == ("invalid", "", 0, b"")
+    assert "larger than the limit" in big["reason"]
+
+
+class _Reply(http.server.BaseHTTPRequestHandler):
+    """Answers every POST with the body and the declared length that the test set on the server."""
+
+    def do_POST(self):  # noqa: N802 - the name is the standard library's
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.send_response(self.server.status)
+        self.send_header("Content-Length", str(self.server.declared))
+        if self.server.status in (301, 302):
+            self.send_header("Location", "http://127.0.0.1:9/elsewhere")
+        self.end_headers()
+        self.wfile.write(self.server.body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture()
+def reply_server():
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Reply)
+    server.status, server.body, server.declared = 200, b"{}", 2
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def test_http_post_tells_a_cut_reply_from_an_answer(reply_server) -> None:
+    url = f"http://127.0.0.1:{reply_server.server_address[1]}/v1"
+    assert runner.http_post(url, {}, b"{}", 10, 100) == (200, b"{}")
+    # The reply ends before the length it declared: a transport failure, never a short final answer.
+    reply_server.body, reply_server.declared = b'{"choices"', 500
+    with pytest.raises((OSError, http.client.HTTPException)):
+        runner.http_post(url, {}, b"{}", 10, 1000)
+    # Longer than the limit: returned one byte over it, so the caller can see that an answer arrived.
+    reply_server.body, reply_server.declared = b"y" * 300, 300
+    status, data = runner.http_post(url, {}, b"{}", 10, 100)
+    assert status == 200 and len(data) == 101
+    # A refusal by status is returned without a body, and a redirect is never followed.
+    reply_server.status, reply_server.body, reply_server.declared = 503, b"busy", 4
+    assert runner.http_post(url, {}, b"{}", 10, 100) == (503, b"")
+    reply_server.status = 302
+    assert runner.http_post(url, {}, b"{}", 10, 100)[0] == 302
+
+
+def test_a_refusal_that_is_already_on_record_is_not_written_again(policy: dict) -> None:
+    outside = prepared(policy, change_for(["README.md"]))
+    assert outside["refusal_class"] == "never_send"
+    assert runner.repeats_recorded_refusal(outside, []) is False                  # the first one is recorded
+    assert runner.repeats_recorded_refusal(outside, [dict(outside)]) is True
+    for other in (dict(outside, provider="google"), dict(outside, head="c" * 40), dict(outside, reason="another"),
+                  dict(outside, refusal_class="store_anomaly"), dict(outside, outcome="transport_failure"), "text"):
+        assert runner.repeats_recorded_refusal(outside, [other]) is False, other
+    # A row of a request that was sent is always written, whatever is on record.
+    change = change_for(["tools/wd_mind_query.py"])
+    failed = sent(policy, change, OSError("reset"))[0]
+    assert runner.repeats_recorded_refusal(failed, [dict(failed)]) is False
+    ready = prepared(policy, change)
+    assert ready["outcome"] == "ready" and runner.repeats_recorded_refusal(ready, [dict(ready)]) is False
 
 
 def test_gemini_request_and_answer_shapes(policy: dict) -> None:
@@ -419,6 +548,139 @@ def test_change_is_read_from_two_trees_without_a_checkout(two_commits: dict) -> 
     assert not (two_commits["bare"] / "tools").exists()
     manifest = runner.change_manifest(change["entries"])
     assert manifest.count(b"\n") == 4 and manifest == runner.change_manifest(list(reversed(change["entries"])))
+
+
+def test_entries_alone_give_the_manifest_without_rendering(two_commits: dict) -> None:
+    entries = runner.read_entries(two_commits["bare"], two_commits["base"], two_commits["head"])
+    change = runner.read_change(two_commits["bare"], two_commits["base"], two_commits["head"])
+    assert entries == change["entries"] and len(entries) == 4
+
+
+@pytest.fixture()
+def declared_binary(tmp_path: Path) -> dict:
+    """Two commits whose head declares one text file binary and one not diffable, and adds a late NUL byte."""
+    if not shutil.which("git"):
+        pytest.skip("git is not available")
+    source = tmp_path / "declared"
+    (source / "tools").mkdir(parents=True)
+    git(source, "init", "--quiet")
+    git(source, "config", "uploadpack.allowAnySHA1InWant", "true")
+    (source / ".gitattributes").write_bytes(b"tools/wd_mind_table.py binary\ntools/wd_mind_rows.py -diff\n")
+    for name in ("wd_mind_table.py", "wd_mind_rows.py", "wd_mind_late.py", "wd_mind_plain.py"):
+        (source / "tools" / name).write_bytes(b"VALUE = 1\n")
+    git(source, "add", "-A")
+    git(source, "commit", "--quiet", "-m", "base")
+    base = git(source, "rev-parse", "HEAD")
+    (source / "tools" / "wd_mind_table.py").write_bytes(b"VALUE = 'declared binary'\n")
+    (source / "tools" / "wd_mind_rows.py").write_bytes(b"VALUE = 'declared not diffable'\n")
+    (source / "tools" / "wd_mind_plain.py").write_bytes(b"VALUE = 2\n")
+    git(source, "add", "-A")
+    git(source, "commit", "--quiet", "-m", "head")
+    head = git(source, "rev-parse", "HEAD")
+    (source / "tools" / "wd_mind_late.py").write_bytes(b"x = 1\n" * 2000 + b"tail\x00tail\n")
+    git(source, "add", "-A")
+    git(source, "commit", "--quiet", "-m", "late")
+    late = git(source, "rev-parse", "HEAD")
+    bare = tmp_path / "scratch2" / "change.git"
+    bare.parent.mkdir()
+    runner.fetch_commits(bare, source.as_uri(), [base, head, late])
+    return {"bare": bare, "base": base, "head": head, "late": late}
+
+
+def test_a_file_the_repository_declares_binary_is_not_rendered(declared_binary: dict, policy: dict) -> None:
+    change = runner.read_change(declared_binary["bare"], declared_binary["base"], declared_binary["head"])
+    assert change["binary_paths"] == ["tools/wd_mind_rows.py", "tools/wd_mind_table.py"]
+    assert b"declared binary" not in change["diff"] and b"declared not diffable" not in change["diff"]
+    assert b"+VALUE = 2\n" in change["diff"]
+    row = runner.prepare(policy=policy, policy_sha256="c" * 64, provider_key="xai", base=declared_binary["base"],
+                         head=declared_binary["head"], change=change, prior_rows=[], store_anomalies=[],
+                         key_present=True, runner=RUNNER_FACTS)
+    assert row["outcome"] == "refused" and {r["reason"] for r in row["refusals"]} == {"binary_change"}
+
+
+def test_a_nul_byte_that_git_does_not_call_binary_is_refused(declared_binary: dict, policy: dict) -> None:
+    change = runner.read_change(declared_binary["bare"], declared_binary["head"], declared_binary["late"])
+    # Git looks at the first bytes only, so it renders this file as text.
+    assert change["binary_paths"] == [] and b"\0" in change["diff"]
+    row = runner.prepare(policy=policy, policy_sha256="c" * 64, provider_key="xai", base=declared_binary["head"],
+                         head=declared_binary["late"], change=change, prior_rows=[], store_anomalies=[],
+                         key_present=True, runner=RUNNER_FACTS)
+    assert row["outcome"] == "refused" and row["refusals"] == [{"path": "", "reason": "diff_holds_nul_byte"}]
+
+
+def command_line(tmp_path: Path, remote: Path, base: str, head: str, rows: list, out: Path) -> list[str]:
+    prior, facts = tmp_path / "prior.json", tmp_path / "runner.json"
+    prior.write_text(json.dumps({"rows": rows, "anomalies": []}), encoding="utf-8")
+    facts.write_text(json.dumps(RUNNER_FACTS), encoding="utf-8")
+    return ["--repo-root", str(ROOT), "--remote-url", remote.as_uri(), "--provider", "xai", "--base", base,
+            "--head", head, "--prior", str(prior), "--runner-json", str(facts), "--work-dir", str(tmp_path / "work"),
+            "--out-dir", str(out)]
+
+
+def test_main_prepares_from_a_remote_and_writes_a_refusal_once(two_commits: dict, tmp_path: Path, capsys) -> None:
+    out = tmp_path / "out"
+    argv = command_line(tmp_path, two_commits["source"], two_commits["base"], two_commits["head"], [], out)
+    assert runner.main(["prepare"] + argv) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert (shown["outcome"], shown["refusal_class"], shown["sent"], shown["record"]) == ("refused", "never_send", False, True)
+    row = json.loads((out / "row.json").read_text(encoding="utf-8"))
+    assert row["refusals"] == [{"path": "tools/wd_mind_blob.py", "reason": "binary_change"}]
+    subjects = (out / "subjects.sha256").read_text(encoding="ascii").split()
+    assert subjects[0] == runner.sha256_hex(runner.head_subject(two_commits["head"]))
+    assert subjects[2] == runner.sha256_hex((out / "change-manifest.txt").read_bytes())
+    # The same refusal is on record now: one more request label writes nothing.
+    again = tmp_path / "again"
+    argv = command_line(tmp_path, two_commits["source"], two_commits["base"], two_commits["head"], [row], again)
+    assert runner.main(["prepare"] + argv) == 0
+    assert json.loads(capsys.readouterr().out)["record"] is False and not again.exists()
+    # A refused change is never sent, whatever digest the caller names.
+    with pytest.raises(runner.RunnerError, match="nothing was sent"):
+        runner.main(["send"] + argv + ["--expect-request-sha256", "0" * 64])
+
+
+def test_main_sends_once_and_shows_the_answer_only_in_the_row(tmp_path: Path, policy: dict, monkeypatch, capsys) -> None:
+    if not shutil.which("git"):
+        pytest.skip("git is not available")
+    source = tmp_path / "plain"
+    (source / "tools").mkdir(parents=True)
+    git(source, "init", "--quiet")
+    git(source, "config", "uploadpack.allowAnySHA1InWant", "true")
+    commits = []
+    for value in (b"VALUE = 1\n", b"VALUE = 2\n"):
+        (source / "tools" / "wd_mind_plain.py").write_bytes(value)
+        git(source, "add", "-A")
+        git(source, "commit", "--quiet", "-m", "c")
+        commits.append(git(source, "rev-parse", "HEAD"))
+    out = tmp_path / "out"
+    argv = command_line(tmp_path, source, commits[0], commits[1], [], out)
+    monkeypatch.setenv("RULE15_HELPER_XAI_API_KEY", "k" * 30)
+    monkeypatch.setattr(runner, "load_policy", lambda path: (policy, "c" * 64))
+    real_send, posts = runner.send, []
+
+    def send_to_stand_in(row: dict, **kwargs) -> tuple[dict, bytes]:
+        verdict = runner.expected_verdict_lines(row["head"], row["diff_sha256"])["negative"]
+
+        def post(url, headers, body, timeout, max_bytes):
+            posts.append(url)
+            return 200, chat_answer("- defect\n" + verdict)
+
+        return real_send(row, post=post, **kwargs)
+
+    monkeypatch.setattr(runner, "send", send_to_stand_in)
+    assert runner.main(["prepare"] + argv) == 0
+    ready = json.loads(capsys.readouterr().out)
+    assert (ready["outcome"], ready["record"], posts) == ("ready", False, []) and not out.exists()
+    # Another digest than the one that was announced: nothing leaves the runner.
+    with pytest.raises(runner.RunnerError, match="nothing was sent"):
+        runner.main(["send"] + argv + ["--expect-request-sha256", "0" * 64])
+    assert posts == []
+    assert runner.main(["send"] + argv + ["--expect-request-sha256", ready["request_sha256"]]) == 0
+    printed = capsys.readouterr().out
+    shown = json.loads(printed)
+    # The run log of the send step does not show the answer; the row, attested in the next step, does.
+    assert shown["sent"] is True and shown["record"] is True and "outcome" not in shown and "reason" not in shown
+    assert "negative" not in printed.lower() and len(posts) == 1
+    assert json.loads((out / "row.json").read_text(encoding="utf-8"))["outcome"] == "negative"
 
 
 def test_fetch_refuses_anything_but_full_commit_ids(two_commits: dict, tmp_path: Path) -> None:

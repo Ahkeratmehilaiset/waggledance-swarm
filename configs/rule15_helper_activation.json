@@ -11,10 +11,10 @@
   "environment": "rule15-helper",
   "environment_settings_sha256": "",
   "files": {
-    ".github/workflows/rule15-helper.yml": "8ea5d380a3fed5c9764de7e0481435c0ca970d6c",
-    "tools/rule15_helper_runner.py": "6c920e3158c642678d7473643b9d207c5c1789a8",
-    "tools/rule15_helper_verify.py": "b59806ade5f318466485f2fc3ab251ca03a82a9a",
-    "configs/rule15_helper_policy.json": "8ab6917f0a521be37c23cddd7d191e89d38d1551",
+    ".github/workflows/rule15-helper.yml": "32811412520d09d86c225ab62d2d1709a714858d",
+    "tools/rule15_helper_runner.py": "b2fe2a233408d9757187c62f8dfdb65da04e1b8c",
+    "tools/rule15_helper_verify.py": "45dd3641f0380bf93e3f7d84319d953f512647f8",
+    "configs/rule15_helper_policy.json": "b1151207f27c416caaeb911289857e5360873e7a",
     "configs/rule15_helper_prompt_template.txt": "028780d5d7a639a6a3ac1dfba6bce09f979c8e81"
   }
 }

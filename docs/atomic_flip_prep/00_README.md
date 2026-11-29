@@ -1,5 +1,7 @@
 # Atomic Flip Preparation
 
+> **Status at v3.14.0 (2026-11-28):** the Stage-2 cutover is specified in [`docs/architecture/STAGE2_CUTOVER_RFC.md`](../architecture/STAGE2_CUTOVER_RFC.md) (a control-plane row update, gated by the RFC's trigger gates and approval contract V2); the gates and git-push mechanics in this directory are v3.6.0-era, and `Prompt_1_Master_v5_1.txt` named below is not in the repository. This note is wording only: it approves nothing and executes nothing.
+>
 > **2026-04-27 status update:** During v3.6.0 release finalization, the previously-signed `HUMAN_APPROVAL.yaml` was discovered to authorize a flip operation whose mechanism (per-cell `os.replace()` on `current/` symlinks) does not match the actual repo state — those symlinks do not exist, and runtime FAISS reads come from `data/faiss/`, a different scope than the hex-cell stagings. The approval has been marked SUPERSEDED. No flip is needed for v3.6.0. The future Stage-2 cutover described in `docs/architecture/MAGMA_FAISS_SCALING.md §2` will require a new approval whose rationale matches the actual operation. Full analysis: [`docs/journal/2026-04-27_atomic_flip_analysis.md`](../journal/2026-04-27_atomic_flip_analysis.md).
 >
 > The files in this directory remain as a *structural template* for what a real cutover review would need (worktree setup, pre-flight checklist, approval contract, post-flip verification, rollback). They do not authorize any current operation.

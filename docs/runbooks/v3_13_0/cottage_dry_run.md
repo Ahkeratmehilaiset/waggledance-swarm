@@ -1,5 +1,7 @@
 # COTTAGE Dry-Run Runbook: `frost_risk_predictor` (v3.13.0)
 
+> **Status at v3.14.0 (2026-11-28):** "v3.13.0" here means the May 2026 Sprint 1 substrate, not the GitHub release v3.13.0 of 2026-11-26. Since then the DocIngest v1 proposal contract (`waggledance/core/v3_13_0/doc_ingest.py`, 2026-05-13) and SolverSynthesizer v1 (`solver_synthesizer.py`, 2026-05-14) have landed as API-only modules; there is still no CLI, and SituationRoom is not built.
+
 **Profile:** COTTAGE
 **Anchor solver:** `frost_risk_predictor`
 **Status:** dry-run runbook for v3.13.0; uses synthetic data only.

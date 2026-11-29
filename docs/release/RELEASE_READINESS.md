@@ -3,6 +3,8 @@
 This file summarizes the current release state. Historical per-phase
 details live in `CHANGELOG.md` and `docs/runs/*`.
 
+> **Status at v3.14.0 (2026-11-28):** GitHub Latest is `v3.14.0` (2026-11-28), after `v3.13.0` (2026-11-26); `v3.12.0` stable was never published. The "Current Status" lines below are the frozen input of the v3.12.0 release gate (`tools/check_release_gate.py` parses them), not a list of the published releases. Retargeting the gate is a separate gate PR, not a docs edit.
+
 ## Current Status
 
 * **Latest stable release**: `v3.8.0` (Phase 16F, released 2026-05-04).
@@ -15,8 +17,9 @@ details live in `CHANGELOG.md` and `docs/runs/*`.
   Hybrid -> Autonomous migration layer) lived in `main` HEAD `6d2e59b`
   and no real-data activation had happened. The SHA is a dated
   snapshot, not the current `main` head.
-* **Current preparation (2026-09)**: the v3.12.0 candidate is being
-  integrated PR by PR under exact-head CI and bridge consensus (see
+* **Preparation (historical, 2026-09)**: the v3.12.0 candidate was
+  integrated PR by PR (PRs #1673 and #1674 merged 2026-09-11; later
+  releases are on the GitHub releases page) under exact-head CI and bridge consensus (see
   `docs/architecture/BRIDGE_CONSENSUS_APPROVAL_V1.md`); the dependency
   lock has been regenerated from the declared dependencies (see
   "Accepted lock exceptions" below). Readiness is decided only by the
@@ -216,16 +219,21 @@ python tools/check_release_gate.py \
 
 The command is fail-closed. It must return `"decision": "pass"` before
 a stable tag, GitHub release, GHCR `:stable`, or GHCR `:latest`
-promotion is created. Until a real soak artifact exists, the expected
-result is `"decision": "hold"`.
+promotion is created. A soak artifact exists (`v3.12.0.json`,
+`result: pass` since #805, 2026-06-01); the gate decision is whatever
+`check_release_gate.py` prints (on 2026-11-28 it printed
+`"decision": "hold"`).
 
 Optional evidence draft collection:
 
 ```text
 python tools/collect_soak_evidence.py \
-  --output docs/runs/release_soak_evidence/v3.12.0.json \
-  --history docs/release/soak_evidence_history.jsonl
+  --output docs/runs/release_soak_evidence/v3.12.0.json
 ```
+
+Do not pass `--history` here: after the soak subject S the raw history
+is a frozen input of the soak-log audit
+(`docs/release/RELEASE_EVIDENCE_COMMIT_CONTRACT.md`).
 
 The collector is fail-closed: incomplete signals are written as
 `"unknown"` or conservative defaults, and only `check_release_gate.py`
@@ -295,7 +303,10 @@ See `docs/deployment/DOCKER_QUICKSTART.md`.
 
 ## Documentation Readiness
 
-Current state after R22.5 doc-surface cleanup:
+State after the R22.5 doc-surface cleanup (historical snapshot,
+2026-05; at v3.14.0 `README.md` is the v3.14.0 landing page and
+`REPOSITORY_PRESENTATION.md` mirrors the live About text as read on
+2026-11-28):
 
 | Surface | Status |
 |---|---|

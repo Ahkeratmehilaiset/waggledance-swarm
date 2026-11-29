@@ -5073,6 +5073,7 @@ foreach ($name in @(
     'Assert-WdFleetPathWithoutReparse',
     'Test-NamedCommandLineArgument',
     'Get-NamedCommandLineArgumentValue',
+    'Resolve-NormalizedPath',
     'Resolve-WdLiveLaneManifest',
     'Test-LaneGenerationAttestation'
   )) {{
@@ -5089,29 +5090,41 @@ foreach ($name in @(
 }}
 
 $root = [IO.Path]::GetFullPath('{temp}')
-$store = Join-Path $root 'wd-reboot-bundles'
-$handshakeRoot = Join-Path $root 'handshakes'
+$store = Join-Path $root 'Fleet Bundles'
+$handshakeRoot = Join-Path $root 'Fleet Handshakes'
+$machineLauncher = Join-Path $root 'Fleet Machine\\start-wd-agent.ps1'
 [void](New-Item -ItemType Directory -Path $store)
 [void](New-Item -ItemType Directory -Path $handshakeRoot)
-$script:Store = $store
-$script:HandshakeRoot = $handshakeRoot
-$script:ReadCalls = 0
-
-function Resolve-NormalizedPath {{
-  param([Parameter(Mandatory)] [string] $Path)
-  if ($Path -ceq 'C:\\Python\\wd-reboot-bundles') {{ return $script:Store }}
-  if ($Path -ceq 'C:\\Python\\start-wd-agent.ps1') {{
-    return (Join-Path $root 'machine-start-wd-agent.ps1')
-  }}
-  if ($Path -ceq 'C:\\Python\\wd-reboot-runtime\\handshakes') {{
-    return $script:HandshakeRoot
-  }}
-  return [IO.Path]::GetFullPath($Path).TrimEnd('\\')
+$lanePaths = @{{
+  BundleStore = $store
+  MachineLauncher = $machineLauncher
+  HandshakeRoot = $handshakeRoot
 }}
+$lane = [pscustomobject]@{{
+  agent = 'codex-lead-1'
+  agent_uuid = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
+  role = 'lead-impl'
+  branch = 'fixture'
+  head = 'd' * 40
+  worktree = $root
+}}
+$script:ReadCalls = 0
+$script:ReadFixtureAuthority = $false
+$script:ProbedHandshake = ''
+
 function Read-Utf8FleetSnapshot {{
   param([Parameter(Mandatory)] [string] $Path)
   $script:ReadCalls++
-  throw "authority read boundary reached: $Path"
+  if (-not $script:ReadFixtureAuthority) {{ throw "authority read boundary reached: $Path" }}
+  [pscustomobject]@{{
+    Hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    Text = [IO.File]::ReadAllText($Path)
+  }}
+}}
+function Read-NonEmptyFile {{
+  param([string] $Path, [string] $Label)
+  $script:ProbedHandshake = $Path
+  throw 'fixture reached the handshake read'
 }}
 function New-PlainBundle {{
   param([Parameter(Mandatory)] [string] $Generation)
@@ -5131,14 +5144,17 @@ function New-PlainBundle {{
   return $bundle
 }}
 function New-LaneProcess {{
-  param([Parameter(Mandatory)] [string] $Bundle)
-  $commandLine = (
-    'powershell.exe -NoProfile -File "' +
-    (Join-Path $Bundle 'start-wd-agent.ps1') +
-    '" -ManifestPath "' +
-    (Join-Path $Bundle 'wd-fleet.json') +
-    '" -Agent codex-lead-1'
-  )
+  param([Parameter(Mandatory)] [string] $Bundle, [switch] $Stable, [string] $HandshakeDirectory)
+  $scriptPath = Join-Path $Bundle 'start-wd-agent.ps1'
+  $manifestArgument = '-ManifestPath "' + (Join-Path $Bundle 'wd-fleet.json') + '"'
+  if ($Stable) {{
+    $scriptPath = $machineLauncher
+    $manifestArgument = '-ExpectedManifestHash ' +
+      (Get-FileHash -LiteralPath (Join-Path $Bundle 'deployment-manifest.json') -Algorithm SHA256).Hash
+  }}
+  $commandLine = 'powershell.exe -NoProfile -File "' + $scriptPath + '" ' +
+    $manifestArgument + ' -Agent codex-lead-1 -RunId portable-probe'
+  if ($HandshakeDirectory) {{ $commandLine += ' -HandshakeDirectory "' + $HandshakeDirectory + '"' }}
   return [pscustomobject]@{{
     Name = 'powershell.exe'
     CommandLine = $commandLine
@@ -5146,18 +5162,44 @@ function New-LaneProcess {{
   }}
 }}
 function Invoke-AttestationCase {{
-  param([Parameter(Mandatory)] [string] $Bundle)
+  param([Parameter(Mandatory)] [string] $Bundle, [switch] $Stable, [string] $HandshakeDirectory)
   $before = $script:ReadCalls
-  $accepted = Test-LaneGenerationAttestation `
-    -Lane ([pscustomobject]@{{ agent = 'codex-lead-1' }}) `
-    -Process (New-LaneProcess -Bundle $Bundle)
+  $script:ProbedHandshake = ''
+  $process = New-LaneProcess -Bundle $Bundle -Stable:$Stable -HandshakeDirectory $HandshakeDirectory
+  $accepted = Test-LaneGenerationAttestation -Lane $lane -Process $process @lanePaths
   return [pscustomobject]@{{
     accepted = [bool]$accepted
     reads = $script:ReadCalls - $before
+    probed = $script:ProbedHandshake
   }}
 }}
 
 $plain = New-PlainBundle -Generation ('b' * 40 -join '')
+$plainResult = Invoke-AttestationCase -Bundle $plain
+$stableResult = Invoke-AttestationCase -Bundle $plain -Stable
+$fleetPath = Join-Path $plain 'wd-fleet.json'
+$launcherPath = Join-Path $plain 'start-wd-agent.ps1'
+$fleet = @{{ lanes = @($lane); handshake_root = $handshakeRoot }}
+[IO.File]::WriteAllText($fleetPath, ($fleet | ConvertTo-Json -Depth 5 -Compress))
+$deployment = @{{
+  schema_version = 1
+  source_commit = [IO.Path]::GetFileName($plain)
+  files = @{{
+    'wd-fleet.json' = (Get-FileHash -LiteralPath $fleetPath -Algorithm SHA256).Hash
+    'start-wd-agent.ps1' = (Get-FileHash -LiteralPath $launcherPath -Algorithm SHA256).Hash
+  }}
+}}
+[IO.File]::WriteAllText(
+  (Join-Path $plain 'deployment-manifest.json'),
+  ($deployment | ConvertTo-Json -Depth 5 -Compress)
+)
+$script:ReadFixtureAuthority = $true
+$expectedHandshake = Join-Path (Join-Path $handshakeRoot 'portable-probe') 'codex-lead-1.json'
+$defaultHandshake = Invoke-AttestationCase -Bundle $plain
+$explicitHandshake = Invoke-AttestationCase -Bundle $plain -HandshakeDirectory (Split-Path -Parent $expectedHandshake)
+$foreignHandshake = Invoke-AttestationCase -Bundle $plain -HandshakeDirectory (Join-Path $root 'foreign\\portable-probe')
+$script:ReadFixtureAuthority = $false
+
 $outside = Join-Path $root 'outside-root-junction'
 [void](New-Item -ItemType Directory -Path $outside)
 foreach ($name in @(
@@ -5191,11 +5233,15 @@ for ($i = 0; $i -lt $leafNames.Count; $i++) {{
   $leafCases[$leafNames[$i]] = Invoke-AttestationCase -Bundle $bundle
 }}
 
-$plainResult = Invoke-AttestationCase -Bundle $plain
 $rootResult = Invoke-AttestationCase -Bundle $rootJunction
 [pscustomobject]@{{
   plain_accepted = [bool]$plainResult.accepted
   plain_reads = [int]$plainResult.reads
+  stable_accepted = [bool]$stableResult.accepted
+  stable_reads = [int]$stableResult.reads
+  default_handshake_bound = $defaultHandshake.probed -ceq $expectedHandshake
+  explicit_handshake_bound = $explicitHandshake.probed -ceq $expectedHandshake
+  foreign_handshake_reads = [bool]$foreignHandshake.probed
   root_accepted = [bool]$rootResult.accepted
   root_reads = [int]$rootResult.reads
   deployment_reads = [int]$leafCases['deployment-manifest.json'].reads
@@ -5203,11 +5249,18 @@ $rootResult = Invoke-AttestationCase -Bundle $rootJunction
   launcher_reads = [int]$leafCases['start-wd-agent.ps1'].reads
 }} | ConvertTo-Json -Compress
 """,
+        check=False,
         executable=WINDOWS_POWERSHELL,
     )
+    assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {
         "plain_accepted": False,
         "plain_reads": 1,
+        "stable_accepted": False,
+        "stable_reads": 1,
+        "default_handshake_bound": True,
+        "explicit_handshake_bound": True,
+        "foreign_handshake_reads": False,
         "root_accepted": False,
         "root_reads": 0,
         "deployment_reads": 0,

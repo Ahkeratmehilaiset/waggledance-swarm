@@ -2016,7 +2016,10 @@ function Test-WdLaneStartupModelSelection {
 function Test-LaneGenerationAttestation {
   param(
     [Parameter(Mandatory)] $Lane,
-    [Parameter(Mandatory)] $Process
+    [Parameter(Mandatory)] $Process,
+    [Parameter(Mandatory)] [string] $BundleStore,
+    [Parameter(Mandatory)] [string] $MachineLauncher,
+    [Parameter(Mandatory)] [string] $HandshakeRoot
   )
 
   try {
@@ -2027,11 +2030,9 @@ function Test-LaneGenerationAttestation {
     $launcher = Resolve-NormalizedPath -Path (
       Get-NamedCommandLineArgumentValue -CommandLine $commandLine -Name 'File'
     )
-    $bundleStore = Resolve-NormalizedPath -Path 'C:\Python\wd-reboot-bundles'
-    $manifestArgument = Resolve-WdLiveLaneManifest -CommandLine $commandLine -BundleStore $bundleStore
-    $machineLauncher = Resolve-NormalizedPath -Path 'C:\Python\start-wd-agent.ps1'
+    $manifestArgument = Resolve-WdLiveLaneManifest -CommandLine $commandLine -BundleStore $BundleStore
     $bundleRoot = if ($launcher.Equals(
-        $machineLauncher,
+        $MachineLauncher,
         [System.StringComparison]::OrdinalIgnoreCase
       )) {
       Resolve-NormalizedPath -Path (Split-Path -Parent $manifestArgument)
@@ -2041,7 +2042,7 @@ function Test-LaneGenerationAttestation {
     if (
       [IO.Path]::GetFileName($launcher) -cne 'start-wd-agent.ps1' -or
       -not (Split-Path -Parent $bundleRoot).Equals(
-        $bundleStore,
+        $BundleStore,
         [System.StringComparison]::OrdinalIgnoreCase
       ) -or
       [IO.Path]::GetFileName($bundleRoot) -cnotmatch '^[0-9a-f]{40}$'
@@ -2054,7 +2055,7 @@ function Test-LaneGenerationAttestation {
     $deploymentPath = Join-Path $bundleRoot 'deployment-manifest.json'
     [void](Assert-WdFleetPathWithoutReparse `
       -Path $bundleRoot `
-      -TrustedRoot $bundleStore `
+      -TrustedRoot $BundleStore `
       -ExpectedType Directory)
     foreach ($authorityPath in @(
         $agentLauncherPath,
@@ -2063,7 +2064,7 @@ function Test-LaneGenerationAttestation {
       )) {
       [void](Assert-WdFleetPathWithoutReparse `
         -Path $authorityPath `
-        -TrustedRoot $bundleStore `
+        -TrustedRoot $BundleStore `
         -ExpectedType Leaf)
     }
     if (
@@ -2160,16 +2161,13 @@ function Test-LaneGenerationAttestation {
     if (-not $handshakeArgument -and $runId -cmatch '^[a-zA-Z0-9_-]+$') {
       # start-wd-agent supports this default for a direct single-lane resume.
       # Verify the same confined path rather than rejecting a valid live lane.
-      $handshakeArgument = Join-Path 'C:\Python\wd-reboot-runtime\handshakes' $runId
+      $handshakeArgument = Join-Path $HandshakeRoot $runId
     }
     $handshakeDirectory = Resolve-NormalizedPath -Path $handshakeArgument
-    $handshakeRoot = Resolve-NormalizedPath -Path (
-      'C:\Python\wd-reboot-runtime\handshakes'
-    )
     if (
       [string]::IsNullOrWhiteSpace($runId) -or
       -not (Split-Path -Parent $handshakeDirectory).Equals(
-        $handshakeRoot,
+        $HandshakeRoot,
         [System.StringComparison]::OrdinalIgnoreCase
       ) -or
       [IO.Path]::GetFileName($handshakeDirectory) -cne $runId
@@ -2912,7 +2910,18 @@ $resolver = Join-Path $PSScriptRoot 'Resolve-WdGrokModel.ps1'
 $taskConsoleContainment = Join-Path $PSScriptRoot 'Set-WdTaskConsoleContainment.ps1'
 $scheduledTaskRegistration = Join-Path $PSScriptRoot 'Register-WdScheduledTasks.ps1'
 $agentLauncherTarget = Join-Path $PSScriptRoot 'start-wd-agent.ps1'
-$agentLauncher = 'C:\Python\start-wd-agent.ps1'
+$machineRoot = Split-Path -Parent (Resolve-NormalizedPath -Path $currentPointer)
+$agentLauncher = Join-Path $machineRoot 'start-wd-agent.ps1'
+$laneAttestationPaths = @{
+  BundleStore = if ($bundleMode -ceq 'deployed') {
+    Split-Path -Parent (Resolve-NormalizedPath -Path $PSScriptRoot)
+  } else {
+    # A source-tree DryRun is not inside an installed bundle.
+    'C:\Python\wd-reboot-bundles'
+  }
+  MachineLauncher = $agentLauncher
+  HandshakeRoot = Resolve-NormalizedPath -Path ([string]$manifest.handshake_root)
+}
 $promptWatcherScript = Join-Path $PSScriptRoot 'Watch-CodexPrompts.ps1'
 $promptWatcherTargetTitle = 'codex-lead-1'
 $promptWatcherWindowTitle = 'WD-Codex-Prompt-Watcher'
@@ -3010,7 +3019,7 @@ foreach ($lane in @($manifest.lanes)) {
   }
   $liveGenerationAttested = (
     $live.Count -eq 1 -and
-    (Test-LaneGenerationAttestation -Lane $lane -Process $live[0])
+    (Test-LaneGenerationAttestation -Lane $lane -Process $live[0] @laneAttestationPaths)
   )
   $pinLiveCount = if ($bundleMode -ceq 'source' -and $DryRun) {
     # A source rehearsal cannot launch a duplicate. Model the next cold boot
@@ -3568,7 +3577,7 @@ if (-not $RunId) {
 if ($RunId -cnotmatch '^[A-Za-z0-9._-]{1,128}$') {
   throw 'RunId must match ^[A-Za-z0-9._-]{1,128}$'
 }
-$handshakeDirectory = Join-Path ([string]$manifest.handshake_root) $RunId
+$handshakeDirectory = Join-Path $laneAttestationPaths.HandshakeRoot $RunId
 if (Test-Path -LiteralPath $handshakeDirectory) {
   throw "refusing to reuse an existing reboot handshake generation: $handshakeDirectory"
 }
@@ -4211,7 +4220,7 @@ try {
       $finalLaneProcesses.Count -ne 1 -or
       -not (Test-LaneGenerationAttestation `
         -Lane $state.lane `
-        -Process $finalLaneProcesses[0])
+        -Process $finalLaneProcesses[0] @laneAttestationPaths)
     ) {
       throw "final lane generation verification failed for $($state.lane.agent)"
     }

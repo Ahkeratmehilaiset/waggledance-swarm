@@ -6,7 +6,7 @@ Peer reviewer: Codex (signed 2026-05-11)
 Date: 2026-05-11
 R-rule: R16 (Claude addition, agreed in bridge thread `claude-eig2-coldrehearsal-2026-05-11`)
 
-Status note (v3.14.0, 2026-11-28): CLAUDE.md rule 9 has since gained condition (e) bridge consensus (rule 9a); the four-condition paraphrase below is the 2026-05-11 wording. CLAUDE.md governs. No `tests/integration/test_stage2_cutover*.py` exists; nearest coverage is `tests/autonomy/test_cutover.py` and `tests/autonomy/test_runtime_cutover_config.py` (RFC coverage unverified). The '(planned)' tests below were not created; PR3 (#269) merged without them.
+Status note (v3.14.0, 2026-11-28): CLAUDE.md rule 9 has since gained condition (e) bridge consensus (rule 9a); the four-condition paraphrase below is the 2026-05-11 wording. CLAUDE.md governs. No `tests/integration/test_stage2_cutover*.py` exists; nearest coverage is `tests/autonomy/test_cutover.py` and `tests/autonomy/test_runtime_cutover_config.py` (RFC coverage unverified). The '(planned)' tests below were not created (PR3, #269, merged without the PR3 ones).
 
 ## Context
 

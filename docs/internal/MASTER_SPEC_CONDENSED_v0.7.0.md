@@ -1,4 +1,4 @@
-> Historical, v0.7.0 spec, status as of 2026-03-08. Superseded. Not agent instructions; the operator rules are in the repository root CLAUDE.md. (Renamed from docs/internal/CLAUDE.md on 2026-11-28 so Claude Code no longer loads it as instructions.)
+> Historical, v0.7.0 spec, status as of 2026-03-08. Superseded. Not agent instructions; the operator rules are in the repository root CLAUDE.md. (Renamed from docs/internal/CLAUDE.md in PR #2214 so Claude Code no longer loads it as instructions.)
 
 # WAGGLEDANCE SWARM AI — MASTER SPECIFICATION (CONDENSED)
 # v0.7.0 | Developer: Jani Korpi / JKH Service (Y-2828492-2)

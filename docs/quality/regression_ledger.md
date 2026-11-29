@@ -7,8 +7,7 @@ Refresh it manually by calling
 controller calls it automatically. This copy was last written on
 2026-05-07 and is not a live view.
 
-The runtime data file (`state/regression_ledger.json`) is kept
-untracked (excluded locally via `.git/info/exclude`;
+The runtime data file (`state/regression_ledger.json`) is not committed (nothing in .gitignore excludes it;
 `orchestrator/Test-LedgerContract.ps1` asserts it is not committed)
 because it changes per epoch. This rendered markdown is committed
 so PR reviewers can see the trajectory at any commit point. When

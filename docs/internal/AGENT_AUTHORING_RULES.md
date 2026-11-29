@@ -14,9 +14,9 @@ Jokaisen agentin YAML:ssä ON OLTAVA:
 | Osio | Minimiarvo | Validointi |
 |------|-----------|-----------|
 | `DECISION_METRICS_AND_THRESHOLDS` | ≥ 5 metriikkaa | Automaattinen |
-| → joista `action`-kentällisiä | ≥ 3 kpl | Manuaalinen |
-| → joissa **numeerinen arvo** | ≥ 3 kpl | Manuaalinen |
-| `SEASONAL_RULES` | 4 kautta (kevät/kesä/syksy/talvi) | Manuaalinen |
+| → joista `action`-kentällisiä | ≥ 3 kpl | Automaattinen (tools/validate_strict.py) |
+| → joissa **numeerinen arvo** | ≥ 3 kpl | Automaattinen (tools/validate_strict.py) |
+| `SEASONAL_RULES` | 4 kautta (kevät/kesä/syksy/talvi) | Automaattinen (tools/validate_strict.py) |
 | → joissa **spesifinen toimenpide** | ≥ 2 kautta | Manuaalinen |
 | `FAILURE_MODES` | ≥ 2 vikatilannetta | Automaattinen |
 | → joissa detection + action | Pakollinen | Automaattinen |
@@ -182,7 +182,7 @@ sources:
 | Vikatilanteet | < 2 |
 | Eval-kysymykset | < 30 |
 
-Action- ja numeroarvot sekä sources.yaml tarkistetaan käsin (validate.py kaatuu, jos sources.yaml puuttuu).
+Action- ja numeroarvot, 4 kautta ja sources.yaml tarkistaa tools/validate_strict.py (validate.py kaatuu, jos sources.yaml puuttuu).
 
 ---
 

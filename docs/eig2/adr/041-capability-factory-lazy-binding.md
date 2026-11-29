@@ -5,7 +5,7 @@
 * Related: PR #281 (lazy autonomy_growth package init), ADR-021 (progressive replay)
 * Implements: L54-reframed (per Claude's empirical measurements)
 
-Note (2026-11-28): the `.tmp-claude-1000-obs/` artifacts cited here are local, untracked session files and are not in the repository.
+Note (2026-11-28): the `.tmp-claude-1000-obs/` artifacts cited here were local session files and are not in the repository.
 
 ## Context
 

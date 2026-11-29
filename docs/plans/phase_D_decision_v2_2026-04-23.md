@@ -1,6 +1,6 @@
 # Phase D Decision v2 — Updated with True Off-Domain Data
 
-**Status (2026-11-28):** D-1 candidate mode applied (`configs/settings.yaml`); D-2 not executed; the candidate-to-production flip is an operator-signed Stage-2 item (`BRIDGE_CONSENSUS_APPROVAL_V1.md`). The live config uses `enabled`, not `loaded`.
+**Status (2026-11-28):** D-1 candidate mode applied (`configs/settings.yaml`); D-2 (authoritative flip) not executed; commits labelled phase(D-2) added candidate-mode tracing only; the candidate-to-production flip is an operator-signed Stage-2 item (`BRIDGE_CONSENSUS_APPROVAL_V1.md`). The live config uses `enabled`, not `loaded`.
 
 **Date:** 2026-04-23 (later same day as v1)
 **Supersedes:** `docs/plans/phase_D_decision_2026-04-23.md` (v1 was based on incorrect off-domain assumption)

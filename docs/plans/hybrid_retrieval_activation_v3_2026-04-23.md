@@ -10,7 +10,7 @@
 - v2 → v3: GPT-5 second pass (`docs/plans/GPT_response2.txt`)
 
 **Status:** Implementation-ready, awaiting one final pre-Phase-A confirmation.
-**Status note (2026-11-28):** Phase A and B done 2026-04-23; D-1 candidate mode live; D-2 not executed (see `phase_D_decision_v2_2026-04-23.md`).
+**Status note (2026-11-28):** Phase A and B done 2026-04-23; D-1 candidate mode set in configs/settings.yaml; the authoritative-mode flip was not executed (commits labelled phase(D-2) only added candidate-mode MAGMA tracing; see `phase_D_decision_v2_2026-04-23.md`).
 
 ---
 

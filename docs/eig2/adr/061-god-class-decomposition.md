@@ -4,7 +4,7 @@
 * Date: 2026-05-12
 * Related: PR #284 (L51 fan-in contracts), PR #294 (L36 Container @cached_property pin)
 
-Status note (v3.14.0, 2026-11-28): the sizes below are the 2026-05-12 measurement; at v3.14.0 `waggledance/bootstrap/container.py` has 1289 lines and 46 `@cached_property` accessors and `waggledance/core/autonomy/runtime.py` is about 74 KB. The decomposition has not been done. The `.tmp-claude-1000-obs/` artifacts cited here are local, untracked session files and are not in the repository.
+Status note (v3.14.0, 2026-11-28): the sizes below are the 2026-05-12 measurement; at v3.14.0 `waggledance/bootstrap/container.py` has 1289 lines and 46 `@cached_property` accessors and `waggledance/core/autonomy/runtime.py` is about 74 KB. The decomposition has not been done. The `.tmp-claude-1000-obs/` artifacts cited here were local session files and are not in the repository.
 
 ## Context
 

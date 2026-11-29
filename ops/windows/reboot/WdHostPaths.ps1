@@ -106,6 +106,24 @@ function Read-WdHostPathValues {
     return ,$values
 }
 
+function Get-WdLegacyHostPaths {
+    param([pscustomobject] $Fleet, [pscustomobject] $Supervisor)
+
+    $lead = @($Fleet.lanes | Where-Object { $_.agent -ceq 'codex-lead-1' })
+    if ($lead.Count -ne 1) { throw 'The fleet template must have exactly one Lead lane.' }
+    return [ordered]@{
+        machine_root = 'C:\Python'
+        primary_repo_root = $Fleet.primary_repo_root
+        bridge_runtime_root = $Fleet.runtime_root
+        bundle_store = $Supervisor.bundle_store
+        handshake_root = $Fleet.handshake_root
+        lane_worktrees_root = [IO.Path]::GetDirectoryName($Fleet.tools_supervisor.worktree)
+        git_executable = $Fleet.git_executable
+        bridge_python_executable = $Fleet.bridge_python.executable
+        codex_config_path = $lead[0].conversation_config_baseline.path
+    }
+}
+
 function Resolve-WdHostPaths {
     <#
     The legacy inputs are the trusted fleet and supervisor templates. Keep the
@@ -140,19 +158,7 @@ function Resolve-WdHostPaths {
 
     $hash = $null
     if ($null -eq $stream) {
-        $lead = @($LegacyFleet.lanes | Where-Object { $_.agent -ceq 'codex-lead-1' })
-        if ($lead.Count -ne 1) { throw 'The fleet template must have exactly one Lead lane.' }
-        $defaults = [ordered]@{
-            machine_root = 'C:\Python'
-            primary_repo_root = $LegacyFleet.primary_repo_root
-            bridge_runtime_root = $LegacyFleet.runtime_root
-            bundle_store = $LegacySupervisor.bundle_store
-            handshake_root = $LegacyFleet.handshake_root
-            lane_worktrees_root = [IO.Path]::GetDirectoryName($LegacyFleet.tools_supervisor.worktree)
-            git_executable = $LegacyFleet.git_executable
-            bridge_python_executable = $LegacyFleet.bridge_python.executable
-            codex_config_path = $lead[0].conversation_config_baseline.path
-        }
+        $defaults = Get-WdLegacyHostPaths -Fleet $LegacyFleet -Supervisor $LegacySupervisor
         $values = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
         foreach ($name in $fields) {
             if ($defaults[$name] -isnot [string] -or [string]::IsNullOrWhiteSpace($defaults[$name])) {
@@ -192,5 +198,143 @@ function Resolve-WdHostPaths {
     [pscustomobject]@{
         Paths = [Collections.ObjectModel.ReadOnlyDictionary[string,string]]::new($values)
         ConfigSha256 = $hash
+    }
+}
+
+function Set-WdHostBundlePathFields {
+    param(
+        [Parameter(Mandatory)] [pscustomobject] $Document,
+        [Parameter(Mandatory)] [System.Collections.IDictionary] $Fields,
+        [Parameter(Mandatory)] $Legacy,
+        [Parameter(Mandatory)] $Resolved
+    )
+
+    foreach ($key in $Fields.Keys) {
+        $property = $Document.PSObject.Properties[$key]
+        $pathKey = $Fields[$key]
+        $from = [string]$Legacy[$pathKey]
+        $to = [string]$Resolved[$pathKey]
+        if ($null -eq $property -or $property.Value -isnot [string] -or -not $from -or -not $to) {
+            throw "Fleet path field '$key' is missing from its expected mapping."
+        }
+        $value = $property.Value
+        if ($value.Equals($from, [StringComparison]::OrdinalIgnoreCase)) {
+            $property.Value = $to
+        } elseif ($value.StartsWith($from + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            $property.Value = $to + $value.Substring($from.Length)
+        } else {
+            throw "Fleet path field '$key' does not use its expected source root."
+        }
+    }
+}
+
+function ConvertTo-WdHostBundleFiles {
+    <#
+    Renders candidate bytes from the committed templates. This does not select
+    commands for the installer or authorize an executable at a new path.
+    Consumers must verify executable pins before execution and hash the
+    rendered bytes in the externally anchored bundle.
+    #>
+    param(
+        [Parameter(Mandatory)] [byte[]] $FleetBytes,
+        [Parameter(Mandatory)] [byte[]] $SupervisorBytes,
+        [string] $HostConfigPath
+    )
+
+    $encoding = [Text.UTF8Encoding]::new($false, $true)
+    $jsonArgs = @{ ErrorAction = 'Stop' }
+    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
+        $jsonArgs.DateKind = 'String'
+    }
+    $fleet = ConvertFrom-Json -InputObject ($encoding.GetString($FleetBytes).TrimStart([char]0xFEFF)) @jsonArgs
+    $supervisor = ConvertFrom-Json -InputObject ($encoding.GetString($SupervisorBytes).TrimStart([char]0xFEFF)) @jsonArgs
+    $resolveArgs = @{ LegacyFleet = $fleet; LegacySupervisor = $supervisor }
+    if ($PSBoundParameters.ContainsKey('HostConfigPath')) { $resolveArgs.HostConfigPath = $HostConfigPath }
+    $layout = Resolve-WdHostPaths @resolveArgs
+    if ($null -eq $layout.ConfigSha256) {
+        return [pscustomobject]@{ FleetBytes = $FleetBytes; SupervisorBytes = $SupervisorBytes; ConfigSha256 = $null }
+    }
+    $legacy = Get-WdLegacyHostPaths -Fleet $fleet -Supervisor $supervisor
+    $legacyRecoveryRoot = [IO.Path]::GetDirectoryName($legacy['handshake_root'])
+    if (-not $legacyRecoveryRoot.Equals($supervisor.recovery_state_root, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Fleet handshakes and supervisor recovery files do not share their expected parent.'
+    }
+    # Readiness and replacement markers are siblings of the handshake directory.
+    $legacy.Add('recovery_state_root', $legacyRecoveryRoot)
+    $recoveryRoot = [IO.Path]::GetDirectoryName($layout.Paths['handshake_root'])
+    Assert-WdHostLocalPath -Path $recoveryRoot -Field 'recovery_state_root' -PersistentRoot
+    $resolved = @{ recovery_state_root = $recoveryRoot }
+    foreach ($key in $layout.Paths.Keys) { $resolved[$key] = $layout.Paths[$key] }
+    $relocate = @{ Legacy = $legacy; Resolved = $resolved }
+    Set-WdHostBundlePathFields -Document $fleet -Fields @{
+        git_executable = 'git_executable'
+        primary_repo_root = 'primary_repo_root'
+        repo_common_git_dir = 'primary_repo_root'
+        runtime_root = 'bridge_runtime_root'
+        handshake_root = 'handshake_root'
+        grok_output_directory = 'machine_root'
+        grok_markdown = 'machine_root'
+    } @relocate
+    Set-WdHostBundlePathFields -Document $fleet.bridge_python -Fields @{ executable = 'bridge_python_executable' } @relocate
+    Set-WdHostBundlePathFields -Document $fleet.state_precedence -Fields @{
+        current_state_pointer = 'machine_root'
+        historical_base_state = 'machine_root'
+        roles = 'machine_root'
+        current_handoff = 'machine_root'
+        gpu_guide = 'machine_root'
+    } @relocate
+    Set-WdHostBundlePathFields -Document $fleet.tools_supervisor -Fields @{
+        snapshot_path = 'machine_root'
+        supervisor_script = 'machine_root'
+        launcher_script = 'machine_root'
+        config_path = 'machine_root'
+        readiness_path = 'recovery_state_root'
+        replacement_conflict_path = 'recovery_state_root'
+        worktree = 'lane_worktrees_root'
+        python_executable = 'bridge_python_executable'
+    } @relocate
+    Set-WdHostBundlePathFields -Document $fleet.merge_driver_containment -Fields @{ legacy_script = 'machine_root' } @relocate
+    foreach ($lane in $fleet.lanes) {
+        $worktreeRoot = 'lane_worktrees_root'
+        if ($lane.agent -ceq 'codex-lead-1') {
+            $worktreeRoot = 'primary_repo_root'
+            Set-WdHostBundlePathFields -Document $lane.conversation_config_baseline -Fields @{ path = 'codex_config_path' } @relocate
+        }
+        Set-WdHostBundlePathFields -Document $lane -Fields @{
+            worktree = $worktreeRoot
+            prompt = 'machine_root'
+            handoff = 'machine_root'
+        } @relocate
+    }
+    Set-WdHostBundlePathFields -Document $supervisor -Fields @{
+        bundle_store = 'bundle_store'
+        runtime_root = 'bridge_runtime_root'
+        recovery_state_root = 'recovery_state_root'
+        log_path = 'machine_root'
+    } @relocate
+    foreach ($watcher in $supervisor.watchers) {
+        Set-WdHostBundlePathFields -Document $watcher -Fields @{
+            git_executable = 'git_executable'
+            source_repo_root = 'primary_repo_root'
+            replacement_conflict_root = 'recovery_state_root'
+        } @relocate
+    }
+    Set-WdHostBundlePathFields -Document $supervisor.tools_consumer -Fields @{
+        launcher_script = 'machine_root'
+        config_path = 'machine_root'
+        worktree = 'lane_worktrees_root'
+        readiness_path = 'recovery_state_root'
+        replacement_conflict_path = 'recovery_state_root'
+        primary_repo_root = 'primary_repo_root'
+        expected_common_git_dir = 'primary_repo_root'
+        python_executable = 'bridge_python_executable'
+        log_dir = 'lane_worktrees_root'
+    } @relocate
+    Set-WdHostBundlePathFields -Document $supervisor.driver_containment -Fields @{ legacy_script_path = 'machine_root' } @relocate
+
+    [pscustomobject]@{
+        FleetBytes = $encoding.GetBytes(($fleet | ConvertTo-Json -Depth 32) + [Environment]::NewLine)
+        SupervisorBytes = $encoding.GetBytes(($supervisor | ConvertTo-Json -Depth 32) + [Environment]::NewLine)
+        ConfigSha256 = $layout.ConfigSha256
     }
 }

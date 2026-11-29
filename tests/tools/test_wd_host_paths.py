@@ -30,16 +30,17 @@ $layout | ConvertTo-Json -Depth 5 -Compress
 """
 
 
-def read_layout(path):
+def run_host_test(path, script, **overrides):
     return subprocess.run(
         [
             POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
-            "RemoteSigned", "-Command", READ_LAYOUT,
+            "RemoteSigned", "-Command", script,
         ],
         env={
             **os.environ,
             "WD_TEST_HOST_REBOOT": str(REBOOT),
             "WD_TEST_HOST_JSON": str(path),
+            **overrides,
         },
         capture_output=True,
         encoding="utf-8",
@@ -47,6 +48,10 @@ def read_layout(path):
         check=False,
         timeout=30,
     )
+
+
+def read_layout(path):
+    return run_host_test(path, READ_LAYOUT)
 
 
 @pytest.fixture
@@ -188,3 +193,150 @@ def test_config_path_beneath_junction_is_refused(config_path):
         assert "contains a reparse point" in lookup.stderr
     finally:
         junction.rmdir()
+
+RENDER_BUNDLE = r"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$src = $env:WD_TEST_HOST_REBOOT
+. (Join-Path $src 'WdHostPaths.ps1')
+$fleetPath = Join-Path $src 'wd-fleet.json'
+if ($env:WD_TEST_HOST_FLEET_TEMPLATE) { $fleetPath = $env:WD_TEST_HOST_FLEET_TEMPLATE }
+$templates = @{
+    FleetBytes = [IO.File]::ReadAllBytes($fleetPath)
+    SupervisorBytes = [IO.File]::ReadAllBytes((Join-Path $src 'wd_supervisor_loop.json'))
+}
+$result = ConvertTo-WdHostBundleFiles @templates -HostConfigPath $env:WD_TEST_HOST_JSON
+
+# Exercise the deployer's actual hash calculation against scratch files only.
+$tokens = $null
+$errors = $null
+$deploy = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $src 'Deploy-WdRebootBundle.ps1'), [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'Deployment script did not parse.' }
+$hashMap = $deploy.Find({
+    param($statement)
+    $statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $statement.Name -ceq 'Get-RelativeFileHashMap'
+}, $true)
+. ([scriptblock]::Create($hashMap.Extent.Text))
+$root = $env:WD_TEST_HOST_STAGE
+[IO.File]::WriteAllBytes((Join-Path $root 'wd-fleet.json'), $result.FleetBytes)
+[IO.File]::WriteAllBytes((Join-Path $root 'wd_supervisor_loop.json'), $result.SupervisorBytes)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+[ordered]@{ ConfigSha256 = $result.ConfigSha256; Files = Get-RelativeFileHashMap $root } |
+    ConvertTo-Json -Depth 5 -Compress
+"""
+
+
+def read_staged_bundle(path, staging, fleet_template=""):
+    return run_host_test(
+        path,
+        RENDER_BUNDLE,
+        WD_TEST_HOST_STAGE=str(staging),
+        WD_TEST_HOST_FLEET_TEMPLATE=str(fleet_template),
+    )
+
+
+def committed_bundle_bytes():
+    return {
+        name: (REBOOT / name).read_bytes()
+        for name in ("wd-fleet.json", "wd_supervisor_loop.json")
+    }
+
+
+def test_no_config_keeps_both_committed_documents_byte_identical(config_path):
+    staging = config_path.parent / "stage"
+    staging.mkdir()
+    result = read_staged_bundle(config_path, staging)
+
+    assert result.returncode == 0, result.stderr
+    files = committed_bundle_bytes()
+    assert json.loads(result.stdout) == {
+        "ConfigSha256": None,
+        "Files": {name: hashlib.sha256(raw).hexdigest().upper() for name, raw in files.items()},
+    }
+    assert {name: (staging / name).read_bytes() for name in files} == files
+
+
+def test_explicit_layout_relocates_paths_preserving_authority_fields(config_path):
+    values = example()
+    values["machine_root"] = r"C:\WaggleDance User\Työ"
+    raw = json.dumps(values, ensure_ascii=False).encode("utf-8")
+    config_path.write_bytes(raw)
+    staging = config_path.parent / "stage"
+    staging.mkdir()
+    second_stage = config_path.parent / "stage-again"
+    second_stage.mkdir()
+
+    result = read_staged_bundle(config_path, staging)
+    repeat = read_staged_bundle(config_path, second_stage)
+    assert result.returncode == 0, result.stderr
+    assert repeat.returncode == 0, repeat.stderr
+    before = committed_bundle_bytes()
+    rendered = {name: (staging / name).read_bytes() for name in before}
+    assert rendered == {name: (second_stage / name).read_bytes() for name in before}
+    assert json.loads(result.stdout) == json.loads(repeat.stdout) == {
+        "ConfigSha256": hashlib.sha256(raw).hexdigest(),
+        "Files": {
+            name: hashlib.sha256(content).hexdigest().upper()
+            for name, content in rendered.items()
+        },
+    }
+    assert all(rendered[name] != before[name] for name in before)
+
+    fleet = json.loads(rendered["wd-fleet.json"])
+    baseline_fleet = json.loads(before["wd-fleet.json"])
+    supervisor = json.loads(rendered["wd_supervisor_loop.json"])
+    baseline_supervisor = json.loads(before["wd_supervisor_loop.json"])
+    assert fleet["runtime_root"] == supervisor["runtime_root"] == values["bridge_runtime_root"]
+    assert fleet["repo_common_git_dir"] == supervisor["tools_consumer"]["expected_common_git_dir"]
+    assert fleet["repo_common_git_dir"] == values["primary_repo_root"] + r"\.git"
+    assert supervisor["bundle_store"] == values["bundle_store"]
+    assert fleet["handshake_root"] == values["handshake_root"]
+    recovery = Path(values["handshake_root"]).parent
+    assert supervisor["recovery_state_root"] == str(recovery)
+    for field in ("readiness_path", "replacement_conflict_path"):
+        expected = str(recovery / Path(baseline_fleet["tools_supervisor"][field]).name)
+        assert fleet["tools_supervisor"][field] == supervisor["tools_consumer"][field] == expected
+    assert fleet["grok_output_directory"] == values["machine_root"]
+    for key in ("target_state", "parallel_policy", "deployment", "external_native_runners"):
+        assert fleet[key] == baseline_fleet[key]
+    assert fleet["bridge_python"] == {
+        **baseline_fleet["bridge_python"], "executable": values["bridge_python_executable"]
+    }
+    for lane, previous in zip(fleet["lanes"], baseline_fleet["lanes"], strict=True):
+        expected = dict(previous)
+        root = values["lane_worktrees_root"]
+        for field in ("prompt", "handoff"):
+            expected[field] = values["machine_root"] + previous[field].removeprefix(r"C:\Python")
+        if lane["agent"] == "codex-lead-1":
+            expected["worktree"] = values["primary_repo_root"]
+            expected["conversation_config_baseline"] = {
+                **previous["conversation_config_baseline"], "path": values["codex_config_path"]
+            }
+        else:
+            expected["worktree"] = str(Path(root) / Path(previous["worktree"]).name)
+        assert lane == expected
+    for key in ("target_state", "parallel_policy"):
+        assert supervisor[key] == baseline_supervisor[key]
+    for key in (
+        "sandbox", "approval_policy", "conversation_permissions", "prompt",
+        "agent_uuid", "expected_head", "expected_branch",
+    ):
+        assert supervisor["tools_consumer"][key] == baseline_supervisor["tools_consumer"][key]
+
+
+def test_unexpected_template_path_fails_before_staging(config_path):
+    config_path.write_text(json.dumps(example()), encoding="utf-8")
+    staging = config_path.parent / "stage"
+    staging.mkdir()
+    modified = config_path.parent / "fleet-template.json"
+    original = json.loads(committed_bundle_bytes()["wd-fleet.json"])
+    original["tools_supervisor"]["launcher_script"] = r"C:\Other\start-wd-codex-tools.ps1"
+    modified.write_text(json.dumps(original), encoding="utf-8")
+
+    result = read_staged_bundle(config_path, staging, modified)
+
+    assert result.returncode != 0
+    assert "does not use its expected source root" in result.stderr
+    assert list(staging.iterdir()) == []

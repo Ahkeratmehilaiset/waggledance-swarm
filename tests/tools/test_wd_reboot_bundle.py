@@ -5049,7 +5049,10 @@ catch {{
 )
 def test_lane_generation_attestation_rejects_reparse_bundle_before_read(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The child uses Windows PowerShell even when pytest starts in PowerShell 7.
+    monkeypatch.setenv("PSMODULEPATH", str(Path(WINDOWS_POWERSHELL).parent / "Modules"))
     launcher_path = REBOOT / "start-wd-all.ps1"
     launcher_text = launcher_path.read_text(encoding="utf-8")
     attestation_text = launcher_text.split(
@@ -7332,9 +7335,86 @@ def test_deployed_wrappers_preserve_named_parameters() -> None:
     )
     assert "Set-WdFleetWindowsPowerShellModulePath" in start_all
     assert start_all.count("'--inheritEnvironment'") == 2
-    assert (
-        r"C:\Python\start-wd-all.ps1 -Auto'" in text
+
+
+@pytest.mark.skipif(
+    WINDOWS_POWERSHELL is None,
+    reason="Windows PowerShell is unavailable",
+)
+@pytest.mark.parametrize(
+    "machine_root",
+    [r"C:\Python", "C:\\Fleet Root\\Ty\u00f6's $layout"],
+    ids=["legacy", "portable"],
+)
+def test_machine_root_is_used_for_cli_version_receipt_and_restore_command(
+    machine_root: str,
+) -> None:
+    root = machine_root.replace("'", "''")
+    launcher = str(REBOOT / "start-wd-all.ps1").replace("'", "''")
+    deployer = str(REBOOT / "Deploy-WdRebootBundle.ps1").replace("'", "''")
+    result = _run_powershell(
+        f"""
+$ErrorActionPreference = 'Stop'
+$machineRoot = '{root}'
+$machineFull = $machineRoot
+
+function Read-FixtureAst([string] $File) {{
+  $tokens = $null
+  $errors = $null
+  $ast = [Management.Automation.Language.Parser]::ParseFile($File, [ref]$tokens, [ref]$errors)
+  if ($errors.Count) {{ throw "Failed to parse $File" }}
+  return $ast
+}}
+$launcher = Read-FixtureAst '{launcher}'
+$versionPaths = @($launcher.FindAll({{
+  param($node)
+  $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+    $node.Left.Extent.Text -cin @('$cliVersionPath', '$cliVersionTemporary')
+}}, $true))
+if ($versionPaths.Count -ne 2) {{ throw 'Expected one receipt path and one temporary path' }}
+. ([scriptblock]::Create(($versionPaths.Extent.Text -join [Environment]::NewLine)))
+
+$deployer = Read-FixtureAst '{deployer}'
+$restore = @($deployer.FindAll({{
+  param($node)
+  $node -is [Management.Automation.Language.CommandAst] -and
+    $node.GetCommandName() -ceq 'Write-Host' -and
+    $node.Extent.Text.Contains(' -ExecutionPolicy Bypass -File ') -and
+    $node.Extent.Text.Contains(' -Auto')
+}}, $true))
+if ($restore.Count -ne 1) {{ throw 'Expected one printed restore command' }}
+# Capture the printed command. Parse its arguments without invoking it.
+function Write-Host([string] $Object) {{ $Object }}
+$command = & ([scriptblock]::Create($restore[0].Extent.Text))
+$tokens = $null
+$errors = $null
+$parsed = [Management.Automation.Language.Parser]::ParseInput($command, [ref]$tokens, [ref]$errors)
+if ($errors.Count) {{ throw 'Printed restore command is invalid PowerShell' }}
+$arguments = $parsed.EndBlock.Statements[0].PipelineElements[0].CommandElements
+$record = [ordered]@{{
+  receipt = $cliVersionPath
+  temporary_is_sibling = $cliVersionTemporary -ceq "$cliVersionPath.$PID.tmp"
+  command = $arguments[0].Value
+  argument_count = $arguments.Count - 1
+  file_switch = $arguments[4].ParameterName
+  file_path = $arguments[5].Value
+  auto_switch = $arguments[6].ParameterName
+}}
+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($record | ConvertTo-Json -Compress)))
+""",
+        check=False,
+        executable=WINDOWS_POWERSHELL,
     )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(base64.b64decode(result.stdout)) == {
+        "receipt": str(Path(machine_root) / "WD_CLI_VERSIONS_CURRENT.json"),
+        "temporary_is_sibling": True,
+        "command": "powershell",
+        "argument_count": 6,
+        "file_switch": "File",
+        "file_path": str(Path(machine_root) / "start-wd-all.ps1"),
+        "auto_switch": "Auto",
+    }
 
 
 @pytest.mark.skipif(

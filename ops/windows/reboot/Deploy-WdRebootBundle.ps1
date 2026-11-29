@@ -2407,7 +2407,10 @@ catch {
 Write-Host ''
 Write-Host 'WD reboot bundle installed and verified.' -ForegroundColor Green
 Write-Host 'One-line restore:'
-Write-Host '  powershell -NoProfile -ExecutionPolicy Bypass -File C:\Python\start-wd-all.ps1 -Auto'
+Write-Host (
+    "  powershell -NoProfile -ExecutionPolicy Bypass -File '{0}' -Auto" -f
+    (Join-Path $machineFull 'start-wd-all.ps1').Replace("'", "''")
+)
 if ($backedUp) {
     Write-Host "Previous machine-local launchers were backed up to: $backupRoot"
 }

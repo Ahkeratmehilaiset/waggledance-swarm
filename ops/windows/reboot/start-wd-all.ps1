@@ -3876,7 +3876,7 @@ try {
     -Wrapper (Join-Path $PSScriptRoot 'Invoke-WdBridgePython.ps1') -Skip:$SkipCliUpdate
   $grokUpdateStatus = [string]$grokUpdateRecord.update_status
   Write-Host ("  grok update: {0}" -f $grokUpdateStatus)
-  $cliVersionPath = 'C:\Python\WD_CLI_VERSIONS_CURRENT.json'
+  $cliVersionPath = Join-Path $machineRoot 'WD_CLI_VERSIONS_CURRENT.json'
   $cliVersionTemporary = "$cliVersionPath.$PID.tmp"
   $cliVersionRecord = [ordered]@{
     schema_version = 1

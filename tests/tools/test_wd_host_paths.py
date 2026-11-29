@@ -340,3 +340,170 @@ def test_unexpected_template_path_fails_before_staging(config_path):
     assert result.returncode != 0
     assert "does not use its expected source root" in result.stderr
     assert list(staging.iterdir()) == []
+
+
+STAGE_BUNDLE = r"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$src = $env:WD_TEST_HOST_REBOOT
+. (Join-Path $src 'WdHostPaths.ps1')
+$tokens = $null
+$errors = $null
+$deploy = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $src 'Deploy-WdRebootBundle.ps1'), [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'Deployment script did not parse.' }
+foreach ($name in @('Resolve-FullPath', 'Assert-WdPathWithoutReparse',
+        'Initialize-WdHostBundleStage', 'Assert-WdHostConfigManifestBinding',
+        'Get-RelativeFileHashMap')) {
+    $definition = $deploy.Find({
+        param($statement)
+        $statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $statement.Name -ceq $name
+    }, $true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+
+# Executable fixtures are ordinary data files. No interpreter is run.
+function Resolve-WdBridgePythonExecutable {
+    param([Parameter(Mandatory)] [string] $ConfiguredPath)
+    $file = Assert-WdPathWithoutReparse -Path $ConfiguredPath -TrustedRoot 'C:\' -ExpectedType Leaf
+    [pscustomobject]@{ Path = $file; Sha256 = (Get-FileHash -LiteralPath $file).Hash }
+}
+
+$root = $env:WD_TEST_HOST_STAGE
+$stageInputs = @{
+    Root = $root
+    HostConfigPath = $env:WD_TEST_HOST_JSON
+    MachineRoot = $env:WD_TEST_HOST_MACHINE_ROOT
+    BundleStore = $env:WD_TEST_HOST_BUNDLE_STORE
+}
+$stage = Initialize-WdHostBundleStage @stageInputs
+if ($env:WD_TEST_HOST_PREVIOUS_SHA) {
+    $saved = [pscustomobject]@{ host_config_sha256 = $env:WD_TEST_HOST_PREVIOUS_SHA }
+    Assert-WdHostConfigManifestBinding -Manifest $saved -ConfigSha256 $stage.ConfigSha256
+}
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+[ordered]@{
+    ConfigSha256 = $stage.ConfigSha256
+    BuildPython = $stage.BuildPython.Path
+    RuntimePython = $stage.RuntimePython.Path
+    Files = Get-RelativeFileHashMap $root
+} | ConvertTo-Json -Depth 5 -Compress
+"""
+
+
+@pytest.fixture
+def stage_fixture(config_path):
+    root = config_path.parent
+    stage = root / "stage"
+    stage.mkdir()
+    source_python = root / "build-python.exe"
+    runtime_python = root / "runtime-python.exe"
+    source_git = root / "build-git.exe"
+    runtime_git = root / "runtime-git.exe"
+    for path, content in (
+        (source_python, b"python executable fixture"),
+        (runtime_python, b"python executable fixture"),
+        (source_git, b"git executable fixture"),
+        (runtime_git, b"git executable fixture"),
+    ):
+        path.write_bytes(content)
+
+    files = committed_bundle_bytes()
+    fleet = json.loads(files["wd-fleet.json"])
+    supervisor = json.loads(files["wd_supervisor_loop.json"])
+    fleet["git_executable"] = supervisor["watchers"]["git_executable"] = str(source_git)
+    fleet["bridge_python"]["executable"] = str(source_python)
+    fleet["tools_supervisor"]["python_executable"] = str(source_python)
+    supervisor["tools_consumer"]["python_executable"] = str(source_python)
+
+    values = example()
+    values["bridge_python_executable"] = str(runtime_python)
+    values["git_executable"] = str(runtime_git)
+    config_path.write_text(json.dumps(values), encoding="utf-8")
+    for name, data in (("wd-fleet.json", fleet), ("wd_supervisor_loop.json", supervisor)):
+        (stage / name).write_text(json.dumps(data), encoding="utf-8")
+    return stage, source_python, runtime_python, runtime_git, values
+
+
+def run_stage_fixture(config_path, stage, values, previous_sha="", *, machine_override=None):
+    return run_host_test(
+        config_path,
+        STAGE_BUNDLE,
+        WD_TEST_HOST_STAGE=str(stage),
+        WD_TEST_HOST_MACHINE_ROOT=machine_override or values["machine_root"],
+        WD_TEST_HOST_BUNDLE_STORE=values["bundle_store"],
+        WD_TEST_HOST_PREVIOUS_SHA=previous_sha,
+    )
+
+
+def test_host_staging_uses_committed_build_python_and_hashes_rendered_files(
+    config_path, stage_fixture,
+):
+    stage, build_python, runtime_python, _, values = stage_fixture
+    config_sha = hashlib.sha256(config_path.read_bytes()).hexdigest()
+    result = run_stage_fixture(config_path, stage, values, config_sha)
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {
+        "ConfigSha256": config_sha,
+        "BuildPython": str(build_python),
+        "RuntimePython": str(runtime_python),
+        "Files": {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest().upper()
+            for path in stage.iterdir()
+        },
+    }
+    fleet = json.loads((stage / "wd-fleet.json").read_bytes())
+    assert fleet["bridge_python"]["executable"] == str(runtime_python)
+    assert fleet["git_executable"] == values["git_executable"]
+
+
+@pytest.mark.parametrize("entry", ["python", "git", "root"])
+def test_host_staging_rejects_unapproved_input_before_changing_templates(
+    config_path, stage_fixture, entry,
+):
+    stage, _, runtime_python, runtime_git, values = stage_fixture
+    before = {path.name: path.read_bytes() for path in stage.iterdir()}
+    override = None
+    if entry == "python":
+        runtime_python.write_bytes(b"different python fixture")
+        error = "Relocated bridge Python differs"
+    elif entry == "git":
+        runtime_git.write_bytes(b"different git fixture")
+        error = "Relocated Git differs"
+    else:
+        override = r"C:\Another Machine Root"
+        error = "machine root and bundle store must match"
+
+    result = run_stage_fixture(config_path, stage, values, machine_override=override)
+
+    assert result.returncode != 0
+    assert error in result.stderr
+    assert {path.name: path.read_bytes() for path in stage.iterdir()} == before
+
+
+def test_host_staging_refuses_configuration_hash_drift(config_path, stage_fixture):
+    stage, _, _, _, values = stage_fixture
+    before = config_path.read_bytes()
+    previous_sha = hashlib.sha256(before).hexdigest()
+    config_path.write_bytes(before + b"\n")
+
+    result = run_stage_fixture(config_path, stage, values, previous_sha)
+
+    assert result.returncode != 0
+    assert "staged bundle host configuration hash differs" in result.stderr
+
+
+def test_host_staging_is_explicit_and_precedes_existing_bundle_hash_and_launch():
+    source = (REBOOT / "Deploy-WdRebootBundle.ps1").read_text(encoding="utf-8")
+    assert source.index("if ($HostConfigPath -cne '' -and -not $StageOnly)") < source.index(
+        "$sourceRoot = Resolve-FullPath $PSScriptRoot"
+    )
+    assert source.index("$hostStage = Initialize-WdHostBundleStage") < source.index(
+        "$sourceHashes = Get-RelativeFileHashMap -Root $materializedRebootRoot"
+    )
+    assert "-PythonExecutable $bridgeBuildPython.Path" in source
+    assert source.index("Assert-WdHostConfigManifestBinding -Manifest $installedManifest") < (
+        source.index("if ($StageOnly) {\n    Write-Host ''")
+    )

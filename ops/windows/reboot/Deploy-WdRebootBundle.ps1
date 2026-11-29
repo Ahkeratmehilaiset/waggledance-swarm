@@ -40,7 +40,9 @@ param(
     # The ONE final operator signature stays out of band. An actual install (neither -StageOnly nor -DryRun)
     # must be given the exact pair that -StageOnly printed; otherwise it refuses before any machine file changes.
     [string] $ExpectedFinalCommit = '',
-    [string] $ExpectedFinalManifestHash = ''
+    [string] $ExpectedFinalManifestHash = '',
+    # Explicit preview input. The portable launcher integration is separate.
+    [string] $HostConfigPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -829,6 +831,75 @@ function Assert-WdRcoEnrollmentManifestBinding {
     }
 }
 
+function Initialize-WdHostBundleStage {
+    param(
+        [Parameter(Mandatory)] [string] $Root,
+        [Parameter(Mandatory)] [string] $HostConfigPath,
+        [Parameter(Mandatory)] [string] $MachineRoot,
+        [Parameter(Mandatory)] [string] $BundleStore
+    )
+
+    $fleetPath = Join-Path $Root 'wd-fleet.json'
+    $supervisorPath = Join-Path $Root 'wd_supervisor_loop.json'
+    $templates = @{
+        FleetBytes = [IO.File]::ReadAllBytes($fleetPath)
+        SupervisorBytes = [IO.File]::ReadAllBytes($supervisorPath)
+    }
+    $rendered = ConvertTo-WdHostBundleFiles @templates -HostConfigPath $HostConfigPath
+    if (-not $rendered.ConfigSha256) {
+        throw 'The explicitly selected host configuration is missing.'
+    }
+    if (-not $MachineRoot.Equals($rendered.Paths['machine_root'], [StringComparison]::OrdinalIgnoreCase) -or
+        -not $BundleStore.Equals($rendered.Paths['bundle_store'], [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The stage machine root and bundle store must match the host configuration.'
+    }
+
+    # The archive supplies the executable authority. The local file can only
+    # locate equal executable bytes and never chooses the build interpreter.
+    $legacyFleet = [Text.Encoding]::UTF8.GetString($templates.FleetBytes).TrimStart([char]0xFEFF) |
+        ConvertFrom-Json -ErrorAction Stop
+    $buildPython = Resolve-WdBridgePythonExecutable -ConfiguredPath $legacyFleet.bridge_python.executable
+    $runtimePython = Resolve-WdBridgePythonExecutable -ConfiguredPath $rendered.Paths['bridge_python_executable']
+    if ($buildPython.Sha256 -cne $runtimePython.Sha256) {
+        throw 'Relocated bridge Python differs from the executable selected by the committed fleet.'
+    }
+
+    $legacyGit = Assert-WdPathWithoutReparse -Path $legacyFleet.git_executable -TrustedRoot 'C:\' -ExpectedType Leaf
+    $runtimeGit = Assert-WdPathWithoutReparse -Path $rendered.Paths['git_executable'] -TrustedRoot 'C:\' -ExpectedType Leaf
+    if ((Get-FileHash -LiteralPath $legacyGit -Algorithm SHA256).Hash -cne
+        (Get-FileHash -LiteralPath $runtimeGit -Algorithm SHA256).Hash) {
+        throw 'Relocated Git differs from the executable selected by the committed fleet.'
+    }
+
+    # The caller hashes these private scratch copies before publishing a bundle.
+    [IO.File]::WriteAllBytes($fleetPath, $rendered.FleetBytes)
+    [IO.File]::WriteAllBytes($supervisorPath, $rendered.SupervisorBytes)
+    [pscustomobject]@{
+        ConfigSha256 = $rendered.ConfigSha256
+        BuildPython = $buildPython
+        RuntimePython = $runtimePython
+    }
+}
+
+function Assert-WdHostConfigManifestBinding {
+    param(
+        [Parameter(Mandatory)] [pscustomobject] $Manifest,
+        [AllowEmptyString()] [string] $ConfigSha256 = ''
+    )
+
+    $stored = $Manifest.PSObject.Properties['host_config_sha256']
+    if ($ConfigSha256 -ceq '') {
+        if ($null -ne $stored) {
+            throw 'This staged bundle requires its original host configuration.'
+        }
+        return
+    }
+    if ($ConfigSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+        $null -eq $stored -or $stored.Value -isnot [string] -or $stored.Value -cne $ConfigSha256) {
+        throw 'The staged bundle host configuration hash differs.'
+    }
+}
+
 function Get-RelativeFileHashMap {
     param([Parameter(Mandatory)] [string] $Root)
     $result = [ordered]@{}
@@ -1275,6 +1346,9 @@ $targetInvocation
 "@
 }
 
+if ($HostConfigPath -cne '' -and -not $StageOnly) {
+    throw 'An explicit host configuration requires -StageOnly until the portable launchers are integrated.'
+}
 $sourceRoot = Resolve-FullPath $PSScriptRoot
 $machineFull = Resolve-FullPath $MachineRoot
 $storeFull = Resolve-FullPath $BundleStore
@@ -1445,6 +1519,20 @@ if (-not (Test-Path -LiteralPath $identityRegistrySource -PathType Leaf)) {
     throw "commit archive is missing bridge identity registry: $identityRegistrySource"
 }
 
+. (Join-Path $materializedRebootRoot 'BridgeCodeContext.ps1')
+$hostStage = $null
+$hostConfigSha256 = ''
+if ($HostConfigPath -cne '') {
+    . (Join-Path $materializedRebootRoot 'WdHostPaths.ps1')
+    $hostStageInputs = @{
+        Root = $materializedRebootRoot
+        HostConfigPath = $HostConfigPath
+        MachineRoot = $machineFull
+        BundleStore = $storeFull
+    }
+    $hostStage = Initialize-WdHostBundleStage @hostStageInputs
+    $hostConfigSha256 = $hostStage.ConfigSha256
+}
 $sourceHashes = Get-RelativeFileHashMap -Root $materializedRebootRoot
 $sourcePaths = @{}
 foreach ($name in $sourceHashes.Keys) {
@@ -1474,7 +1562,6 @@ $sourcePaths[$identityRegistryRelative] = $identityRegistrySource
 
 # Pinned bridge communication-code package: exact-commit Python files plus
 # the hash-pinned wheel closure and its extracted site, all manifest-hashed.
-. (Join-Path $materializedRebootRoot 'BridgeCodeContext.ps1')
 $bridgeCodePackage = Get-WdBridgeCodePackageDefinition `
     -Path (Join-Path $materializedRebootRoot 'bridge-code-files.json')
 $bridgeCodeDefinition = $bridgeCodePackage.Definition
@@ -1527,14 +1614,19 @@ if (
 ) {
     throw 'fleet manifest is missing bridge_python.executable'
 }
-$bridgePython = Resolve-WdBridgePythonExecutable `
-    -ConfiguredPath ([string]$bridgePythonProperty.Value.executable)
+if ($null -eq $hostStage) {
+    $bridgePython = Resolve-WdBridgePythonExecutable -ConfiguredPath ([string]$bridgePythonProperty.Value.executable)
+    $bridgeBuildPython = $bridgePython
+} else {
+    $bridgePython = $hostStage.RuntimePython
+    $bridgeBuildPython = $hostStage.BuildPython
+}
 $bridgeWheelStaging = Join-Path $materializationRoot ([string]$bridgeCodeDefinition.wheel_store_relative)
 $bridgeSiteStaging = Join-Path $materializationRoot ([string]$bridgeCodeDefinition.python_site_relative)
 Write-Host 'Staging the hash-pinned bridge Python dependency closure...'
 $bridgePythonStage = Install-WdBridgePythonSite `
     -Definition $bridgeCodeDefinition `
-    -PythonExecutable $bridgePython.Path `
+    -PythonExecutable $bridgeBuildPython.Path `
     -WheelDirectory $bridgeWheelStaging `
     -SiteDirectory $bridgeSiteStaging `
     -WorkDirectory (Join-Path $materializationRoot 'python-work') `
@@ -1632,6 +1724,9 @@ if ($null -ne $manualActivation) {
     $manifestObject['manual_execution'] = $manualActivation
 }
 Add-WdRcoEnrollmentToManifest -Manifest $manifestObject -Enrollment $rcoEnrollment
+if ($hostConfigSha256 -cne '') {
+    $manifestObject['host_config_sha256'] = $hostConfigSha256
+}
 
 Write-Host "WD reboot bundle source: $branch@$head"
 Write-Host "Install target: $targetRoot"
@@ -1786,6 +1881,7 @@ if (
 Assert-WdManualExecutionManifestBinding -Deployment $installedManifest -ExpectedActivation $manualActivation `
     -SourceCommit $head -DefinitionHash $bridgeCodePackage.Hash -Definition $bridgeCodeDefinition -FleetAgentNames $manualFleetAgents
 Assert-WdRcoEnrollmentManifestBinding -Deployment $installedManifest -ExpectedEnrollment $rcoEnrollment -SourceCommit $head
+Assert-WdHostConfigManifestBinding -Manifest $installedManifest -ConfigSha256 $hostConfigSha256
 $installedHashProperties = @($installedManifest.files.PSObject.Properties)
 if ($installedHashProperties.Count -ne $sourceHashes.Count) {
     throw "installed reboot bundle file set does not match commit $head"
@@ -1844,7 +1940,11 @@ if ($StageOnly) {
     Write-Host ('  deployment manifest sha256: {0}' -f $installedManifestHash)
     Write-Host ('  final pair to pin (an operator input, not a signature): -ExpectedFinalCommit {0} -ExpectedFinalManifestHash {1}' -f $head, $installedManifestHash)
     Write-Host '  untouched: machine wrappers, data copies, reboot state pointers, integrity files, Grok resolution, scheduled tasks, live supervisor, watchers and sessions.'
-    Write-Host '  activation is a separate cold switch: run this installer without -StageOnly only after the supervisor task is disabled and its invocation has exited.'
+    if ($null -eq $hostStage) {
+        Write-Host '  activation is a separate cold switch: run this installer without -StageOnly only after the supervisor task is disabled and its invocation has exited.'
+    } else {
+        Write-Host '  host configuration preview: activation requires the portable launcher integration.'
+    }
     return
 }
 

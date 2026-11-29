@@ -252,7 +252,7 @@ function ConvertTo-WdHostBundleFiles {
     if ($PSBoundParameters.ContainsKey('HostConfigPath')) { $resolveArgs.HostConfigPath = $HostConfigPath }
     $layout = Resolve-WdHostPaths @resolveArgs
     if ($null -eq $layout.ConfigSha256) {
-        return [pscustomobject]@{ FleetBytes = $FleetBytes; SupervisorBytes = $SupervisorBytes; ConfigSha256 = $null }
+        return [pscustomobject]@{ FleetBytes = $FleetBytes; SupervisorBytes = $SupervisorBytes; ConfigSha256 = $null; Paths = $layout.Paths }
     }
     $legacy = Get-WdLegacyHostPaths -Fleet $fleet -Supervisor $supervisor
     $legacyRecoveryRoot = [IO.Path]::GetDirectoryName($legacy['handshake_root'])
@@ -336,5 +336,6 @@ function ConvertTo-WdHostBundleFiles {
         FleetBytes = $encoding.GetBytes(($fleet | ConvertTo-Json -Depth 32) + [Environment]::NewLine)
         SupervisorBytes = $encoding.GetBytes(($supervisor | ConvertTo-Json -Depth 32) + [Environment]::NewLine)
         ConfigSha256 = $layout.ConfigSha256
+        Paths = $layout.Paths
     }
 }

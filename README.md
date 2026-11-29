@@ -200,10 +200,12 @@ Each capsule declares its blast radius, rate limits, sensors, and forbidden acti
 ```bash
 git clone https://github.com/Ahkeratmehilaiset/waggledance-swarm.git
 cd waggledance-swarm
-docker compose up -d
+docker compose -f docker-compose.yml -f docker-compose.no-llm.yml up --build --wait --wait-timeout 120
 ```
 
 Hologram view: http://localhost:8000/hologram | API docs: http://localhost:8000/docs
+
+This is the CPU quick start, the same command the Docker smoke job runs in CI. It needs Docker Compose v2.24 or newer, and no `.env`, model, GPU or provider account. It starts with `--stub`: the model adapter is substituted and the vector store is in memory, so semantic memory is not kept after the container stops. Use it for an installation smoke or a demo. Plain `docker compose up -d` starts the production command instead, which expects an Ollama service the container can reach. For that, the bundled Ollama overlay and the GPU overlay, see [`docs/deployment/DOCKER_QUICKSTART.md`](docs/deployment/DOCKER_QUICKSTART.md).
 
 ### Native
 

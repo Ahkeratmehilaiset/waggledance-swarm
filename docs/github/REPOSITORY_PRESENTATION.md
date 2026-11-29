@@ -69,7 +69,10 @@ provider behavior.
 * Capability-aware dispatch with synthetic 10k and 50k descriptor scale
   measurements.
 * MAGMA event/provenance/trust adapters and replay surfaces.
-* R22/R23 bridge substrate:
+* Multi-agent coding bridge: Codex and Claude lanes, plus an advisory
+  Grok helper, coordinate through one append-only event log, and pull
+  request approvals bind to the exact commit. Its substrate dates from
+  R22/R23:
   * wake-on-event coordination,
   * heartbeat for long tasks,
   * stale-claim release,
@@ -141,7 +144,11 @@ at 10k descriptors, 1745 agent objects spawned in 120 s) see the
   deployment-status guide.
 * `iterations/codex_scout_tasks/r22_2d_branch_isolation_baseline_2026_05_10.md`
   records the R22 branch-isolation measurement.
-* Latest local 10k/50k solver and group-call claim audit was run on 2026-05-10; the measured numbers are repeated in this document because `.codex-audit/` is scratch state, not a public release artifact.
+* The local 10k/50k solver and group-call claim audit of 2026-05-10 is
+  repeated in this document because `.codex-audit/` is scratch state,
+  not a public release artifact. The measurement of 2026-11-27 at commit
+  `95643d57` is in the `README.md` section "Measured (dated)" and in
+  `docs/benchmarks/release-claim-evidence.md`.
 
 ## Apply Metadata
 

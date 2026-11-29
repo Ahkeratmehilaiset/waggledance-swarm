@@ -4,6 +4,8 @@
 **Date:** 2026-05-05
 **Branch:** `phase18b/gap-miner-feedback`
 **Anchor:** `v3.10.1-gap-miner-feedback-alpha` candidate (PRERELEASE only). v3.8.0 remains GitHub Latest.
+**Release-line note:** release-line statements are as of 2026-05-05; the current release is in CHANGELOG.md.
+**Status note:** the dispatch follow-up landed in Phase 18C (#83); see `MINED_SOLVER_RUNTIME_DISPATCH_2026.md`.
 
 This document publishes the runtime gap-mining feedback loop that converts observed runtime gap signals into structured, auditable verdicts. It is an **engineering** record. It does not assert WaggleDance is faster, smarter, or otherwise superior to any external system. The mining contract is fail-closed: every signal lands on exactly one of six verdicts.
 

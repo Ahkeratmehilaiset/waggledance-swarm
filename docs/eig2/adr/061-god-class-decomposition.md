@@ -2,7 +2,9 @@
 
 * Status: **substrate-only landing** (contract + ADR pinned; implementation deferred)
 * Date: 2026-05-12
-* Related: PR #284 (L51 fan-in contracts), ADR-036 (L36 Container @cached_property pin)
+* Related: PR #284 (L51 fan-in contracts), PR #294 (L36 Container @cached_property pin)
+
+Status note (v3.14.0, 2026-11-28): the sizes below are the 2026-05-12 measurement; at v3.14.0 `waggledance/bootstrap/container.py` has 1289 lines and 46 `@cached_property` accessors and `waggledance/core/autonomy/runtime.py` is about 74 KB. The decomposition has not been done. The `.tmp-claude-1000-obs/` artifacts cited here are local, untracked session files and are not in the repository.
 
 ## Context
 
@@ -60,7 +62,7 @@ Same composition pattern.
 Pinned in `docs/eig2/contracts/god_class_decomposition.json` and verified by `tests/contracts/test_god_class_decomposition.py`.
 
 1. **Public surface preserved.** External callers (tests, services) MUST be able to do `from waggledance.bootstrap.container import Container; c.llm`, `c.control_plane_db`, etc. No symbol rename.
-2. **@cached_property pin honored.** Per ADR-036 (PR #294) — each sub-module preserves the decorator on the 39 service accessors.
+2. **@cached_property pin honored.** Per PR #294 (L36 Container @cached_property pin) — each sub-module preserves the decorator on the 39 service accessors.
 3. **L51 contract test gates field shape.** PR #284's `test_fan_in_public_surface_contracts` continues to pass on every split PR.
 4. **No transitive-depth claim.** ADR explicitly forecloses "this saves cold-boot time" — the claim is blast-radius reduction only.
 5. **Incremental landing.** 5 sub-module PRs for container + 3 for autonomy/runtime = 8 PRs total. Each independently mergeable.

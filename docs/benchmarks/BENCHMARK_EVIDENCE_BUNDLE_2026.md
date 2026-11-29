@@ -4,6 +4,7 @@
 **Date:** 2026-05-05
 **Branch:** `phase18a/benchmark-externalization-schema`
 **Anchor:** `v3.10.0-benchmark-schema-alpha` candidate (PRERELEASE only). v3.8.0 remains GitHub Latest.
+**Release-line note:** release-line statements are as of 2026-05-05; the current release is in CHANGELOG.md.
 
 This document publishes the location, layout, and reproduction commands of the canonical Phase 18A benchmark evidence bundle. The bundle itself is the source of truth; this document is a thin index.
 

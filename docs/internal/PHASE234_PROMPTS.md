@@ -1,5 +1,7 @@
 PHASE 2 PROMPT — BATCH PIPELINE
 =================================
+Historical prompts (Phases 2-4, early March 2026). Do not execute; 'CLAUDE.md' means the old spec now at docs/internal.
+
 Give this to Claude Code AFTER Phase 1 is complete and tested.
 
 ---

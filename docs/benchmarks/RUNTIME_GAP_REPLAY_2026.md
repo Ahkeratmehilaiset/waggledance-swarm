@@ -2,6 +2,7 @@
 
 **Status:** PRERELEASE candidate `v3.10.3-runtime-gap-replay-alpha`. Not GitHub Latest.
 **Released as:** prerelease only. `v3.8.0` remains GitHub Latest. `v3.10.2-mined-solver-dispatch-alpha` remains the previous prerelease.
+**Release-line note:** release-line statements are as of 2026-05-06; the current release is in CHANGELOG.md.
 **Phase 18D (immediately prior):** docs-only PR; no tag created.
 
 ## Why this phase exists
@@ -22,7 +23,7 @@ persisted runtime gap events        (runtime_gap_signals,
     -> LowRiskSolverDispatcher.dispatch_by_features
 ```
 
-* Runtime gap events are persisted as durable rows with deterministic `event_id`s, content-derived `provenance_hash`es, and a versioned schema discriminator (`phase18e.runtime_gap_event.v1`). No new table; no `ALTER TABLE`; existing schema v3 unchanged.
+* Runtime gap events are persisted as durable rows with deterministic `event_id`s, content-derived `provenance_hash`es, and a versioned schema discriminator (`phase18e.runtime_gap_event.v1`). No new table; no `ALTER TABLE`; existing schema v4 unchanged (the `runtime_gap_signals` table dates from the Phase 12 schema v3).
 * Replay is idempotent at two layers: persistence (same `event_id` skipped) and runtime registration (`upsert_*` no-op on second call).
 * All six low-risk allowlist families register; 18 / 18 deterministic dispatch cases hit through the real capability-aware dispatcher with `reason = "hit_by_features"`.
 * Non-allowlisted events (insufficient evidence, out-of-family, high-risk, builder-handoff, duplicate) and malformed events (corrupt JSON, missing field, bad schema_version, forbidden field) never become executable runtime solvers.

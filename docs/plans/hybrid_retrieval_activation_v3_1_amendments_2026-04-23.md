@@ -5,6 +5,7 @@
 **Source:** GPT-5 round-3 review (`docs/plans/GPT_response3.txt`)
 **Applies to:** `docs/plans/hybrid_retrieval_activation_v3_2026-04-23.md`
 **Status:** Implementation-active. These tweaks must land during Phase A and B.
+**Status note (2026-11-28):** Phase A and B done 2026-04-23; D-1 candidate mode live; D-2 not executed (see `phase_D_decision_v2_2026-04-23.md`).
 
 GPT round-3 verdict: **"Begin Phase A.1 with 7 implementation tweaks; no v4 needed."**
 

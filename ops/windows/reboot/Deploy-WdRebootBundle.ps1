@@ -42,7 +42,9 @@ param(
     [string] $ExpectedFinalCommit = '',
     [string] $ExpectedFinalManifestHash = '',
     # Explicit preview input. The portable launcher integration is separate.
-    [string] $HostConfigPath = ''
+    [string] $HostConfigPath = '',
+    [string] $HostTrustPath = '',
+    [string] $ExpectedHostTrustSha256 = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -591,7 +593,10 @@ function Read-Utf8DeploymentSnapshot {
 }
 
 function Read-WdManualExecutionApprovalText {
-    param([Parameter(Mandatory)] [string] $Path)
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [string] $ExpectedSha256 = ''
+    )
     if ($Path -cnotmatch '^[Cc]:[\\/]') {
         throw 'manual execution approval record must use an absolute persistent C: path'
     }
@@ -640,6 +645,18 @@ namespace WaggleDance {
             throw 'manual execution approval record must contain 1 to 16384 UTF-8 bytes'
         }
         $utf8 = New-Object Text.UTF8Encoding($false, $true)
+        if ($ExpectedSha256 -cne '') {
+            $digest = [Security.Cryptography.SHA256]::Create()
+            try {
+                $actual = [BitConverter]::ToString($digest.ComputeHash($bytes, 0, $count)).Replace('-', '')
+            }
+            finally {
+                $digest.Dispose()
+            }
+            if ($actual -cne $ExpectedSha256.ToUpperInvariant()) {
+                throw 'Host stage trust record SHA-256 differs from the independent pin.'
+            }
+        }
         $text = $utf8.GetString($bytes, 0, $count)
         if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
         return $text
@@ -831,12 +848,103 @@ function Assert-WdRcoEnrollmentManifestBinding {
     }
 }
 
+function Read-WdHostStageTrust {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [string] $ExpectedSha256
+    )
+
+    if ($ExpectedSha256 -cnotmatch '^[0-9A-Fa-f]{64}$') {
+        throw 'Host stage trust requires an independent SHA-256.'
+    }
+    $text = Read-WdManualExecutionApprovalText -Path $Path -ExpectedSha256 $ExpectedSha256
+    $trust = ConvertFrom-Json -InputObject $text -ErrorAction Stop
+    $fields = @(
+        'schema', 'source_commit', 'primary_repo_root', 'git_executable',
+        'git_sha256', 'python_executable', 'python_sha256'
+    )
+    $names = @($trust.PSObject.Properties | ForEach-Object { $_.Name })
+    if ($names.Count -ne $fields.Count -or @($names | Where-Object { $_ -cnotin $fields }).Count) {
+        throw 'Host stage trust contains missing or unsupported fields.'
+    }
+    foreach ($name in $fields) {
+        $value = $trust.PSObject.Properties[$name].Value
+        if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) {
+            throw "Invalid host stage trust field '$name'."
+        }
+    }
+    if ($trust.schema -cne 'wd.host-stage-trust.v1' -or
+        $trust.source_commit -cnotmatch '^[0-9a-f]{40}$' -or
+        $trust.git_sha256 -cnotmatch '^[0-9A-Fa-f]{64}$' -or
+        $trust.python_sha256 -cnotmatch '^[0-9A-Fa-f]{64}$') {
+        throw 'Host stage trust schema, commit or executable SHA-256 is invalid.'
+    }
+
+    $sourceRoot = Assert-WdPathWithoutReparse -Path $trust.primary_repo_root -TrustedRoot 'C:\' -ExpectedType Directory
+    if ($sourceRoot -ieq 'C:\' -or -not $sourceRoot.Equals($trust.primary_repo_root, [StringComparison]::OrdinalIgnoreCase) -or
+        $sourceRoot -match '(?i)\\[^\\]+\.zip(?:\\|$)' -or
+        ([IO.DriveInfo]::new('C:\')).DriveType -ne [IO.DriveType]::Fixed) {
+        throw 'Host stage trust requires a canonical persistent C: repository root.'
+    }
+    foreach ($tempPath in @([IO.Path]::GetTempPath(), $env:TEMP, $env:TMP)) {
+        if ([string]::IsNullOrWhiteSpace($tempPath)) { continue }
+        $tempRoot = [IO.Path]::GetFullPath($tempPath).TrimEnd('\')
+        if ($sourceRoot.Equals($tempRoot, [StringComparison]::OrdinalIgnoreCase) -or
+            $sourceRoot.StartsWith($tempRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Host stage trust cannot use a repository in a temporary directory.'
+        }
+    }
+
+    [pscustomobject]@{
+        Sha256 = $ExpectedSha256.ToLowerInvariant()
+        SourceCommit = $trust.source_commit
+        SourceRoot = $sourceRoot
+        GitPath = $trust.git_executable
+        GitSha256 = $trust.git_sha256.ToUpperInvariant()
+        PythonPath = $trust.python_executable
+        PythonSha256 = $trust.python_sha256.ToUpperInvariant()
+    }
+}
+
+function Open-WdHostStageExecutable {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [string] $ExpectedSha256
+    )
+
+    if ($ExpectedSha256 -cnotmatch '^[0-9A-F]{64}$' -or $Path -cnotmatch '^[Cc]:\\') {
+        throw 'Host stage executable requires an absolute C: path and an exact SHA-256.'
+    }
+    $full = Assert-WdPathWithoutReparse -Path $Path -TrustedRoot 'C:\' -ExpectedType Leaf
+    if (-not $full.Equals($Path, [StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetExtension($full) -ine '.exe') {
+        throw 'Host stage executable must use its canonical .exe path.'
+    }
+    $stream = [IO.File]::Open($full, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $openedPath = [WaggleDance.WdManualApprovalFileV1]::FinalPath($stream.SafeFileHandle)
+        if (-not $openedPath.StartsWith('\\?\', [StringComparison]::Ordinal) -or
+            -not $openedPath.Substring(4).Equals($full, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Host stage executable opened handle differs from its checked path.'
+        }
+        if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -cne $ExpectedSha256) {
+            throw 'Host stage executable SHA-256 differs from independent trust.'
+        }
+        return $stream
+    }
+    catch {
+        $stream.Dispose()
+        throw
+    }
+}
+
 function Initialize-WdHostBundleStage {
     param(
         [Parameter(Mandatory)] [string] $Root,
         [Parameter(Mandatory)] [string] $HostConfigPath,
         [Parameter(Mandatory)] [string] $MachineRoot,
-        [Parameter(Mandatory)] [string] $BundleStore
+        [Parameter(Mandatory)] [string] $BundleStore,
+        [pscustomobject] $HostTrust = $null
     )
 
     $fleetPath = Join-Path $Root 'wd-fleet.json'
@@ -854,21 +962,41 @@ function Initialize-WdHostBundleStage {
         throw 'The stage machine root and bundle store must match the host configuration.'
     }
 
-    # The archive supplies the executable authority. The local file can only
-    # locate equal executable bytes and never chooses the build interpreter.
-    $legacyFleet = [Text.Encoding]::UTF8.GetString($templates.FleetBytes).TrimStart([char]0xFEFF) |
-        ConvertFrom-Json -ErrorAction Stop
-    $buildPython = Resolve-WdBridgePythonExecutable -ConfiguredPath $legacyFleet.bridge_python.executable
-    $runtimePython = Resolve-WdBridgePythonExecutable -ConfiguredPath $rendered.Paths['bridge_python_executable']
-    if ($buildPython.Sha256 -cne $runtimePython.Sha256) {
-        throw 'Relocated bridge Python differs from the executable selected by the committed fleet.'
-    }
+    if ($null -ne $HostTrust) {
+        foreach ($pair in @(
+                @('primary_repo_root', 'SourceRoot'),
+                @('git_executable', 'GitPath'),
+                @('bridge_python_executable', 'PythonPath')
+            )) {
+            $path = [string]$rendered.Paths[$pair[0]]
+            if (-not $path.Equals([string]$HostTrust.PSObject.Properties[$pair[1]].Value, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "The host layout does not match independent trust for '$($pair[0])'."
+            }
+        }
+        $gitPin = Open-WdHostStageExecutable -Path $HostTrust.GitPath -ExpectedSha256 $HostTrust.GitSha256
+        $gitPin.Dispose()
+        $buildPython = Resolve-WdBridgePythonExecutable -ConfiguredPath $HostTrust.PythonPath
+        if ($buildPython.Sha256 -cne $HostTrust.PythonSha256) {
+            throw 'Bridge Python SHA-256 differs from independent trust.'
+        }
+        $runtimePython = $buildPython
+    } else {
+        # The archive supplies the executable authority. The local file can only
+        # locate equal executable bytes and never chooses the build interpreter.
+        $legacyFleet = [Text.Encoding]::UTF8.GetString($templates.FleetBytes).TrimStart([char]0xFEFF) |
+            ConvertFrom-Json -ErrorAction Stop
+        $buildPython = Resolve-WdBridgePythonExecutable -ConfiguredPath $legacyFleet.bridge_python.executable
+        $runtimePython = Resolve-WdBridgePythonExecutable -ConfiguredPath $rendered.Paths['bridge_python_executable']
+        if ($buildPython.Sha256 -cne $runtimePython.Sha256) {
+            throw 'Relocated bridge Python differs from the executable selected by the committed fleet.'
+        }
 
-    $legacyGit = Assert-WdPathWithoutReparse -Path $legacyFleet.git_executable -TrustedRoot 'C:\' -ExpectedType Leaf
-    $runtimeGit = Assert-WdPathWithoutReparse -Path $rendered.Paths['git_executable'] -TrustedRoot 'C:\' -ExpectedType Leaf
-    if ((Get-FileHash -LiteralPath $legacyGit -Algorithm SHA256).Hash -cne
-        (Get-FileHash -LiteralPath $runtimeGit -Algorithm SHA256).Hash) {
-        throw 'Relocated Git differs from the executable selected by the committed fleet.'
+        $legacyGit = Assert-WdPathWithoutReparse -Path $legacyFleet.git_executable -TrustedRoot 'C:\' -ExpectedType Leaf
+        $runtimeGit = Assert-WdPathWithoutReparse -Path $rendered.Paths['git_executable'] -TrustedRoot 'C:\' -ExpectedType Leaf
+        if ((Get-FileHash -LiteralPath $legacyGit -Algorithm SHA256).Hash -cne
+            (Get-FileHash -LiteralPath $runtimeGit -Algorithm SHA256).Hash) {
+            throw 'Relocated Git differs from the executable selected by the committed fleet.'
+        }
     }
 
     # The caller hashes these private scratch copies before publishing a bundle.
@@ -884,9 +1012,19 @@ function Initialize-WdHostBundleStage {
 function Assert-WdHostConfigManifestBinding {
     param(
         [Parameter(Mandatory)] [pscustomobject] $Manifest,
-        [AllowEmptyString()] [string] $ConfigSha256 = ''
+        [AllowEmptyString()] [string] $ConfigSha256 = '',
+        [AllowEmptyString()] [string] $TrustSha256 = ''
     )
 
+    $storedTrust = $Manifest.PSObject.Properties['host_trust_sha256']
+    if ($TrustSha256 -ceq '') {
+        if ($null -ne $storedTrust) {
+            throw 'This staged bundle requires its original independent host trust record.'
+        }
+    } elseif ($TrustSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+        $null -eq $storedTrust -or $storedTrust.Value -isnot [string] -or $storedTrust.Value -cne $TrustSha256) {
+        throw 'The staged bundle host trust hash differs.'
+    }
     $stored = $Manifest.PSObject.Properties['host_config_sha256']
     if ($ConfigSha256 -ceq '') {
         if ($null -ne $stored) {
@@ -918,17 +1056,24 @@ function Get-RelativeFileHashMap {
 function Invoke-GitCapture {
     param(
         [Parameter(Mandatory)] [string] $Worktree,
-        [Parameter(Mandatory)] [string[]] $ArgumentList
+        [Parameter(Mandatory)] [string[]] $ArgumentList,
+        [string] $Executable = 'git',
+        [string] $ExpectedExecutableSha256 = ''
     )
 
+    $gitPin = $null
+    if ($ExpectedExecutableSha256 -cne '') {
+        $gitPin = Open-WdHostStageExecutable -Path $Executable -ExpectedSha256 $ExpectedExecutableSha256
+    }
     $previousPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $output = @(& git -C $Worktree @ArgumentList 2>&1)
+        $output = @(& $Executable -C $Worktree @ArgumentList 2>&1)
         $exitCode = $LASTEXITCODE
     }
     finally {
         $ErrorActionPreference = $previousPreference
+        if ($null -ne $gitPin) { $gitPin.Dispose() }
     }
     return [pscustomobject]@{
         ExitCode = $exitCode
@@ -1417,7 +1562,19 @@ $persistentDriveRoot = [IO.Path]::GetPathRoot($machineFull)
     -ExpectedType Directory `
     -AllowMissing)
 
-$gitRootProbe = Invoke-GitCapture `
+$hostTrust = $null
+$hostTrustSha256 = ''
+$gitOptions = @{}
+if ($HostTrustPath -cne '' -or $ExpectedHostTrustSha256 -cne '') {
+    if ($HostConfigPath -ceq '' -or $HostTrustPath -ceq '' -or $ExpectedHostTrustSha256 -ceq '') {
+        throw 'Host stage trust requires an explicit host layout, trust path and independent SHA-256.'
+    }
+    $hostTrust = Read-WdHostStageTrust -Path $HostTrustPath -ExpectedSha256 $ExpectedHostTrustSha256
+    $hostTrustSha256 = $hostTrust.Sha256
+    $gitOptions = @{ Executable = $hostTrust.GitPath; ExpectedExecutableSha256 = $hostTrust.GitSha256 }
+}
+
+$gitRootProbe = Invoke-GitCapture @gitOptions `
     -Worktree $sourceRoot `
     -ArgumentList @('rev-parse', '--show-toplevel')
 $gitRoot = [string]$gitRootProbe.Text
@@ -1425,7 +1582,7 @@ if ($gitRootProbe.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($gitRoot)) {
     throw "reboot bundle is not inside the source-of-truth Git repository: $sourceRoot"
 }
 $gitRoot = Resolve-FullPath ([string]$gitRoot)
-$commonGitProbe = Invoke-GitCapture `
+$commonGitProbe = Invoke-GitCapture @gitOptions `
     -Worktree $gitRoot `
     -ArgumentList @('rev-parse', '--path-format=absolute', '--git-common-dir')
 $commonGit = [string]$commonGitProbe.Text
@@ -1433,11 +1590,18 @@ if ($commonGitProbe.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($commonGit))
     throw "could not resolve Git common directory for reboot source: $gitRoot"
 }
 $commonGit = Resolve-FullPath $commonGit
-$expectedCommonGit = Resolve-FullPath 'C:\Python\project2\.git'
+$expectedCommonGit = if ($null -ne $hostTrust) {
+    Assert-WdPathWithoutReparse -Path (Join-Path $hostTrust.SourceRoot '.git') -TrustedRoot 'C:\' -ExpectedType Directory
+} else {
+    Resolve-FullPath 'C:\Python\project2\.git'
+}
 if (-not $commonGit.Equals(
         $expectedCommonGit,
         [System.StringComparison]::OrdinalIgnoreCase
     )) {
+    if ($null -ne $hostTrust) {
+        throw 'Reboot source does not belong to the independently approved Git repository.'
+    }
     throw "reboot source is not a worktree of C:\Python\project2: $gitRoot"
 }
 
@@ -1455,7 +1619,7 @@ $bridgeCodeSourceFiles = @(
 if ($bridgeCodeSourceFiles.Count -lt 1) {
     throw 'bridge code package definition lists no python files'
 }
-$statusProbe = Invoke-GitCapture `
+$statusProbe = Invoke-GitCapture @gitOptions `
     -Worktree $gitRoot `
     -ArgumentList (@(
         'status',
@@ -1474,26 +1638,29 @@ if (@($relativeSource).Count -gt 0) {
     throw 'refusing to deploy uncommitted reboot or Tools bootstrap sources'
 }
 
-$headProbe = Invoke-GitCapture -Worktree $gitRoot -ArgumentList @('rev-parse', 'HEAD')
+$headProbe = Invoke-GitCapture @gitOptions -Worktree $gitRoot -ArgumentList @('rev-parse', 'HEAD')
 $head = [string]$headProbe.Text
 if ($headProbe.ExitCode -ne 0 -or $head -cnotmatch '^[0-9a-f]{40}$') {
     throw 'could not resolve the exact reboot-bundle commit'
 }
-$branchProbe = Invoke-GitCapture `
+if ($null -ne $hostTrust -and $head -cne $hostTrust.SourceCommit) {
+    throw 'Reboot source commit differs from independent host stage trust.'
+}
+$branchProbe = Invoke-GitCapture @gitOptions `
     -Worktree $gitRoot `
     -ArgumentList @('branch', '--show-current')
 if ($branchProbe.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($branchProbe.Text)) {
     throw 'could not resolve the reboot-bundle branch'
 }
 $branch = [string]$branchProbe.Text
-$upstreamProbe = Invoke-GitCapture `
+$upstreamProbe = Invoke-GitCapture @gitOptions `
     -Worktree $gitRoot `
     -ArgumentList @('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}')
 $upstream = [string]$upstreamProbe.Text
 if ($upstreamProbe.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($upstream)) {
     throw 'reboot-bundle branch has no upstream; push it before deployment'
 }
-$upstreamHeadProbe = Invoke-GitCapture `
+$upstreamHeadProbe = Invoke-GitCapture @gitOptions `
     -Worktree $gitRoot `
     -ArgumentList @('rev-parse', '@{u}')
 $upstreamHead = [string]$upstreamHeadProbe.Text
@@ -1520,7 +1687,7 @@ $materializationRoot = Assert-ChildPath `
 [void](New-Item -ItemType Directory -Path $materializationRoot -ErrorAction Stop)
 try {
 $archivePath = Join-Path $materializationRoot 'head.zip'
-$archiveProbe = Invoke-GitCapture `
+$archiveProbe = Invoke-GitCapture @gitOptions `
     -Worktree $gitRoot `
     -ArgumentList (@(
         '-c', 'core.autocrlf=false',
@@ -1573,6 +1740,7 @@ if ($HostConfigPath -cne '') {
         HostConfigPath = $HostConfigPath
         MachineRoot = $machineFull
         BundleStore = $storeFull
+        HostTrust = $hostTrust
     }
     $hostStage = Initialize-WdHostBundleStage @hostStageInputs
     $hostConfigSha256 = $hostStage.ConfigSha256
@@ -1668,13 +1836,22 @@ if ($null -eq $hostStage) {
 $bridgeWheelStaging = Join-Path $materializationRoot ([string]$bridgeCodeDefinition.wheel_store_relative)
 $bridgeSiteStaging = Join-Path $materializationRoot ([string]$bridgeCodeDefinition.python_site_relative)
 Write-Host 'Staging the hash-pinned bridge Python dependency closure...'
-$bridgePythonStage = Install-WdBridgePythonSite `
-    -Definition $bridgeCodeDefinition `
-    -PythonExecutable $bridgeBuildPython.Path `
-    -WheelDirectory $bridgeWheelStaging `
-    -SiteDirectory $bridgeSiteStaging `
-    -WorkDirectory (Join-Path $materializationRoot 'python-work') `
-    -WheelSource $WheelSource
+$pythonPin = $null
+if ($null -ne $hostTrust) {
+    $pythonPin = Open-WdHostStageExecutable -Path $bridgeBuildPython.Path -ExpectedSha256 $hostTrust.PythonSha256
+}
+try {
+    $bridgePythonStage = Install-WdBridgePythonSite `
+        -Definition $bridgeCodeDefinition `
+        -PythonExecutable $bridgeBuildPython.Path `
+        -WheelDirectory $bridgeWheelStaging `
+        -SiteDirectory $bridgeSiteStaging `
+        -WorkDirectory (Join-Path $materializationRoot 'python-work') `
+        -WheelSource $WheelSource
+}
+finally {
+    if ($null -ne $pythonPin) { $pythonPin.Dispose() }
+}
 Add-WdMindRuntimeDescriptorFiles -Set $mindRuntimeDescriptors -SourceHashes $sourceHashes -SourcePaths $sourcePaths `
     -StagingRoot (Join-Path $materializationRoot 'mind-runtime-descriptors')
 Add-WdMindPolicyApprovalDescriptor -Approval $mindPolicyApproval -SourceHashes $sourceHashes -SourcePaths $sourcePaths `
@@ -1770,6 +1947,9 @@ if ($null -ne $manualActivation) {
 Add-WdRcoEnrollmentToManifest -Manifest $manifestObject -Enrollment $rcoEnrollment
 if ($hostConfigSha256 -cne '') {
     $manifestObject['host_config_sha256'] = $hostConfigSha256
+}
+if ($hostTrustSha256 -cne '') {
+    $manifestObject['host_trust_sha256'] = $hostTrustSha256
 }
 
 Write-Host "WD reboot bundle source: $branch@$head"
@@ -1925,7 +2105,7 @@ if (
 Assert-WdManualExecutionManifestBinding -Deployment $installedManifest -ExpectedActivation $manualActivation `
     -SourceCommit $head -DefinitionHash $bridgeCodePackage.Hash -Definition $bridgeCodeDefinition -FleetAgentNames $manualFleetAgents
 Assert-WdRcoEnrollmentManifestBinding -Deployment $installedManifest -ExpectedEnrollment $rcoEnrollment -SourceCommit $head
-Assert-WdHostConfigManifestBinding -Manifest $installedManifest -ConfigSha256 $hostConfigSha256
+Assert-WdHostConfigManifestBinding -Manifest $installedManifest -ConfigSha256 $hostConfigSha256 -TrustSha256 $hostTrustSha256
 $installedHashProperties = @($installedManifest.files.PSObject.Properties)
 if ($installedHashProperties.Count -ne $sourceHashes.Count) {
     throw "installed reboot bundle file set does not match commit $head"

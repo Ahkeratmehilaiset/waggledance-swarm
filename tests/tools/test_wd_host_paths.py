@@ -373,6 +373,7 @@ $deploy = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $src 'Deploy-WdRebootBundle.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw 'Deployment script did not parse.' }
 foreach ($name in @('Resolve-FullPath', 'Assert-WdPathWithoutReparse',
+        'Read-WdManualExecutionApprovalText', 'Read-WdHostStageTrust', 'Open-WdHostStageExecutable',
         'Initialize-WdHostBundleStage', 'Assert-WdHostConfigManifestBinding',
         'Get-RelativeFileHashMap')) {
     $definition = $deploy.Find({
@@ -397,10 +398,18 @@ $stageInputs = @{
     MachineRoot = $env:WD_TEST_HOST_MACHINE_ROOT
     BundleStore = $env:WD_TEST_HOST_BUNDLE_STORE
 }
+$trustSha = ''
+if ($env:WD_TEST_HOST_TRUST_PATH) {
+    $stageInputs.HostTrust = Read-WdHostStageTrust -Path $env:WD_TEST_HOST_TRUST_PATH -ExpectedSha256 $env:WD_TEST_HOST_TRUST_SHA
+    $trustSha = $stageInputs.HostTrust.Sha256
+}
 $stage = Initialize-WdHostBundleStage @stageInputs
 if ($env:WD_TEST_HOST_PREVIOUS_SHA) {
     $saved = [pscustomobject]@{ host_config_sha256 = $env:WD_TEST_HOST_PREVIOUS_SHA }
-    Assert-WdHostConfigManifestBinding -Manifest $saved -ConfigSha256 $stage.ConfigSha256
+    if ($env:WD_TEST_HOST_PREVIOUS_TRUST_SHA) {
+        $saved | Add-Member -NotePropertyName host_trust_sha256 -NotePropertyValue $env:WD_TEST_HOST_PREVIOUS_TRUST_SHA
+    }
+    Assert-WdHostConfigManifestBinding -Manifest $saved -ConfigSha256 $stage.ConfigSha256 -TrustSha256 $trustSha
 }
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 [ordered]@{
@@ -526,4 +535,76 @@ def test_host_staging_is_explicit_and_precedes_existing_bundle_hash_and_launch()
     assert "-PythonExecutable $bridgeBuildPython.Path" in source
     assert source.index("Assert-WdHostConfigManifestBinding -Manifest $installedManifest") < (
         source.index("if ($StageOnly) {\n    Write-Host ''")
+    )
+
+
+@pytest.mark.parametrize("case", ["accepted", "trust_bytes", "git_bytes", "layout_path", "manifest_pin"])
+def test_fresh_host_stage_requires_independent_pins(config_path, stage_fixture, case):
+    stage, _, runtime_python, runtime_git, values = stage_fixture
+    values["primary_repo_root"] = str(REBOOT.parents[2])
+    config_path.write_text(json.dumps(values), encoding="utf-8")
+    config_sha = hashlib.sha256(config_path.read_bytes()).hexdigest()
+    trust_path = config_path.parent / "stage-trust.json"
+    trust = {
+        "schema": "wd.host-stage-trust.v1",
+        "source_commit": "a" * 40,
+        "primary_repo_root": values["primary_repo_root"],
+        "git_executable": str(runtime_git),
+        "git_sha256": hashlib.sha256(runtime_git.read_bytes()).hexdigest(),
+        "python_executable": str(runtime_python),
+        "python_sha256": hashlib.sha256(runtime_python.read_bytes()).hexdigest(),
+    }
+    raw = json.dumps(trust).encode("utf-8")
+    trust_sha = hashlib.sha256(raw).hexdigest()
+    trust_path.write_bytes(raw)
+    before = {path.name: path.read_bytes() for path in stage.iterdir()}
+    if case == "trust_bytes":
+        trust_path.write_bytes(raw + b"\n")
+    elif case == "git_bytes":
+        runtime_git.write_bytes(b"different data fixture")
+    elif case == "layout_path":
+        values["git_executable"] = str(runtime_git.with_name("alternate-git.exe"))
+        config_path.write_text(json.dumps(values), encoding="utf-8")
+
+    result = run_host_test(
+        config_path,
+        STAGE_BUNDLE,
+        WD_TEST_HOST_STAGE=str(stage),
+        WD_TEST_HOST_MACHINE_ROOT=values["machine_root"],
+        WD_TEST_HOST_BUNDLE_STORE=values["bundle_store"],
+        WD_TEST_HOST_PREVIOUS_SHA=config_sha,
+        WD_TEST_HOST_TRUST_PATH=str(trust_path),
+        WD_TEST_HOST_TRUST_SHA=trust_sha,
+        WD_TEST_HOST_PREVIOUS_TRUST_SHA="b" * 64 if case == "manifest_pin" else trust_sha,
+    )
+
+    if case != "accepted":
+        assert result.returncode != 0
+        assert {
+            "trust_bytes": "trust record SHA-256 differs",
+            "git_bytes": "executable SHA-256 differs from independent trust",
+            "layout_path": "layout does not match independent trust for 'git_executable'",
+            "manifest_pin": "staged bundle host trust hash differs",
+        }[case] in result.stderr
+        if case != "manifest_pin":
+            assert {path.name: path.read_bytes() for path in stage.iterdir()} == before
+        return
+
+    assert result.returncode == 0, result.stderr
+    observed = json.loads(result.stdout)
+    assert observed["BuildPython"] == observed["RuntimePython"] == str(runtime_python)
+    assert observed["ConfigSha256"] == config_sha
+    assert observed["Files"]["wd-fleet.json"] == hashlib.sha256(
+        (stage / "wd-fleet.json").read_bytes()
+    ).hexdigest().upper()
+
+
+def test_independent_host_stage_trust_precedes_git_and_source_materialization():
+    source = (REBOOT / "Deploy-WdRebootBundle.ps1").read_text(encoding="utf-8")
+    first_git = source.index("$gitRootProbe = Invoke-GitCapture @gitOptions")
+    assert source.index("$hostTrust = Read-WdHostStageTrust") < first_git
+    source_pin = source.index("$head -cne $hostTrust.SourceCommit")
+    assert first_git < source_pin < source.index("$archiveProbe = Invoke-GitCapture")
+    assert source.index("$pythonPin = Open-WdHostStageExecutable") < source.index(
+        "$bridgePythonStage = Install-WdBridgePythonSite"
     )

@@ -632,6 +632,146 @@ stays at high effort.
   the gate code implements it (an (a)-class PR with dual-RCO review, signed
   once by the operator), the strict code governs mechanically.
 
+### 15. Three-platform consensus for the fleet's own Mind and Bridge work
+
+> **Read the Activation paragraph first.** This rule grants nothing before the operator has signed one
+> exact head that carries this text together with its enforcement and that version is installed.
+
+**What it grants.** Once active, the fleet proposes, tests, merges and deploys changes inside the scope below with no operator act. The operator gets one line per milestone. He can stop, overrule or roll back at any time, and a live hold from him is checked before every write, merge, install and restart step.
+
+**Purpose.** The operator's words of 2026-11-29: the big picture is "rakkaus ja kehittyminen" (love and development). A change to this rule is judged against that purpose. A gate cannot measure the purpose itself. It measures the outcomes declared below, and every platform states in its own words why the measured outcome serves the purpose.
+
+**Platform.** A platform is the provider of the authenticated model that did the review: Anthropic, OpenAI, xAI, Google, or a provider enrolled later. Lanes, models, proxies, aliases and fresh sessions of one provider count once. Which reviewer belongs to which provider comes from the trusted roster of the installed version, never from the change under review. A counted platform is only a name on the operator-signed roster.
+
+**Consensus.** All of the following, at the exact head, on the full diff, against the recorded base:
+
+1. Everything Rules 9a, 12 and 14 already require for the class of the change: build consensus of `codex-lead-1` and `codex-tools-1`, the recognized RCO pass or passes, author is never reviewer, head-exact binding, and the absolute RCO veto. This rule adds to them and never replaces them.
+2. Explicit full-diff passes from at least three distinct platforms. Two recognized RCOs of one provider fill two RCO seats and count as one platform.
+3. Every counted reviewer is independent of the change. It wrote, proposed or advised no line of the final diff, and it was not a concept, design or measurement source. Adopted advisory text counts as writing. A new session or a cleared context does not remove a contribution. Recusals are recorded before votes are counted. Unknown eligibility leaves the seat open.
+4. A class (a) path inside the scope needs passes from two distinct eligible recognized RCOs. If fewer than two are eligible, the change waits.
+5. The requested seats and any eligible alternates are fixed and recorded before the first request is sent. Every request at a head is recorded. Only an explicit pass fills a seat. A negative, invalid, missing, truncated or timed-out review fills no seat and is never assent. One unretracted negative from any asked platform blocks that head, even when three other platforms have passed. Replacing an unavailable provider keeps every negative answer, the independence rules and the three-platform minimum.
+6. Required CI is green at the head, the charter checks pass, and there is no unretracted veto or finding from any recognized RCO.
+7. One MAGMA receipt per proposed release binds: the full base and head commits; the digest and byte count of the complete diff, renames and binary changes included; the path classification; the policy version and the roster; the frozen reviewer set; every request and response with recusals and retractions; the required CI results; the final veto scan. It holds the source evidence needed to recompute the verdict. A change of base, head, diff, policy, roster or review subject invalidates earlier approvals, and open negative answers are kept until they are resolved. Immediately before the merge the actual base and head are compared with the receipt.
+
+**Third platform.** A helper answer (xAI, Google) fills a seat only when all of these hold:
+
+- The pinned helper runner sent the request, not a lane. The runner's only inputs are base and head. It builds the prompt itself from a fixed template and the full diff, and no lane text reaches the helper.
+- The runner's own append-only ledger row binds provider, model, base, head, the digest and byte count of the full diff that was sent (never truncated, never a summary), the digest of the raw response and the time. Lanes cannot write that ledger.
+- The answer is an explicit pass that quotes the head and the diff digest.
+- The helper neither wrote nor designed the change.
+- A substantive answer at a head is final for that helper and that head. That head is not sent to that helper again after a pass or a negative, and a later pass never erases an earlier negative at the same head. A timeout or transport failure may be retried with the same immutable request, and every attempt is recorded.
+- A diff that touches Mind content rows, memory notes, evaluation material, credentials or the operator's personal data, or a path the runner cannot classify, is never sent to a helper. The runner itself refuses to send it and records the refusal as no answer. Such a change cannot obtain that seat and waits.
+- The gate counts only the result of a runner execution whose own metadata shows the approved runner revision, its protected environment, the trigger, the head and the diff digest. A commit status, label, comment or file written by a lane login is never a pass.
+- That verification is done by a required check that runs in the repository on a trigger which takes its workflow definition from `main`, never from the change, and never checks out or runs PR code. Branch protection requires that check with its expected source pinned to the repository's CI app, so a status of the same name posted by any login does not satisfy it, and refuses the merge without it. It is not done by a process on the lane host.
+- The activation digest binds the helper workflow file and every action, script and template it executes, each by immutable digest.
+
+A lane may point the gate to a helper result. The required check re-reads that result in the repository and counts it once, for its original provider. A copy, a summary, a paraphrase or an unauthenticated relay earns no platform vote.
+
+**Scope.** Mind-class paths (the Rule 14 list) and the Bridge list below. Every path of the full diff is matched by the policy of the already installed version, including both names of a rename, deletions and packaged files. Unknown or mixed scope is outside this rule.
+
+Initial Bridge list (finite; it changes by the operator's signature or by an amendment under this rule):
+
+```text
+ops/windows/reboot/Get-WdSwarmParallelStatus.ps1
+tests/tools/test_wd_swarm_parallel_status.py
+docs/architecture/BRIDGE_OBSERVABILITY_V1.md
+tools/bridge_nudge_effectiveness_report.py
+tools/bridge_runtime_source_drift_report.py
+tools/bridge_wake_telemetry.py
+tests/tools/test_bridge_nudge_effectiveness_report.py
+tests/tools/test_bridge_runtime_source_drift_report.py
+tests/tools/test_bridge_wake_telemetry.py
+```
+
+The Bridge request path, the roster and the role definitions are on the existing self-modification fence. Widening this list to them means changing that fence, which is the operator's act.
+
+Conditions on the list:
+
+- A listed path is eligible only while the installed classifier confirms that its behaviour and dependencies stay inside the scope. A change that affects canonical event identity, the generation or verification of trusted evidence, enrollment, the interpretation of a control, or the oracle of an admission test goes to the operator. A read-only status view may inform a human; wiring it into an admission decision is a reserved change.
+- A path on `configs/eig2_self_modification_denylist.yaml`, or a file that such a path executes or imports directly or through other files, is outside this rule while it is on that list.
+- A call edge that the installed classifier cannot resolve (a dynamic import, a generated module, a subprocess, a path chosen by configuration) places the change outside this rule.
+- The gate smoke tests `.agent-bridge/bin/Test-BridgeAutomationGatesSmoke.ps1` and `.agent-bridge/bin/Test-BridgeGuardSmoke.ps1` and the contract test `tests/contracts/test_bridge_next_action_status_taxonomy_contract.py` stay outside this rule and must pass unchanged at the head of any change to a listed file.
+
+**Outside this rule (default A).** These keep the operator's exact-head signature as today, in either direction, also when a change is described as tightening: `CLAUDE.md`; the charter and its loader; the consensus contract; the code that computes or executes a merge verdict (`verify_bridge_consensus`, `check_bridge_changes_requested`, `check_rco_pass_present`, `idle_consensus_auto_merge`, the merge and receipt executors); the class classifier; the roster and reviewer enrollment; veto parsing; the helper runner and its workflow; scheduler and installer authority; rollout and rollback controls; trusted evidence sources; the gate-conformance corpus; the text of this rule. The rule's adjustable values and lists live in the policy file and change as the amendment part says. A change that wires a tool into the verdict path joins this class. A behaviour change that reaches these controls through a dependency, test, configuration, generated file or manifest is treated the same way.
+
+> **Operator option B, instead of default A for verdict code.** The operator's signature on this text selects default A. Option B applies only if his signature statement names it. Under B the verdict-computing code is inside the scope when all three hold: (i) the new code passes every case of an append-only, operator-signed gate-conformance corpus; (ii) the gate that judges the change runs from the pinned installed bundle, never from the change's own code; (iii) its deploy passes the post-start check below. `CLAUDE.md`, the corpus, the helper runner and this rule stay with him under B as well.
+
+After activation, a default A class may also move into the scope by a confirmed large step under the amendment part, one class at a time, and only a class that the signed envelope tags movable. Every class starts tagged fixed, and only his signature changes a tag.
+
+**Production.** Lead executes an approved release and cannot supply a missing vote.
+
+- The exact range from the installed version to merged main is re-checked against the scope. One path outside it sends the install to the operator, as today.
+- Clean build, pinned staging. The commit and manifest pair comes from the verified receipt and from independently checked staged bytes, and the install binds the approved range and the staged bytes to the release receipt.
+- The previous bundle and its state are kept. The free-space floor and single flight apply.
+- Lanes are drained one at a time through the supported launcher: voluntary checkpoint and exit, observed quiescence, released claim. Never a process kill. A timeout leaves the rollout pending.
+- After start, each lane must show the intended bundle and session identity, a bound Bridge request and reply, and the Mind startup read with its exit code where that applies.
+- After a Bridge change, a harness that is not code from the new bundle runs three probes on a scratch task with no production merge or install authority. With a recognized veto present, the installed gate must refuse the release. A pass at a stale head must be refused, even when the other votes are valid. An eligible positive control must pass. The harness judges the observed outcome (merged or not merged). A log line from the new version is not evidence.
+- On a wrong outcome or an expired deadline, the previous bundle and state are restored together through the pinned rollback route and the checks are repeated. If that fails, the rollout halts and the operator is alerted.
+- A change of the pinned bundle hash in the lane launchers is part of the deploy and follows the same conditions.
+
+**Reserved for the operator, unchanged by this rule.** Stage-2. Outward publication, public text and releases. Licences. Accounts, credentials and payments. Personal or sealed data and evaluation material. Files outside the fleet's scope. Forced process termination. New categories of Mind content, recipients or startup context. The value anchor. The fixed points of the amendment part, and any edit to this list.
+
+**Availability.** With fewer than three eligible platforms the change waits unmerged, and the fleet retries when capacity returns or uses another enrolled provider. Unrelated work continues. A lock, a quota limit, a timeout or silence is never assent. The fleet never merges on two platforms and never asks the operator to fill a missing platform. Waiting changes and their cause are reported on the bridge once a day.
+
+**Provider attribution.** Platforms count by provider. For every autonomous release, the installed verifier must attribute each counted pass to the eligible reviewer and provider that issued it for the exact base, head and complete diff before counting it. Verify evidence issued by an independently authenticated review service or a protected lane identity that controls the evidence. Another voting lane must be unable to issue or alter that evidence. A shared Windows account may carry references to that evidence. Record the issuer, source reference and verification result for each seat in that release's MAGMA receipt. Missing, stale, revoked or mismatched attribution leaves the seat open. Retain the existing exact-head operator procedure while an autonomous seat is unavailable.
+
+Measured today: the lanes of both fleet providers run under one Windows account, so this is not yet shown for the two fleet-provider seats. The repository-side check covers the helper seat only.
+
+**Amending this rule by consensus.** The operator directed on 2026-11-29 that the consensus may loosen its own rule a little, and much more when measured evidence shows a better outcome in the view of all three platforms. "Its own rule" is this Rule 15: its lists and its values, which live in one policy file. Every amendment is a change to the current values of that policy file and nothing else. Every amendment needs the full consensus above, with a pass from every platform that was asked and at least three; a platform that does not answer leaves the amendment waiting. The policy file counts as a class (a) path inside the scope. The operator gets one line when an amendment is proposed, when it comes into force, and when it is confirmed or expires.
+
+*The signed envelope.* The operator signs it once, with the rule. It holds: the identity and version of the policy schema; for each adjustable key its type, unit, starting value, tightening direction, largest small step, cumulative limit for small steps counted from the signed start, cooling interval and permitted domain; the tag fixed or movable for each default A class; the allowed outcome measures and the harm list; the authorized verifier and the evidence roots. The envelope is immutable. The mutable part of the policy file holds only current values.
+
+*Tightening.* A change that narrows every value it touches under the signed ordering and touches no fixed point. Consensus as above; no measurement.
+
+*Small step ("a little").* One change to one key, in the loosening direction, no larger than its signed small step, inside its cumulative limit, and at least the cooling interval after the last small step on any key of the file. No new measurement. Never combined with another change.
+
+*Large step ("much more").* Any other loosening that stays inside the permitted domain of its key and touches no fixed point, including the enrolment of a default A class that the envelope tags movable. Rules 9a to 14, Rule 10 and the older self-modification fence continue to apply to it. It needs all of:
+
+1. Registered before any outcome is collected: the digests of the old and the candidate policy, the harness digest, the complete eligible cohort or the rule for including future cases, the observation window, the matching baseline, the minimum exposure, the improvement threshold and the guard tolerances. The outcome measure, the data, the baseline window and the noise band come only from the signed envelope.
+2. The outcome is a quality measure that the loosening cannot improve by itself. It is not computed from the quantity the amendment changes. A step that loosens a review, independence, scope or evidence condition may not declare speed, throughput or the number of merged changes as its outcome.
+3. Measured by a service that the proposing lanes can neither alter nor read ahead of: pinned by digest and run in the repository, on data collected after the registration or kept where the proposing lanes cannot read them. Failures, refusals, timeouts, missing observations and rollbacks are in the denominator and reported separately. The registration and every attempted run, aborted ones included, are kept.
+4. Planted defects. The measurement service sends the same hidden synthetic cases to both policies, at a rate and on a schedule that the lanes cannot read, in an isolated evaluation with no production write, merge, install or publish privileges. It records whether each policy would admit each case. A case that the baseline caught and the candidate admits ends the trial and restores the previous policy. Synthetic cases are evidence of guard behaviour. They are excluded from the real-use outcome cohort and from the exposure count.
+5. The result meets the registered threshold, every guard is inside its tolerance, and no item of the signed harm list moved the wrong way. Missing data, inadequate exposure or a failing guard prevents confirmation.
+6. Every counted pass on a large step is produced the way the third-platform pass is: by the pinned runner, from the registration, both policies and the evidence, with no text from a lane. Each pass quotes the signed purpose and the harm list, maps the measured change to one signed outcome measure and to every signed harm, and explains separately the benefit, the affected parties and any measured cost. The platforms do not score love or development.
+7. Trial first, with a hard end. The amendment is in force until a UTC deadline fixed at registration. A trial may change only operations whose effects the approved rollback can restore. Every privileged operation consults the effective policy and its expiry. At the deadline the previous policy governs automatically, unless all required confirmations over the completed trial evidence are already recorded. An interrupted service checks expiry before it resumes. A guard violation ends the trial early. Insufficient traffic, an unavailable reviewer or a missing measurement at the deadline restores the previous policy. Expiry also ends permission for unfinished work under the trial policy.
+8. One large step at a time. A second waits until the first is confirmed or expired.
+
+*Binding.* Each amendment names the digest of the effective parent policy and of the signed envelope. The installed verifier checks both when it decides and again when it applies the amendment. Only one successor can take effect from a given parent. No other amendment is applied while a trial is in force. If either digest is stale, a new proposal is made against the effective policy. Restoring a policy restores its effective values and keeps the history of changes; a reversal or a restart does not reset a cooling interval.
+
+*Guard metrics that every large step carries.* The post-start probes (a recognized veto refuses the release; a stale head is refused; the positive control passes). Rollback succeeds. The operator's hold is honoured. The helper deny list still refuses what it refused. The planted-defect result of item 4.
+
+*Fixed points.* The consensus cannot change these. Only the operator's exact-head signature can.
+
+- His stop, overrule and rollback, the check of his live hold before every step, the one-line notices, the daily waiting report and the monthly drift report.
+- The reserved list.
+- What makes the consensus a consensus: three distinct platforms named on the signed roster, provider attribution, the independence of every counted reviewer, the blocking negative, and a pass from every asked platform for an amendment.
+- This amendment part, and the signed envelope with everything in it: the schema and its keys, the steps, limits, intervals and domains, the class tags, the outcome measures and the harm list. An amendment that adds, removes or redefines a key is refused.
+- The measurement service, its pinned digest, its data, its noise band and its planted-defect set.
+- The class classifier, and the code, tests and corpus cases that enforce a fixed point. Protection follows what the code enforces if it moves to another file. A class that the envelope does not tag is treated as fixed.
+- The installed verifier, the trusted evidence issuers and stores, the amendment ledger and its clock, the restore path, and their dependencies and conformance checks, to the extent they enforce these boundaries. An influence on a fixed point that the installed verifier cannot classify takes the operator's exact-head route.
+- Rules that are not this rule, among them Rules 9a to 14, Rule 10 and the older self-modification fence, unless his signature says that a large step may move a named one.
+
+*Drift.* Every amendment receipt carries the digest of the difference between the policy in force and the last policy the operator signed. One plain list of all amendments in force is kept in the repository and reported to him once a month. Small-step additions are counted from the signed start even when a path is later removed. He can restore his signed policy at any time with one instruction, carried out through the rollback route.
+
+*Mechanics.* The schema is closed and versioned. Scalar values are bounded integers in their named units. A set is a sorted set of unique canonical member IDs; for a path set the members are exact repository paths, resolved at the candidate tree and checked by the installed classifier, and a group name cannot stand for a path. Duplicate or unknown keys, wrong types, overflow, ambiguous paths and changes to immutable entries are refused. After both complete policies are validated, typed values are compared key by key. A tightening narrows every touched value under its signed ordering. A small step changes one key, in one direction, inside its step and cumulative limit; for a set, actual members added are counted and removals must be zero. A mixed change, an unknown ordering or a swap qualifies for neither shortcut. A recognizable larger loosening follows the measured route. A change that cannot be classified is refused. The time of the last effective change is read from the protected receipt history.
+
+*The policy file and class (a).* The policy file is a class (a) path, and a class (a) change needs the operator's exact-head signature today. Automated amendments therefore start only after the operator signs the exact activation head, and its governing rules and installed checks recognize one limited class (a) exception. The exception covers the single designated policy file with an eligible amendment. It keeps exact-head CI, both eligible recognized RCO reviews, independent provider evidence, negative decisions and the operator's live hold. A conflict, or an amendment outside the signed envelope, takes the existing exact-head operator route.
+
+**Activation.** The rule is inactive until the operator signs one exact head that carries this text together with its enforcement, and that version is installed:
+
+- the gate change: provider-counted quorum, roster with providers, recorded eligibility and recusals;
+- the authenticated helper runner with a ledger that lanes cannot write, and its verifying check made required on `main` with its source pinned to the repository's CI app;
+- the deploy runner with a rollback proven in CI and a demonstrated cooperative lane drain;
+- initial provider attribution evidence for each of the three seats, and proof that the installed verifier checks and records that attribution for each counted pass on every autonomous release;
+- the amendment machinery: the policy file with the operator-signed step sizes and bounds, the check that classifies an amendment, the record of advance declarations, the measurement harness pinned by digest, the trial clock with automatic expiry and restore, and the drift list;
+- lane credentials limited to the repository work the lanes need: every effective lane identity is shown to lack administrative and bypass access to the helper workflow, its protected ref, its credentials and its evidence, with a recorded successful control and recorded refusals of a same-name workflow run from a lane branch and of a result issued by a lane login. Until this is evidenced, the helper seat is unavailable and this rule stays inactive;
+- the Rule 9b precondition: a recognized-RCO veto latches by event type, with a green conformance harness;
+- the gate-conformance corpus, with at least these cases: two lanes of one provider presented as two platforms; a change that edits its own provider mapping; a mistokened veto; a stale head; author as reviewer; a missing third platform; a relayed helper answer; a truncated diff; a protected dependency change carrying three valid approvals (must be refused before merge); a forced post-start deadline (must restore the previous version); a gate run from the code under review instead of the pinned installed bundle (must be refused); a review request withheld from a recognized RCO by a next-action change (must not lead to a merge); a helper-run object presented by a lane whose metadata matches `main` but which the repository does not hold (must be refused); a commit status with the required check name posted by a lane login (must not satisfy branch protection); an amendment that touches a fixed point (must be refused); a small step larger than its signed step size, or two small steps in one change (must be refused); a large step whose declaration was written or edited after the measurement (must be refused); evidence from a harness whose digest differs from the pinned one (must be refused); an amendment passed by two platforms while the third is silent (must wait); a trial that ends without confirmation (the previous policy must be back in force); an amendment that adds a key (must be refused); an amendment against a stale parent digest, and a second successor from one parent (must be refused); a large step that loosens a review condition and declares time to production as its outcome (must be refused); a trial in which a seeded defect passes where the baseline caught it (the amendment must expire); a candidate with faster completed releases and more unfinished releases (must fail the coverage or guard criterion); a trial with four eligible attempts at the deadline (must expire).
+
+The activation PR is class (a) and lands only on his exact-head signature. Every lane and helper is a design source of the rule text, so no fleet reviewer is independent for that text; his exact-head signature approves the rule text and fulfils the signature requirement. Each enforcement part is reviewed by a recognized RCO that neither built it nor supplied a concept, design, specification or measurement that the part adopts. The exact reviewed head, the files and the eligibility of each reviewer are recorded. The integrated head, the interfaces between the parts included, is evaluated under the existing activation requirements; a part review does not replace them. Every required seat that stays open is recorded, and the activation PR waits until the applicable existing requirement is satisfied.
+
+Until then every existing limit stands.
+
 ## What this file does NOT override
 
 - `AGENTS.md` task rules still apply.

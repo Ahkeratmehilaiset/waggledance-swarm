@@ -275,6 +275,9 @@ function ConvertTo-WdHostBundleFiles {
         grok_output_directory = 'machine_root'
         grok_markdown = 'machine_root'
     } @relocate
+    # The committed allowlist describes this installation's native processes.
+    # An explicit layout has no authority to carry them over or add entries.
+    $fleet.external_native_runners = @()
     Set-WdHostBundlePathFields -Document $fleet.bridge_python -Fields @{ executable = 'bridge_python_executable' } @relocate
     Set-WdHostBundlePathFields -Document $fleet.state_precedence -Fields @{
         current_state_pointer = 'machine_root'
@@ -330,6 +333,45 @@ function ConvertTo-WdHostBundleFiles {
         python_executable = 'bridge_python_executable'
         log_dir = 'lane_worktrees_root'
     } @relocate
+    # Keep the original single report-directory permission relative to the
+    # validated machine root. The host config never supplies a permission list.
+    $tools = $supervisor.tools_consumer
+    $permissions = $tools.conversation_permissions
+    $legacyPrefix = $legacy['machine_root'] + '\'
+    $newPrefix = $resolved['machine_root'] + '\'
+    $reportName = 'grok-scout-reports'
+    $writableRoots = $permissions.additional_writable_roots
+    if ($writableRoots -isnot [array] -or $writableRoots.Count -ne 1 -or
+        $writableRoots[0] -cne ($legacyPrefix + $reportName)) {
+        throw 'The Tools report directory violates the portable relocation contract.'
+    }
+    $reportRoot = $newPrefix + $reportName
+    Assert-WdHostLocalPath -Path $reportRoot -Field 'Tools report directory' -PersistentRoot
+    $permissions.additional_writable_roots = @($reportRoot)
+
+    # Validate the exact installed-file references before substituting their
+    # common root. All other prompt text stays byte-identical after decoding.
+    $promptPaths = @(
+        'WD_REBOOT_STATE_CURRENT.md'
+        'WD_AGENT_3PACK_ROLES.md'
+        'wd-agent-prompts\codex-tools-1.md'
+        'WD_SWARM_PARALLEL_POLICY_V1.md'
+        'WD_RESTART_HANDOFF.md'
+        'wd-agent-prompts\handoff\codex-tools-1.md'
+        'Write-WdLaneCurrentState.ps1'
+    )
+    $prompt = $tools.prompt
+    if ($prompt -isnot [string] -or
+        [regex]::Matches($prompt, [regex]::Escape($legacyPrefix)).Count -ne $promptPaths.Count) {
+        throw 'The Tools prompt paths violate the portable relocation contract.'
+    }
+    foreach ($relative in $promptPaths) {
+        $pathPattern = [regex]::Escape($legacyPrefix + $relative) + '(?=$|[,\s]|\.(?:\s|$))'
+        if ([regex]::Matches($prompt, $pathPattern).Count -ne 1) {
+            throw 'The Tools prompt paths violate the portable relocation contract.'
+        }
+    }
+    $tools.prompt = $prompt.Replace($legacyPrefix, $newPrefix)
     Set-WdHostBundlePathFields -Document $supervisor.driver_containment -Fields @{ legacy_script_path = 'machine_root' } @relocate
 
     [pscustomobject]@{

@@ -221,9 +221,13 @@ $src = $env:WD_TEST_HOST_REBOOT
 . (Join-Path $src 'WdHostPaths.ps1')
 $fleetPath = Join-Path $src 'wd-fleet.json'
 if ($env:WD_TEST_HOST_FLEET_TEMPLATE) { $fleetPath = $env:WD_TEST_HOST_FLEET_TEMPLATE }
+$supervisorPath = Join-Path $src 'wd_supervisor_loop.json'
+if ($env:WD_TEST_HOST_SUPERVISOR_TEMPLATE) {
+    $supervisorPath = $env:WD_TEST_HOST_SUPERVISOR_TEMPLATE
+}
 $templates = @{
     FleetBytes = [IO.File]::ReadAllBytes($fleetPath)
-    SupervisorBytes = [IO.File]::ReadAllBytes((Join-Path $src 'wd_supervisor_loop.json'))
+    SupervisorBytes = [IO.File]::ReadAllBytes($supervisorPath)
 }
 $result = ConvertTo-WdHostBundleFiles @templates -HostConfigPath $env:WD_TEST_HOST_JSON
 
@@ -248,12 +252,13 @@ $root = $env:WD_TEST_HOST_STAGE
 """
 
 
-def read_staged_bundle(path, staging, fleet_template=""):
+def read_staged_bundle(path, staging, fleet_template="", supervisor_template=""):
     return run_host_test(
         path,
         RENDER_BUNDLE,
         WD_TEST_HOST_STAGE=str(staging),
         WD_TEST_HOST_FLEET_TEMPLATE=str(fleet_template),
+        WD_TEST_HOST_SUPERVISOR_TEMPLATE=str(supervisor_template),
     )
 
 
@@ -303,6 +308,10 @@ def test_explicit_layout_relocates_paths_preserving_authority_fields(config_path
         },
     }
     assert all(rendered[name] != before[name] for name in before)
+    for name, content in rendered.items():
+        text = content.decode("utf-8").casefold()
+        for old_path in (r"c:\\python", r"s:\\", r"\\users\\"):
+            assert old_path not in text, name
 
     fleet = json.loads(rendered["wd-fleet.json"])
     baseline_fleet = json.loads(before["wd-fleet.json"])
@@ -319,8 +328,10 @@ def test_explicit_layout_relocates_paths_preserving_authority_fields(config_path
         expected = str(recovery / Path(baseline_fleet["tools_supervisor"][field]).name)
         assert fleet["tools_supervisor"][field] == supervisor["tools_consumer"][field] == expected
     assert fleet["grok_output_directory"] == values["machine_root"]
-    for key in ("target_state", "parallel_policy", "deployment", "external_native_runners"):
+    for key in ("target_state", "parallel_policy", "deployment"):
         assert fleet[key] == baseline_fleet[key]
+    assert baseline_fleet["external_native_runners"]
+    assert fleet["external_native_runners"] == []
     assert fleet["bridge_python"] == {
         **baseline_fleet["bridge_python"], "executable": values["bridge_python_executable"]
     }
@@ -340,10 +351,43 @@ def test_explicit_layout_relocates_paths_preserving_authority_fields(config_path
     for key in ("target_state", "parallel_policy"):
         assert supervisor[key] == baseline_supervisor[key]
     for key in (
-        "sandbox", "approval_policy", "conversation_permissions", "prompt",
-        "agent_uuid", "expected_head", "expected_branch",
+        "sandbox", "approval_policy", "agent_uuid", "expected_head", "expected_branch",
     ):
         assert supervisor["tools_consumer"][key] == baseline_supervisor["tools_consumer"][key]
+    tools = supervisor["tools_consumer"]
+    prior_tools = baseline_supervisor["tools_consumer"]
+    report_path = str(Path(values["machine_root"]) / "grok-scout-reports")
+    assert tools["conversation_permissions"] == {
+        **prior_tools["conversation_permissions"],
+        "additional_writable_roots": [report_path],
+    }
+    assert prior_tools["prompt"].count(r"C:\Python" + "\\") == 7
+    assert tools["prompt"] == prior_tools["prompt"].replace(
+        r"C:\Python" + "\\", values["machine_root"] + "\\"
+    )
+
+
+@pytest.mark.parametrize("drift", ["writable_root", "prompt_path"])
+def test_host_render_rejects_template_policy_drift(config_path, drift):
+    config_path.write_text(json.dumps(example()), encoding="utf-8")
+    staging = config_path.parent / "stage"
+    staging.mkdir()
+    modified = config_path.parent / "supervisor-template.json"
+    supervisor = json.loads(committed_bundle_bytes()["wd_supervisor_loop.json"])
+    tools = supervisor["tools_consumer"]
+    if drift == "writable_root":
+        tools["conversation_permissions"]["additional_writable_roots"].append(r"C:\Other")
+    else:
+        tools["prompt"] = tools["prompt"].replace(
+            "WD_REBOOT_STATE_CURRENT.md", "UNEXPECTED_FILE.md"
+        )
+    modified.write_text(json.dumps(supervisor), encoding="utf-8")
+
+    result = read_staged_bundle(config_path, staging, supervisor_template=modified)
+
+    assert result.returncode != 0
+    assert "portable relocation contract" in result.stderr
+    assert list(staging.iterdir()) == []
 
 
 def test_unexpected_template_path_fails_before_staging(config_path):

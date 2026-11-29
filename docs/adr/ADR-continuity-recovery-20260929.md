@@ -2,6 +2,8 @@
 
 Status: proposed, 2026-09-29. This document grants no deployment, merge, release, runtime, or HOLD-override authority.
 
+Status note (v3.14.0, 2026-11-28): the immediate slice (Invoke-StaleClaimSweep owner and dispatcher addressing) landed on main in #1810 (2026-10-09); the permanent-correction items remain a proposal unless a later PR says otherwise, and the statements below about the installed `c5f7` package are as of 2026-09-29.
+
 ## Observed failure and immediate slice
 
 An expired claim can be archived while its `release/stale_lease` event has no `to` recipient. `Watch-Bridge.ps1` wakes addressed lanes; a release addressed to nobody cannot wake the former owner or its dispatcher. `Get-BridgeNextAction.ps1` can also prefer an active own claim over an older open request, so a pending request can remain unseen until the claim is released and the lane is woken again. A queue acceptance is not a completed turn or a completed task.

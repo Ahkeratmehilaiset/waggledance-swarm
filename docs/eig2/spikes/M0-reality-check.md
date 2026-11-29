@@ -5,6 +5,8 @@ Peer review: Codex
 Status: draft (M0 deliverable per ownership split agreed in bridge `eig2-m0-ownership-split-2026-05-11`)
 Date: 2026-05-11
 
+Historical record: merged in PR #263 (2026-05-11), pinned to `bcc4753`; line numbers and the section 12 'does not yet exist' table are not maintained (e.g. `tunnel_registry.py` landed in PR #1227). Correction (2026-11-28): the CSafeLoader note in section 13 names `waggledance/core/profile_loader.py`, which never existed; those YAML loads are in `waggledance/bootstrap/container.py` (lines 296, 610 at bcc4753).
+
 Purpose: enumerate every existing hook EIG2 plans to use, with file:line and signature, BEFORE Codex proposes adapter shapes. Locks the inventory at this commit; future changes via PR amendment.
 
 All paths relative to repo root. Line numbers are from `origin/main` @ `bcc4753`.

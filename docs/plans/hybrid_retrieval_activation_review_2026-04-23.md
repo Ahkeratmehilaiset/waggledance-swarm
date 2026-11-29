@@ -3,6 +3,7 @@
 **Author:** Jani Korpi (with Claude Sonnet 4.6 assistance)
 **Date:** 2026-04-23
 **Status:** Pre-implementation review
+**Status note (2026-11-28):** Superseded by `hybrid_retrieval_activation_v3_2026-04-23.md`.
 **Recipients:** GPT-5 (or strongest available OpenAI model), Grok 4 (xAI), Gemini 2.5 Pro (Google)
 
 ---

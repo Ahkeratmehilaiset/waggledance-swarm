@@ -5,6 +5,8 @@
 * Related: ADR-031 (confidence-bin gap mining), ADR-034 (anti-cargo-cult), ADR-038 (tunnel overlay), ADR-050 (domain bridging), ADR-055 (profile-aware budgets)
 * Strategic: differentiates WaggleDance from peer multi-agent frameworks by integrating world-class AI reasoning models (Claude Opus, OpenAI Codex) directly into the bootstrap learning loop
 
+Status note (v3.14.0, 2026-11-28): one unsigned AI-generated kit, `configs/bootstrap_kit/GADGET.yaml` (`signed_off_by: pending_operator_review_v3.12.0`), exists; no loader is implemented, so it is not loaded at boot. Deployments do ship the 22 symbolic axiom solvers in `configs/axioms/`.
+
 ## Context
 
 Today's fresh deployment (any profile: GADGET / COTTAGE / HOME / FACTORY) starts with **zero domain content**:

@@ -6,6 +6,8 @@ Peer reviewer: Codex (signed 2026-05-11)
 Date: 2026-05-11
 R-rule: R13 (Claude addition, agreed in bridge thread `claude-eig2-coldrehearsal-2026-05-11`)
 
+Status note (v3.14.0, 2026-11-28): the '(planned, PR3)' test listed below was not created; PR3 (#269) merged without it.
+
 ## Context
 
 EIG2 Part 12.7 names Claude as Reality Check Owner. The role is meaningful only if it has a concrete deliverable that gates downstream work. Without an explicit gate, the implementer agent (Codex) can propose adapter shapes against unverified assumptions about existing hooks, recreating the H1+H24-class bug where `agent.domain` was assumed to come from `profiles[0]` (it did not, post-#245).

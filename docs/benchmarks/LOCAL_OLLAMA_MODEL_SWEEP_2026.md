@@ -4,6 +4,7 @@
 **Date:** 2026-05-05
 **Branch:** `phase17d/local-model-sweep`
 **Anchor:** `v3.9.3-local-model-sweep-alpha` candidate (PRERELEASE only). v3.8.0 remains GitHub Latest. v3.9.0-producer-fabric-alpha, v3.9.1-local-efficiency-benchmark-alpha, v3.9.2-local-ollama-baseline-alpha all remain Pre-release.
+**Release-line note:** release-line statements are as of 2026-05-05; the current release is in CHANGELOG.md.
 
 This document publishes the raw measured numbers produced by `tools/run_phase17d_local_model_sweep.py` on `phase17d/local-model-sweep`. It is an **engineering** record. It does not assert any model is faster, better, or more correct than any other model. The harness measures wall-clock latency and parse-success rate per model, side-by-side, never with rank ordering.
 

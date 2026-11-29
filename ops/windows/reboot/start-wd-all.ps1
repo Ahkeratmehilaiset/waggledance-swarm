@@ -37,6 +37,22 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $script:WdGitExecutable = ''
 
+function Join-WdTerminalArguments {
+  param([Parameter(Mandatory)] [string[]] $Arguments)
+
+  $quoted = foreach ($argument in $Arguments) {
+    # Terminal handles its own command delimiters after Windows splits argv.
+    $value = $argument.Replace(';', '\;')
+    if ($value.Length -gt 0 -and $value -notmatch '[\s"]') { $value; continue }
+
+    # Preserve backslashes before a literal quote or the closing delimiter.
+    $escaped = [regex]::Replace($value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    '"' + $escaped + '"'
+  }
+  return ($quoted -join ' ')
+}
+
 function Start-WdBridgeConversationWindow {
   param(
     [Parameter(Mandatory)] [string] $HostExecutable,
@@ -2000,7 +2016,10 @@ function Test-WdLaneStartupModelSelection {
 function Test-LaneGenerationAttestation {
   param(
     [Parameter(Mandatory)] $Lane,
-    [Parameter(Mandatory)] $Process
+    [Parameter(Mandatory)] $Process,
+    [Parameter(Mandatory)] [string] $BundleStore,
+    [Parameter(Mandatory)] [string] $MachineLauncher,
+    [Parameter(Mandatory)] [string] $HandshakeRoot
   )
 
   try {
@@ -2011,11 +2030,9 @@ function Test-LaneGenerationAttestation {
     $launcher = Resolve-NormalizedPath -Path (
       Get-NamedCommandLineArgumentValue -CommandLine $commandLine -Name 'File'
     )
-    $bundleStore = Resolve-NormalizedPath -Path 'C:\Python\wd-reboot-bundles'
-    $manifestArgument = Resolve-WdLiveLaneManifest -CommandLine $commandLine -BundleStore $bundleStore
-    $machineLauncher = Resolve-NormalizedPath -Path 'C:\Python\start-wd-agent.ps1'
+    $manifestArgument = Resolve-WdLiveLaneManifest -CommandLine $commandLine -BundleStore $BundleStore
     $bundleRoot = if ($launcher.Equals(
-        $machineLauncher,
+        $MachineLauncher,
         [System.StringComparison]::OrdinalIgnoreCase
       )) {
       Resolve-NormalizedPath -Path (Split-Path -Parent $manifestArgument)
@@ -2025,7 +2042,7 @@ function Test-LaneGenerationAttestation {
     if (
       [IO.Path]::GetFileName($launcher) -cne 'start-wd-agent.ps1' -or
       -not (Split-Path -Parent $bundleRoot).Equals(
-        $bundleStore,
+        $BundleStore,
         [System.StringComparison]::OrdinalIgnoreCase
       ) -or
       [IO.Path]::GetFileName($bundleRoot) -cnotmatch '^[0-9a-f]{40}$'
@@ -2038,7 +2055,7 @@ function Test-LaneGenerationAttestation {
     $deploymentPath = Join-Path $bundleRoot 'deployment-manifest.json'
     [void](Assert-WdFleetPathWithoutReparse `
       -Path $bundleRoot `
-      -TrustedRoot $bundleStore `
+      -TrustedRoot $BundleStore `
       -ExpectedType Directory)
     foreach ($authorityPath in @(
         $agentLauncherPath,
@@ -2047,7 +2064,7 @@ function Test-LaneGenerationAttestation {
       )) {
       [void](Assert-WdFleetPathWithoutReparse `
         -Path $authorityPath `
-        -TrustedRoot $bundleStore `
+        -TrustedRoot $BundleStore `
         -ExpectedType Leaf)
     }
     if (
@@ -2144,16 +2161,13 @@ function Test-LaneGenerationAttestation {
     if (-not $handshakeArgument -and $runId -cmatch '^[a-zA-Z0-9_-]+$') {
       # start-wd-agent supports this default for a direct single-lane resume.
       # Verify the same confined path rather than rejecting a valid live lane.
-      $handshakeArgument = Join-Path 'C:\Python\wd-reboot-runtime\handshakes' $runId
+      $handshakeArgument = Join-Path $HandshakeRoot $runId
     }
     $handshakeDirectory = Resolve-NormalizedPath -Path $handshakeArgument
-    $handshakeRoot = Resolve-NormalizedPath -Path (
-      'C:\Python\wd-reboot-runtime\handshakes'
-    )
     if (
       [string]::IsNullOrWhiteSpace($runId) -or
       -not (Split-Path -Parent $handshakeDirectory).Equals(
-        $handshakeRoot,
+        $HandshakeRoot,
         [System.StringComparison]::OrdinalIgnoreCase
       ) -or
       [IO.Path]::GetFileName($handshakeDirectory) -cne $runId
@@ -2896,7 +2910,18 @@ $resolver = Join-Path $PSScriptRoot 'Resolve-WdGrokModel.ps1'
 $taskConsoleContainment = Join-Path $PSScriptRoot 'Set-WdTaskConsoleContainment.ps1'
 $scheduledTaskRegistration = Join-Path $PSScriptRoot 'Register-WdScheduledTasks.ps1'
 $agentLauncherTarget = Join-Path $PSScriptRoot 'start-wd-agent.ps1'
-$agentLauncher = 'C:\Python\start-wd-agent.ps1'
+$machineRoot = Split-Path -Parent (Resolve-NormalizedPath -Path $currentPointer)
+$agentLauncher = Join-Path $machineRoot 'start-wd-agent.ps1'
+$laneAttestationPaths = @{
+  BundleStore = if ($bundleMode -ceq 'deployed') {
+    Split-Path -Parent (Resolve-NormalizedPath -Path $PSScriptRoot)
+  } else {
+    # A source-tree DryRun is not inside an installed bundle.
+    'C:\Python\wd-reboot-bundles'
+  }
+  MachineLauncher = $agentLauncher
+  HandshakeRoot = Resolve-NormalizedPath -Path ([string]$manifest.handshake_root)
+}
 $promptWatcherScript = Join-Path $PSScriptRoot 'Watch-CodexPrompts.ps1'
 $promptWatcherTargetTitle = 'codex-lead-1'
 $promptWatcherWindowTitle = 'WD-Codex-Prompt-Watcher'
@@ -2994,7 +3019,7 @@ foreach ($lane in @($manifest.lanes)) {
   }
   $liveGenerationAttested = (
     $live.Count -eq 1 -and
-    (Test-LaneGenerationAttestation -Lane $lane -Process $live[0])
+    (Test-LaneGenerationAttestation -Lane $lane -Process $live[0] @laneAttestationPaths)
   )
   $pinLiveCount = if ($bundleMode -ceq 'source' -and $DryRun) {
     # A source rehearsal cannot launch a duplicate. Model the next cold boot
@@ -3142,6 +3167,9 @@ if ($fleetToolsSurface -cnotin @('none', 'local_window', 'native_terminal') -or 
 $supervisorTask = Get-WdSingleScheduledTask `
   -TaskName ([string]$toolsConfig.task_name)
 [void](Read-NonEmptyFile -Path ([string]$toolsConfig.supervisor_script) -Label 'Tools supervisor wrapper')
+$expectedSupervisorWorkingDirectory = [IO.Path]::GetDirectoryName(
+  [string]$toolsConfig.supervisor_script
+)
 $expectedSupervisorExecutable = [IO.Path]::Combine(
   [Environment]::SystemDirectory,
   'WindowsPowerShell',
@@ -3167,14 +3195,14 @@ $supervisorEnvelopeIsHidden = Test-WdSupervisorTaskEnvelopeExact `
   -Task $supervisorTask `
   -ExpectedExecutable $expectedSupervisorExecutable `
   -ExpectedArguments $expectedSupervisorArguments `
-  -ExpectedWorkingDirectory 'C:\Python' `
+  -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
   -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
   -ExpectedStartBoundary $expectedSupervisorStartBoundary
 $supervisorEnvelopeIsLegacy = Test-WdSupervisorTaskEnvelopeExact `
   -Task $supervisorTask `
   -ExpectedExecutable $expectedSupervisorExecutable `
   -ExpectedArguments $legacySupervisorArguments `
-  -ExpectedWorkingDirectory 'C:\Python' `
+  -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
   -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
   -ExpectedStartBoundary $expectedSupervisorStartBoundary
 if (-not $supervisorEnvelopeIsHidden -and -not $supervisorEnvelopeIsLegacy) {
@@ -3549,7 +3577,7 @@ if (-not $RunId) {
 if ($RunId -cnotmatch '^[A-Za-z0-9._-]{1,128}$') {
   throw 'RunId must match ^[A-Za-z0-9._-]{1,128}$'
 }
-$handshakeDirectory = Join-Path ([string]$manifest.handshake_root) $RunId
+$handshakeDirectory = Join-Path $laneAttestationPaths.HandshakeRoot $RunId
 if (Test-Path -LiteralPath $handshakeDirectory) {
   throw "refusing to reuse an existing reboot handshake generation: $handshakeDirectory"
 }
@@ -3652,7 +3680,7 @@ try {
       -Task $lockedSupervisorTask `
       -ExpectedExecutable $expectedSupervisorExecutable `
       -ExpectedArguments $preflightSupervisorArguments `
-      -ExpectedWorkingDirectory 'C:\Python' `
+      -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
       -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
       -ExpectedStartBoundary $expectedSupervisorStartBoundary) -or
     [bool]$lockedSupervisorTask.Settings.Enabled -ne
@@ -3730,7 +3758,8 @@ try {
     Write-Host 'Registering the exact hidden WD-Supervisor action...' -ForegroundColor Cyan
     & $scheduledTaskRegistration `
       -Apply `
-      -SupervisorScript ([string]$toolsConfig.supervisor_script)
+      -SupervisorScript ([string]$toolsConfig.supervisor_script) `
+      -SupervisorWorkingDirectory $expectedSupervisorWorkingDirectory
     $registeredSupervisorTask = Get-WdSingleScheduledTask `
       -TaskName ([string]$toolsConfig.task_name)
     if (
@@ -3738,7 +3767,7 @@ try {
         -Task $registeredSupervisorTask `
         -ExpectedExecutable $expectedSupervisorExecutable `
         -ExpectedArguments $expectedSupervisorArguments `
-        -ExpectedWorkingDirectory 'C:\Python' `
+        -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
         -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
         -ExpectedStartBoundary $expectedSupervisorStartBoundary) -or
       [bool]$registeredSupervisorTask.Settings.Enabled -ne
@@ -3847,7 +3876,7 @@ try {
     -Wrapper (Join-Path $PSScriptRoot 'Invoke-WdBridgePython.ps1') -Skip:$SkipCliUpdate
   $grokUpdateStatus = [string]$grokUpdateRecord.update_status
   Write-Host ("  grok update: {0}" -f $grokUpdateStatus)
-  $cliVersionPath = 'C:\Python\WD_CLI_VERSIONS_CURRENT.json'
+  $cliVersionPath = Join-Path $machineRoot 'WD_CLI_VERSIONS_CURRENT.json'
   $cliVersionTemporary = "$cliVersionPath.$PID.tmp"
   $cliVersionRecord = [ordered]@{
     schema_version = 1
@@ -3893,7 +3922,7 @@ try {
       -TaskName ([string]$toolsConfig.task_name) `
       -ExpectedExecutable $expectedSupervisorExecutable `
       -ExpectedArguments $expectedSupervisorArguments `
-      -ExpectedWorkingDirectory 'C:\Python' `
+      -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
       -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
       -ExpectedStartBoundary $expectedSupervisorStartBoundary
     Write-Host (
@@ -3961,10 +3990,11 @@ try {
     )
     Write-Host ("Launching {0}..." -f $state.lane.agent) -ForegroundColor Cyan
     if ($ExternalSessionsPath) {
-      $wtArguments += @('-ExternalSessionsPath', ('"{0}"' -f $ExternalSessionsPath),
+      $wtArguments += @('-ExternalSessionsPath', $ExternalSessionsPath,
         '-ExternalSessionsHash', $ExternalSessionsHash)
     }
-    [void](Start-Process -FilePath $wtPath -ArgumentList $wtArguments -PassThru)
+    $wtCommandLine = Join-WdTerminalArguments -Arguments $wtArguments
+    [void](Start-Process -FilePath $wtPath -ArgumentList $wtCommandLine -PassThru)
     $launched += [string]$state.lane.agent
   }
 
@@ -4190,7 +4220,7 @@ try {
       $finalLaneProcesses.Count -ne 1 -or
       -not (Test-LaneGenerationAttestation `
         -Lane $state.lane `
-        -Process $finalLaneProcesses[0])
+        -Process $finalLaneProcesses[0] @laneAttestationPaths)
     ) {
       throw "final lane generation verification failed for $($state.lane.agent)"
     }
@@ -4229,7 +4259,7 @@ try {
       -TaskName ([string]$toolsConfig.task_name) `
       -ExpectedExecutable $expectedSupervisorExecutable `
       -ExpectedArguments $expectedSupervisorArguments `
-      -ExpectedWorkingDirectory 'C:\Python' `
+      -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
       -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
       -ExpectedStartBoundary $expectedSupervisorStartBoundary
     try {
@@ -4249,7 +4279,7 @@ try {
           -TaskName ([string]$toolsConfig.task_name) `
           -ExpectedExecutable $expectedSupervisorExecutable `
           -ExpectedArguments $expectedSupervisorArguments `
-          -ExpectedWorkingDirectory 'C:\Python' `
+          -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
           -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
           -ExpectedStartBoundary $expectedSupervisorStartBoundary
       } catch {

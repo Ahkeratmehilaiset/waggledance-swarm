@@ -68,7 +68,7 @@ try {
     if ($Later -cne 'none') { $Supervisor = $Later; Assert-WdSupervisorTaskOff -Recheck; $result = 'ready after recheck' }
 }
 catch { $result = $_.Exception.Message }
-$calls = if (Test-Path -LiteralPath $Log) { @(Get-Content -LiteralPath $Log) } else { @() }
+$calls = if (Test-Path -LiteralPath $Log) { [IO.File]::ReadAllLines($Log) } else { @() }
 $record = [ordered]@{ result = $result; calls = @($calls); warnings = @($warnings) }
 [IO.File]::WriteAllText($Out, ($record | ConvertTo-Json -Depth 4 -Compress), (New-Object Text.UTF8Encoding $false))
 """
@@ -117,8 +117,12 @@ def test_a_dry_run_never_runs_the_grok_resolver(tmp_path):
     record = _preflight(tmp_path, "dry")
     assert record["result"] == "ready"
     assert not [call for call in record["calls"] if call.startswith("Resolve")]
-    assert _scripts(record) == ["Initialize", "Register -SupervisorScript " + str(tmp_path / "reboot" /
-                                                                               "wd_supervisor.ps1")]
+    reboot = tmp_path / "reboot"
+    assert _scripts(record) == [
+        "Initialize",
+        f"Register -SupervisorScript {reboot / 'wd_supervisor.ps1'} "
+        f"-SupervisorWorkingDirectory {reboot / 'machine'}",
+    ]
 
 
 def test_the_actual_install_preflight_still_probes_the_resolver_dry(tmp_path):

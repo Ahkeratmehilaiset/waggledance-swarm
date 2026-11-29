@@ -1112,7 +1112,9 @@ def build_amendment_receipt(*, envelope_measures: dict[str, str], **fields: obje
 
 
 def _read_record(path: Path) -> object:
-    data = path.read_bytes()
+    # A bounded read: one byte past the limit is enough to know the file is too large.
+    with path.open("rb") as handle:
+        data = handle.read(MAX_RECORD_BYTES + 1)
     if len(data) > MAX_RECORD_BYTES:
         raise ValueError("the file is larger than a record may be")
     return loads_strict(data.decode("utf-8"))

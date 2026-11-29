@@ -251,14 +251,16 @@ python -I tools/rule15_receipts.py <kind> <record.json> [--facts facts.json] [--
 `amendment` or `amendment-step`. The facts file holds the caller's own facts
 under the names of the keyword arguments above. One JSON object is printed.
 Exit 0: no problem. Exit 1: problems, listed. Exit 2: the input could not be
-used (unreadable file, duplicate key, fraction, missing fact).
+used (unreadable file, duplicate key, fraction, missing fact, a file over
+4 MiB). Each file is opened for reading only, and at most one byte past that
+limit is read from it.
 
 ## What is and is not shown
 
 Shown by the tests, on synthetic records: the refusals listed above, each
 with a passing twin; that the canonical form equals the MAGMA one; that the
 module imports only the standard library; that nothing else in the
-repository names it. A separate mutation run changed 41 checks of the module
+repository names it. A separate mutation run changed 44 checks of the module
 one at a time, and each change made a test fail.
 
 Not shown, and not in this part:

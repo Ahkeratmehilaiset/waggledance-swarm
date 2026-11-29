@@ -1334,6 +1334,45 @@ def test_the_release_check_takes_the_earlier_receipts(tmp_path, capsys):
 # --------------------------------------------------------------------------------------------------
 
 
+def test_a_record_file_is_read_one_byte_past_the_limit_and_no_further():
+    asked = []
+
+    class Handle:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, size=-1):
+            asked.append(size)
+            assert size == receipts.MAX_RECORD_BYTES + 1, "the read is not bounded"
+            return b" " * size
+
+    class Source:
+        def open(self, mode):
+            asked.append(mode)
+            return Handle()
+
+    with pytest.raises(ValueError, match="larger than a record may be"):
+        receipts._read_record(Source())
+    assert asked == ["rb", receipts.MAX_RECORD_BYTES + 1]
+
+
+def test_a_record_file_at_the_limit_is_read_and_one_byte_more_is_refused(tmp_path, monkeypatch, capsys):
+    text = json.dumps(registration())
+    assert len(text) == len(text.encode("utf-8"))
+    monkeypatch.setattr(receipts, "MAX_RECORD_BYTES", len(text) + 8)
+    at_limit, over = tmp_path / "at.json", tmp_path / "over.json"
+    at_limit.write_bytes((text + " " * 8).encode("utf-8"))
+    over.write_bytes((text + " " * 9).encode("utf-8"))
+    assert receipts.main(["registration", str(at_limit)]) == 0
+    assert receipts.main(["registration", str(over)]) == 2
+    printed = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert printed[0] == {"ok": True, "problems": []}
+    assert printed[1]["ok"] is False and "larger than a record may be" in printed[1]["error"]
+
+
 def test_the_module_uses_the_standard_library_only_and_reaches_nothing():
     import ast
     from pathlib import Path
@@ -1345,8 +1384,11 @@ def test_the_module_uses_the_standard_library_only_and_reaches_nothing():
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or "").split(".")[0])
     assert imported <= {"__future__", "argparse", "datetime", "hashlib", "json", "pathlib", "re", "sys", "unicodedata"}
-    for word in ("subprocess", "urllib", "socket", "http.client", "os.environ", "write_text", "write_bytes", "open("):
+    for word in ("subprocess", "urllib", "socket", "http.client", "os.environ", "write_text", "write_bytes"):
         assert word not in source, word
+    # the only file access is the one bounded, read-only read of a record file
+    assert source.count("open(") == source.count('path.open("rb")') == 1
+    assert "read_bytes" not in source and "read_text" not in source
 
 
 def test_nothing_else_in_the_repository_calls_the_module():

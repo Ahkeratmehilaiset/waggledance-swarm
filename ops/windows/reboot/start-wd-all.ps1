@@ -37,6 +37,22 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $script:WdGitExecutable = ''
 
+function Join-WdTerminalArguments {
+  param([Parameter(Mandatory)] [string[]] $Arguments)
+
+  $quoted = foreach ($argument in $Arguments) {
+    # Terminal handles its own command delimiters after Windows splits argv.
+    $value = $argument.Replace(';', '\;')
+    if ($value.Length -gt 0 -and $value -notmatch '[\s"]') { $value; continue }
+
+    # Preserve backslashes before a literal quote or the closing delimiter.
+    $escaped = [regex]::Replace($value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    '"' + $escaped + '"'
+  }
+  return ($quoted -join ' ')
+}
+
 function Start-WdBridgeConversationWindow {
   param(
     [Parameter(Mandatory)] [string] $HostExecutable,
@@ -3961,10 +3977,11 @@ try {
     )
     Write-Host ("Launching {0}..." -f $state.lane.agent) -ForegroundColor Cyan
     if ($ExternalSessionsPath) {
-      $wtArguments += @('-ExternalSessionsPath', ('"{0}"' -f $ExternalSessionsPath),
+      $wtArguments += @('-ExternalSessionsPath', $ExternalSessionsPath,
         '-ExternalSessionsHash', $ExternalSessionsHash)
     }
-    [void](Start-Process -FilePath $wtPath -ArgumentList $wtArguments -PassThru)
+    $wtCommandLine = Join-WdTerminalArguments -Arguments $wtArguments
+    [void](Start-Process -FilePath $wtPath -ArgumentList $wtCommandLine -PassThru)
     $launched += [string]$state.lane.agent
   }
 

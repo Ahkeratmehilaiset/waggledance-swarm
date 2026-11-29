@@ -21,3 +21,10 @@ ops/windows/reboot/WaggleDanceSwarmAi.png binary
 # The reboot bundle carries an exact, hash-verified copy of the operator's
 # Codex prompt watcher. Never rewrite its bytes during checkout.
 ops/windows/reboot/Watch-CodexPrompts.ps1 binary
+
+# Rule 15 helper runner: the policy pins the prompt template by raw SHA-256 and
+# every attested row binds the policy by raw SHA-256. Keep the committed,
+# worktree and git-archive bytes identical even with core.autocrlf=true.
+configs/rule15_helper_policy.json binary
+configs/rule15_helper_prompt_template.txt binary
+configs/rule15_helper_activation.json binary

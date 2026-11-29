@@ -1,0 +1,205 @@
+name: Rule 15 helper
+
+# INACTIVE BUILD PART. Rule 15 (three-platform consensus) is not in force.
+# Contract: docs/architecture/RULE15_HELPER_RUNNER_V1.md
+#
+# This workflow runs only on pull_request_target, so its definition and every
+# script it runs come from the default branch, never from the pull request.
+# It never checks out or runs pull request code: the two commits are fetched
+# into an empty bare repository and only compared.
+#
+# review  runs when a collaborator adds the label rule15-helper:<provider>.
+#         It asks that provider once for a review of the full diff and
+#         attests one row per run. The provider key is a secret of the
+#         environment below, whose branch rule must allow the default branch
+#         only.
+# seat    runs on every pull request event and is the check that branch
+#         protection requires once the rule is active. It re-reads the
+#         attested rows in the repository and decides the helper seat.
+#
+# Nothing is sent until the repository variable RULE15_HELPER_ENABLED is set
+# to true, which is one of the operator's activation steps. Until then the
+# review job is skipped. The seat job is skipped too, except on a pull request
+# that carries the claim label rule15-autonomous: there it runs and fails,
+# because no helper pass can exist, so switching the variable off can never
+# turn a claimed pull request green. From 2026-12-02 GitHub blocks
+# pull_request_target in public repositories by default; an Actions event
+# policy that allows it for this workflow path is another activation step.
+#
+# Every action is pinned by commit id. The file itself, the two scripts, the
+# policy and the prompt template are pinned by Git blob id in
+# configs/rule15_helper_activation.json.
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+
+permissions: {}
+
+concurrency:
+  group: rule15-helper-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+env:
+  PREDICATE_TYPE: https://github.com/Ahkeratmehilaiset/waggledance-swarm/blob/main/docs/architecture/RULE15_HELPER_RUNNER_V1.md#helper-row-v1
+
+jobs:
+  review:
+    name: rule15-helper-review
+    if: >-
+      vars.RULE15_HELPER_ENABLED == 'true' &&
+      github.event.action == 'labeled' &&
+      (github.event.label.name == 'rule15-helper:xai' || github.event.label.name == 'rule15-helper:google') &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: rule15-helper
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+      checks: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      REQUEST_LABEL: ${{ github.event.label.name }}
+      REMOTE_URL: https://github.com/${{ github.repository }}.git
+      WORK: ${{ runner.temp }}/rule15
+    steps:
+      - name: Check out the default branch commit this run is defined by
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Runner files are the activated ones
+        run: python3 -I tools/rule15_helper_verify.py selftest --repo-root .
+
+      - name: Establish the change and earlier rows
+        id: facts
+        run: |
+          set -euo pipefail
+          provider="${REQUEST_LABEL#rule15-helper:}"
+          case "$provider" in xai|google) ;; *) echo "unknown provider"; exit 1 ;; esac
+          base="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...${PR_HEAD}" --jq .merge_base_commit.sha)"
+          mkdir -p "$WORK/work" "$WORK/out" "$WORK/verify"
+          # Ends the job here unless the environment that holds the key has the activated settings.
+          python3 -I tools/rule15_helper_verify.py runner-facts --repo-root . \
+            --repository "$GITHUB_REPOSITORY" --out "$WORK/runner.json" > /dev/null
+          python3 -I tools/rule15_helper_verify.py prior --repo-root . \
+            --repository "$GITHUB_REPOSITORY" --remote-url "$REMOTE_URL" --head "$PR_HEAD" \
+            --work-dir "$WORK/verify" --out "$WORK/prior.json" > /dev/null
+          echo "provider=$provider" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare (nothing is sent)
+        id: prepare
+        env:
+          PROVIDER: ${{ steps.facts.outputs.provider }}
+          PR_BASE: ${{ steps.facts.outputs.base }}
+          RULE15_HELPER_XAI_API_KEY: ${{ secrets.RULE15_HELPER_XAI_API_KEY }}
+          RULE15_HELPER_GOOGLE_API_KEY: ${{ secrets.RULE15_HELPER_GOOGLE_API_KEY }}
+        run: |
+          set -euo pipefail
+          python3 -I tools/rule15_helper_runner.py prepare --repo-root . --remote-url "$REMOTE_URL" \
+            --provider "$PROVIDER" --base "$PR_BASE" --head "$PR_HEAD" --prior "$WORK/prior.json" \
+            --runner-json "$WORK/runner.json" --work-dir "$WORK/work" --out-dir "$WORK/out" > "$WORK/prepare.json"
+          cat "$WORK/prepare.json"
+          python3 -I - "$WORK/prepare.json" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          row = json.load(open(sys.argv[1], encoding="utf-8"))
+          print("outcome=" + row["outcome"])
+          print("request=" + row["request_sha256"])
+          PY
+
+      - name: Announce the attempt on the head commit
+        id: announce
+        if: steps.prepare.outputs.outcome == 'ready'
+        env:
+          PROVIDER: ${{ steps.facts.outputs.provider }}
+          REQUEST: ${{ steps.prepare.outputs.request }}
+        run: |
+          set -euo pipefail
+          id="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/check-runs" \
+            -f name="rule15-helper-attempt/${PROVIDER}" -f head_sha="$PR_HEAD" \
+            -f external_id="$REQUEST" -f status=in_progress --jq .id)"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      - name: Send the request once
+        if: steps.prepare.outputs.outcome == 'ready'
+        env:
+          PROVIDER: ${{ steps.facts.outputs.provider }}
+          PR_BASE: ${{ steps.facts.outputs.base }}
+          REQUEST: ${{ steps.prepare.outputs.request }}
+          RULE15_HELPER_XAI_API_KEY: ${{ secrets.RULE15_HELPER_XAI_API_KEY }}
+          RULE15_HELPER_GOOGLE_API_KEY: ${{ secrets.RULE15_HELPER_GOOGLE_API_KEY }}
+        run: |
+          set -euo pipefail
+          python3 -I tools/rule15_helper_runner.py send --repo-root . --remote-url "$REMOTE_URL" \
+            --provider "$PROVIDER" --base "$PR_BASE" --head "$PR_HEAD" --prior "$WORK/prior.json" \
+            --runner-json "$WORK/runner.json" --work-dir "$WORK/work" --out-dir "$WORK/out" \
+            --expect-request-sha256 "$REQUEST"
+
+      - name: Attest the row
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/rule15/out/subjects.sha256
+          predicate-type: ${{ env.PREDICATE_TYPE }}
+          predicate-path: ${{ runner.temp }}/rule15/out/row.json
+
+      - name: Complete the announced attempt
+        if: steps.prepare.outputs.outcome == 'ready'
+        env:
+          CHECK_ID: ${{ steps.announce.outputs.id }}
+        run: |
+          set -euo pipefail
+          outcome="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["outcome"])' "$WORK/out/row.json")"
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/check-runs/${CHECK_ID}" \
+            -f status=completed -f conclusion=neutral \
+            -f "output[title]=helper attempt: ${outcome}" \
+            -f "output[summary]=The attested row is the record. This check run only shows that an attempt was made." > /dev/null
+
+      - name: Keep the row and the raw answer for reading
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rule15-helper-${{ steps.facts.outputs.provider }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rule15/out/
+          if-no-files-found: error
+
+  seat:
+    name: rule15-helper-seat
+    needs: review
+    if: >-
+      always() &&
+      (vars.RULE15_HELPER_ENABLED == 'true' ||
+      contains(github.event.pull_request.labels.*.name, 'rule15-autonomous'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      attestations: read
+      checks: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      CLAIMED: ${{ contains(github.event.pull_request.labels.*.name, 'rule15-autonomous') }}
+      REMOTE_URL: https://github.com/${{ github.repository }}.git
+      WORK: ${{ runner.temp }}/rule15
+    steps:
+      - name: Check out the default branch commit this run is defined by
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Decide the helper seat from repository-held evidence
+        run: |
+          set -euo pipefail
+          base="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...${PR_HEAD}" --jq .merge_base_commit.sha)"
+          mkdir -p "$WORK/verify"
+          python3 -I tools/rule15_helper_verify.py check --repo-root . \
+            --repository "$GITHUB_REPOSITORY" --remote-url "$REMOTE_URL" --base "$base" --head "$PR_HEAD" \
+            --claimed "$CLAIMED" --work-dir "$WORK/verify" --out "$WORK/seat.json"

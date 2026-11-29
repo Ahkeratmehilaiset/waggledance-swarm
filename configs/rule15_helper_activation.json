@@ -1,0 +1,20 @@
+{
+  "schema": "wd.rule15.helper-activation.v1",
+  "default_branch": "main",
+  "workflow_path": ".github/workflows/rule15-helper.yml",
+  "trigger": "pull_request_target",
+  "predicate_type": "https://github.com/Ahkeratmehilaiset/waggledance-swarm/blob/main/docs/architecture/RULE15_HELPER_RUNNER_V1.md#helper-row-v1",
+  "claim_label": "rule15-autonomous",
+  "request_label_prefix": "rule15-helper:",
+  "attempt_check_prefix": "rule15-helper-attempt/",
+  "seat_check_name": "rule15-helper-seat",
+  "environment": "rule15-helper",
+  "environment_settings_sha256": "",
+  "files": {
+    ".github/workflows/rule15-helper.yml": "d8e342f5ba30062056c224b82d210cfd25a2ea75",
+    "tools/rule15_helper_runner.py": "6c920e3158c642678d7473643b9d207c5c1789a8",
+    "tools/rule15_helper_verify.py": "b59806ade5f318466485f2fc3ab251ca03a82a9a",
+    "configs/rule15_helper_policy.json": "8ab6917f0a521be37c23cddd7d191e89d38d1551",
+    "configs/rule15_helper_prompt_template.txt": "028780d5d7a639a6a3ac1dfba6bce09f979c8e81"
+  }
+}

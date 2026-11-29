@@ -57,6 +57,25 @@ The `templates` entries compare SHA-256 values for the source and in-memory
 rendering of `wd-fleet.json` and `wd_supervisor_loop.json`. The command leaves
 files and directories untouched.
 
-This report covers the layout and local staging inputs. Bundle staging verifies
-the source and executable pins separately. The portable launchers, scheduler
-wiring and activation have their own review and approval steps.
+An `ok` result covers the layout and local staging inputs. The deployer
+currently limits explicit host configurations to `-StageOnly`. Bundle staging
+verifies the source and executable pins. Activation of a configured bundle
+requires a separate review. [Staging and activation checks](../../ops/windows/reboot/Deploy-WdRebootBundle.ps1#L1538)
+
+## Check the scheduler before a cold launch
+
+The fleet launcher expects both of these existing tasks in the root folder of
+Task Scheduler (`\`), with `Enabled` set to false and state `Disabled`.
+
+- `WD-Supervisor` uses the installed `wd_supervisor.ps1` wrapper and the
+  configured machine root as its working directory. The launcher checks the
+  exact action, the current user's interactive `Limited` principal, the task
+  settings and the trigger. [Supervisor check](../../ops/windows/reboot/start-wd-all.ps1#L1096)
+- `WD-BridgeMergeDriverStandingOneShot` stays in its standing hold. The
+  launcher checks its disabled state during preflight and again before
+  applying changes. [Standing task check](../../ops/windows/reboot/start-wd-all.ps1#L3692)
+
+The installer checks for duplicate `WD-Supervisor` names across scheduler
+folders. `-SkipTaskRegistration` allows a missing task at the installer
+check. The fleet launcher still requires the root task. Task provisioning
+is separate from staging. [Installer check](../../ops/windows/reboot/Deploy-WdRebootBundle.ps1#L1970)

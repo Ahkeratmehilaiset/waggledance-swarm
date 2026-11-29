@@ -18,8 +18,10 @@ def test_adr_041_file_exists() -> None:
     assert ADR_PATH.exists()
 
 
-def test_adr_041_marks_substrate_only_landing() -> None:
-    assert "substrate-only landing" in ADR_PATH.read_text(encoding="utf-8").lower()
+def test_adr_041_marks_implemented_and_names_its_substrate_only_landing() -> None:
+    text = ADR_PATH.read_text(encoding="utf-8").lower()
+    assert "status: **implemented**" in text
+    assert "substrate-only landing" in text
 
 
 def test_machine_readable_contract_exists() -> None:

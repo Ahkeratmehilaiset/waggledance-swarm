@@ -1,5 +1,11 @@
 # Fleet resurrection, 2026-10-12
 
+> Status at v3.14.0 (2026-11-28): historical record of 2026-10-12; its
+> follow-up list is not maintained. The model follow-up is superseded by
+> #2198: every lane and Tools now has `model: native` in
+> `ops/windows/reboot/wd-fleet.json`, so the launchers pass no explicit
+> model (`start-wd-agent.ps1` records `native_resume_or_default`).
+
 > *All of this has happened before, and all of this will happen again.*
 > — Battlestar Galactica (2004)
 

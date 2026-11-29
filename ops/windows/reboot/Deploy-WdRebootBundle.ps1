@@ -2006,7 +2006,8 @@ if (-not $SkipGrokResolve -and -not $StageOnly -and -not $DryRun) {
 }
 if (-not $SkipTaskRegistration -and -not $StageOnly) {
     & (Join-Path $materializedRebootRoot 'Register-WdScheduledTasks.ps1') `
-        -SupervisorScript (Join-Path $materializedRebootRoot 'wd_supervisor.ps1')
+        -SupervisorScript (Join-Path $materializedRebootRoot 'wd_supervisor.ps1') `
+        -SupervisorWorkingDirectory $machineFull
 }
 
 if ($DryRun) {
@@ -2367,7 +2368,8 @@ if (-not $SkipTaskRegistration) {
     Assert-WdSupervisorTaskOff -Recheck
     & (Join-Path $targetRoot 'Register-WdScheduledTasks.ps1') `
         -Apply `
-        -SupervisorScript (Join-Path $machineFull 'wd_supervisor.ps1')
+        -SupervisorScript (Join-Path $machineFull 'wd_supervisor.ps1') `
+        -SupervisorWorkingDirectory $machineFull
 }
 }
 catch {

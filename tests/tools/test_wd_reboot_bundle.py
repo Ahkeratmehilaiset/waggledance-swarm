@@ -98,9 +98,24 @@ def test_all_reboot_powershell_files_parse() -> None:
     WINDOWS_POWERSHELL is None,
     reason="Windows PowerShell is unavailable",
 )
-def test_supervisor_action_registration_preserves_enabled_state_and_hides_window() -> None:
+@pytest.mark.parametrize("portable", [False, True], ids=["legacy-default", "portable"])
+def test_supervisor_action_registration_preserves_enabled_state_and_hides_window(
+    tmp_path: Path, portable: bool
+) -> None:
     register = str(REBOOT / "Register-WdScheduledTasks.ps1").replace("'", "''")
-    supervisor = str(REBOOT / "wd_supervisor.ps1").replace("'", "''")
+    supervisor_path = REBOOT / "wd_supervisor.ps1"
+    expected_directory = r"C:\Python"
+    directory_override = ""
+    if portable:
+        machine_root = tmp_path / "Fleet Root" / "Ty\u00f6"
+        machine_root.mkdir(parents=True)
+        supervisor_path = machine_root / "wd_supervisor.ps1"
+        supervisor_path.write_text("# inert scheduler fixture\n", encoding="ascii")
+        expected_directory = str(machine_root).replace("'", "''")
+        directory_override = (
+            f"$registerParameters.SupervisorWorkingDirectory = '{expected_directory}'"
+        )
+    supervisor = str(supervisor_path).replace("'", "''")
     result = _run_powershell(
         f"""
 $global:Enabled = $false
@@ -152,6 +167,11 @@ $expectedArguments = (
   '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden ' +
   '-ExecutionPolicy Bypass -File "{supervisor}" -Apply'
 )
+$registerParameters = @{{
+  TaskName = 'WD-Supervisor'
+  SupervisorScript = '{supervisor}'
+}}
+{directory_override}
 $results = New-Object 'System.Collections.Generic.List[object]'
 foreach ($initialEnabled in @($false, $true)) {{
   $global:Enabled = [bool]$initialEnabled
@@ -161,16 +181,13 @@ foreach ($initialEnabled in @($false, $true)) {{
     WorkingDirectory = 'C:\\old'
   }}
   $global:SetCalls = 0
-  & '{register}' `
-    -Apply `
-    -TaskName 'WD-Supervisor' `
-    -SupervisorScript '{supervisor}' `
-    6>$null
+  & '{register}' @registerParameters -Apply 6>$null
   [void]$results.Add([pscustomobject]@{{
     initial_enabled = [bool]$initialEnabled
     final_enabled = [bool]$global:Enabled
     set_calls = [int]$global:SetCalls
     arguments_exact = [string]$global:DesiredArguments -ceq $expectedArguments
+    directory_exact = [string]$global:CurrentAction[0].WorkingDirectory -ceq '{expected_directory}'
   }})
 }}
 
@@ -181,10 +198,7 @@ $global:CurrentAction = [pscustomobject]@{{
   WorkingDirectory = 'C:\\old'
 }}
 $global:SetCalls = 0
-& '{register}' `
-  -TaskName 'WD-Supervisor' `
-  -SupervisorScript '{supervisor}' `
-  6>$null
+& '{register}' @registerParameters 6>$null
 [pscustomobject]@{{
   apply = $results.ToArray()
   disabled_preflight_set_calls = [int]$global:SetCalls
@@ -201,12 +215,14 @@ $global:SetCalls = 0
                 "final_enabled": False,
                 "set_calls": 1,
                 "arguments_exact": True,
+                "directory_exact": True,
             },
             {
                 "initial_enabled": True,
                 "final_enabled": True,
                 "set_calls": 1,
                 "arguments_exact": True,
+                "directory_exact": True,
             },
         ],
         "disabled_preflight_set_calls": 0,

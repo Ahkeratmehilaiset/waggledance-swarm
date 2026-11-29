@@ -3158,6 +3158,9 @@ if ($fleetToolsSurface -cnotin @('none', 'local_window', 'native_terminal') -or 
 $supervisorTask = Get-WdSingleScheduledTask `
   -TaskName ([string]$toolsConfig.task_name)
 [void](Read-NonEmptyFile -Path ([string]$toolsConfig.supervisor_script) -Label 'Tools supervisor wrapper')
+$expectedSupervisorWorkingDirectory = [IO.Path]::GetDirectoryName(
+  [string]$toolsConfig.supervisor_script
+)
 $expectedSupervisorExecutable = [IO.Path]::Combine(
   [Environment]::SystemDirectory,
   'WindowsPowerShell',
@@ -3183,14 +3186,14 @@ $supervisorEnvelopeIsHidden = Test-WdSupervisorTaskEnvelopeExact `
   -Task $supervisorTask `
   -ExpectedExecutable $expectedSupervisorExecutable `
   -ExpectedArguments $expectedSupervisorArguments `
-  -ExpectedWorkingDirectory 'C:\Python' `
+  -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
   -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
   -ExpectedStartBoundary $expectedSupervisorStartBoundary
 $supervisorEnvelopeIsLegacy = Test-WdSupervisorTaskEnvelopeExact `
   -Task $supervisorTask `
   -ExpectedExecutable $expectedSupervisorExecutable `
   -ExpectedArguments $legacySupervisorArguments `
-  -ExpectedWorkingDirectory 'C:\Python' `
+  -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
   -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
   -ExpectedStartBoundary $expectedSupervisorStartBoundary
 if (-not $supervisorEnvelopeIsHidden -and -not $supervisorEnvelopeIsLegacy) {
@@ -3668,7 +3671,7 @@ try {
       -Task $lockedSupervisorTask `
       -ExpectedExecutable $expectedSupervisorExecutable `
       -ExpectedArguments $preflightSupervisorArguments `
-      -ExpectedWorkingDirectory 'C:\Python' `
+      -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
       -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
       -ExpectedStartBoundary $expectedSupervisorStartBoundary) -or
     [bool]$lockedSupervisorTask.Settings.Enabled -ne
@@ -3746,7 +3749,8 @@ try {
     Write-Host 'Registering the exact hidden WD-Supervisor action...' -ForegroundColor Cyan
     & $scheduledTaskRegistration `
       -Apply `
-      -SupervisorScript ([string]$toolsConfig.supervisor_script)
+      -SupervisorScript ([string]$toolsConfig.supervisor_script) `
+      -SupervisorWorkingDirectory $expectedSupervisorWorkingDirectory
     $registeredSupervisorTask = Get-WdSingleScheduledTask `
       -TaskName ([string]$toolsConfig.task_name)
     if (
@@ -3754,7 +3758,7 @@ try {
         -Task $registeredSupervisorTask `
         -ExpectedExecutable $expectedSupervisorExecutable `
         -ExpectedArguments $expectedSupervisorArguments `
-        -ExpectedWorkingDirectory 'C:\Python' `
+        -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
         -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
         -ExpectedStartBoundary $expectedSupervisorStartBoundary) -or
       [bool]$registeredSupervisorTask.Settings.Enabled -ne
@@ -3909,7 +3913,7 @@ try {
       -TaskName ([string]$toolsConfig.task_name) `
       -ExpectedExecutable $expectedSupervisorExecutable `
       -ExpectedArguments $expectedSupervisorArguments `
-      -ExpectedWorkingDirectory 'C:\Python' `
+      -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
       -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
       -ExpectedStartBoundary $expectedSupervisorStartBoundary
     Write-Host (
@@ -4246,7 +4250,7 @@ try {
       -TaskName ([string]$toolsConfig.task_name) `
       -ExpectedExecutable $expectedSupervisorExecutable `
       -ExpectedArguments $expectedSupervisorArguments `
-      -ExpectedWorkingDirectory 'C:\Python' `
+      -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
       -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
       -ExpectedStartBoundary $expectedSupervisorStartBoundary
     try {
@@ -4266,7 +4270,7 @@ try {
           -TaskName ([string]$toolsConfig.task_name) `
           -ExpectedExecutable $expectedSupervisorExecutable `
           -ExpectedArguments $expectedSupervisorArguments `
-          -ExpectedWorkingDirectory 'C:\Python' `
+          -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
           -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
           -ExpectedStartBoundary $expectedSupervisorStartBoundary
       } catch {

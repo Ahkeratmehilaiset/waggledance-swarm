@@ -12,7 +12,8 @@
 param(
     [switch] $Apply,
     [string] $TaskName = 'WD-Supervisor',
-    [string] $SupervisorScript = 'C:\Python\wd_supervisor.ps1'
+    [string] $SupervisorScript = 'C:\Python\wd_supervisor.ps1',
+    [ValidateNotNullOrEmpty()] [string] $SupervisorWorkingDirectory = 'C:\Python'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,7 +37,7 @@ $arguments = (
 $desiredAction = New-ScheduledTaskAction `
     -Execute $stablePowerShell `
     -Argument $arguments `
-    -WorkingDirectory 'C:\Python'
+    -WorkingDirectory $SupervisorWorkingDirectory
 
 Write-Host ("{0}: {1} {2}" -f $TaskName, $stablePowerShell, $arguments)
 if (-not $Apply) {
@@ -57,7 +58,7 @@ try {
         [bool]$verified.Settings.Enabled -ne $originalEnabled -or
         [string]$actual.Execute -cne $stablePowerShell -or
         [string]$actual.Arguments -cne $arguments -or
-        [string]$actual.WorkingDirectory -cne 'C:\Python'
+        [string]$actual.WorkingDirectory -cne $SupervisorWorkingDirectory
     ) {
         throw "$TaskName action verification failed after Set-ScheduledTask"
     }

@@ -488,16 +488,17 @@ function Invoke-WdBridgeSupervisorOnce {
 function Invoke-WdBridgeWrapperBootstrap {
     param(
         [Parameter(Mandatory)] [string] $BundleRoot,
-        [Parameter(Mandatory)] [string] $FleetManifestPath,
+        [Parameter(Mandatory)] [pscustomobject] $FleetManifest,
+        [Parameter(Mandatory)] [pscustomobject] $SupervisorConfig,
         [Parameter(Mandatory)] [string] $SupervisorScript,
         [Parameter(Mandatory)] [string] $HostPath
     )
 
     # The fleet wrapper's real ports. SupervisorScript is the installed wd_supervisor.ps1 launcher
     # that the WD-Supervisor task runs; the config is the bundle's own, the one that task uses.
-    $wdbTools = (Get-Content -LiteralPath $FleetManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).tools_supervisor
+    $wdbTools = $FleetManifest.tools_supervisor
     $wdbConfigPath = Join-Path $BundleRoot 'wd_supervisor_loop.json'
-    $wdbDrivers = (Get-Content -LiteralPath $wdbConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json).driver_containment
+    $wdbDrivers = $SupervisorConfig.driver_containment
     $wdbObservation = @{
         SupervisorTaskName = [string]$wdbTools.task_name
         DriverTaskNames = @([string]$wdbDrivers.standing_task, [string]$wdbDrivers.legacy_task)

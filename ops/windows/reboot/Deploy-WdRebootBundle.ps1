@@ -1065,6 +1065,29 @@ function ConvertTo-WdSingleQuotedLiteral {
     param([AllowEmptyString()] [string] $Value)
     return "'" + $Value.Replace("'", "''") + "'"
 }
+function Read-WdWrapperPinnedJson {
+    param([string] $Path, [string] $ExpectedHash)
+
+    if ($ExpectedHash -cnotmatch '^[0-9A-Fa-f]{64}$') {
+        throw "WD reboot bundle has no exact SHA-256 for $Path"
+    }
+    if (([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "WD reboot pinned input is a reparse point: $Path"
+    }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $digest = [Security.Cryptography.SHA256]::Create()
+    try {
+        $actual = [BitConverter]::ToString($digest.ComputeHash($bytes)).Replace('-', '')
+    }
+    finally {
+        $digest.Dispose()
+    }
+    if ($actual -cne $ExpectedHash.ToUpperInvariant()) {
+        throw "WD reboot bundle integrity mismatch for $Path"
+    }
+    return [Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF) |
+        ConvertFrom-Json -ErrorAction Stop
+}
 if ($Auto -and -not (Test-WdWrapperAdministrator)) {
     # Supervisor OFF is standing: WD-Supervisor stays exactly Disabled, so after the one elevated
     # restore below, this non-elevated process starts four supervised watchers and Tools through
@@ -1072,7 +1095,21 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
     # that helper first, so a bad bundle refuses before any elevation.
     $wdBridgeBundleRoot = Split-Path -Parent $manifestPath
     $wdBridgeHelper = Join-Path $wdBridgeBundleRoot 'WdBridgeLimitedBootstrap.ps1'
-    $wdBridgeManifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $wdBridgeManifest = Read-WdWrapperPinnedJson -Path $manifestPath -ExpectedHash $env:WD_REBOOT_EXPECTED_MANIFEST_HASH
+    $wdBridgeFleetManifest = Join-Path $wdBridgeBundleRoot 'wd-fleet.json'
+    $wdBridgeSupervisorConfig = Join-Path $wdBridgeBundleRoot 'wd_supervisor_loop.json'
+    $requestedFleetManifest = [string]$targetParameters['ManifestPath']
+    if ($requestedFleetManifest -and
+        -not [IO.Path]::GetFullPath($requestedFleetManifest).Equals(
+            $wdBridgeFleetManifest, [StringComparison]::OrdinalIgnoreCase
+        )) {
+        throw 'automatic fleet restore requires its bundled wd-fleet.json'
+    }
+    $wdFleetHash = [string]$wdBridgeManifest.files.'wd-fleet.json'
+    $wdSupervisorHash = [string]$wdBridgeManifest.files.'wd_supervisor_loop.json'
+    [void](Read-WdWrapperPinnedJson -Path $wdBridgeFleetManifest -ExpectedHash $wdFleetHash)
+    [void](Read-WdWrapperPinnedJson -Path $wdBridgeSupervisorConfig -ExpectedHash $wdSupervisorHash)
+    $targetParameters['ManifestPath'] = $wdBridgeFleetManifest
     if (
         -not (Test-Path -LiteralPath $wdBridgeHelper -PathType Leaf) -or
         (Get-FileHash -LiteralPath $wdBridgeHelper -Algorithm SHA256).Hash -cne
@@ -1207,15 +1244,16 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
         )
     }
     Write-Host "Elevated restore log: $elevationLogPath"
-    $wdBridgeFleetManifest = if ([string]$targetParameters['ManifestPath']) {
-        [string]$targetParameters['ManifestPath']
-    } else {
-        Join-Path $wdBridgeBundleRoot 'wd-fleet.json'
-    }
+    # Re-read both pinned inputs before Limited bootstrap. The helper receives
+    # the JSON objects parsed from those exact bytes, without another file read.
+    [void](Read-WdWrapperPinnedJson -Path $manifestPath -ExpectedHash $env:WD_REBOOT_EXPECTED_MANIFEST_HASH)
+    $wdBridgeFleet = Read-WdWrapperPinnedJson -Path $wdBridgeFleetManifest -ExpectedHash $wdFleetHash
+    $wdBridgeSupervisor = Read-WdWrapperPinnedJson -Path $wdBridgeSupervisorConfig -ExpectedHash $wdSupervisorHash
     Write-Host 'Starting four supervised bridge watchers and Tools from this non-elevated wrapper (Supervisor OFF); native Lead owns its session producer...'
     $wdBridgeResult = Invoke-WdBridgeWrapperBootstrap `
         -BundleRoot $wdBridgeBundleRoot `
-        -FleetManifestPath $wdBridgeFleetManifest `
+        -FleetManifest $wdBridgeFleet `
+        -SupervisorConfig $wdBridgeSupervisor `
         -SupervisorScript (Join-Path (Split-Path -Parent $PSCommandPath) 'wd_supervisor.ps1') `
         -HostPath $elevationHost
     Write-Host ($wdBridgeResult | ConvertTo-Json -Depth 6 -Compress)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -7946,10 +7947,12 @@ def test_the_supervisor_off_switch_is_inert_before_the_fleet_manifest(tmp_path, 
 
 FAKE_BRIDGE_HELPER = r"""
 function Invoke-WdBridgeWrapperBootstrap {
-    param($BundleRoot, $FleetManifestPath, $SupervisorScript, $HostPath)
+    param($BundleRoot, $FleetManifest, $SupervisorConfig, $SupervisorScript, $HostPath)
     $global:wdCounters.bootstrap++
     $global:wdBootstrapArgs = [ordered]@{
-        BundleRoot = $BundleRoot; FleetManifestPath = $FleetManifestPath
+        BundleRoot = $BundleRoot
+        FleetInput = $FleetManifest.tools_supervisor.fixture
+        SupervisorInput = $SupervisorConfig.driver_containment.fixture
         SupervisorScript = $SupervisorScript; HostPath = $HostPath
     }
     if ($global:wdBootstrapOk) { return [pscustomobject]@{ ok = $true; stage = 'done'; reasons = @() } }
@@ -7968,6 +7971,11 @@ function Invoke-WdBridgeWrapperBootstrap {
         ("limited_auto_bootstrap_refused", False, "-Auto"),
         ("limited_auto_restore_failed", False, "-Auto"),
         ("limited_auto_helper_tampered", False, "-Auto"),
+        ("limited_auto_anchor_tampered", False, "-Auto"),
+        ("limited_auto_fleet_tampered", False, "-Auto"),
+        ("limited_auto_alternate_fleet", False, "-Auto"),
+        ("limited_auto_config_changed_after_child", False, "-Auto"),
+        ("limited_auto_anchor_changed_after_child", False, "-Auto"),
         ("apply", True, "-Apply"),
         ("dry_run", False, "-DryRun"),
         ("default", True, ""),
@@ -7977,9 +7985,28 @@ def test_generated_fleet_wrapper_starts_bridge_workers_only_from_a_limited_auto(
     tmp_path: Path, ps: str, case: str, administrator: bool, mode: str
 ) -> None:
     """Exercise generated fleet control flow with fake elevation and a fake bootstrap helper."""
-    bundle = tmp_path / ("b" * 40)
-    bundle.mkdir()
-    (bundle / "WdBridgeLimitedBootstrap.ps1").write_text(FAKE_BRIDGE_HELPER, encoding="utf-8")
+    bundle = tmp_path / ("Fleet Ty\u00f6") / ("b" * 40)
+    bundle.mkdir(parents=True)
+    helper = bundle / "WdBridgeLimitedBootstrap.ps1"
+    helper.write_text(FAKE_BRIDGE_HELPER, encoding="utf-8")
+    staged_inputs = {
+        "wd-fleet.json": b'{"tools_supervisor":{"fixture":"pinned-fleet"}}',
+        "wd_supervisor_loop.json": b'{"driver_containment":{"fixture":"pinned-supervisor"}}',
+    }
+    for name, content in staged_inputs.items():
+        (bundle / name).write_bytes(content)
+    files = {name: hashlib.sha256(content).hexdigest().upper()
+             for name, content in staged_inputs.items()}
+    files[helper.name] = "TAMPERED" if case == "limited_auto_helper_tampered" else "HELPERHASH"
+    deployment_bytes = json.dumps({"files": files}).encode("utf-8")
+    deployment_path = bundle / "deployment-manifest.json"
+    deployment_path.write_bytes(deployment_bytes)
+    if case == "limited_auto_anchor_tampered":
+        deployment_path.write_bytes(deployment_bytes + b"\n")
+    elif case == "limited_auto_fleet_tampered":
+        (bundle / "wd-fleet.json").write_bytes(staged_inputs["wd-fleet.json"] + b"\n")
+    alternate = tmp_path / "other-fleet.json"
+    alternate.write_bytes(staged_inputs["wd-fleet.json"])
     deploy = str(REBOOT / "Deploy-WdRebootBundle.ps1").replace("'", "''")
     script = r"""
 $ErrorActionPreference = 'Stop'
@@ -8026,18 +8053,23 @@ function Test-WdWrapperAdministrator {
 }
 '@
 $body = $wrapper.Substring($start).Replace($admin.Extent.Text, $fakeAdmin)
-$body = '$manifestPath = Join-Path ''__BUNDLE__'' ''deployment-manifest.json''' + [Environment]::NewLine + $body
+$body = @(
+    '$manifestPath = Join-Path ''__BUNDLE__'' ''deployment-manifest.json'''
+    '$env:WD_REBOOT_EXPECTED_MANIFEST_HASH = ''__DEPLOYMENT_HASH__'''
+    $body
+) -join [Environment]::NewLine
 $isolated = $wrapperAst.ParamBlock.Extent.Text + [Environment]::NewLine + $body
 if ($isolated.Contains('[Security.Principal.WindowsIdentity]::GetCurrent()')) {
     throw 'real administrator implementation survived instrumentation'
 }
 $wrapperFile = Join-Path '__ROOT__' 'start-wd-all.ps1'
-[IO.File]::WriteAllText($wrapperFile, $isolated, (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText($wrapperFile, $isolated, (New-Object Text.UTF8Encoding($true)))
 $global:wdCounters = [ordered]@{ admin = 0; process = 0; target = 0; bootstrap = 0 }
 $global:wdFakeAdministrator = __ADMIN__
 $global:wdChildExit = __CHILD_EXIT__
 $global:wdBootstrapOk = __BOOTSTRAP_OK__
-$global:wdManifestHash = '__MANIFEST_HASH__'
+$global:wdChangeAfterChild = '__CHANGE_AFTER_CHILD__'
+$global:wdBundleRoot = '__BUNDLE__'
 $global:wdBootstrapArgs = $null
 $global:wdChildArguments = @()
 $global:wdTargetModes = New-Object System.Collections.Generic.List[string]
@@ -8047,6 +8079,12 @@ function Start-Process {
     param($FilePath, $Verb, $ArgumentList, $WindowStyle, [switch] $PassThru)
     $global:wdCounters.process++
     $global:wdChildArguments = @($ArgumentList)
+    if ($global:wdChangeAfterChild) {
+        [IO.File]::AppendAllText(
+            (Join-Path $global:wdBundleRoot $global:wdChangeAfterChild),
+            [Environment]::NewLine
+        )
+    }
     $child = [pscustomobject]@{ Handle = 1; ExitCode = $global:wdChildExit }
     $child | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { if ($args.Count) { return $true } }
     $child | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }
@@ -8062,9 +8100,6 @@ function New-Item { throw 'FAKE New-Item denied' }
 function Get-FileHash { [CmdletBinding()] param($LiteralPath, $Algorithm) return [pscustomobject]@{ Hash = 'HELPERHASH' } }
 function Get-Content {
     [CmdletBinding()] param($LiteralPath, [switch] $Raw, $Encoding, $Tail)
-    if ([string]$LiteralPath -like '*deployment-manifest.json') {
-        return ('{"files":{"WdBridgeLimitedBootstrap.ps1":"' + $global:wdManifestHash + '"}}')
-    }
     return @('fake elevated restore log line')
 }
 $target = {
@@ -8074,7 +8109,7 @@ $target = {
 }
 $failure = $null
 try {
-    & $wrapperFile __MODE__ -SupervisorOff
+    & $wrapperFile __MODE__ -SupervisorOff __MANIFEST_ARGUMENT__
 } catch {
     $failure = $_.Exception.Message
 }
@@ -8083,13 +8118,14 @@ $at = [array]::IndexOf([object[]]$global:wdChildArguments, '-EncodedCommand')
 if ($at -ge 0) {
     $child = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([string]$global:wdChildArguments[$at + 1]))
 }
-[pscustomobject]@{
+$json = [pscustomobject]@{
     error = $failure
     counters = $global:wdCounters
     child = $child
     bootstrap = $global:wdBootstrapArgs
     targets = @($global:wdTargetModes)
 } | ConvertTo-Json -Compress -Depth 5
+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
 """
     script = (
         script.replace("__DEPLOY__", deploy)
@@ -8098,14 +8134,20 @@ if ($at -ge 0) {
         .replace("__ADMIN__", "$true" if administrator else "$false")
         .replace("__CHILD_EXIT__", "1" if case == "limited_auto_restore_failed" else "0")
         .replace("__BOOTSTRAP_OK__", "$false" if case == "limited_auto_bootstrap_refused" else "$true")
-        .replace("__MANIFEST_HASH__", "TAMPERED" if case == "limited_auto_helper_tampered" else "HELPERHASH")
+        .replace("__DEPLOYMENT_HASH__", hashlib.sha256(deployment_bytes).hexdigest().upper())
+        .replace("__CHANGE_AFTER_CHILD__", {
+            "limited_auto_config_changed_after_child": "wd_supervisor_loop.json",
+            "limited_auto_anchor_changed_after_child": "deployment-manifest.json",
+        }.get(case, ""))
+        .replace("__MANIFEST_ARGUMENT__", "-ManifestPath '" + str(alternate).replace("'", "''") + "'"
+                 if case == "limited_auto_alternate_fleet" else "")
         .replace("__MODE__", mode)
     )
     completed = _run_powershell(script, executable=ps, check=False)
     assert completed.returncode == 0, completed.stderr
     try:
-        observed = json.loads(completed.stdout.strip())
-    except json.JSONDecodeError as exc:
+        observed = json.loads(base64.b64decode(completed.stdout.strip()))
+    except (ValueError, UnicodeError) as exc:
         raise AssertionError(f"fake wrapper stdout={completed.stdout!r}; stderr={completed.stderr!r}") from exc
     counters = observed["counters"]
     if case == "elevated_auto":
@@ -8115,19 +8157,32 @@ if ($at -ge 0) {
         # A bad bundle refuses before the one elevation.
         assert "integrity mismatch" in observed["error"]
         assert counters == {"admin": 1, "process": 0, "target": 0, "bootstrap": 0}
+    elif case in {"limited_auto_anchor_tampered", "limited_auto_fleet_tampered", "limited_auto_alternate_fleet"}:
+        message = (
+            "requires its bundled wd-fleet.json"
+            if case == "limited_auto_alternate_fleet" else "integrity mismatch"
+        )
+        assert message in observed["error"]
+        assert counters == {"admin": 1, "process": 0, "target": 0, "bootstrap": 0}
     elif case.startswith("limited_auto"):
         assert (counters["admin"], counters["process"], counters["target"]) == (1, 1, 0)
         child = observed["child"]
         assert " -Auto" not in child
+        pinned_path = str(bundle / "wd-fleet.json").replace("'", "''")
+        assert child.count(f"-ManifestPath '{pinned_path}'") == 2
         assert child.index("-SupervisorOff -DryRun") < child.index("-SupervisorOff -Apply")
-        if case == "limited_auto_restore_failed":
+        if case in {"limited_auto_config_changed_after_child", "limited_auto_anchor_changed_after_child"}:
+            assert "integrity mismatch" in observed["error"]
+            assert counters["bootstrap"] == 0
+        elif case == "limited_auto_restore_failed":
             assert "elevated automatic restore failed with exit code 1" in observed["error"]
             assert counters["bootstrap"] == 0
         else:
             assert counters["bootstrap"] == 1
             passed = observed["bootstrap"]
             assert passed["BundleRoot"] == str(bundle)
-            assert passed["FleetManifestPath"] == str(bundle / "wd-fleet.json")
+            assert passed["FleetInput"] == "pinned-fleet"
+            assert passed["SupervisorInput"] == "pinned-supervisor"
             assert passed["SupervisorScript"] == str(tmp_path / "wd_supervisor.ps1")
             # [Environment]::SystemDirectory is empty off Windows, so there the host is only the relative join
             # (pwsh on Linux CI, 2026-10-01); the elevated restore it names exists only on Windows.

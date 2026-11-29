@@ -81,6 +81,9 @@ missing, duplicated, forged, or stale signal fails closed to
    RCO slot, giving availability when one RCO is offline. The passing RCO **must
    not be the PR author** (author ≠ reviewer): if a recognized RCO authored the
    PR, only the *other* recognized RCO can satisfy the RCO slot.
+   The October 21 roster amendment supersedes this June two-member roster.
+   The ordinary single-slot check accepts an eligible non-author from the
+   current roster. RCO3 passes also require matching enrollment evidence.
 3. **RCO veto is absolute and per-identity** — any `finding`/`changes_requested`
    from **any** recognized RCO identity on that task blocks the merge
    (`tools/check_bridge_changes_requested.py`). A veto **outranks a pass**: if
@@ -126,6 +129,10 @@ missing, duplicated, forged, or stale signal fails closed to
    conditions in `IDLE_AUTONOMY_CHARTER.md` (CI green, receipt verified, rate
    limit, mergeable clean, allowlist match, no denylist hit) are unchanged and
    additive to this contract.
+   The charter now lists eight parallel conditions, including accepted queue
+   visibility. A retained accepted write or recovery marker whose exact row
+   cannot be verified in canonical history blocks the merge. See the [current
+   checklist](IDLE_AUTONOMY_CHARTER.md#parallel-conditions-for-autonomous-merge).
 8. **MAGMA receipt** — the merge emits a MAGMA receipt recording the three
    identities, the head SHA, and the `RCO_PASS` event reference. A consumer
    must be able to **re-derive** the verdict from those fields; trusting a bare
@@ -303,6 +310,12 @@ merge against it.
 explicit per-PR signature on BOTH bootstrap PRs (see Bootstrap below). Until then
 the pre-existing rule stands: off-allowlist / high-scrutiny PRs require an
 explicit per-PR operator signature.**
+
+**Source update (2026-11-28, at 65a90262).** Rule 12 superseded the June standing-sign
+bootstrap on October 6. The taxonomy listed as dormant in the original
+amendment below now supplies veto classifications to the changes-requested
+checker. See [Rule 9b and its supersession](../../CLAUDE.md) and the
+[current veto consumer](../../tools/check_bridge_changes_requested.py).
 
 ### Operator directive being captured
 

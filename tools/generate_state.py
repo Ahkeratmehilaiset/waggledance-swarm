@@ -200,9 +200,12 @@ def generate():
     # Summary
     lines.append("## Summary")
     lines.append("")
-    lines.append(f"- **Hexagonal runtime** (`waggledance/`): {len(wg_core)} core modules, {total_wg_lines:,} lines")
+    lines.append(
+        f"- **Hexagonal runtime** (`waggledance/`): {len(wg_core)} core modules, "
+        f"{total_wg_lines:,} lines across core, adapters and application"
+    )
     lines.append(f"- **Legacy core** (`core/`): {len(legacy_core)} modules, {total_legacy_lines:,} lines")
-    lines.append(f"- **Tests**: {test_files} files, {test_funcs} test functions")
+    lines.append(f"- **Test source** (`tests/`): {test_funcs:,} occurrences of `def test_` in {test_files:,} Python files")
     lines.append(f"- **Licensing**: {busl} BUSL-protected files, {apache} Apache files")
     lines.append("")
 
@@ -260,9 +263,9 @@ def generate():
     lines.append("# Count core modules (expect 40+):")
     lines.append('find waggledance/core -name "*.py" -not -name "__init__.py" | wc -l')
     lines.append("")
-    lines.append("# Run tests:")
-    lines.append("pip install -r requirements.txt")
-    lines.append(f"pytest tests/ --collect-only -q | tail -1              # expect {test_funcs}+")
+    lines.append("# Collect pytest items using the CI dependencies:")
+    lines.append("python -m pip install -r requirements-ci.txt")
+    lines.append("python -m pytest tests/ --collect-only -q")
     lines.append("```")
 
     output = ROOT / "CURRENT_STATE.md"

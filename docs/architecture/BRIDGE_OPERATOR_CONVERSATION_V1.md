@@ -1,10 +1,11 @@
 # Independent Lead and Tools conversations v1
 
-The deployed Lead default is now the standard Codex terminal (`interactive`,
-`conversation_surface: none`). The custom Lead design below is retained as
-optional backend documentation, not the current Lead interface. Tools still
-uses this conversation backend. See `ops/windows/reboot/BOOT_AFTER_REBOOT.md`
-for the native Lead resume path and its wake limitations.
+The fleet manifest configures the standard Codex terminal for Lead (`interactive`,
+`conversation_surface: none`) and the supervisor-owned native terminal for Tools
+(`conversation_surface: native_terminal`). Tools records native CLI readiness as
+`wd.tools-consumer-ready.v3`. The custom windows, automation toggle and v2 readiness
+records described below belong to the earlier `local_window` configuration.
+For startup, resume and wake delivery, see the [native reboot runbook](../../ops/windows/reboot/BOOT_AFTER_REBOOT.md).
 
 The operator must be able to direct the Lead while it works, not just watch
 bridge messages. The optional custom Lead configuration combines `turn_mode: managed`
@@ -51,7 +52,7 @@ RPC entry box. Actions are a closed set and bind to the current owner epoch and
 observed turn. Stale steering is rejected visibly, never retargeted or silently
 retried as a new turn. User text is input, not a method name or executable shell.
 
-Explicit pins remain Lead `gpt-6-astra` / `xhigh` and Tools `gpt-5.6-terra` / `high`.
+The original custom-window configuration pinned Lead to `gpt-6-astra` / `xhigh` and Tools to `gpt-5.6-terra` / `high`. Both native terminal configurations specify `native` for model and effort. On resume the CLI uses its saved settings and provider defaults. See the [fleet manifest](../../ops/windows/reboot/wd-fleet.json).
 The default backend policy is `workspace-write` / approval `never`, no network,
 with its verified worktree and bridge runtime writable. Tools explicitly enables
 network access, without extra shared Git or sibling-worktree write roots.

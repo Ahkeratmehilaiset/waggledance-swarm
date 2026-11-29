@@ -4,10 +4,13 @@ function Assert-WdHostLocalPath {
     param(
         [Parameter(Mandatory)] [string] $Path,
         [Parameter(Mandatory)] [string] $Field,
-        [switch] $PersistentRoot
+        [switch] $PersistentRoot,
+        [switch] $RequireMissingImplicitConfig
     )
 
-    if ($Path -notmatch '^C:\\.+$' -or $Path.Substring(3) -match '[<>:"/|?*\x00-\x1f]') {
+    # Only the default-profile absence check can inspect metadata outside C:.
+    $pathPattern = if ($RequireMissingImplicitConfig) { '^[A-Z]:\\.+$' } else { '^C:\\.+$' }
+    if ($Path -notmatch $pathPattern -or $Path.Substring(3) -match '[<>:"/|?*\x00-\x1f]') {
         throw "Host path '$Field' must be an absolute local C: path."
     }
     $parts = $Path.Substring(3).Split('\')
@@ -37,7 +40,13 @@ function Assert-WdHostLocalPath {
         }
     }
 
-    $current = 'C:\'
+    $current = $Path.Substring(0, 3)
+    if ($RequireMissingImplicitConfig) {
+        $configDrive = [IO.DriveInfo]::new($current)
+        if ($configDrive.DriveType -ne [IO.DriveType]::Fixed -or -not $configDrive.IsReady) {
+            throw 'The implicit host config location is not on a ready local fixed drive.'
+        }
+    }
     foreach ($part in $parts) {
         $current = [IO.Path]::Combine($current, $part)
         try {
@@ -61,6 +70,9 @@ function Assert-WdHostLocalPath {
         if ($current -ieq $Path -and $isDirectory -ne [bool]$PersistentRoot) {
             throw "Host path '$Field' has the wrong file type."
         }
+    }
+    if ($RequireMissingImplicitConfig) {
+        throw 'The implicit host config exists outside C:. Use an explicit C: configuration file.'
     }
 }
 
@@ -124,6 +136,12 @@ function Get-WdLegacyHostPaths {
     }
 }
 
+function Get-WdDefaultHostConfigPath {
+    $profileRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if (-not $profileRoot) { throw 'Local Application Data path is unavailable.' }
+    [IO.Path]::Combine($profileRoot, 'WaggleDance', 'wd-host.json')
+}
+
 function Resolve-WdHostPaths {
     <#
     The legacy inputs are the trusted fleet and supervisor templates. Keep the
@@ -142,18 +160,21 @@ function Resolve-WdHostPaths {
         'handshake_root', 'lane_worktrees_root', 'git_executable', 'bridge_python_executable',
         'codex_config_path'
     )
-    if (-not $PSBoundParameters.ContainsKey('HostConfigPath')) {
-        $profile = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
-        if (-not $profile) { throw 'Local Application Data path is unavailable.' }
-        $HostConfigPath = [IO.Path]::Combine($profile, 'WaggleDance', 'wd-host.json')
-    }
-    Assert-WdHostLocalPath -Path $HostConfigPath -Field 'host config'
-    try {
-        $stream = [IO.File]::Open($HostConfigPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    } catch [IO.FileNotFoundException] {
-        $stream = $null
-    } catch [IO.DirectoryNotFoundException] {
-        $stream = $null
+    $implicit = -not $PSBoundParameters.ContainsKey('HostConfigPath')
+    if ($implicit) { $HostConfigPath = Get-WdDefaultHostConfigPath }
+
+    $stream = $null
+    if ($implicit -and $HostConfigPath -notmatch '^C:\\') {
+        Assert-WdHostLocalPath -Path $HostConfigPath -Field 'host config' -RequireMissingImplicitConfig
+    } else {
+        Assert-WdHostLocalPath -Path $HostConfigPath -Field 'host config'
+        try {
+            $stream = [IO.File]::Open($HostConfigPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        } catch [IO.FileNotFoundException] {
+            $stream = $null
+        } catch [IO.DirectoryNotFoundException] {
+            $stream = $null
+        }
     }
 
     $hash = $null

@@ -229,7 +229,22 @@ $templates = @{
     FleetBytes = [IO.File]::ReadAllBytes($fleetPath)
     SupervisorBytes = [IO.File]::ReadAllBytes($supervisorPath)
 }
-$result = ConvertTo-WdHostBundleFiles @templates -HostConfigPath $env:WD_TEST_HOST_JSON
+if ($env:WD_TEST_HOST_IMPLICIT_OFF_DRIVE -ceq '1') {
+    $drive = [IO.DriveInfo]::GetDrives() | Where-Object {
+        $_.Name -notin @('C:\', 'R:\', 'U:\') -and
+            $_.DriveType -eq [IO.DriveType]::Fixed -and $_.IsReady
+    } | Select-Object -First 1
+    if ($null -eq $drive) {
+        Write-Output 'no off-C fixed drive'
+        return
+    }
+    $fixtureProfile = Join-Path $drive.Name ('wd-missing-profile-' + [Guid]::NewGuid().ToString('N'))
+    if (Test-Path -LiteralPath $fixtureProfile) { throw 'Fixture profile must be absent.' }
+    function Get-WdDefaultHostConfigPath { Join-Path $fixtureProfile 'WaggleDance\wd-host.json' }
+    $result = ConvertTo-WdHostBundleFiles @templates
+} else {
+    $result = ConvertTo-WdHostBundleFiles @templates -HostConfigPath $env:WD_TEST_HOST_JSON
+}
 
 # Exercise the deployer's actual hash calculation against scratch files only.
 $tokens = $null
@@ -252,13 +267,16 @@ $root = $env:WD_TEST_HOST_STAGE
 """
 
 
-def read_staged_bundle(path, staging, fleet_template="", supervisor_template=""):
+def read_staged_bundle(
+    path, staging, fleet_template="", supervisor_template="", *, implicit_off_drive=False
+):
     return run_host_test(
         path,
         RENDER_BUNDLE,
         WD_TEST_HOST_STAGE=str(staging),
         WD_TEST_HOST_FLEET_TEMPLATE=str(fleet_template),
         WD_TEST_HOST_SUPERVISOR_TEMPLATE=str(supervisor_template),
+        WD_TEST_HOST_IMPLICIT_OFF_DRIVE="1" if implicit_off_drive else "0",
     )
 
 
@@ -281,6 +299,27 @@ def test_no_config_keeps_both_committed_documents_byte_identical(config_path):
         "Files": {name: hashlib.sha256(raw).hexdigest().upper() for name, raw in files.items()},
     }
     assert {name: (staging / name).read_bytes() for name in files} == files
+
+
+def test_missing_implicit_off_drive_config_keeps_both_templates(config_path):
+    staging = config_path.parent / "stage"
+    staging.mkdir()
+    result = read_staged_bundle(config_path, staging, implicit_off_drive=True)
+
+    assert result.returncode == 0, result.stderr
+    if result.stdout.strip() == "no off-C fixed drive":
+        pytest.skip("The runner has no second ready fixed drive.")
+    assert json.loads(result.stdout)["ConfigSha256"] is None
+    assert {path.name: path.read_bytes() for path in staging.iterdir()} == (
+        committed_bundle_bytes()
+    )
+
+
+def test_missing_explicit_off_drive_config_is_rejected():
+    result = read_layout(r"D:\wd-fixture-profile\WaggleDance\wd-host.json")
+
+    assert result.returncode != 0
+    assert "host config' must be an absolute local C:" in result.stderr
 
 
 def test_explicit_layout_relocates_paths_preserving_authority_fields(config_path):

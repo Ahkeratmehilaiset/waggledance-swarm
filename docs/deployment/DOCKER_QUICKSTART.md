@@ -25,8 +25,8 @@ curl -fsS http://127.0.0.1:8000/health
 curl -fsS http://127.0.0.1:8000/version
 ```
 
-Open [the dashboard](http://127.0.0.1:8000) or
-[the Reality View](http://127.0.0.1:8000/hologram) on the same host.
+Open [the hologram view](http://127.0.0.1:8000/hologram) or
+[the API docs](http://127.0.0.1:8000/docs) on the same host.
 `/health` reports process liveness. `/ready` reports component readiness
 and can return HTTP 503. The no-LLM overlay starts `--stub`, which
 substitutes the model adapter and uses an in-memory vector store. Use

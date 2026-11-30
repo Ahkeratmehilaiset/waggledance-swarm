@@ -1,11 +1,28 @@
 # WaggleDance
 
-> Local-first AI runtime, built by its own multi-agent coding swarm. Claude Code and Codex sessions build, review and merge WaggleDance as one swarm through **Bridge** (one append-only log and a merge gate that binds every approval to the exact commit) and **Mind** (a local vector memory of that log). The runtime itself does solver-first routing over two hex topologies ([`docs/architecture/HEX_TOPOLOGIES.md`](docs/architecture/HEX_TOPOLOGIES.md)) with MAGMA-audited provenance. Offline profile S, opt-in cloud profile L.
+> **Most AI systems make the same mistake: they ask a language model first and hope the answer sounds right.** WaggleDance turns that around. It is a local-first AI runtime that prioritises matching deterministic solvers and leaves an audit trail of its decisions: solver-first routing over two hex topologies ([`docs/architecture/HEX_TOPOLOGIES.md`](docs/architecture/HEX_TOPOLOGIES.md)) with MAGMA-audited provenance, offline profile S, opt-in cloud profile L. It is built by its own multi-agent coding swarm, and you can fork that too: Claude Code and Codex sessions build, review and merge WaggleDance as one swarm through **Bridge** (one append-only log and a merge gate that binds every approval to the exact commit) and **Mind** (a local vector memory of that log).
 
 [![CI](https://github.com/Ahkeratmehilaiset/waggledance-swarm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Ahkeratmehilaiset/waggledance-swarm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Ahkeratmehilaiset/waggledance-swarm)](https://github.com/Ahkeratmehilaiset/waggledance-swarm/releases)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)]()
 [![License](https://img.shields.io/badge/license-Apache%202.0%20%2B%20BUSL%201.1-orange)](#license)
+
+## AI that doesn't guess
+
+Built for a world where "almost right" is not enough.
+
+- **It doesn't guess.** Why call a language model for a problem a solver can handle? WaggleDance prioritises matching deterministic solvers, supports 14 types of specialist models and can fall back on a language model.
+- **It shows how it decided.** Five-layer MAGMA writes decisions to an append-only audit log and tracks provenance and trust. Replay a recent mission step by step and see what happened and why.
+- **It sharpens overnight, with your sign-off.** During night learning, Dream Mode picks failed or uncertain cases, simulates alternative paths and reports what it finds. On the separate 14-stage promotion ladder, each of the four runtime stages requires a human approval ID.
+- **It shows what is under the hood.** In the 11-panel Reality View a panel whose data source is missing says so: `available=false` with a reason, never filled with zeros.
+- **Your data stays inside your walls.** Profile S is built for fully offline use on your own hardware: internet use switched off, no mandatory cloud, no SaaS bill. A test checks in a fresh process that the profile loads none of the listed LLM provider libraries.
+- **The same core from a Raspberry Pi to a factory.** Use cases are capsules, not hard-coded logic: each shipped capsule is a data file with its own decisions, rules and models.
+
+**Ollama is the engine. WaggleDance is the whole car.** Already running Ollama? WaggleDance can use it as the fallback engine, and adds its own solver routing, result checks, MAGMA audit and Dream Mode.
+
+**Do not trust the marketing. Check the code yourself.** Pick a claim and reproduce it: [`docs/benchmarks/release-claim-evidence.md`](docs/benchmarks/release-claim-evidence.md) gives the workload, the command and the result hash, and the [ten ready prompts](#ask-an-ai-about-this-repo) below ask a language model to check the claims against the source.
+
+**Start with three lines** in the [quick start](#quick-start), or ask about a pilot or commercial use: [`COMMERCIAL-USE.md`](COMMERCIAL-USE.md).
 
 ## Why it is different
 
@@ -28,7 +45,7 @@ New ideas are hard to ask about. Paste one of these prompts into Grok, ChatGPT, 
 <details><summary>Ten ready prompts</summary>
 
 1. Investigate the solver-first routing of WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm) in waggledance/core/reasoning/solver_router.py and hybrid_router.py. Show one input a deterministic solver answers and one that falls back to the LLM, citing file and line. Answer in English.
-2. In WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm), read tools/check_rco_pass_present.py and tests/tools/test_check_rco_pass_present_head_authority.py. Why does a reviewer approval for one commit never count after a new push, and what does the merge gate do when the PR head moves? Quote the test that proves it. Answer in English.
+2. In WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm), read tools/check_rco_pass_present.py and tools/check_promotion_eligible.py with their tests tests/tools/test_check_rco_pass_present_head_authority.py and tests/tools/test_check_promotion_eligible.py. When does a new PR head need a fresh reviewer approval, and what happens to earlier approvals after a content-identical rebase? Cite the test for each answer. Answer in English.
 3. In WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm), read tools/check_bridge_changes_requested.py and tests/tools/test_check_bridge_changes_requested.py. How does one reviewer's typed veto block a merge even after the other reviewer passed? Name the test that proves it. Answer in English.
 4. Trace Mind, the local vector memory of the WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm) coding swarm, in tools/wd_mind_content_query_readonly.py, tools/wd_mind_full_runtime.py and tools/wd_bridge_mind_session.py: 384-dimension multilingual-e5-small vectors, at most 3 rows per answer, and how a 10 GiB budget divided by 16 gives the 640 MiB source limit. Cite file and line. Answer in English.
 5. In WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm), read tests/tools/test_wd_mind_vector_cache_damage.py and tests/tools/test_wd_mind_owner_cache_repair.py. How does Mind find a damaged vector row by its digest, when does it re-encode only those rows (at most 5 percent), and when does it rebuild? Answer in English.
@@ -88,13 +105,13 @@ Each line names its date and its commit or round. Lines not rerun for this relea
 
 A locally-running cognitive runtime that decides things deterministically when it can, and consults learning components only when it has to.
 
-- **Solver-first routing.** Every query is dispatched to a deterministic solver before any learned model or LLM is consulted. The solver layer is authoritative; everything above it is advisory.
+- **Solver-first routing.** Matching deterministic solvers have priority. A cache hit can return a stored answer, and a language model can answer when other routes do not resolve the query.
 - **Builder and mentor lanes (Phase 9).** Two safe lanes for the system to grow new capability without touching live runtime: a builder lane that drafts proposals, a mentor lane that supplies advisory context. Both produce review artifacts; neither auto-applies.
 - **Vector provenance with identity anchors.** Every ingested artifact carries a 4-level dedup signature (exact / semantic / sibling / contradiction-or-extension), an identity anchor, and an append-only provenance graph.
 - **Multimodal ingestion.** A single ingestion contract accepts files, folders, FAISS databases, and live streams in copy / link / stream modes.
 - **Capsule-aware deployment.** Use cases are represented as capsules (factory, cottage, home, gadget, personal, research) so the core treats them as data, not hardcoded business logic.
-- **Reality View.** A 11-panel structured view of the system's current state — never fabricates values; missing data shows up as `available=false` with a structured rationale, not as zero or as a guess.
-- **Promotion ladder with human gate.** A 14-stage ladder from curiosity through tension, dream target, meta-proposal, human review, post-campaign runtime candidate, canary cell, limited runtime, full runtime. Four runtime stages require an explicit `human_approval_id`. No auto-promotion.
+- **Reality View.** A 11-panel structured view of the system's current state — never fabricates values; a missing data source shows up as `available=false` with a structured rationale, not as zero or as a guess.
+- **Promotion ladder with human gate.** A 14-stage ladder from curiosity through tension, dream target, meta-proposal, human review, post-campaign runtime candidate, canary cell, limited runtime, full runtime. Four runtime stages require an explicit `human_approval_id`. No auto-promotion into a runtime stage; the separate low-risk solver lane (Phase 11) auto-promotes six allowlisted solver families under its own status flag.
 - **Provider plane.** Multi-provider routing (Claude, GPT, local Ollama, etc.) gated by a 6-layer trust gate before any provider response can influence self-model or world-model state.
 
 ## What this is not
@@ -191,7 +208,7 @@ The system is configured by capsule manifests, not hardcoded business logic. Def
 - `personal_v1` — single-user assistant
 - `research_v1` — exploratory experiments
 
-Each capsule declares its blast radius, rate limits, sensors, and forbidden actions. The core treats capsule context as a typed value (`capsule_context`), never as branching business rules.
+Each capsule manifest declares its allowed lanes, the evidence planes it subscribes to and its policy overrides, and may set budget caps; the manifest schema requires `blast_radius_isolated: true`. A domain capsule file sets its reasoning layers and key decisions and may carry rules, models and data sources; the five shipped files carry rules and models. The core treats capsule context as a typed value (`capsule_context`), never as branching business rules.
 
 ## Quick start
 

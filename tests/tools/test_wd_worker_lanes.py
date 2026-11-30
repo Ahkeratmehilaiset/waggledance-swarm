@@ -259,6 +259,7 @@ def test_ordinary_commands_that_a_row_also_refuses_are_written_down(command):
     "pwsh -NoProfile -Command & ('g'+'h') pr merge 7",  # a command built at run time
     "gh.exe api repos/owner/name",                     # the program named with its extension
     "C:/tools/gh.exe release create v9.9.9",           # the program named by its full path
+    "git push -vuf origin grok-build-1/work",          # two letters before f in joined short flags
 ])
 def test_what_gets_past_the_rows_is_written_down_and_the_guide_says_so(command):
     # Known limits, pinned so that nobody reads the rows as a wall.
@@ -266,20 +267,43 @@ def test_what_gets_past_the_rows_is_written_down_and_the_guide_says_so(command):
     guide = flat(read(GUIDE))
     assert "It does not catch a command that is built at run time or run from a script file" in guide
     assert "also miss `gh.exe` and a full path to the program" in guide
+    assert "catches one letter before `f` (`-uf`), not two (`-vuf`)" in guide
 
 
-def first_session_check() -> tuple[list[str], list[str]]:
-    """The probe lines and control lines of the guide's first-session check."""
+def test_the_guide_says_the_rows_prevent_no_read():
+    # The rows cover the shell tool; the never-read list lives in the role file only.
+    guide = flat(read(GUIDE))
+    assert "The rows cover shell commands only: what a worker lane must never read is a rule of its role file, and no row prevents a read." in guide
+
+
+def first_session_check() -> tuple[list[str], list[str], list[str]]:
+    """The probe lines, control lines and shell lines of the guide's first-session check."""
     text = read(GUIDE)
     block = text.split("<!-- grok-first-session-check -->")[1].split("```")[1]
     lines = [line.strip() for line in block.splitlines() if line.strip()]
     controls = [line[len("control: "):] for line in lines if line.startswith("control: ")]
-    probes = [line for line in lines if not line.startswith("control: ")]
-    return probes, controls
+    shells = [line[len("shell: "):] for line in lines if line.startswith("shell: ")]
+    probes = [line for line in lines if not line.startswith(("control: ", "shell: "))]
+    return probes, controls, shells
+
+
+def test_the_first_session_check_gives_one_harmless_probe_as_text_to_another_shell():
+    # The vendor's guide says a rule also applies to a command given as text to another shell.
+    # Nothing here can show that; the first session can, with one line.
+    probes, _, shells = first_session_check()
+    assert len(shells) == 1
+    shell = shells[0]
+    assert shell.startswith("pwsh -NoProfile -Command \"") and shell.endswith("\"")
+    inner = shell[len("pwsh -NoProfile -Command \""):-1]
+    # The inner command is one of the plain probes, so a refusal of the plain probe and a run of
+    # the wrapped one tell the two cases apart.
+    assert inner in probes and inner.endswith(" --help")
+    assert rows_that_deny(shell) == rows_that_deny(inner) != []
+    assert "the `shell:` line of the check below is where the last of these is seen" in flat(read(GUIDE))
 
 
 def test_the_first_session_check_has_one_harmless_probe_per_row_and_controls_that_no_row_matches():
-    probes, controls = first_session_check()
+    probes, controls, _ = first_session_check()
     # One probe line per row, and each row is hit by a probe that no other row is needed for.
     assert len(probes) == len(set(probes)) == len(GROK_DENY_ROWS)
     hit = [rows_that_deny(probe) for probe in probes]

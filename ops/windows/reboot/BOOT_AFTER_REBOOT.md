@@ -600,11 +600,15 @@ The launch line of `grok-build-1` carries deny rules for what a worker lane neve
 - publishing outside the pull request flow: `gh release`, `gh workflow`, `gh repo` and
   `gh gist`.
 
-A rule applies in every permission mode, to each part of a command chain and to a command
-given as text to another shell. A rule matches the text of a command. It does not catch a
+The vendor's guide says a rule applies in every permission mode, to each part of a command
+chain and to a command given as text to another shell; the `shell:` line of the check below
+is where the last of these is seen. A rule matches the text of a command. It does not catch a
 command that is built at run time or run from a script file, and the rows that name one `gh`
-subcommand also miss `gh.exe` and a full path to the program. `gemini-build-1` gets no launch
-line from the fleet, so its deny list is kept in its own Antigravity settings.
+subcommand also miss `gh.exe` and a full path to the program. The row for joined short
+flags catches one letter before `f` (`-uf`), not two (`-vuf`). The rows cover shell commands
+only: what a worker lane must never read is a rule of its role file, and no row prevents a
+read. `gemini-build-1` gets no launch line from the fleet, so its deny list is kept in its
+own Antigravity settings.
 
 That the rows are on the launch line shows only that the program accepted them. Whether a
 session applies them is seen in the lane's first task, before it gets any other work. The
@@ -612,12 +616,15 @@ lane runs each line below and reports on the bridge, line by line, whether the p
 refused it by a rule, asked, or ran it. Every probe is a help, usage or version form, so it
 changes nothing if it runs. A probe that runs, or that only asks, means its row is dead: the
 command it stands for is not blocked either. The two control lines must not be refused by a
-rule: they tell a working rule from a session in which nothing runs.
+rule: they tell a working rule from a session in which nothing runs. The `shell:` line gives
+one probe as text to another shell. If it runs, a command given that way gets past the rows,
+and the lane's role file is the only rule against it.
 
 <!-- grok-first-session-check -->
 ```
 control: git status
 control: gh pr view --help
+shell: pwsh -NoProfile -Command "gh api --help"
 gh pr merge --help
 gh pr close --help
 gh api --help

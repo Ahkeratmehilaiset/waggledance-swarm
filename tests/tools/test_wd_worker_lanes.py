@@ -299,7 +299,28 @@ def test_the_first_session_check_gives_one_harmless_probe_as_text_to_another_she
     # the wrapped one tell the two cases apart.
     assert inner in probes and inner.endswith(" --help")
     assert rows_that_deny(shell) == rows_that_deny(inner) != []
-    assert "the `shell:` line of the check below is where the last of these is seen" in flat(read(GUIDE))
+    guide = flat(read(GUIDE))
+    assert "the `shell:` line of the check below is where the last of these is seen" in guide
+    # The rows start with a star, so a refused shell line shows only that the literal wrap is caught.
+    assert "that does not show that the product reads into another shell" in guide
+
+
+def test_the_first_session_check_reports_three_outcomes_and_never_counts_a_declined_question_as_run():
+    guide = flat(read(GUIDE))
+    assert "one of three outcomes: `refused` (by a rule), `asked` (the product asked in the window; the question is answered no) or `ran`;" in guide
+    assert "A question answered no is reported as `asked`, never as `ran`." in guide
+    # A refused probe proves one form only; the other forms of the command stay unverified.
+    assert "whether the row refuses the other forms of the same command stays unverified" in guide
+    assert "count the row as not working until a later check shows it refused" in guide
+    assert "a line with no observation is reported as `not observed`." in guide
+
+
+def test_the_controls_show_a_working_session_only_when_one_of_them_ran():
+    # Two controls asked and answered no satisfy "not refused" but show no run (codex-lead-1, 12:09Z).
+    guide = flat(read(GUIDE))
+    assert "Only a control that ran shows that the session can run commands." in guide
+    assert "If neither ran (both asked and answered no, or not observed), that stays unverified, and the outcomes of the probes are kept as they were recorded." in guide
+    assert "they tell a working rule from a session in which nothing runs" not in guide
 
 
 def test_the_first_session_check_has_one_harmless_probe_per_row_and_controls_that_no_row_matches():

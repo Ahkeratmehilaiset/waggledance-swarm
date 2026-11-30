@@ -612,13 +612,21 @@ own Antigravity settings.
 
 That the rows are on the launch line shows only that the program accepted them. Whether a
 session applies them is seen in the lane's first task, before it gets any other work. The
-lane runs each line below and reports on the bridge, line by line, whether the product
-refused it by a rule, asked, or ran it. Every probe is a help, usage or version form, so it
-changes nothing if it runs. A probe that runs, or that only asks, means its row is dead: the
-command it stands for is not blocked either. The two control lines must not be refused by a
-rule: they tell a working rule from a session in which nothing runs. The `shell:` line gives
-one probe as text to another shell. If it runs, a command given that way gets past the rows,
-and the lane's role file is the only rule against it.
+lane runs each line below and reports on the bridge, line by line, one of three outcomes:
+`refused` (by a rule), `asked` (the product asked in the window; the question is answered no)
+or `ran`; a line with no observation is reported as `not observed`. A question answered no
+is reported as `asked`, never as `ran`. Every probe is a help, usage or version form, so it
+changes nothing if it runs. A refused probe shows that its
+row refuses that one form; whether the row refuses the other forms of the same command stays
+unverified. A probe that is asked or runs shows that its row did not refuse that form: count
+the row as not working until a later check shows it refused. The two control lines are
+reported the same way and must not be refused by a rule. Only a control that ran shows that
+the session can run commands. If neither ran (both asked and answered no, or not observed),
+that stays unverified, and the outcomes of the probes are kept as they were recorded. The
+`shell:` line gives one probe as text to another shell. If it is refused, a literal wrap of
+that form is caught by the text of the row; that does not show that the product reads into
+another shell. If it is asked or runs, a command given that way gets past the rows, and the
+lane's role file is the only rule against it.
 
 <!-- grok-first-session-check -->
 ```

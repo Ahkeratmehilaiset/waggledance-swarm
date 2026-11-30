@@ -591,10 +591,12 @@ fleet restore succeeded. A dry run and a direct `-Apply` open none. An installed
 whose file says `"enabled": false` prints one line and opens no worker window.
 
 The launch line of `grok-build-1` carries deny rules for the commands a worker lane never
-runs: merging a pull request, calling the GitHub API through `gh`, printing a login token
-and a forced push. They stop a mistake, not a command wrapped in another shell.
-`gemini-build-1` gets no launch line from the fleet, so its deny list is kept in its own
-Antigravity settings.
+runs: merging a pull request, calling the GitHub API through `gh`, printing a login token,
+a forced push, deleting a remote branch and skipping the repository's hooks. A rule applies
+in every permission mode, to each part of a command chain and to a command given as text to
+another shell. They do not stop a command that is built at run time or run from a script
+file. `gemini-build-1` gets no launch line from the fleet, so its deny list is kept in its
+own Antigravity settings.
 
 - `grok-build-1`: its window starts Grok Build itself, in asking mode, in the lane's own
   worktree.

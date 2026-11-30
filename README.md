@@ -12,11 +12,11 @@
 Built for a world where "almost right" is not enough.
 
 - **It doesn't guess.** Why call a language model for a problem a solver can handle? Deterministic solvers answer first, 14 specialist models next, the language model last. The solver decides; the language model only advises.
-- **It proves every decision.** Five-layer MAGMA records every decision, source and trust score in an append-only log. Replay a recent mission step by step and see what happened and why.
+- **It shows how it decided.** Five-layer MAGMA writes decisions to an append-only audit log and tracks provenance and trust. Replay a recent mission step by step and see what happened and why.
 - **It sharpens overnight, with your sign-off.** Dream Mode goes through the day's failures and simulates better paths overnight. A proposal reaches the runtime only step by step: each of the four runtime stages of the 14-stage ladder needs a human approval.
 - **It shows what is under the hood.** In the 11-panel Reality View a panel whose data source is missing says so: `available=false` with a reason, never filled with zeros.
 - **Your data stays inside your walls.** Profile S runs fully offline on your own hardware: no mandatory cloud, no SaaS bill, no prompt data leaving. A test verifies that not one cloud LLM SDK gets loaded.
-- **The same core from a Raspberry Pi to a factory.** Use cases are capsules, not hard-coded logic: each capsule is a data file with its own decisions, rules and models.
+- **The same core from a Raspberry Pi to a factory.** Use cases are capsules, not hard-coded logic: each shipped capsule is a data file with its own decisions, rules and models.
 
 **Ollama is the engine. WaggleDance is the whole car.** Already running Ollama? WaggleDance uses it for the questions that solvers and specialist models leave open, and builds solver routing, verification, MAGMA audit and Dream Mode on top.
 
@@ -208,7 +208,7 @@ The system is configured by capsule manifests, not hardcoded business logic. Def
 - `personal_v1` — single-user assistant
 - `research_v1` — exploratory experiments
 
-Each capsule manifest declares its allowed lanes, the evidence planes it subscribes to and its policy overrides, and may set budget caps; the manifest schema requires `blast_radius_isolated: true`. Each domain capsule file carries its reasoning layers, key decisions, rules and models. The core treats capsule context as a typed value (`capsule_context`), never as branching business rules.
+Each capsule manifest declares its allowed lanes, the evidence planes it subscribes to and its policy overrides, and may set budget caps; the manifest schema requires `blast_radius_isolated: true`. A domain capsule file sets its reasoning layers and key decisions and may carry rules, models and data sources; the five shipped files carry rules and models. The core treats capsule context as a typed value (`capsule_context`), never as branching business rules.
 
 ## Quick start
 

@@ -8109,6 +8109,16 @@ function Invoke-WdBridgeWrapperBootstrap {
 }
 """
 
+FAKE_WORKER_LANES = r"""
+function Open-WdWorkerLanes {
+    param($BundleRoot, $ExpectedManifestHash, $HostPath)
+    $global:wdWorkerCalls++
+    $global:wdWorkerArgs = [ordered]@{ BundleRoot = $BundleRoot; Hash = $ExpectedManifestHash; HostPath = $HostPath }
+    if ($global:wdWorkersFail) { throw 'fake worker lane failure' }
+    return @('Worker lane fake-1: window requested.')
+}
+"""
+
 
 @pytest.mark.skipif(POWERSHELL is None, reason="PowerShell unavailable")
 @pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).name)
@@ -8125,6 +8135,8 @@ function Invoke-WdBridgeWrapperBootstrap {
         ("limited_auto_alternate_fleet", False, "-Auto"),
         ("limited_auto_config_changed_after_child", False, "-Auto"),
         ("limited_auto_anchor_changed_after_child", False, "-Auto"),
+        ("limited_auto_worker_library_tampered", False, "-Auto"),
+        ("limited_auto_worker_lanes_failed", False, "-Auto"),
         ("apply", True, "-Apply"),
         ("dry_run", False, "-DryRun"),
         ("default", True, ""),
@@ -8138,6 +8150,8 @@ def test_generated_fleet_wrapper_starts_bridge_workers_only_from_a_limited_auto(
     bundle.mkdir(parents=True)
     helper = bundle / "WdBridgeLimitedBootstrap.ps1"
     helper.write_text(FAKE_BRIDGE_HELPER, encoding="utf-8")
+    worker_library = bundle / "WdWorkerLanes.ps1"
+    worker_library.write_text(FAKE_WORKER_LANES, encoding="utf-8")
     staged_inputs = {
         "wd-fleet.json": b'{"tools_supervisor":{"fixture":"pinned-fleet"}}',
         "wd_supervisor_loop.json": b'{"driver_containment":{"fixture":"pinned-supervisor"}}',
@@ -8147,6 +8161,9 @@ def test_generated_fleet_wrapper_starts_bridge_workers_only_from_a_limited_auto(
     files = {name: hashlib.sha256(content).hexdigest().upper()
              for name, content in staged_inputs.items()}
     files[helper.name] = "TAMPERED" if case == "limited_auto_helper_tampered" else "HELPERHASH"
+    files[worker_library.name] = (
+        "TAMPERED" if case == "limited_auto_worker_library_tampered" else "HELPERHASH"
+    )
     deployment_bytes = json.dumps({"files": files}).encode("utf-8")
     deployment_path = bundle / "deployment-manifest.json"
     deployment_path.write_bytes(deployment_bytes)
@@ -8220,6 +8237,10 @@ $global:wdBootstrapOk = __BOOTSTRAP_OK__
 $global:wdChangeAfterChild = '__CHANGE_AFTER_CHILD__'
 $global:wdBundleRoot = '__BUNDLE__'
 $global:wdBootstrapArgs = $null
+$global:wdWorkerCalls = 0
+$global:wdWorkerArgs = $null
+$global:wdWorkersFail = __WORKERS_FAIL__
+$global:wdWarnings = New-Object 'System.Collections.Generic.List[string]'
 $global:wdChildArguments = @()
 $global:wdTargetModes = New-Object System.Collections.Generic.List[string]
 $manifestPath = Join-Path '__BUNDLE__' 'deployment-manifest.json'
@@ -8240,6 +8261,7 @@ function Start-Process {
     return $child
 }
 function Write-Host { }
+function Write-Warning { param($Message) $global:wdWarnings.Add([string]$Message) }
 function Test-Path { [CmdletBinding()] param($LiteralPath, $PathType) return $true }
 function Get-Item {
     [CmdletBinding()] param($LiteralPath, [switch] $Force)
@@ -8272,6 +8294,9 @@ $json = [pscustomobject]@{
     counters = $global:wdCounters
     child = $child
     bootstrap = $global:wdBootstrapArgs
+    workers = $global:wdWorkerCalls
+    worker_args = $global:wdWorkerArgs
+    warnings = @($global:wdWarnings)
     targets = @($global:wdTargetModes)
 } | ConvertTo-Json -Compress -Depth 5
 [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
@@ -8283,6 +8308,7 @@ $json = [pscustomobject]@{
         .replace("__ADMIN__", "$true" if administrator else "$false")
         .replace("__CHILD_EXIT__", "1" if case == "limited_auto_restore_failed" else "0")
         .replace("__BOOTSTRAP_OK__", "$false" if case == "limited_auto_bootstrap_refused" else "$true")
+        .replace("__WORKERS_FAIL__", "$true" if case == "limited_auto_worker_lanes_failed" else "$false")
         .replace("__DEPLOYMENT_HASH__", hashlib.sha256(deployment_bytes).hexdigest().upper())
         .replace("__CHANGE_AFTER_CHILD__", {
             "limited_auto_config_changed_after_child": "wd_supervisor_loop.json",
@@ -8302,7 +8328,7 @@ $json = [pscustomobject]@{
     if case == "elevated_auto":
         assert "Supervisor OFF: an elevated -Auto cannot start" in observed["error"]
         assert counters == {"admin": 1, "process": 0, "target": 0, "bootstrap": 0}
-    elif case == "limited_auto_helper_tampered":
+    elif case in {"limited_auto_helper_tampered", "limited_auto_worker_library_tampered"}:
         # A bad bundle refuses before the one elevation.
         assert "integrity mismatch" in observed["error"]
         assert counters == {"admin": 1, "process": 0, "target": 0, "bootstrap": 0}
@@ -8337,7 +8363,8 @@ $json = [pscustomobject]@{
             # (pwsh on Linux CI, 2026-10-01); the elevated restore it names exists only on Windows.
             if os.name == "nt":
                 assert passed["HostPath"].lower().endswith("\\windowspowershell\\v1.0\\powershell.exe")
-            if case == "limited_auto":
+            if case in {"limited_auto", "limited_auto_worker_lanes_failed"}:
+                # A worker lane failure is only a warning: the restore itself succeeded.
                 assert observed["error"] is None
             else:
                 assert "Bridge Limited bootstrap refused at stage tools" in observed["error"]
@@ -8349,3 +8376,16 @@ $json = [pscustomobject]@{
             "dry_run": "apply=False;dry_run=True;off=True",
             "default": "apply=False;dry_run=False;off=True",
         }[case]]
+    # Worker lanes open exactly once, last, and only from a limited automatic restore whose
+    # bridge bootstrap succeeded: never from a dry run, an Apply or any refused restore.
+    opens_workers = case in {"limited_auto", "limited_auto_worker_lanes_failed"}
+    assert observed["workers"] == (1 if opens_workers else 0)
+    worker_warnings = [line for line in observed["warnings"] if "Worker lanes" in line]
+    if opens_workers:
+        assert observed["worker_args"]["BundleRoot"] == str(bundle)
+        assert observed["worker_args"]["Hash"] == hashlib.sha256(deployment_bytes).hexdigest().upper()
+        assert observed["worker_args"]["HostPath"] == observed["bootstrap"]["HostPath"]
+    assert worker_warnings == (
+        ["Worker lanes were not opened: fake worker lane failure"]
+        if case == "limited_auto_worker_lanes_failed" else []
+    )

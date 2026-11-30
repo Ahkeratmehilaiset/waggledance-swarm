@@ -1,0 +1,55 @@
+{
+  "schema": "wd.worker-lanes.v1",
+  "purpose": "Optional worker lanes outside the four windowed fleet lanes. They have a bridge identity, their own worktree and a role file. They have no vote, no review slot, no merge, no wake watcher and no Mind read. Nothing in the fleet waits for them.",
+  "enabled": false,
+  "lanes": [
+    {
+      "agent": "grok-build-1",
+      "agent_uuid": "76226b85-2656-4a24-b30b-04595f0032f0",
+      "role": "worker",
+      "capabilities": [
+        "implementation",
+        "tests",
+        "docs",
+        "bridge_event",
+        "work_queue"
+      ],
+      "cli": "grok.exe",
+      "start": "launcher",
+      "environment": {
+        "GROK_CLAUDE_HOOKS_ENABLED": "false",
+        "GROK_CLAUDE_MCPS_ENABLED": "false"
+      },
+      "arguments": [
+        "--no-auto-update",
+        "--permission-mode",
+        "default",
+        "--rules",
+        "You are the worker lane grok-build-1 of the WaggleDance swarm. Your role file is the installed file that the environment variable WD_AGENT_PROMPT_FILE names. Read it before anything else and follow it.",
+        "Read the file that the environment variable WD_AGENT_PROMPT_FILE names and follow it. Then check the bridge once, as that file says."
+      ],
+      "worktree": "C:\\Python\\waggledance-agent-worktrees\\grok-build-1",
+      "branch": "grok-build-1/work",
+      "role_file": "wd-worker-role-grok-build-1.md"
+    },
+    {
+      "agent": "gemini-build-1",
+      "agent_uuid": "f0be0916-682b-4778-b58a-444d20d82f57",
+      "role": "worker",
+      "capabilities": [
+        "implementation",
+        "tests",
+        "docs",
+        "bridge_event",
+        "work_queue"
+      ],
+      "cli": "agy",
+      "start": "operator",
+      "environment": {},
+      "arguments": [],
+      "worktree": "C:\\Python\\waggledance-agent-worktrees\\gemini-build-1",
+      "branch": "gemini-build-1/work",
+      "role_file": "wd-worker-role-gemini-build-1.md"
+    }
+  ]
+}

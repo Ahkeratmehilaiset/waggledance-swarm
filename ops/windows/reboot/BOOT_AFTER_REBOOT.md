@@ -578,6 +578,45 @@ write restores the timestamped backup under `C:\Python\wd-reboot-backups`);
 it is not crash-atomic, so keep that backup inventory until the switch is
 verified.
 
+## Worker lanes: Grok Build and Antigravity (optional)
+
+Two optional worker lanes, `grok-build-1` and `gemini-build-1`, are described by
+`wd-worker-lanes.json` in the bundle. They are not fleet lanes. They have no vote, no
+review slot, no merge, no wake watcher and no Mind read, and nothing in the fleet waits
+for them. `wd-fleet.json` still pins exactly four windowed lanes.
+
+While `wd-worker-lanes.json` says `"enabled": false`, the start prints one line and opens
+no worker window. Once it is enabled, `-Auto` opens the worker windows last, from the
+same non-elevated window that starts the bridge watchers, and only after the fleet
+restore succeeded. A dry run and a direct `-Apply` open none.
+
+- `grok-build-1`: its window starts Grok Build itself, in asking mode, in the lane's own
+  worktree.
+- `gemini-build-1`: its window is only prepared (bridge identity, role file, git name).
+  No fleet code starts Antigravity. Type `agy` in that window to start the lane. Until
+  then the start reports the lane as waiting, not as ready.
+
+The start only asks Windows Terminal for each window, so its line says `window requested`.
+Each window then checks the package itself and says in its own first lines whether it is
+prepared. A window that prints `this window is NOT prepared` in red is not a lane: start no
+agent program in it.
+
+A worker lane that cannot open is named in one line, and the fleet start still succeeds.
+The reasons are a missing worktree, a program that is not installed, a missing Windows
+Terminal, or a window that is already open. A changed or missing worker lane file is a
+different matter: it belongs to the pinned bundle, so the normal bundle check refuses the
+whole start, as it does for any other bundle file.
+
+Each worker window takes its role from the installed bundle; the path is in
+`WD_AGENT_PROMPT_FILE`. A copy in a repository checkout is never used. The windows run
+`start-wd-worker-lane.ps1` from the bundle; there is no machine-level wrapper for it.
+
+The Grok Build worker lane is the operator's own interactive Grok Build session. It is
+separate from the consultations described below: the four lanes still reach Grok only
+through `C:\Python\Invoke-WdGrok.ps1`, and a worker lane never runs that entry point.
+While a Grok Build window is open, the Grok CLI update at startup is deferred, as it is
+for any other live Grok process.
+
 ## Source and integrity
 
 ### Grok: passive recovery and optional fleet consultations

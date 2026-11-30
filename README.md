@@ -1,11 +1,28 @@
 # WaggleDance
 
-> Local-first AI runtime, built by its own multi-agent coding swarm. Claude Code and Codex sessions build, review and merge WaggleDance as one swarm through **Bridge** (one append-only log and a merge gate that binds every approval to the exact commit) and **Mind** (a local vector memory of that log). The runtime itself does solver-first routing over two hex topologies ([`docs/architecture/HEX_TOPOLOGIES.md`](docs/architecture/HEX_TOPOLOGIES.md)) with MAGMA-audited provenance. Offline profile S, opt-in cloud profile L.
+> **Most AI systems make the same mistake: they ask a language model first and hope the answer sounds right.** WaggleDance turns that around. It is a local-first AI runtime that sends the problem to a deterministic solver first and leaves a trail for every decision: solver-first routing over two hex topologies ([`docs/architecture/HEX_TOPOLOGIES.md`](docs/architecture/HEX_TOPOLOGIES.md)) with MAGMA-audited provenance, offline profile S, opt-in cloud profile L. It is built by its own multi-agent coding swarm, and you can fork that too: Claude Code and Codex sessions build, review and merge WaggleDance as one swarm through **Bridge** (one append-only log and a merge gate that binds every approval to the exact commit) and **Mind** (a local vector memory of that log).
 
 [![CI](https://github.com/Ahkeratmehilaiset/waggledance-swarm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Ahkeratmehilaiset/waggledance-swarm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Ahkeratmehilaiset/waggledance-swarm)](https://github.com/Ahkeratmehilaiset/waggledance-swarm/releases)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)]()
 [![License](https://img.shields.io/badge/license-Apache%202.0%20%2B%20BUSL%201.1-orange)](#license)
+
+## AI that doesn't guess
+
+Built for a world where "almost right" is not enough.
+
+- **It doesn't guess.** Why call a language model for a problem a solver can handle? Deterministic solvers answer first, 14 specialist models next, the language model last. The solver decides; the language model only advises.
+- **It proves every decision.** Five-layer MAGMA records every decision, source and trust score in an append-only log. Replay any mission step by step and see what happened and why.
+- **It sharpens overnight, with your sign-off.** Dream Mode goes through the day's failures and simulates better paths overnight. A proposal reaches the runtime only step by step: each of the four runtime stages of the 14-stage ladder needs a human approval.
+- **It shows what is under the hood.** The 11-panel Reality View never invents missing data: a missing value shows as `available=false` with a reason, never as a silent zero.
+- **Your data stays inside your walls.** Profile S runs fully offline on your own hardware: no mandatory cloud, no SaaS bill, no prompt data leaving. A test verifies that not one cloud LLM SDK gets loaded.
+- **The same core from a Raspberry Pi to a factory.** Use cases are capsules, not hard-coded logic: each capsule declares its sensors, its rate limits and its forbidden actions.
+
+**Ollama is the engine. WaggleDance is the whole car.** Already running Ollama? WaggleDance uses it for the questions that solvers and specialist models leave open, and builds solver routing, verification, MAGMA audit and Dream Mode on top.
+
+**Do not trust the marketing. Check the code yourself.** Pick a claim and reproduce it: [`docs/benchmarks/release-claim-evidence.md`](docs/benchmarks/release-claim-evidence.md) gives the workload, the command and the result hash, and the [ten ready prompts](#ask-an-ai-about-this-repo) below make a language model check the claims against the source.
+
+**Start with three lines** in the [quick start](#quick-start), or ask about a pilot or commercial use: [`COMMERCIAL-USE.md`](COMMERCIAL-USE.md).
 
 ## Why it is different
 
@@ -94,7 +111,7 @@ A locally-running cognitive runtime that decides things deterministically when i
 - **Multimodal ingestion.** A single ingestion contract accepts files, folders, FAISS databases, and live streams in copy / link / stream modes.
 - **Capsule-aware deployment.** Use cases are represented as capsules (factory, cottage, home, gadget, personal, research) so the core treats them as data, not hardcoded business logic.
 - **Reality View.** A 11-panel structured view of the system's current state — never fabricates values; missing data shows up as `available=false` with a structured rationale, not as zero or as a guess.
-- **Promotion ladder with human gate.** A 14-stage ladder from curiosity through tension, dream target, meta-proposal, human review, post-campaign runtime candidate, canary cell, limited runtime, full runtime. Four runtime stages require an explicit `human_approval_id`. No auto-promotion.
+- **Promotion ladder with human gate.** A 14-stage ladder from curiosity through tension, dream target, meta-proposal, human review, post-campaign runtime candidate, canary cell, limited runtime, full runtime. Four runtime stages require an explicit `human_approval_id`. No auto-promotion into a runtime stage; the separate low-risk solver lane (Phase 11) auto-promotes six allowlisted solver families under its own status flag.
 - **Provider plane.** Multi-provider routing (Claude, GPT, local Ollama, etc.) gated by a 6-layer trust gate before any provider response can influence self-model or world-model state.
 
 ## What this is not

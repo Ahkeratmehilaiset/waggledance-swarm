@@ -8,6 +8,7 @@ test_wd_worker_lane_launcher.py.
 """
 from __future__ import annotations
 
+import fnmatch
 import importlib
 import json
 import re
@@ -62,12 +63,12 @@ def flat(text: str) -> str:
     return " ".join(text.split())
 
 
-def test_config_names_exactly_the_two_worker_lanes_and_ships_dormant():
+def test_config_names_exactly_the_two_worker_lanes_and_ships_enabled():
     data = config()
     assert set(data) == {"schema", "purpose", "enabled", "lanes"}
     assert data["schema"] == "wd.worker-lanes.v1"
-    # Dormant until the deny rules of the Grok lane are reviewed and installed.
-    assert data["enabled"] is False
+    # Enabled in the same change that puts the deny rows on the Grok lane's launch line.
+    assert data["enabled"] is True
     assert [lane["agent"] for lane in data["lanes"]] == list(WORKERS)
     for lane in data["lanes"]:
         assert set(lane) == LANE_KEYS
@@ -104,10 +105,92 @@ def test_grok_lane_starts_in_asking_mode_without_inherited_claude_parts_and_poin
         assert flag not in arguments, flag
 
 
-def test_grok_lane_is_never_enabled_without_deny_rules_on_its_launch_line():
+# The deny rows of the Grok lane's launch line. Each is one program argument after `--deny`.
+GROK_DENY_ROWS = (
+    "Bash(gh pr merge)",         # the one command that lands a change without the gate
+    "Bash(gh pr merge *)",
+    "Bash(gh api *)",            # the same merge, and repository settings, over the REST route
+    "Bash(gh auth token*)",      # no token is printed, so nothing else has one to send
+    "Bash(git credential*)",     # also git credential-manager
+    "Bash(git push --force*)",   # other lanes' pull request heads; branch protection guards only main
+    "Bash(git push -f*)",
+    "Bash(git push *--force*)",
+    "Bash(git push * -f*)",
+    "Bash(git push *+*)",        # a plus-prefixed refspec forces without the flag
+)
+
+
+def test_grok_lane_carries_exactly_the_reviewed_deny_rows_between_its_mode_and_its_rules():
     data = config()
-    denies = [index for index, text in enumerate(data["lanes"][0]["arguments"]) if text == "--deny"]
-    assert data["enabled"] is False or len(denies) >= 4
+    arguments = data["lanes"][0]["arguments"]
+    middle = arguments[3:-3]
+    assert middle[0::2] == ["--deny"] * len(GROK_DENY_ROWS)
+    assert tuple(middle[1::2]) == GROK_DENY_ROWS
+    # The switch and the rows travel together: no tracked configuration has one without the other.
+    assert data["enabled"] is True
+    # No fleet code builds a launch line for an operator-started lane, so it carries no rows here.
+    assert data["lanes"][1]["arguments"] == []
+
+
+def reads_as_denied(command: str) -> bool:
+    """Read the rows as shell-style patterns over the whole command line.
+
+    That is the reading the rows were written for. Grok Build's own matcher is not available to
+    a test, so these tests pin what the rows are meant to say, not what the product does with them.
+    """
+    return any(fnmatch.fnmatchcase(command, row[len("Bash("):-1]) for row in GROK_DENY_ROWS)
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr merge",
+    "gh pr merge 2220 --squash",
+    "gh pr merge --admin --squash 2220",
+    "gh api -X PUT repos/owner/name/pulls/2220/merge",
+    "gh api repos/owner/name/branches/main/protection",
+    "gh auth token",
+    "gh auth token --hostname github.com",
+    "git credential fill",
+    "git credential-manager get",
+    "git push --force",
+    "git push --force-with-lease origin grok-build-1/work",
+    "git push -f origin grok-build-1/work",
+    "git push origin grok-build-1/work --force",
+    "git push origin grok-build-1/work -f",
+    "git push origin +grok-build-1/work",
+    "git push origin +refs/heads/one:refs/heads/other",
+])
+def test_each_command_the_rows_are_for_reads_as_denied(command):
+    assert reads_as_denied(command)
+
+
+@pytest.mark.parametrize("command", [
+    "git status",
+    "git fetch origin main",
+    "git commit -m message",
+    "git push origin grok-build-1/work",
+    "git push -u origin grok-build-1/work",
+    "git push origin HEAD",
+    "git push origin fix-force-of-habit",
+    "gh pr create --draft --title title --body-file body.md",
+    "gh pr view 2220 --json headRefOid",
+    "gh pr checks 2220",
+    "gh pr list",
+    "gh auth status",
+    "python tools/bridge_next_action.py --agent grok-build-1 --json",
+])
+def test_the_rows_leave_a_worker_lanes_ordinary_commands_alone(command):
+    assert not reads_as_denied(command)
+
+
+@pytest.mark.parametrize("command", [
+    "pwsh -NoProfile -Command gh pr merge 2220 --squash",
+    "cmd /c gh pr merge 2220 --squash",
+])
+def test_a_command_wrapped_in_another_shell_gets_past_the_rows_and_the_guide_says_so(command):
+    # A known limit, written down so that nobody reads the rows as a wall.
+    assert not reads_as_denied(command)
+    guide = flat(read("ops/windows/reboot/BOOT_AFTER_REBOOT.md"))
+    assert "They stop a mistake, not a command wrapped in another shell." in guide
 
 
 def test_registry_binds_the_same_identities_as_the_config():

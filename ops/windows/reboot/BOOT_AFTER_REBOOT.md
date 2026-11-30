@@ -585,10 +585,16 @@ Two optional worker lanes, `grok-build-1` and `gemini-build-1`, are described by
 review slot, no merge, no wake watcher and no Mind read, and nothing in the fleet waits
 for them. `wd-fleet.json` still pins exactly four windowed lanes.
 
-While `wd-worker-lanes.json` says `"enabled": false`, the start prints one line and opens
-no worker window. Once it is enabled, `-Auto` opens the worker windows last, from the
-same non-elevated window that starts the bridge watchers, and only after the fleet
-restore succeeded. A dry run and a direct `-Apply` open none.
+`wd-worker-lanes.json` says `"enabled": true`, so `-Auto` opens the worker windows last,
+from the same non-elevated window that starts the bridge watchers, and only after the
+fleet restore succeeded. A dry run and a direct `-Apply` open none. An installed package
+whose file says `"enabled": false` prints one line and opens no worker window.
+
+The launch line of `grok-build-1` carries deny rules for the commands a worker lane never
+runs: merging a pull request, calling the GitHub API through `gh`, printing a login token
+and a forced push. They stop a mistake, not a command wrapped in another shell.
+`gemini-build-1` gets no launch line from the fleet, so its deny list is kept in its own
+Antigravity settings.
 
 - `grok-build-1`: its window starts Grok Build itself, in asking mode, in the lane's own
   worktree.

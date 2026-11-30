@@ -663,7 +663,9 @@ Each worker window takes its role from the installed bundle; the path is in
 
 The Grok Build worker lane is the operator's own interactive Grok Build session. It is
 separate from the consultations described below: the four lanes still reach Grok only
-through `C:\Python\Invoke-WdGrok.ps1`, and a worker lane never runs that entry point.
+through `C:\Python\Invoke-WdGrok.ps1`. A worker lane is told in its role file never to
+run that entry point; no code prevents it. The Grok Build window starts the `grok.exe`
+that Windows finds on `PATH`.
 While a Grok Build window is open, the Grok CLI update at startup is deferred, as it is
 for any other live Grok process.
 

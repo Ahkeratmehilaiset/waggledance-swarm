@@ -11,16 +11,16 @@
 
 Built for a world where "almost right" is not enough.
 
-- **It doesn't guess.** Why call a language model for a problem a solver can handle? Deterministic solvers answer first, 14 specialist models next, the language model last. The solver decides; the language model only advises.
+- **It doesn't guess.** Why call a language model for a problem a solver can handle? WaggleDance puts deterministic solvers first, supports 14 types of specialist models and can fall back on a language model.
 - **It shows how it decided.** Five-layer MAGMA writes decisions to an append-only audit log and tracks provenance and trust. Replay a recent mission step by step and see what happened and why.
-- **It sharpens overnight, with your sign-off.** Dream Mode goes through the day's failures and simulates better paths overnight. A proposal reaches the runtime only step by step: each of the four runtime stages of the 14-stage ladder needs a human approval.
+- **It sharpens overnight, with your sign-off.** During night learning, Dream Mode picks failed or uncertain cases, simulates alternative paths and reports what it finds. On the separate 14-stage promotion ladder, each of the four runtime stages requires a human approval ID.
 - **It shows what is under the hood.** In the 11-panel Reality View a panel whose data source is missing says so: `available=false` with a reason, never filled with zeros.
-- **Your data stays inside your walls.** Profile S runs fully offline on your own hardware: no mandatory cloud, no SaaS bill, no prompt data leaving. A test verifies that not one cloud LLM SDK gets loaded.
+- **Your data stays inside your walls.** Profile S is built for fully offline use on your own hardware: internet use switched off, no mandatory cloud, no SaaS bill. A test checks in a fresh process that the profile loads none of the listed LLM provider libraries.
 - **The same core from a Raspberry Pi to a factory.** Use cases are capsules, not hard-coded logic: each shipped capsule is a data file with its own decisions, rules and models.
 
-**Ollama is the engine. WaggleDance is the whole car.** Already running Ollama? WaggleDance uses it for the questions that solvers and specialist models leave open, and builds solver routing, verification, MAGMA audit and Dream Mode on top.
+**Ollama is the engine. WaggleDance is the whole car.** Already running Ollama? WaggleDance can use it as the fallback engine, and adds its own solver routing, result checks, MAGMA audit and Dream Mode.
 
-**Do not trust the marketing. Check the code yourself.** Pick a claim and reproduce it: [`docs/benchmarks/release-claim-evidence.md`](docs/benchmarks/release-claim-evidence.md) gives the workload, the command and the result hash, and the [ten ready prompts](#ask-an-ai-about-this-repo) below make a language model check the claims against the source.
+**Do not trust the marketing. Check the code yourself.** Pick a claim and reproduce it: [`docs/benchmarks/release-claim-evidence.md`](docs/benchmarks/release-claim-evidence.md) gives the workload, the command and the result hash, and the [ten ready prompts](#ask-an-ai-about-this-repo) below ask a language model to check the claims against the source.
 
 **Start with three lines** in the [quick start](#quick-start), or ask about a pilot or commercial use: [`COMMERCIAL-USE.md`](COMMERCIAL-USE.md).
 
@@ -45,7 +45,7 @@ New ideas are hard to ask about. Paste one of these prompts into Grok, ChatGPT, 
 <details><summary>Ten ready prompts</summary>
 
 1. Investigate the solver-first routing of WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm) in waggledance/core/reasoning/solver_router.py and hybrid_router.py. Show one input a deterministic solver answers and one that falls back to the LLM, citing file and line. Answer in English.
-2. In WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm), read tools/check_rco_pass_present.py and tests/tools/test_check_rco_pass_present_head_authority.py. Why does a reviewer approval for one commit never count after a new push, and what does the merge gate do when the PR head moves? Quote the test that proves it. Answer in English.
+2. In WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm), read tools/check_rco_pass_present.py and tools/check_promotion_eligible.py with their tests tests/tools/test_check_rco_pass_present_head_authority.py and tests/tools/test_check_promotion_eligible.py. When does a new PR head need a fresh reviewer approval, and what happens to earlier approvals after a content-identical rebase? Cite the test for each answer. Answer in English.
 3. In WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm), read tools/check_bridge_changes_requested.py and tests/tools/test_check_bridge_changes_requested.py. How does one reviewer's typed veto block a merge even after the other reviewer passed? Name the test that proves it. Answer in English.
 4. Trace Mind, the local vector memory of the WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm) coding swarm, in tools/wd_mind_content_query_readonly.py, tools/wd_mind_full_runtime.py and tools/wd_bridge_mind_session.py: 384-dimension multilingual-e5-small vectors, at most 3 rows per answer, and how a 10 GiB budget divided by 16 gives the 640 MiB source limit. Cite file and line. Answer in English.
 5. In WaggleDance Swarm AI (https://github.com/Ahkeratmehilaiset/waggledance-swarm), read tests/tools/test_wd_mind_vector_cache_damage.py and tests/tools/test_wd_mind_owner_cache_repair.py. How does Mind find a damaged vector row by its digest, when does it re-encode only those rows (at most 5 percent), and when does it rebuild? Answer in English.

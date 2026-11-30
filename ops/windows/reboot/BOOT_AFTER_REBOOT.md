@@ -596,6 +596,11 @@ restore succeeded. A dry run and a direct `-Apply` open none.
   No fleet code starts Antigravity. Type `agy` in that window to start the lane. Until
   then the start reports the lane as waiting, not as ready.
 
+The start only asks Windows Terminal for each window, so its line says `window requested`.
+Each window then checks the package itself and says in its own first lines whether it is
+prepared. A window that prints `this window is NOT prepared` in red is not a lane: start no
+agent program in it.
+
 A worker lane that cannot open is named in one line, and the fleet start still succeeds.
 The reasons are a missing worktree, a program that is not installed, a missing Windows
 Terminal, or a window that is already open. A changed or missing worker lane file is a

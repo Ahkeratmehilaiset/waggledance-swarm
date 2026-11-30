@@ -8115,7 +8115,7 @@ function Open-WdWorkerLanes {
     $global:wdWorkerCalls++
     $global:wdWorkerArgs = [ordered]@{ BundleRoot = $BundleRoot; Hash = $ExpectedManifestHash; HostPath = $HostPath }
     if ($global:wdWorkersFail) { throw 'fake worker lane failure' }
-    return @('Worker lane fake-1: window opened.')
+    return @('Worker lane fake-1: window requested.')
 }
 """
 

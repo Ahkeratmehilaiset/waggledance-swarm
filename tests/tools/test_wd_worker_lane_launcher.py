@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -245,10 +246,13 @@ def test_ordinary_restore_opens_one_tab_per_lane_and_reports_the_operator_lane_a
     report = run(shell, package, OPEN)
     assert report["error"] is None
     assert report["value"] == [
-        f"Worker lane {GROK}: window opened; it starts grok.exe itself.",
-        f"Worker lane {GEMINI}: prepared window opened and WAITING; type agy in it to start the lane.",
+        f"Worker lane {GROK}: window requested; it checks the package and then starts grok.exe itself.",
+        f"Worker lane {GEMINI}: window requested; the lane is WAITING for you: "
+        "when the window says it is prepared, type agy in it.",
     ]
-    assert "ready" not in " ".join(report["value"]).lower()
+    # Only the request to Windows Terminal is known here: no line may call a window opened or a lane ready.
+    said = " ".join(report["value"]).lower()
+    assert "ready" not in said and "opened" not in said and "prepared window" not in said
     assert kinds(report) == ["tab", "tab"]
     entry = str(package.root / "start-wd-worker-lane.ps1")
     for call, agent, no_exit in zip(report["calls"], (GROK, GEMINI), ("", "-NoExit ")):
@@ -292,7 +296,7 @@ def test_a_worker_that_cannot_open_is_named_and_never_raises(tmp_path, shell, ca
         assert grok == f"Worker lane {GROK}: NOT opened; its worktree is missing: {package.lane(GROK)['worktree']}."
         assert "WAITING" in gemini and kinds(report) == ["tab"]
     elif case == "program":
-        assert "window opened" in grok and kinds(report) == ["tab"]
+        assert "window requested" in grok and kinds(report) == ["tab"]
         assert gemini == f"Worker lane {GEMINI}: NOT opened; agy was not found."
     elif case == "terminal":
         assert [grok, gemini] == [
@@ -347,6 +351,35 @@ def test_a_failed_bridge_binding_prepares_nothing(tmp_path, shell):
     report = run(shell, package, body)
     assert report["error"] == "fake bridge refusal" and kinds(report) == ["hold"]
     assert report["env"]["WD_AGENT_PROMPT_FILE"] is None and report["env"]["GIT_AUTHOR_NAME"] is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the window probe is a Windows kernel object")
+def test_a_window_that_failed_to_bind_does_not_keep_the_lane_marked_as_open(tmp_path, shell):
+    # The real hold and the real probe, under a lane name no real window can have.
+    probe = "zz-probe-" + os.urandom(6).hex()
+
+    def rename(config: dict) -> None:
+        lane = config["lanes"][0]
+        lane.update(agent=probe, role_file=f"wd-worker-role-{probe}.md",
+                    worktree=str(Path(lane["worktree"]).with_name(probe)))
+
+    package = Package(tmp_path, edit=rename)
+    package.put(f"wd-worker-role-{probe}.md", b"# probe role\n")
+    package.seal()
+    body = "\n".join([
+        "$real = Get-WdWorkerLanePorts",
+        "$own = @{",
+        "    ResolveApplication = $ports.ResolveApplication",
+        "    InitializeBridge   = { param($Bundle, $Lane, $RunId) throw 'fake bridge refusal' }",
+        "    InvokeProgram      = $ports.InvokeProgram",
+        "}",
+        "$message = ''",
+        f"try {{ Start-WdWorkerLane -BundleRoot $bundle -ExpectedManifestHash $anchor -Agent '{probe}' -Ports $own }}",
+        "catch { $message = $_.Exception.Message }",
+        f"('{{0}}|{{1}}' -f $message, (& $real.TestLaneOpen '{probe}'))",
+    ])
+    report = run(shell, package, body)
+    assert report["error"] is None and report["value"] == ["fake bridge refusal|False"]
 
 
 def test_a_hand_enabled_configuration_is_a_changed_file(tmp_path, shell):
@@ -471,6 +504,10 @@ REFUSED_CONFIGS = {
                      f"sets a refused variable for {GROK}"),
     "quoted_argument": (_edit(GROK, arguments=["--rules", 'say "yes"']),
                         f"refused program argument for {GROK}"),
+    # Windows PowerShell 5.1 would drop the first and let the second swallow its closing quote.
+    "empty_argument": (_edit(GROK, arguments=["--rules", ""]), f"refused program argument for {GROK}"),
+    "argument_ending_in_backslash": (_edit(GROK, arguments=["--add-dir", "C:\\some folder\\"]),
+                                     f"refused program argument for {GROK}"),
     "operator_lane_arguments": (_edit(GEMINI, arguments=["--yolo"]),
                                 f"gives arguments to an operator-started lane: {GEMINI}"),
     "schema": (lambda config: config.update(schema="wd.worker-lanes.v2"),
@@ -516,7 +553,8 @@ def test_bridge_binding_uses_the_pinned_package_with_no_watcher_heartbeat_or_liv
     assert report["env"]["WD_REBOOT_EXPECTED_MANIFEST_HASH"] == package.anchor
 
 
-@pytest.mark.parametrize("case", ["changed_script", "extra_script", "other_identity", "unregistered", "context"])
+@pytest.mark.parametrize("case", ["changed_script", "extra_script", "hidden_extra_script", "starter_not_pinned",
+                                  "other_identity", "unregistered", "context"])
 def test_bridge_binding_refuses_a_package_that_does_not_verify(tmp_path, shell, case):
     package = Package(tmp_path, with_bridge=True)
     if case == "changed_script":
@@ -525,6 +563,19 @@ def test_bridge_binding_refuses_a_package_that_does_not_verify(tmp_path, shell, 
     elif case == "extra_script":
         (package.root / BIN_PREFIX / "Unlisted.ps1").write_bytes(b"# not in the package\n")
         expected = "worker lane bridge bootstrap folder does not match the installed package"
+    elif case == "hidden_extra_script":
+        hidden = package.root / BIN_PREFIX / ".Unlisted.ps1"
+        hidden.write_bytes(b"# not in the package\n")
+        if os.name == "nt":
+            subprocess.run(["attrib", "+h", str(hidden)], check=True)
+        expected = "worker lane bridge bootstrap folder does not match the installed package"
+    elif case == "starter_not_pinned":
+        # Two pinned entries and two files in the folder: a count alone would let the starter run unpinned.
+        starter = BIN_PREFIX + "Start-AgentBridgeSession.ps1"
+        del package.files[starter]
+        package.put(BIN_PREFIX + "nested/Other.ps1", b"# pinned, but it is not the starter\n")
+        package.seal()
+        expected = "worker lane bundle does not pin: " + starter
     elif case in {"other_identity", "unregistered"}:
         identities = {} if case == "unregistered" else {GROK: package.lane(GEMINI)["agent_uuid"]}
         package.put(REGISTRY, json.dumps({"identities": identities}).encode("utf-8"))
@@ -584,6 +635,54 @@ def test_the_real_window_probe_sees_a_held_lane_only_while_it_is_held(tmp_path, 
     """
     report = run(shell, Package(tmp_path), body)
     assert report["error"] is None and report["value"] == ["False|True|True|False|False"]
+
+
+CONSOLE_PROBE = ("import sys; open(sys.argv[1], 'w').write("
+                 "' '.join(str(stream.isatty()) for stream in (sys.stdin, sys.stdout, sys.stderr)))")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs a Windows console")
+def test_the_lanes_program_gets_the_console_itself_and_not_a_pipe(tmp_path, shell):
+    """A terminal program needs the real console; PowerShell keeps it away from any program whose output it captures.
+
+    The window script below calls Start-WdWorkerLane the way start-wd-worker-lane.ps1 does, with the real
+    program port, in a hidden console of its own. The program is this Python, which records what it was given.
+    """
+    seen = tmp_path / "console.txt"
+    package = Package(tmp_path, edit=_edit(GROK, arguments=["-I", "-B", "-c", CONSOLE_PROBE, str(seen)]))
+    window = tmp_path / "window.ps1"
+    window.write_text("\n".join([
+        "$ErrorActionPreference = 'Stop'",
+        ". " + quote(package.root / "WdWorkerLanes.ps1"),
+        "$ports = @{",
+        "    ResolveApplication = { param($Name) return " + quote(sys.executable) + " }",
+        "    HoldLane           = { param($Agent) return $true }",
+        "    InitializeBridge   = { param($Bundle, $Lane, $RunId) }",
+        "}",
+        f"Start-WdWorkerLane -BundleRoot {quote(package.root)} -ExpectedManifestHash {quote(package.anchor)} "
+        f"-Agent {quote(GROK)} -Ports $ports",
+    ]), encoding="utf-8-sig")
+    hidden = subprocess.STARTUPINFO()
+    hidden.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    hidden.wShowWindow = 0
+    result = subprocess.run(
+        [shell, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(window)],
+        cwd=tmp_path, env=clean_env(), creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=hidden,
+        timeout=120, check=False,
+    )
+    assert result.returncode == 0
+    assert seen.read_text(encoding="utf-8") == "True True True"
+
+
+def test_the_entry_script_runs_the_lane_as_a_plain_statement():
+    # Assigning or piping this call would capture the program's output and take the console from it.
+    text = ENTRY.read_text(encoding="utf-8")
+    code = text[text.index("#>"):]
+    calls = [line for line in code.splitlines()
+             if "Start-WdWorkerLane" in line and not line.lstrip().startswith("#")]
+    assert calls == [
+        "  Start-WdWorkerLane -BundleRoot $PSScriptRoot -ExpectedManifestHash $anchor -Agent $Agent -RunId $RunId"
+    ]
 
 
 def test_an_unknown_port_name_is_refused(tmp_path, shell):

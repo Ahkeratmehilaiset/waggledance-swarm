@@ -72,6 +72,8 @@ AGENT_UUIDS = {
     "codex-lead-1": "d3c9d1d1-96a9-4eb8-a8e2-6f05f9d1a101",
     "codex-tools-1": "7a8af68d-20bc-4598-9953-23c5dd98b102",
     "fable-5": "f8b1e5c0-3d2a-4e6b-9c1f-7a0d5e2b4c80",
+    "gemini-build-1": "f0be0916-682b-4778-b58a-444d20d82f57",
+    "grok-build-1": "76226b85-2656-4a24-b30b-04595f0032f0",
 }
 
 AUTHORITY_FALSE_FIELDS = (

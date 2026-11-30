@@ -9,8 +9,10 @@
     worker lanes; this file only reads shared paths from the pinned fleet manifest.
 
     Open-WdWorkerLanes is called by the ordinary-user fleet launcher after the core restore
-    succeeded. It opens one Windows Terminal tab per worker lane and returns one line per
+    succeeded. It asks Windows Terminal for one tab per worker lane and returns one line per
     lane. A lane that cannot open is named in its line; that never fails the fleet start.
+    A returned line says a window was requested, never that a lane is prepared or running:
+    the window reports that itself.
 
     Start-WdWorkerLane runs in such a tab (through start-wd-worker-lane.ps1). It binds the
     bridge identity from the pinned package, names the installed role file in
@@ -150,8 +152,12 @@ function Get-WdWorkerLaneBundle {
             }
         }
         foreach ($argument in @($lane.arguments)) {
-            # Windows PowerShell 5.1 does not escape a double quote for a native program.
-            if ($argument -isnot [string] -or $argument.Contains('"')) {
+            # Windows PowerShell 5.1 does not escape a double quote for a native program, drops
+            # an empty argument, and lets a final backslash swallow the closing quote.
+            if (
+                $argument -isnot [string] -or $argument.Length -eq 0 -or
+                $argument.Contains('"') -or $argument.EndsWith('\')
+            ) {
                 throw "worker lane configuration has a refused program argument for $agent"
             }
         }
@@ -326,13 +332,17 @@ function Open-WdWorkerLanes {
                 '-ExpectedManifestHash', [string]$bundle.manifest_hash
             )
             & $port.StartTab $terminal (Join-WdWorkerTerminalArguments -Arguments $arguments)
+            # Only the request to Windows Terminal is known here. The window checks the package
+            # itself and says in its own lines whether it is prepared or what it starts.
             if ($byOperator) {
                 $lines.Add(
-                    "Worker lane ${agent}: prepared window opened and WAITING; type $([string]$lane.cli) in it to start the lane."
+                    "Worker lane ${agent}: window requested; the lane is WAITING for you: when the window says it is prepared, type $([string]$lane.cli) in it."
                 )
             }
             else {
-                $lines.Add("Worker lane ${agent}: window opened; it starts $([string]$lane.cli) itself.")
+                $lines.Add(
+                    "Worker lane ${agent}: window requested; it checks the package and then starts $([string]$lane.cli) itself."
+                )
             }
         }
         catch {
@@ -364,9 +374,16 @@ function Initialize-WdWorkerLaneBridge {
         [void](Read-WdWorkerPinnedBytes `
                 -BundleRoot $root -Deployment $deployment -RelativeName ([string]$property.Name))
     }
+    # The session starter is run below and loads its helpers from its own folder. So the
+    # package must pin the starter by name, and that folder may hold no file it does not pin.
+    [void](Read-WdWorkerPinnedBytes `
+            -BundleRoot $root -Deployment $deployment -RelativeName ($prefix + 'Start-AgentBridgeSession.ps1'))
     $bridgeBin = Join-Path (Join-Path (Join-Path $root 'tools-bootstrap') '.agent-bridge') 'bin'
-    if ($pinned.Count -eq 0 -or @(Get-ChildItem -LiteralPath $bridgeBin -File).Count -ne $pinned.Count) {
-        throw 'worker lane bridge bootstrap folder does not match the installed package'
+    $pinnedNames = @($pinned | ForEach-Object { ([string]$_.Name).Substring($prefix.Length) })
+    foreach ($file in @(Get-ChildItem -LiteralPath $bridgeBin -File -Force)) {
+        if ($pinnedNames -cnotcontains [string]$file.Name) {
+            throw 'worker lane bridge bootstrap folder does not match the installed package'
+        }
     }
     $registry = ConvertFrom-WdWorkerJsonBytes -Bytes (
         Read-WdWorkerPinnedBytes -BundleRoot $root -Deployment $deployment `

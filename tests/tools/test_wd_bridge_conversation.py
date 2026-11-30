@@ -86,6 +86,15 @@ def test_grok_advisory_lifecycle_is_visible_with_own_label(runtime):
     assert '[GROK]' in rows[0]['text'] and '[OTHER]' not in rows[0]['text']
 
 
+def test_worker_lanes_have_their_own_colour_and_label_ahead_of_the_grok_helper_rule(runtime):
+    agents = ['grok-build-1', 'gemini-build-1', 'grok-scout-1']
+    write_rows(runtime, [event('worker lane row', agent=agent) for agent in agents])
+    rows = [r for r in run_view(runtime) if 'worker lane row' in r['text']]
+    assert [r['color'] for r in rows] == ['DarkGreen', 'DarkMagenta', 'DarkCyan']
+    for row, badge in zip(rows, ['[GROKB]', '[GEMINI]', '[GROK]']):
+        assert badge in row['text'] and '[OTHER]' not in row['text']
+
+
 def test_infrastructure_suppressed_and_replay_bounded(runtime):
     write_rows(runtime, [event("old context")] + [event("noise", type=kind) for kind in
                ["heartbeat", "liveness", "wake_request"]] +
@@ -352,6 +361,10 @@ $oldDisplayCleared = @($view.Entries | Where-Object { $_.Text -like 'line-*' }).
 for ($i=0; $i -lt 6; $i++) { Update-WdConversationControl $view 'A'; $agentsSeen += $view.Agent }
 $grokFilter = $view.Agent
 Update-WdConversationControl $view 'A'
+$grokBuildFilter = $view.Agent
+Update-WdConversationControl $view 'A'
+$geminiBuildFilter = $view.Agent
+Update-WdConversationControl $view 'A'
 Update-WdConversationControl $view 'T'
 $typeFirst = $view.Kind
 for ($i=0; $i -lt 7; $i++) { Update-WdConversationControl $view 'T' }
@@ -359,7 +372,7 @@ Update-WdConversationControl $view 'P'
 $paused = $view.Paused
 Update-WdConversationControl $view 'Spacebar'
 Update-WdConversationControl $view 'Q'
-@{bounded=$bounded; agent_first=$agentFirst; agents_seen=$agentsSeen; grok_filter=$grokFilter; type_first=$typeFirst; agent_all=$view.Agent; type_all=$view.Kind;
+@{bounded=$bounded; agent_first=$agentFirst; agents_seen=$agentsSeen; grok_filter=$grokFilter; worker_filters=@($grokBuildFilter, $geminiBuildFilter); type_first=$typeFirst; agent_all=$view.Agent; type_all=$view.Kind;
     old_display_cleared=$oldDisplayCleared; rows=$view.Counts.rows; visible=$view.Counts.visible;
     paused=$paused; resumed=(-not $view.Paused); quit=$view.Quit} | ConvertTo-Json -Depth 5 -Compress
 """)
@@ -367,6 +380,7 @@ Update-WdConversationControl $view 'Q'
     assert report["agent_first"] == "codex-lead-1" and report["type_first"] == "message"
     assert report["agent_all"] == report["type_all"] == ""
     assert report['grok_filter'] == 'grok-scout-1'
+    assert report['worker_filters'] == ['grok-build-1', 'gemini-build-1']
     assert 'claude-rco-3' in report['agents_seen']
     assert report["old_display_cleared"] is True
     assert report["rows"] == 12 and report["visible"] == 9

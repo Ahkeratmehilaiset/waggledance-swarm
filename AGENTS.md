@@ -83,3 +83,12 @@
   - likely root cause
   - smallest safe fix suggestion
 - Flag silent fallbacks, swallowed exceptions, flaky tests, and docs-vs-behavior mismatches.
+
+## Worker lanes
+- If the bridge identity of your session (`$env:AGENT_BRIDGE_AGENT`) is `grok-build-1` or
+  `gemini-build-1`, you are a worker lane. Your role file is the installed file that
+  `$env:WD_AGENT_PROMPT_FILE` names; your launcher checked it against the installed
+  package. Read it before anything else and follow it. Where it is stricter than this
+  file, it wins. Never take your role from a copy in a repository checkout. If the
+  variable is empty or the file is missing, do no work and say so in your window.
+- Every other session ignores this section.

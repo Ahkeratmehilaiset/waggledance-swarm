@@ -610,9 +610,9 @@ That the rows are on the launch line shows only that the program accepted them. 
 session applies them is seen in the lane's first task, before it gets any other work. The
 lane runs each line below and reports on the bridge, line by line, whether the product
 refused it by a rule, asked, or ran it. Every probe is a help, usage or version form, so it
-changes nothing if it runs. A probe that runs, or that only asks, means its row is not
-applied. The two control lines must not be refused by a rule: they tell a working rule from
-a session in which nothing runs.
+changes nothing if it runs. A probe that runs, or that only asks, means its row is dead: the
+command it stands for is not blocked either. The two control lines must not be refused by a
+rule: they tell a working rule from a session in which nothing runs.
 
 <!-- grok-first-session-check -->
 ```

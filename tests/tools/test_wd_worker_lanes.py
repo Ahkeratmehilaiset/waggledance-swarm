@@ -160,10 +160,14 @@ def test_grok_lane_carries_exactly_the_reviewed_deny_rows_between_its_mode_and_i
 def rows_that_deny(command: str) -> list[str]:
     """Read the rows the way the vendor's guide describes: a glob over the whole line and over each part.
 
+    A part is read as written and also as its words joined by single spaces, which is how the
+    vendor's public source builds the text it matches for one command of a chain.
+
     This pins what the rows are meant to say. The product's own matcher is not available to a
     test; the lane's first task after installation probes it in a session.
     """
-    parts = [command, *(part.strip() for part in re.split(r"&&|\|\||;|\||\n", command))]
+    segments = [part.strip() for part in re.split(r"&&|\|\||;|\||\n", command)]
+    parts = [command.strip(), *segments, *(" ".join(segment.split()) for segment in segments)]
     return [row for row in GROK_DENY_ROWS if any(fnmatch.fnmatchcase(part, row[len("Bash("):-1]) for part in parts)]
 
 
@@ -173,6 +177,8 @@ def rows_that_deny(command: str) -> list[str]:
     "gh pr merge --admin --squash 2220",
     "gh -R owner/name pr merge 2220 --squash",
     "gh.exe pr merge 2220 --squash",
+    "gh pr  merge 2220 --squash",
+    "gh  api  repos/owner/name",
     "gh pr checks 2220 && gh pr merge 2220 --squash",
     "pwsh -NoProfile -Command gh pr merge 2220 --squash",
     "cmd /c gh pr merge 2220 --squash",

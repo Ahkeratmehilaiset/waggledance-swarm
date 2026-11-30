@@ -635,6 +635,69 @@ def test_entry_script_refuses_outside_an_installed_package_and_on_a_changed_libr
     assert not mark.exists()
 
 
+def _powershell_7_module_folder():
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        return None
+    # Ask PowerShell 7 for its own home: a Store install resolves "pwsh" to an alias whose folder
+    # has no Modules.
+    home = subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$PSHOME"],
+                          capture_output=True, text=True, timeout=120, check=False).stdout.strip()
+    modules = Path(home) / "Modules" if home else None
+    return modules if modules is not None and modules.is_dir() else None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell 5.1 exists only on Windows")
+def test_entry_script_checks_both_hashes_in_a_window_that_inherits_a_powershell_7_module_path(
+    tmp_path, monkeypatch,
+):
+    # A lane started by PowerShell 7 hands its module path to every child. Windows PowerShell 5.1
+    # cannot load its script-module commands through that path, and its file hash command is one
+    # of them. The entry script decides whether a window is prepared, so it must not need them.
+    desktop = shutil.which("powershell.exe")
+    modules = _powershell_7_module_folder()
+    if not desktop or modules is None:
+        pytest.skip("needs Windows PowerShell 5.1 and the module folder of an installed PowerShell 7")
+    monkeypatch.setenv("PSModulePath", str(modules))
+    control = subprocess.run(
+        [desktop, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+         "(Get-FileHash -LiteralPath $env:ComSpec -Algorithm SHA256).Hash"],
+        env=clean_env(), capture_output=True, text=True, timeout=120, check=False,
+    )
+    if control.returncode == 0:
+        pytest.skip("this host loads the file hash command through a PowerShell 7 module path")
+    assert "Get-FileHash" in control.stderr
+
+    package = Package(tmp_path, enabled=False)
+    # The right anchor passes both hash checks: the answer is the library's own, from past them.
+    dormant = entry(desktop, package.root, "-Agent", GROK, "-ExpectedManifestHash", package.anchor)
+    assert dormant.returncode == 1
+    assert "worker lanes are not enabled in this installed package" in dormant.stdout
+    assert "Get-FileHash" not in dormant.stdout + dormant.stderr
+    # The manifest hash check still decides.
+    other_anchor = entry(desktop, package.root, "-Agent", GROK, "-ExpectedManifestHash", "B" * 64)
+    assert other_anchor.returncode == 1 and "not externally anchored" in other_anchor.stdout
+    assert "not enabled" not in other_anchor.stdout
+    # The library hash check still decides, before a line of a changed library runs.
+    mark = tmp_path / "changed-library-ran.txt"
+    with (package.root / "WdWorkerLanes.ps1").open("ab") as stream:
+        stream.write(f"\nSet-Content -LiteralPath {quote(mark)} -Value ran\n".encode("utf-8"))
+    changed = entry(desktop, package.root, "-Agent", GROK, "-ExpectedManifestHash", package.anchor)
+    assert changed.returncode == 1
+    assert "worker lane bundle integrity mismatch: WdWorkerLanes.ps1" in changed.stdout
+    assert not mark.exists()
+
+
+def test_worker_scripts_call_no_command_that_windows_powershell_loads_through_a_module_path():
+    # In Windows PowerShell 5.1 these are script-module functions, found through the module path.
+    # A window that inherits the path of PowerShell 7 does not have them (see the test above).
+    names = ("Get-FileHash", "New-Guid", "New-TemporaryFile", "Format-Hex", "Import-PowerShellDataFile",
+             "ConvertFrom-SddlString")
+    for path in (LIBRARY, ENTRY):
+        text = path.read_text(encoding="utf-8")
+        assert [name for name in names if name.lower() in text.lower()] == [], path.name
+
+
 @pytest.mark.skipif(os.name != "nt", reason="the window probe is a Windows kernel object")
 def test_the_real_window_probe_sees_a_held_lane_only_while_it_is_held(tmp_path, shell):
     body = r"""

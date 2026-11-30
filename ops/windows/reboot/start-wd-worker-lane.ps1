@@ -25,6 +25,27 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+function Get-WdWorkerLaneEntryFileHash {
+  # .NET directly, not the built-in file hash command: in Windows PowerShell 5.1 that one is a
+  # script-module function, and a window that inherits a PowerShell 7 module path cannot load
+  # it. Nothing this file checks may depend on a module path.
+  param([Parameter(Mandatory)] [string] $Path)
+
+  $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+  try {
+    $digest = [Security.Cryptography.SHA256]::Create()
+    try {
+      return [BitConverter]::ToString($digest.ComputeHash($stream)).Replace('-', '')
+    }
+    finally {
+      $digest.Dispose()
+    }
+  }
+  finally {
+    $stream.Dispose()
+  }
+}
+
 try {
   $anchor = $ExpectedManifestHash
   if (-not $anchor) {
@@ -37,7 +58,7 @@ try {
   $library = Join-Path $PSScriptRoot 'WdWorkerLanes.ps1'
   if (
     -not (Test-Path -LiteralPath $manifestPath -PathType Leaf) -or
-    (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash -cne $anchor.ToUpperInvariant()
+    (Get-WdWorkerLaneEntryFileHash -Path $manifestPath) -cne $anchor.ToUpperInvariant()
   ) {
     throw 'worker lane deployment manifest is not externally anchored'
   }
@@ -46,7 +67,7 @@ try {
   if (
     $null -eq $pinned -or
     -not (Test-Path -LiteralPath $library -PathType Leaf) -or
-    (Get-FileHash -LiteralPath $library -Algorithm SHA256).Hash -cne ([string]$pinned.Value).ToUpperInvariant()
+    (Get-WdWorkerLaneEntryFileHash -Path $library) -cne ([string]$pinned.Value).ToUpperInvariant()
   ) {
     throw 'worker lane bundle integrity mismatch: WdWorkerLanes.ps1'
   }

@@ -328,6 +328,22 @@ def test_fleet_mind_watcher_helper_and_gate_files_never_name_a_worker_lane(path)
         assert agent not in text, (path, agent)
 
 
+def test_deployer_requires_the_worker_files_and_every_role_file_in_the_package():
+    # A lane that is switched on needs its role file in the installed package. A source tree
+    # without it must be refused when the package is made, not at the lane's first start.
+    text = read("ops/windows/reboot/Deploy-WdRebootBundle.ps1")
+    start = text.index("foreach ($required in @(")
+    block = text[start:text.index(")) {", start)]
+    required = re.findall(r"'([^']+)'", block)
+    assert len(required) == len(set(required))
+    for name in ("WdWorkerLanes.ps1", "start-wd-worker-lane.ps1", "wd-worker-lanes.json"):
+        assert name in required
+    role_files = [lane["role_file"] for lane in config()["lanes"]]
+    assert len(role_files) == len(WORKERS)
+    for name in role_files:
+        assert name in required, name
+
+
 def test_fleet_manifest_still_pins_exactly_four_windowed_lanes():
     fleet = json.loads(read("ops/windows/reboot/wd-fleet.json"))
     assert len(fleet["lanes"]) == 4

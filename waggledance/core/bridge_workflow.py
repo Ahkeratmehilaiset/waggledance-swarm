@@ -10,7 +10,7 @@ import re
 from waggledance.core.bridge_request_contract import reply_matches_request, timestamp
 
 ACTIVE_WORKERS = frozenset({'codex-lead-1', 'codex-tools-1', 'claude-rco-1', 'claude-rco-2', 'claude-rco-3', 'fable-5'})
-ON_DEMAND_WORKERS = frozenset({'grok-scout-1'})
+ON_DEMAND_WORKERS = frozenset({'grok-scout-1', 'grok-build-1', 'gemini-build-1'})
 STAGES = ('request_durable', 'watcher_seen', 'relay_enqueued', 'model_turn_started', 'answer_durable',
           'lead_processed', 'user_reported')
 ROLE_FIELDS = {

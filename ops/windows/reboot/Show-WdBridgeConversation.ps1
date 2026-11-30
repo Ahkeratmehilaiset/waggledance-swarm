@@ -73,6 +73,8 @@ function Format-WdConversationEvent {
         '^claude-rco-2$' { 'Magenta'; break }
         '^claude-rco-3$' { 'DarkYellow'; break }
         '^fable-' { 'Blue'; break }
+        '^grok-build-' { 'DarkGreen'; break }
+        '^gemini-build-' { 'DarkMagenta'; break }
         '^grok-' { 'DarkCyan'; break }
         default { 'Gray' }
     }
@@ -83,6 +85,8 @@ function Format-WdConversationEvent {
         '^claude-rco-2$' { 'RCO2'; break }
         '^claude-rco-3$' { 'RCO3'; break }
         '^fable-' { 'FABLE'; break }
+        '^grok-build-' { 'GROKB'; break }
+        '^gemini-build-' { 'GEMINI'; break }
         '^grok-' { 'GROK'; break }
         default { 'OTHER' }
     }
@@ -175,7 +179,7 @@ function Update-WdConversationControl {
         'Spacebar' { $View.Paused = -not $View.Paused }
         'Q' { $View.Quit = $true }
         'A' {
-            $agents = @('', 'codex-lead-1', 'codex-tools-1', 'claude-rco-1', 'claude-rco-2', 'claude-rco-3', 'fable-5', 'grok-scout-1')
+            $agents = @('', 'codex-lead-1', 'codex-tools-1', 'claude-rco-1', 'claude-rco-2', 'claude-rco-3', 'fable-5', 'grok-scout-1', 'grok-build-1', 'gemini-build-1')
             $View.Agent = $agents[([array]::IndexOf($agents, $View.Agent) + 1) % $agents.Count]
             $View.Entries.Clear()
             Add-WdConversationLine $View '[viewer] Sender filter changed; applies to subsequent reads. No history rescan.' 'Yellow'

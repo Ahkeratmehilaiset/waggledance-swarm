@@ -218,7 +218,12 @@ foreach ($agent in $agents) {
     }
     $workerClass = Get-BridgeWorkerClass $agent
     if ($workerClass -eq 'on_demand' -and $pendingForAgent.Count -eq 0) {
-        $state = 'on-demand-idle'; $next = 'Use only the existing hourly-budgeted Grok helper when requested'
+        $state = 'on-demand-idle'
+        $next = if ($agent -ceq 'grok-scout-1') {
+            'Use only the existing hourly-budgeted Grok helper when requested'
+        } else {
+            'Worker lane; it polls the bridge on its own schedule and nothing waits for it'
+        }
     } elseif ($workerClass -eq 'historical') {
         $state = 'historical'; $next = 'Not an active fleet worker; inspect explicit outstanding requests separately'
     }

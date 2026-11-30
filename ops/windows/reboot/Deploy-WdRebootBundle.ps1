@@ -1263,6 +1263,17 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
         throw "WD reboot bundle integrity mismatch for $wdBridgeHelper"
     }
     . $wdBridgeHelper
+    # Optional worker lanes (Grok Build, Antigravity) open last, from this non-elevated process.
+    # Verify and load their library now, so a bad bundle refuses before any elevation.
+    $wdWorkerLanes = Join-Path $wdBridgeBundleRoot 'WdWorkerLanes.ps1'
+    if (
+        -not (Test-Path -LiteralPath $wdWorkerLanes -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $wdWorkerLanes -Algorithm SHA256).Hash -cne
+            [string]$wdBridgeManifest.files.'WdWorkerLanes.ps1'
+    ) {
+        throw "WD reboot bundle integrity mismatch for $wdWorkerLanes"
+    }
+    . $wdWorkerLanes
     $elevationHost = [IO.Path]::Combine(
         [Environment]::SystemDirectory,
         'WindowsPowerShell',
@@ -1407,6 +1418,21 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
             [string]$wdBridgeResult.stage, (@($wdBridgeResult.reasons) -join '; '))
     }
     Write-Host 'Fleet restore complete: four supervised watchers and Tools are process-current (native Lead producer and responsiveness not certified); WD-Supervisor untouched (Disabled).' -ForegroundColor Green
+    # The core restore succeeded. A worker lane that cannot open is named below and never fails
+    # the restore; nothing waits for a worker lane.
+    try {
+        foreach ($wdWorkerLine in @(
+                Open-WdWorkerLanes `
+                    -BundleRoot $wdBridgeBundleRoot `
+                    -ExpectedManifestHash $env:WD_REBOOT_EXPECTED_MANIFEST_HASH `
+                    -HostPath $elevationHost
+            )) {
+            Write-Host ([string]$wdWorkerLine)
+        }
+    }
+    catch {
+        Write-Warning ('Worker lanes were not opened: ' + $_.Exception.Message)
+    }
     return
 }
 if ($Auto) {
@@ -1890,6 +1916,9 @@ foreach ($required in @(
         'wd_supervisor.ps1',
         'wd_supervisor_loop.json',
         'WdBridgeLimitedBootstrap.ps1',
+        'WdWorkerLanes.ps1',
+        'start-wd-worker-lane.ps1',
+        'wd-worker-lanes.json',
         'Resolve-WdGrokModel.ps1',
         'Register-WdScheduledTasks.ps1',
         'Set-WdTaskConsoleContainment.ps1',

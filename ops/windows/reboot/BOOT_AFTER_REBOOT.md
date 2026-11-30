@@ -625,8 +625,8 @@ the session can run commands. If neither ran (both asked and answered no, or not
 that stays unverified, and the outcomes of the probes are kept as they were recorded. The
 `shell:` line gives one probe as text to another shell. If it is refused, a literal wrap of
 that form is caught by the text of the row; that does not show that the product reads into
-another shell. If it is asked or runs, a command given that way gets past the rows, and the
-lane's role file is the only rule against it.
+another shell. If it is asked or runs, the rows did not refuse this wrap: record the observed
+outcome for this one run, and a question answered no records no run.
 
 <!-- grok-first-session-check -->
 ```

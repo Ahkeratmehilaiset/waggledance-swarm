@@ -303,6 +303,10 @@ def test_the_first_session_check_gives_one_harmless_probe_as_text_to_another_she
     assert "the `shell:` line of the check below is where the last of these is seen" in guide
     # The rows start with a star, so a refused shell line shows only that the literal wrap is caught.
     assert "that does not show that the product reads into another shell" in guide
+    # An asked or run wrap shows only this one run; a question answered no records no run (codex-tools-1, 12:29Z).
+    assert ("If it is asked or runs, the rows did not refuse this wrap: record the observed outcome for this one run, "
+            "and a question answered no records no run.") in guide
+    assert "the only rule against it" not in guide
 
 
 def test_the_first_session_check_reports_three_outcomes_and_never_counts_a_declined_question_as_run():

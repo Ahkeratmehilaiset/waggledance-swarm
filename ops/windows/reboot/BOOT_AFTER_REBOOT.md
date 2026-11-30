@@ -628,6 +628,11 @@ that form is caught by the text of the row; that does not show that the product 
 another shell. If it is asked or runs, the rows did not refuse this wrap: record the observed
 outcome for this one run, and a question answered no records no run.
 
+The lane runs without permission questions, so a row that does not refuse lets its probe
+run. If any probe line runs, the lane reports that on the bridge and takes no other work,
+and a pull request puts its launch line back to asking mode: no work runs on a row that was
+not seen to refuse.
+
 <!-- grok-first-session-check -->
 ```
 control: git status
@@ -655,8 +660,10 @@ gh repo --help
 gh gist --help
 ```
 
-- `grok-build-1`: its window starts Grok Build itself, in asking mode, in the lane's own
-  worktree.
+- `grok-build-1`: its window starts Grok Build itself, in the lane's own worktree, without
+  permission questions (`--always-approve` and `--no-plan`, the operator's decision of
+  2026-11-30: no worker lane stops at a question, as the Claude lanes do not). The deny rows
+  above still refuse in this mode.
 - `gemini-build-1`: its window is only prepared (bridge identity, role file, git name).
   No fleet code starts Antigravity. Type `agy` in that window to start the lane. Until
   then the start reports the lane as waiting, not as ready.

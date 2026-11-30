@@ -22,8 +22,8 @@
       },
       "arguments": [
         "--no-auto-update",
-        "--permission-mode",
-        "default",
+        "--always-approve",
+        "--no-plan",
         "--deny",
         "Bash(*gh*pr merge*)",
         "--deny",

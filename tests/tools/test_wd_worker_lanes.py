@@ -86,21 +86,23 @@ def test_config_names_exactly_the_two_worker_lanes_and_ships_enabled():
     assert (by_agent["gemini-build-1"]["environment"], by_agent["gemini-build-1"]["arguments"]) == ({}, [])
 
 
-def test_grok_lane_starts_in_asking_mode_without_inherited_claude_parts_and_points_at_its_role():
+def test_grok_lane_starts_without_questions_without_inherited_claude_parts_and_points_at_its_role():
     lane = config()["lanes"][0]
     # Without these two switches Grok Build loads the hooks and MCP servers of the Claude Code
     # profile that the four lanes share.
     assert lane["environment"] == {"GROK_CLAUDE_HOOKS_ENABLED": "false", "GROK_CLAUDE_MCPS_ENABLED": "false"}
     arguments = lane["arguments"]
-    assert arguments[:3] == ["--no-auto-update", "--permission-mode", "default"]
+    # The operator's decision of 2026-11-30: no worker lane stops at a permission question, as the
+    # Claude lanes do not. The deny rows below still refuse in every permission mode.
+    assert arguments[:3] == ["--no-auto-update", "--always-approve", "--no-plan"]
     assert arguments[-3] == "--rules" and len(arguments) >= 6
     for text in arguments[-2:]:
         assert "WD_AGENT_PROMPT_FILE" in text and text.isascii()
     assert "grok-build-1" in arguments[-2]
     # Windows PowerShell 5.1 does not escape a double quote for a native program.
     assert not [text for text in arguments if '"' in text]
-    # No flag that lifts the asking mode or brings back what the switches turn off.
-    for flag in ("--yolo", "--allow", "--dangerously-skip-permissions", "--system-prompt-file", "-p",
+    # No second permission mode, no allow rule, and nothing that brings back what the switches turn off.
+    for flag in ("--permission-mode", "--yolo", "--allow", "--dangerously-skip-permissions", "--system-prompt-file", "-p",
                  "--single", "--continue", "-c", "--resume", "-r", "--cwd"):
         assert flag not in arguments, flag
 

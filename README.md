@@ -1,6 +1,6 @@
 # WaggleDance
 
-> **Most AI systems make the same mistake: they ask a language model first and hope the answer sounds right.** WaggleDance turns that around. It is a local-first AI runtime that sends the problem to a deterministic solver first and leaves an audit trail of its decisions: solver-first routing over two hex topologies ([`docs/architecture/HEX_TOPOLOGIES.md`](docs/architecture/HEX_TOPOLOGIES.md)) with MAGMA-audited provenance, offline profile S, opt-in cloud profile L. It is built by its own multi-agent coding swarm, and you can fork that too: Claude Code and Codex sessions build, review and merge WaggleDance as one swarm through **Bridge** (one append-only log and a merge gate that binds every approval to the exact commit) and **Mind** (a local vector memory of that log).
+> **Most AI systems make the same mistake: they ask a language model first and hope the answer sounds right.** WaggleDance turns that around. It is a local-first AI runtime that prioritises matching deterministic solvers and leaves an audit trail of its decisions: solver-first routing over two hex topologies ([`docs/architecture/HEX_TOPOLOGIES.md`](docs/architecture/HEX_TOPOLOGIES.md)) with MAGMA-audited provenance, offline profile S, opt-in cloud profile L. It is built by its own multi-agent coding swarm, and you can fork that too: Claude Code and Codex sessions build, review and merge WaggleDance as one swarm through **Bridge** (one append-only log and a merge gate that binds every approval to the exact commit) and **Mind** (a local vector memory of that log).
 
 [![CI](https://github.com/Ahkeratmehilaiset/waggledance-swarm/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Ahkeratmehilaiset/waggledance-swarm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Ahkeratmehilaiset/waggledance-swarm)](https://github.com/Ahkeratmehilaiset/waggledance-swarm/releases)
@@ -11,7 +11,7 @@
 
 Built for a world where "almost right" is not enough.
 
-- **It doesn't guess.** Why call a language model for a problem a solver can handle? WaggleDance puts deterministic solvers first, supports 14 types of specialist models and can fall back on a language model.
+- **It doesn't guess.** Why call a language model for a problem a solver can handle? WaggleDance prioritises matching deterministic solvers, supports 14 types of specialist models and can fall back on a language model.
 - **It shows how it decided.** Five-layer MAGMA writes decisions to an append-only audit log and tracks provenance and trust. Replay a recent mission step by step and see what happened and why.
 - **It sharpens overnight, with your sign-off.** During night learning, Dream Mode picks failed or uncertain cases, simulates alternative paths and reports what it finds. On the separate 14-stage promotion ladder, each of the four runtime stages requires a human approval ID.
 - **It shows what is under the hood.** In the 11-panel Reality View a panel whose data source is missing says so: `available=false` with a reason, never filled with zeros.
@@ -105,7 +105,7 @@ Each line names its date and its commit or round. Lines not rerun for this relea
 
 A locally-running cognitive runtime that decides things deterministically when it can, and consults learning components only when it has to.
 
-- **Solver-first routing.** Every query is dispatched to a deterministic solver before any learned model or LLM is consulted. The solver layer is authoritative; everything above it is advisory.
+- **Solver-first routing.** Matching deterministic solvers have priority. A cache hit can return a stored answer, and a language model can answer when other routes do not resolve the query.
 - **Builder and mentor lanes (Phase 9).** Two safe lanes for the system to grow new capability without touching live runtime: a builder lane that drafts proposals, a mentor lane that supplies advisory context. Both produce review artifacts; neither auto-applies.
 - **Vector provenance with identity anchors.** Every ingested artifact carries a 4-level dedup signature (exact / semantic / sibling / contradiction-or-extension), an identity anchor, and an append-only provenance graph.
 - **Multimodal ingestion.** A single ingestion contract accepts files, folders, FAISS databases, and live streams in copy / link / stream modes.

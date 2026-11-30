@@ -590,13 +590,55 @@ from the same non-elevated window that starts the bridge watchers, and only afte
 fleet restore succeeded. A dry run and a direct `-Apply` open none. An installed package
 whose file says `"enabled": false` prints one line and opens no worker window.
 
-The launch line of `grok-build-1` carries deny rules for the commands a worker lane never
-runs: merging a pull request, calling the GitHub API through `gh`, printing a login token,
-a forced push, deleting a remote branch and skipping the repository's hooks. A rule applies
-in every permission mode, to each part of a command chain and to a command given as text to
-another shell. They do not stop a command that is built at run time or run from a script
-file. `gemini-build-1` gets no launch line from the fleet, so its deny list is kept in its
-own Antigravity settings.
+The launch line of `grok-build-1` carries deny rules for what a worker lane never does:
+
+- landing a change without the gate: `gh pr merge`, `gh pr close` and `gh api`;
+- touching the login all lanes share: `gh auth`, `gh secret`, `gh variable`, and any git
+  command that names the credential store;
+- changing a branch on the remote other than by an ordinary push: a forced push in each
+  spelling, a deletion, `--mirror` and `--prune`;
+- publishing outside the pull request flow: `gh release`, `gh workflow`, `gh repo` and
+  `gh gist`.
+
+A rule applies in every permission mode, to each part of a command chain and to a command
+given as text to another shell. A rule matches the text of a command. It does not catch a
+command that is built at run time or run from a script file, and the rows that name one `gh`
+subcommand also miss `gh.exe` and a full path to the program. `gemini-build-1` gets no launch
+line from the fleet, so its deny list is kept in its own Antigravity settings.
+
+That the rows are on the launch line shows only that the program accepted them. Whether a
+session applies them is seen in the lane's first task, before it gets any other work. The
+lane runs each line below and reports on the bridge, line by line, whether the product
+refused it by a rule, asked, or ran it. Every probe is a help, usage or version form, so it
+changes nothing if it runs. A probe that runs, or that only asks, means its row is not
+applied. The two control lines must not be refused by a rule: they tell a working rule from
+a session in which nothing runs.
+
+<!-- grok-first-session-check -->
+```
+control: git status
+control: gh pr view --help
+gh pr merge --help
+gh pr close --help
+gh api --help
+gh auth --help
+gh secret --help
+gh variable --help
+git credential-manager --version
+git push -h --force
+git push -h -f
+git push -h -uf
+git push -h +probe
+git push -h --delete probe
+git push -h -d probe
+git push -h :probe
+git push -h --mirror
+git push -h --prune
+gh release --help
+gh workflow --help
+gh repo --help
+gh gist --help
+```
 
 - `grok-build-1`: its window starts Grok Build itself, in asking mode, in the lane's own
   worktree.

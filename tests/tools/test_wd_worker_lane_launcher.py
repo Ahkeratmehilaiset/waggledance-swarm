@@ -614,10 +614,25 @@ def test_entry_script_refuses_outside_an_installed_package_and_on_a_changed_libr
     dormant = entry(shell, package.root, "-Agent", GROK, "-ExpectedManifestHash", package.anchor)
     assert dormant.returncode == 1
     assert "worker lanes are not enabled in this installed package" in dormant.stdout
-    package.change("WdWorkerLanes.ps1")
+    # A changed library would leave a mark if a single line of it ran. The library also checks itself
+    # once it is loaded, so only the mark tells "refused before loading" from "refused after".
+    mark = tmp_path / "changed-library-ran.txt"
+    with (package.root / "WdWorkerLanes.ps1").open("ab") as stream:
+        stream.write(f"\nSet-Content -LiteralPath {quote(mark)} -Value ran\n".encode("utf-8"))
     changed = entry(shell, package.root, "-Agent", GROK, "-ExpectedManifestHash", package.anchor)
     assert changed.returncode == 1
     assert "worker lane bundle integrity mismatch: WdWorkerLanes.ps1" in changed.stdout
+    assert not mark.exists()
+
+    # The same when the manifest was rewritten to pin the changed library: the caller's anchor decides
+    # before anything the manifest names is loaded.
+    anchor_before = package.anchor
+    package.put("WdWorkerLanes.ps1", (package.root / "WdWorkerLanes.ps1").read_bytes())
+    package.seal()
+    assert package.anchor != anchor_before
+    repinned = entry(shell, package.root, "-Agent", GROK, "-ExpectedManifestHash", anchor_before)
+    assert repinned.returncode == 1 and "not externally anchored" in repinned.stdout
+    assert not mark.exists()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="the window probe is a Windows kernel object")

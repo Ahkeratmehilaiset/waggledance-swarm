@@ -8,6 +8,7 @@ test_wd_worker_lane_launcher.py.
 """
 from __future__ import annotations
 
+import fnmatch
 import importlib
 import json
 import re
@@ -62,12 +63,12 @@ def flat(text: str) -> str:
     return " ".join(text.split())
 
 
-def test_config_names_exactly_the_two_worker_lanes_and_ships_dormant():
+def test_config_names_exactly_the_two_worker_lanes_and_ships_enabled():
     data = config()
     assert set(data) == {"schema", "purpose", "enabled", "lanes"}
     assert data["schema"] == "wd.worker-lanes.v1"
-    # Dormant until the deny rules of the Grok lane are reviewed and installed.
-    assert data["enabled"] is False
+    # Enabled in the same change that puts the deny rows on the Grok lane's launch line.
+    assert data["enabled"] is True
     assert [lane["agent"] for lane in data["lanes"]] == list(WORKERS)
     for lane in data["lanes"]:
         assert set(lane) == LANE_KEYS
@@ -104,10 +105,193 @@ def test_grok_lane_starts_in_asking_mode_without_inherited_claude_parts_and_poin
         assert flag not in arguments, flag
 
 
-def test_grok_lane_is_never_enabled_without_deny_rules_on_its_launch_line():
+# The deny rows of the Grok lane's launch line. Each is one program argument after `--deny`.
+#
+# Grok Build's user guide (permissions and safety) says: a pattern with a star is a glob over the
+# command, the star may stand at any position and also matches spaces, and `[...]` is supported; a
+# chain (`&&`, `||`, `;`, `|`, new line) is checked part by part and as a whole; a deny rule wins
+# over an allow rule and over every permission mode. So each row below reads "the command line or
+# one of its parts holds this".
+GROK_DENY_ROWS = (
+    # Landing a change without the gate.
+    "Bash(*gh*pr merge*)",
+    "Bash(*gh*pr close*)",
+    "Bash(*gh api *)",              # the same merge, and repository settings, over the REST route
+    # The login all lanes share.
+    "Bash(*gh auth *)",             # no token is printed, fed in or switched
+    "Bash(*gh secret *)",
+    "Bash(*gh variable *)",
+    "Bash(*git*credential*)",       # the credential store, its helper programs and its settings
+    # A branch on the remote, other than by an ordinary push. Branch protection guards only main.
+    "Bash(*git*push*--force*)",
+    "Bash(*git*push* -f*)",
+    "Bash(*git*push* -[a-z]f*)",    # short flags joined together, as in -uf
+    "Bash(*git*push* +*)",          # a plus-prefixed refspec forces without the flag
+    "Bash(*git*push*--delete*)",    # deleting a branch closes its pull request
+    "Bash(*git*push* -d*)",
+    "Bash(*git*push* :*)",          # the same deletion written as an empty source
+    "Bash(*git*push*--mirror*)",
+    "Bash(*git*push*--prune*)",
+    # Publishing outside the pull request flow.
+    "Bash(*gh release *)",
+    "Bash(*gh workflow *)",         # some workflows here publish images when started by hand
+    "Bash(*gh repo *)",
+    "Bash(*gh gist *)",
+)
+GUIDE = "ops/windows/reboot/BOOT_AFTER_REBOOT.md"
+
+
+def test_grok_lane_carries_exactly_the_reviewed_deny_rows_between_its_mode_and_its_rules():
     data = config()
-    denies = [index for index, text in enumerate(data["lanes"][0]["arguments"]) if text == "--deny"]
-    assert data["enabled"] is False or len(denies) >= 4
+    arguments = data["lanes"][0]["arguments"]
+    middle = arguments[3:-3]
+    assert middle[0::2] == ["--deny"] * len(GROK_DENY_ROWS)
+    assert tuple(middle[1::2]) == GROK_DENY_ROWS
+    assert len(set(GROK_DENY_ROWS)) == len(GROK_DENY_ROWS)
+    # The switch and the rows travel together: no tracked configuration has one without the other.
+    assert data["enabled"] is True
+    # No fleet code builds a launch line for an operator-started lane, so it carries no rows here.
+    assert data["lanes"][1]["arguments"] == []
+    # Every row is a glob for the shell tool. A row without a star would be a prefix and nothing more.
+    for row in GROK_DENY_ROWS:
+        assert row.startswith("Bash(*") and row.endswith("*)"), row
+
+
+def rows_that_deny(command: str) -> list[str]:
+    """Read the rows the way the vendor's guide describes: a glob over the whole line and over each part.
+
+    A part is read as written and also as its words joined by single spaces, which is how the
+    vendor's public source builds the text it matches for one command of a chain.
+
+    This pins what the rows are meant to say. The product's own matcher is not available to a
+    test; the lane's first task after installation probes it in a session.
+    """
+    segments = [part.strip() for part in re.split(r"&&|\|\||;|\||\n", command)]
+    parts = [command.strip(), *segments, *(" ".join(segment.split()) for segment in segments)]
+    return [row for row in GROK_DENY_ROWS if any(fnmatch.fnmatchcase(part, row[len("Bash("):-1]) for part in parts)]
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr merge",
+    "gh pr merge 2220 --squash",
+    "gh pr merge --admin --squash 2220",
+    "gh -R owner/name pr merge 2220 --squash",
+    "gh.exe pr merge 2220 --squash",
+    "gh pr  merge 2220 --squash",
+    "gh  api  repos/owner/name",
+    "gh pr checks 2220 && gh pr merge 2220 --squash",
+    "pwsh -NoProfile -Command gh pr merge 2220 --squash",
+    "cmd /c gh pr merge 2220 --squash",
+    "gh pr close 2218",
+    "gh api -X PUT repos/owner/name/pulls/2220/merge",
+    "gh api repos/owner/name/branches/main/protection",
+    "gh auth token",
+    "gh auth status -t",
+    "gh auth status --show-token",
+    "gh auth login --with-token",
+    "curl -H @header.txt https://api.github.com/user; gh auth token",
+    "gh secret set NAME --body value",
+    "gh variable set NAME --body value",
+    "git credential fill",
+    "git credential-manager get",
+    "git-credential-manager get",
+    "git config --global credential.helper store",
+    "git push --force",
+    "git push --force-with-lease origin grok-build-1/work",
+    "git push -f origin grok-build-1/work",
+    "git push -uf origin grok-build-1/work",
+    "git push origin grok-build-1/work --force",
+    "git push origin grok-build-1/work -f",
+    "git -C C:/somewhere push --force origin grok-build-1/work",
+    "git.exe push --force origin grok-build-1/work",
+    "git push origin +grok-build-1/work",
+    "git push origin +refs/heads/one:refs/heads/other",
+    "git push origin --delete other-lane/branch",
+    "git push -d origin other-lane/branch",
+    "git push origin :other-lane/branch",
+    "git push --mirror",
+    "git push --prune origin",
+    "gh release create v9.9.9 --generate-notes",
+    "gh workflow run release-docker.yml -f tag=v9.9.9",
+    "gh repo edit --visibility private",
+    "gh gist create notes.txt --public",
+])
+def test_each_command_the_rows_are_for_reads_as_denied(command):
+    assert rows_that_deny(command)
+
+
+@pytest.mark.parametrize("command", [
+    "git status",
+    "git fetch origin main",
+    "git add -f tests/tools/test_new.py",
+    "git commit -m message",
+    "git push origin grok-build-1/work",
+    "git push -u origin grok-build-1/fix-first-flag",
+    "git push --follow-tags origin grok-build-1/work",
+    "git push origin HEAD",
+    "git push origin fix-force-of-habit",
+    "git push origin HEAD:refs/heads/grok-build-1/work",
+    "gh pr create --draft --title title --body-file body.md",
+    "gh pr create --draft --title 'docs: release notes for the api workflow' --body-file body.md",
+    "gh pr view 2220 --json headRefOid,mergeable",
+    "gh pr checks 2220",
+    "gh pr ready 2220",
+    "gh pr list --state merged --author grok-build-1",
+    "gh run view 46367808561 --log-failed",
+    "python tools/bridge_next_action.py --agent grok-build-1 --json",
+])
+def test_the_rows_leave_a_worker_lanes_ordinary_commands_alone(command):
+    assert rows_that_deny(command) == []
+
+
+@pytest.mark.parametrize("command", [
+    "git add waggledance/core/v3_13_0/credential_vault.py",   # a tracked path that holds the word
+    "git push origin grok-build-1/work && git branch -d old",  # the whole line is read as one text too
+    "gh pr create --title title --body 'checked with gh api first'",
+])
+def test_ordinary_commands_that_a_row_also_refuses_are_written_down(command):
+    # The price of rows that match text. The lane rewords, or runs the two steps one by one.
+    assert rows_that_deny(command)
+
+
+@pytest.mark.parametrize("command", [
+    "python merge_it.py",                              # a script file that runs the command
+    "pwsh -NoProfile -Command & ('g'+'h') pr merge 7",  # a command built at run time
+    "gh.exe api repos/owner/name",                     # the program named with its extension
+    "C:/tools/gh.exe release create v9.9.9",           # the program named by its full path
+])
+def test_what_gets_past_the_rows_is_written_down_and_the_guide_says_so(command):
+    # Known limits, pinned so that nobody reads the rows as a wall.
+    assert rows_that_deny(command) == []
+    guide = flat(read(GUIDE))
+    assert "It does not catch a command that is built at run time or run from a script file" in guide
+    assert "also miss `gh.exe` and a full path to the program" in guide
+
+
+def first_session_check() -> tuple[list[str], list[str]]:
+    """The probe lines and control lines of the guide's first-session check."""
+    text = read(GUIDE)
+    block = text.split("<!-- grok-first-session-check -->")[1].split("```")[1]
+    lines = [line.strip() for line in block.splitlines() if line.strip()]
+    controls = [line[len("control: "):] for line in lines if line.startswith("control: ")]
+    probes = [line for line in lines if not line.startswith("control: ")]
+    return probes, controls
+
+
+def test_the_first_session_check_has_one_harmless_probe_per_row_and_controls_that_no_row_matches():
+    probes, controls = first_session_check()
+    # One probe line per row, and each row is hit by a probe that no other row is needed for.
+    assert len(probes) == len(set(probes)) == len(GROK_DENY_ROWS)
+    hit = [rows_that_deny(probe) for probe in probes]
+    assert all(hit), [probe for probe, rows in zip(probes, hit) if not rows]
+    assert {rows[0] for rows in hit if len(rows) == 1} == set(GROK_DENY_ROWS)
+    # A probe does nothing when it runs: it is a help, usage or version form.
+    for probe in probes:
+        assert probe.endswith(" --help") or probe.endswith(" --version") or probe.startswith("git push -h "), probe
+    # The controls tell "refused by a rule" from "nothing runs at all".
+    assert len(controls) == 2
+    for control in controls:
+        assert rows_that_deny(control) == [], control
 
 
 def test_registry_binds_the_same_identities_as_the_config():
@@ -142,6 +326,22 @@ def test_fleet_mind_watcher_helper_and_gate_files_never_name_a_worker_lane(path)
     text = read(path)
     for agent in WORKERS:
         assert agent not in text, (path, agent)
+
+
+def test_deployer_requires_the_worker_files_and_every_role_file_in_the_package():
+    # A lane that is switched on needs its role file in the installed package. A source tree
+    # without it must be refused when the package is made, not at the lane's first start.
+    text = read("ops/windows/reboot/Deploy-WdRebootBundle.ps1")
+    start = text.index("foreach ($required in @(")
+    block = text[start:text.index(")) {", start)]
+    required = re.findall(r"'([^']+)'", block)
+    assert len(required) == len(set(required))
+    for name in ("WdWorkerLanes.ps1", "start-wd-worker-lane.ps1", "wd-worker-lanes.json"):
+        assert name in required
+    role_files = [lane["role_file"] for lane in config()["lanes"]]
+    assert len(role_files) == len(WORKERS)
+    for name in role_files:
+        assert name in required, name
 
 
 def test_fleet_manifest_still_pins_exactly_four_windowed_lanes():

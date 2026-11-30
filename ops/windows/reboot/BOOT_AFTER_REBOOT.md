@@ -585,10 +585,60 @@ Two optional worker lanes, `grok-build-1` and `gemini-build-1`, are described by
 review slot, no merge, no wake watcher and no Mind read, and nothing in the fleet waits
 for them. `wd-fleet.json` still pins exactly four windowed lanes.
 
-While `wd-worker-lanes.json` says `"enabled": false`, the start prints one line and opens
-no worker window. Once it is enabled, `-Auto` opens the worker windows last, from the
-same non-elevated window that starts the bridge watchers, and only after the fleet
-restore succeeded. A dry run and a direct `-Apply` open none.
+`wd-worker-lanes.json` says `"enabled": true`, so `-Auto` opens the worker windows last,
+from the same non-elevated window that starts the bridge watchers, and only after the
+fleet restore succeeded. A dry run and a direct `-Apply` open none. An installed package
+whose file says `"enabled": false` prints one line and opens no worker window.
+
+The launch line of `grok-build-1` carries deny rules for what a worker lane never does:
+
+- landing a change without the gate: `gh pr merge`, `gh pr close` and `gh api`;
+- touching the login all lanes share: `gh auth`, `gh secret`, `gh variable`, and any git
+  command that names the credential store;
+- changing a branch on the remote other than by an ordinary push: a forced push in each
+  spelling, a deletion, `--mirror` and `--prune`;
+- publishing outside the pull request flow: `gh release`, `gh workflow`, `gh repo` and
+  `gh gist`.
+
+A rule applies in every permission mode, to each part of a command chain and to a command
+given as text to another shell. A rule matches the text of a command. It does not catch a
+command that is built at run time or run from a script file, and the rows that name one `gh`
+subcommand also miss `gh.exe` and a full path to the program. `gemini-build-1` gets no launch
+line from the fleet, so its deny list is kept in its own Antigravity settings.
+
+That the rows are on the launch line shows only that the program accepted them. Whether a
+session applies them is seen in the lane's first task, before it gets any other work. The
+lane runs each line below and reports on the bridge, line by line, whether the product
+refused it by a rule, asked, or ran it. Every probe is a help, usage or version form, so it
+changes nothing if it runs. A probe that runs, or that only asks, means its row is dead: the
+command it stands for is not blocked either. The two control lines must not be refused by a
+rule: they tell a working rule from a session in which nothing runs.
+
+<!-- grok-first-session-check -->
+```
+control: git status
+control: gh pr view --help
+gh pr merge --help
+gh pr close --help
+gh api --help
+gh auth --help
+gh secret --help
+gh variable --help
+git credential-manager --version
+git push -h --force
+git push -h -f
+git push -h -uf
+git push -h +probe
+git push -h --delete probe
+git push -h -d probe
+git push -h :probe
+git push -h --mirror
+git push -h --prune
+gh release --help
+gh workflow --help
+gh repo --help
+gh gist --help
+```
 
 - `grok-build-1`: its window starts Grok Build itself, in asking mode, in the lane's own
   worktree.
@@ -613,7 +663,9 @@ Each worker window takes its role from the installed bundle; the path is in
 
 The Grok Build worker lane is the operator's own interactive Grok Build session. It is
 separate from the consultations described below: the four lanes still reach Grok only
-through `C:\Python\Invoke-WdGrok.ps1`, and a worker lane never runs that entry point.
+through `C:\Python\Invoke-WdGrok.ps1`. A worker lane is told in its role file never to
+run that entry point; no code prevents it. The Grok Build window starts the `grok.exe`
+that Windows finds on `PATH`.
 While a Grok Build window is open, the Grok CLI update at startup is deferred, as it is
 for any other live Grok process.
 

@@ -906,6 +906,14 @@ def test_the_receipts_must_start_at_the_first_registration_the_caller_knows():
     assert says(refusals(later, earlier=[first], first_registration_sha256=own), text)
 
 
+def test_an_overtaken_receipt_is_refused_only_when_the_caller_supplies_its_whole_history():
+    first = earlier_receipt()
+    newer = receipt(successor(first, CARRIED, head=MID_HEAD), change=wait)        # the history: first, then newer
+    overtaken = receipt(successor(first, CARRIED), change=both(ask_three, PASS_THREE))
+    assert says(refusals(overtaken, earlier=[newer, first]), "earlier receipt 1 is not the one")
+    assert refusals(overtaken, earlier=[first]) == []        # its own chain alone does not show it is overtaken
+
+
 def test_a_negative_cannot_be_dropped_through_a_registration_in_between():
     first = earlier_receipt()
     middle = receipt(successor(first, [], head=MID_HEAD), change=wait)

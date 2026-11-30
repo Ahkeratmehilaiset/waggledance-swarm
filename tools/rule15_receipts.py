@@ -758,8 +758,11 @@ def release_refusals(receipt: object, *, actual_base: object, actual_head: objec
     source_digests: the digests of the sources (bridge events, helper rows, check runs, scan output) that the
         caller re-read from their trusted stores for this decision. A recorded source that is not among them
         was not re-read and supports nothing.
-    earlier: the receipts of every registration that this one supersedes, directly or through others, newest
-        first. Needed whenever the registration supersedes one.
+    earlier: every earlier receipt that the caller's own authoritative history holds for this repository and
+        pull request, complete and newest first. Never a chain handed in together with the receipt: with the
+        whole history here, a receipt that is no longer the newest is refused, because the newest earlier
+        receipt is then not the one its registration supersedes. Knowing the current end of that history, and
+        refusing when it is unknown, is the caller's part.
     """
     earlier = [] if earlier is None else earlier
     if not (_is_text(actual_base, COMMIT_ID) and _is_text(actual_head, COMMIT_ID)

@@ -175,6 +175,21 @@ never a value copied from the receipt.
     predecessors is refused this way even when no earlier receipt is
     supplied.
 
+The first digest says where the history begins. It does not say that the
+receipt under check is the newest one. That is the caller's obligation:
+
+- `earlier` is every earlier receipt in the caller's own authoritative
+  history for this repository and pull request, complete and in order. It
+  is never a chain handed in together with the receipt.
+- The caller refuses by itself when it does not know the current end of
+  that history, or when the receipt under check is not the entry that
+  follows it.
+
+With the whole history in `earlier`, a receipt that has been overtaken is
+refused here as well: the newest earlier receipt is then not the one its
+registration supersedes. With only the receipt's own chain it is not, and
+the tests show both.
+
 ### Negative answers
 
 - One open negative from any asked identity refuses the release, whatever
@@ -317,9 +332,11 @@ Not shown, and not in this part:
   of writing, so under that policy no large step can be released. A lane
   pass cannot fill the third seat.
 - **The caller's own facts.** Deriving the path rows, reading the installed
-  digests, resolving the roster and finding the first registration in a
-  receipt history that lanes cannot alter belong to the gate part. These
-  checks only compare what the caller hands over.
+  digests, resolving the roster and keeping a receipt history that lanes
+  cannot alter belong to the gate part: finding the first registration in
+  it, knowing its current end, handing over all of it in order, and
+  refusing when the end is unknown or the receipt under check does not
+  follow it. These checks only compare what the caller hands over.
 - **A second pass from one identity.** Two explicit passes under one
   registration are refused as ambiguous. The way forward is a new
   registration, which asks again.

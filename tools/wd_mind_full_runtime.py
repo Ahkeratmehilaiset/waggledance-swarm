@@ -784,23 +784,13 @@ def _bundle_inputs(bundle, expected_manifest):
         return json.loads(data.decode('utf-8'), object_pairs_hook=prefix._unique_object,
                           parse_constant=reader._bad_constant)
     fleet, policy = load(fleet_bytes), load(policy_bytes)
-    if type(fleet) is not dict:
-        raise ValueError('fleet')
-    lanes, supervisor = fleet.get('lanes'), fleet.get('tools_supervisor')
-    if type(lanes) is not list or type(supervisor) is not dict:
-        raise ValueError('fleet_roster')
-    entries = lanes + [supervisor]
-    if any(type(entry) is not dict or type(entry.get('agent')) is not str
-           or type(entry.get('agent_uuid')) is not str for entry in entries):
-        raise ValueError('fleet_roster')
-    roster = {'schema': 'wd.q4-roster-snapshot.v1',
-              'lanes': sorted(({'agent': entry['agent'], 'agent_uuid': entry['agent_uuid']} for entry in lanes),
-                              key=lambda entry: entry['agent']),
-              'tools_supervisor': {'agent': supervisor['agent'], 'agent_uuid': supervisor['agent_uuid']}}
-    reader._roster(roster)
+    worker_file = 'wd-worker-lanes.json'
+    worker_bytes = pinned(worker_file, 1024 * 1024) if worker_file in files else None
+    roster = reader._bundle_roster(fleet, worker_bytes)
     roster_bytes = reader._canonical(roster)
-    parsed_policy = reader._message_policy(policy, None)
-    if parsed_policy['lanes'] != reader._BUILD_LANES:
+    identities = reader._roster(roster)
+    parsed_policy = reader._message_policy(policy, None, identities)
+    if parsed_policy['lanes'] != reader._BUILD_LANES.intersection(identities):
         raise ValueError('message_scope')
     return fleet_bytes, roster_bytes, policy_bytes
 
@@ -1963,6 +1953,10 @@ def _flat_check(memory):
     return by_id
 
 
+def _snapshot_lanes(snapshot):
+    return reader._roster(reader._pinned(snapshot['roster_bytes'], snapshot['roster_sha256']))
+
+
 def query_flat_memory(*, enabled=False, memory=None, lane=None, own_lane_only=False,
                       query=None, as_of_utc=None, query_encoder=None, max_age_seconds=899,
                       include_historical=False):
@@ -1970,7 +1964,7 @@ def query_flat_memory(*, enabled=False, memory=None, lane=None, own_lane_only=Fa
     result = None
     try:
         if (enabled is not True or type(memory) is not _PrivateFlatMemory
-                or type(lane) is not str or lane not in reader._LANES
+                or type(lane) is not str or lane not in _snapshot_lanes(memory.snapshot)
                 or type(own_lane_only) is not bool or type(query) is not str or not query.strip()
                 or len(query) > 4000 or not callable(query_encoder) or isinstance(query_encoder, type)
                 or type(max_age_seconds) is not int or not 1 <= max_age_seconds <= 899
@@ -2053,7 +2047,7 @@ def _query_historical_flat_memory(*, enabled=False, memory=None, lane=None, own_
     result = None
     try:
         if (enabled is not True or type(memory) is not _PrivateFlatMemory
-                or type(lane) is not str or lane not in reader._LANES
+                or type(lane) is not str or lane not in _snapshot_lanes(memory.snapshot)
                 or type(own_lane_only) is not bool or type(query) is not str or not query.strip()
                 or len(query) > 4000 or not callable(query_encoder) or isinstance(query_encoder, type)):
             raise ValueError('query')
@@ -4216,6 +4210,9 @@ def create_single_manifest_owner(*, enabled=False, binding=None, lane=None, work
         fleet = json.loads(binding._PrivateBinding__controls[0].decode('utf-8'),
                            object_pairs_hook=prefix._unique_object, parse_constant=reader._bad_constant)
         names = {entry['agent'] for entry in fleet['lanes']} | {fleet['tools_supervisor']['agent']}
+        names.intersection_update(reader._FLEET_LANES)
+        if 'roster_bytes' in snapshot:
+            names.update(reader._WORKER_LANES.intersection(_snapshot_lanes(snapshot)))
         if lane not in names:
             raise ValueError('lane')
         result = _SingleManifestOwner(binding, snapshot, lane, names, worker_factory, float(shutdown_timeout),

@@ -42,6 +42,7 @@ FIXED_FILES = ("capture.json", "state.json", "detail-manifest.txt",
 GITHUB_FILES = ("context.json", "observed-status.json", "gh-pr-list.json", "gh-open-status.json")
 FROZEN_JSON_FILES = ("capture.json", "run/reflected.publication.json", "context.json")
 LANES = ("codex-lead-1", "codex-tools-1", "claude-rco-1", "claude-rco-2", "fable-5")
+READ_LANES = LANES + ("gemini-build-1", "grok-build-1")
 
 
 class ChainRefusal(ValueError):
@@ -347,8 +348,8 @@ def join_frozen_cycle(frozen_root, *, expected_binding_sha256, lanes=LANES):
     cycle = binding.get("cycle")
     if not isinstance(cycle, str) or not CYCLE.fullmatch(cycle):
         raise ChainRefusal("cycle_name")
-    if not isinstance(lanes, (list, tuple)) or not 1 <= len(lanes) <= len(LANES) \
-            or any(not isinstance(lane, str) or lane not in LANES for lane in lanes) \
+    if not isinstance(lanes, (list, tuple)) or not 1 <= len(lanes) <= len(READ_LANES) \
+            or any(not isinstance(lane, str) or lane not in READ_LANES for lane in lanes) \
             or len(set(lanes)) != len(lanes):
         raise ChainRefusal("lanes")
     observed = binding.get("observed_file_sha256")

@@ -582,8 +582,14 @@ verified.
 
 Two optional worker lanes, `grok-build-1` and `gemini-build-1`, are described by
 `wd-worker-lanes.json` in the bundle. They are not fleet lanes. They have no vote, no
-review slot, no merge, no wake watcher and no Mind read, and nothing in the fleet waits
-for them. `wd-fleet.json` still pins exactly four windowed lanes.
+review slot, merge authority or wake watcher. The installed `mind_read` capability enables
+the optional startup status read. The Mind message policy controls which worker messages
+enter shared memory. The voting roster stays in `wd-fleet.json`.
+
+When deploying Mind with both workers enrolled, the full runtime's message policy
+must list the three existing build lanes plus `gemini-build-1` and `grok-build-1`.
+The resulting roster changes the vector cache key. Plan for one rebuild when the
+operator deploys the new package. Earlier packages continue using their original roster.
 
 `wd-worker-lanes.json` says `"enabled": true`, so `-Auto` opens the worker windows last,
 from the same non-elevated window that starts the bridge watchers, and only after the

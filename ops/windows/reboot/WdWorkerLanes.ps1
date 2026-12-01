@@ -4,7 +4,8 @@
 
 .DESCRIPTION
     Dot-source only. A worker lane has a bridge identity, its own worktree and an installed
-    role file. It has no vote, no review slot, no merge, no wake watcher and no Mind read, and
+    role file. It can read Mind when its installed configuration grants mind_read. It has
+    no vote, no review slot, no merge and no wake watcher, and
     nothing in the fleet waits for it. wd-fleet.json and start-wd-agent.ps1 know nothing about
     worker lanes; this file only reads shared paths from the pinned fleet manifest.
 
@@ -443,6 +444,12 @@ function Initialize-WdWorkerLaneBridge {
         PrimaryRepoRoot          = [string]$Bundle.fleet.primary_repo_root
     }
     . (Join-Path $bridgeBin 'Start-AgentBridgeSession.ps1') @session | Out-Null
+    if (@($Lane.capabilities) -ccontains 'mind_read') {
+        $helper = Read-WdWorkerPinnedBytes -BundleRoot $root -Deployment $deployment -RelativeName 'Invoke-WdMindStartupRead.ps1'
+        . ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($helper).TrimStart([char]0xFEFF)))
+        $read = Invoke-WdMindStartupRead -BundleRoot $root -ExpectedManifestHash $Bundle.manifest_hash -Lane $agent -Worktree $Lane.worktree
+        Write-Host ("Mind startup status for {0}: {1} ({2})" -f $agent, $read.outcome, $read.reason)
+    }
 }
 
 function Start-WdWorkerLane {

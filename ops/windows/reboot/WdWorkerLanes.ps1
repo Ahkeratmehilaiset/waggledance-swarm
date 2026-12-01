@@ -445,10 +445,17 @@ function Initialize-WdWorkerLaneBridge {
     }
     . (Join-Path $bridgeBin 'Start-AgentBridgeSession.ps1') @session | Out-Null
     if (@($Lane.capabilities) -ccontains 'mind_read') {
-        $helper = Read-WdWorkerPinnedBytes -BundleRoot $root -Deployment $deployment -RelativeName 'Invoke-WdMindStartupRead.ps1'
-        . ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($helper).TrimStart([char]0xFEFF)))
-        $read = Invoke-WdMindStartupRead -BundleRoot $root -ExpectedManifestHash $Bundle.manifest_hash -Lane $agent -Worktree $Lane.worktree
-        Write-Host ("Mind startup status for {0}: {1} ({2})" -f $agent, $read.outcome, $read.reason)
+        $stage = 'helper_verification'
+        try {
+            $helper = Read-WdWorkerPinnedBytes -BundleRoot $root -Deployment $deployment -RelativeName 'Invoke-WdMindStartupRead.ps1'
+            $stage = 'helper_load'
+            . ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($helper).TrimStart([char]0xFEFF)))
+            $stage = 'startup_read'
+            $read = Invoke-WdMindStartupRead -BundleRoot $root -ExpectedManifestHash $Bundle.manifest_hash -Lane $agent -Worktree $Lane.worktree
+            Write-Host ("Mind startup status for {0}: {1} ({2})" -f $agent, $read.outcome, $read.reason)
+        } catch {
+            Write-Host ("Mind startup status for {0}: refused ({1})" -f $agent, $stage) -ForegroundColor Yellow
+        }
     }
 }
 

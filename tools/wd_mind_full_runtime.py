@@ -2446,7 +2446,7 @@ class _FlatRequestHandler:
         return self._handle_for_lane(request, self._lane)
 
     def lane_view(self, lane):
-        """Trusted caller binds a fleet lane; this does not authenticate a peer."""
+        """Bind a configured Mind lane. Peer authentication remains the caller's responsibility."""
         if type(lane) is not str or lane not in self._lanes:
             raise FullRuntimeRefused('mind_full_runtime_refused') from None
         return _FlatLaneView(self, lane)

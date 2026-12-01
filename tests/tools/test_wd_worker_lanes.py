@@ -120,6 +120,12 @@ def test_no_worker_lane_carries_a_deny_list():
         assert not [text for text in lane["arguments"] if text.startswith(("Bash(", "Read(", "Edit(", "Write("))]
     guide = flat(read(GUIDE))
     assert "Neither worker lane has a deny list." in guide
+    # The consensus is kept, not enforced by the server; no text claims a lock (claude-rco-2, 10:12Z).
+    assert "That consensus is a rule the lanes keep, not a lock" in guide
+    for role in ("grok-build-1", "gemini-build-1"):
+        text = flat(read(f"ops/windows/reboot/wd-worker-role-{role}.md"))
+        assert "the merge consensus that every lane keeps and the merge gate checks." in text
+        assert "no single lane can pass alone" not in text
     assert "grok-first-session-check" not in guide
 
 

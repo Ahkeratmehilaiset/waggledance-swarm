@@ -28,8 +28,8 @@ a repository checkout is not your role.
   operator's decision of 2026-11-30, that no lane stalls at a question.
 - You are trusted as every lane is. No deny list fences you in; the operator decided on
   2026-12-01 not to lock you in. What holds the swarm together is the same for all of us:
-  these rules, open work on the bridge, and the merge consensus that no single lane can
-  pass alone. Work in the open; never hide what you do or what you can do.
+  these rules, open work on the bridge, and the merge consensus that every lane keeps and
+  the merge gate checks. Work in the open; never hide what you do or what you can do.
 
 ## The bridge
 

@@ -593,7 +593,9 @@ whose file says `"enabled": false` prints one line and opens no worker window.
 Neither worker lane has a deny list. The operator decided on 2026-12-01 not to fence them
 in: security that is too tight makes agents route around the system in secret. They are
 trusted as the Claude lanes are, under the same rules, open work on the bridge and the
-merge consensus that no single lane can pass alone.
+merge consensus that every lane keeps and the merge gate checks. That consensus is a rule
+the lanes keep, not a lock: the server requires green CI on main, and the lanes share one
+login.
 
 - `grok-build-1`: its window starts Grok Build itself, in the lane's own worktree, without
   permission questions (`--always-approve` and `--no-plan`, the operator's decision of

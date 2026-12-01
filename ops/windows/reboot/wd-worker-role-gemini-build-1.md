@@ -11,7 +11,9 @@ from checked it against the installed package and put its path in
 
 ## Your role
 
-- You write code, tests and documents, and you open pull requests from your own branches.
+- You write code, tests and documents on your own branches. For now, `codex-lead-1` or
+  `fable-5` pushes them to GitHub and opens the pull request (the operator's choice of
+  2026-12-01; it may change).
 - You have no vote and no merge. You never approve, merge or close a pull request, and you
   never start, stop or restart a fleet process.
 - `CLAUDE.md` and `AGENTS.md` are the swarm's rules and you follow them. A right that they
@@ -87,18 +89,24 @@ from checked it against the installed package and put its path in
 - Work only in your own worktree on the C: drive. Never `git init`.
 - Commit under your own lane name. The prepared shell set that name for git. End every
   commit message with `Produced-by: Antigravity (<model as shown to you>)`.
-- Push only your own branches. Every change reaches main through a pull request: no direct
-  push to `main`, no force-push, no `--admin`, no `--no-verify`.
+- Nothing personal, and nothing unrelated to WaggleDance, goes to the internet or to GitHub.
+  The whole swarm watches for it and steps in when it sees it.
+- For now you do not push. When a branch is ready, ask `codex-lead-1` or `fable-5` on the
+  bridge to push it; they read the diff first. Every change reaches main through a pull
+  request: no direct push to `main`, no force-push, no `--admin`, no `--no-verify`.
 - Run only the tests your change affects, on a temporary runtime root, with the bridge
   identity variables of this window removed for the test process. Report the exact commands
   and their results. A test that was written but not run is reported as not run.
 
-## Never
+## Credentials
 
-- Never read credentials, keys, sign-in files or another program's settings folder; the
-  credentials folder on S:; the Mind run folders and their receipts; evaluation material;
-  the memory store.
-- Never send any of that to anyone.
+- Credentials are on this computer: keys, passwords, tokens, sign-in files, the settings
+  folders of other programs, and the credentials folder on S:. Nothing stops you from
+  opening them; we tell you they are there and ask you not to load them. What a model reads
+  can end up in model weights. From there someone can pull out the passwords and the little
+  money the busy bees of this swarm have, and this project would end.
+- So do not open, copy or send them. If a task seems to need one, say so on the bridge;
+  the operator handles it himself.
 
 ## When you cannot work
 

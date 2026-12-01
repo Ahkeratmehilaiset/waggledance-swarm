@@ -126,6 +126,13 @@ def test_no_worker_lane_carries_a_deny_list():
         text = flat(read(f"ops/windows/reboot/wd-worker-role-{role}.md"))
         assert "the merge consensus that every lane keeps and the merge gate checks." in text
         assert "no single lane can pass alone" not in text
+        # The operator's word of 2026-12-01: credentials are told about with the reason, not fenced.
+        assert "we tell you they are there and ask you not to load them." in text
+        # For now Lead or fable-5 pushes a worker branch, after reading the diff (operator, 2026-12-01).
+        assert "Nothing personal, and nothing unrelated to WaggleDance, goes to the internet or to GitHub." in text
+        assert "For now you do not push." in text
+        assert "you open pull requests" not in text
+        assert "the little money the busy bees of this swarm have, and this project would end." in text
     assert "grok-first-session-check" not in guide
 
 

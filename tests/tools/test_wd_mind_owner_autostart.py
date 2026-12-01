@@ -173,7 +173,7 @@ def test_open_names_every_reason_in_one_line_and_never_throws(tmp_path, shell, c
 
 
 def entry(shell: str, package: Package, *, anchor: str | None = None, policy: Path | None = None,
-          state: str = "STARTING", diagnostic: str = "", checks: int = 1):
+          state: str = "STARTING", diagnostic: str = "", checks: int = 1, extra: dict | None = None):
     call = package.root.parent / "owner-call.json"
     arguments = ["-ExpectedManifestHash", anchor or package.anchor,
                  "-OperatorPolicyPath", str(policy or package.policy),
@@ -181,6 +181,7 @@ def entry(shell: str, package: Package, *, anchor: str | None = None, policy: Pa
     variables = {"WD_TEST_OWNER_CALL": str(call), "WD_TEST_OWNER_STATE": state}
     if diagnostic:
         variables["WD_TEST_OWNER_DIAGNOSTIC"] = diagnostic
+    variables.update(extra or {})
     command = [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                "-File", str(package.root / "start-wd-mind-owner.ps1"), *arguments]
     if elevated():
@@ -329,6 +330,36 @@ def test_the_real_owner_start_reaches_its_child_or_names_the_blocking_policy(tmp
         assert reached.is_file(), result.stdout
         assert reached.read_text(encoding="utf-8").startswith("tools/wd_mind_runtime_child.py -VerifyPackage")
         assert result.returncode == 1 and "Mind owner: NOT running. the Mind owner ended" in result.stdout
+
+
+def powershell_7_module_folder() -> Path | None:
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        return None
+    home = subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$PSHOME"],
+                          capture_output=True, text=True, timeout=120, check=False).stdout.strip()
+    modules = Path(home) / "Modules" if home else None
+    return modules if modules is not None and modules.is_dir() else None
+
+
+@needs_ordinary
+def test_a_windows_powershell_tab_with_a_powershell_7_module_path_still_reads_the_policy_and_starts(tmp_path):
+    # A tab can inherit a PowerShell 7 module path, through which Windows PowerShell 5.1 cannot
+    # load its policy command; the window loads it from its own home, so the owner still starts.
+    desktop = shutil.which("powershell.exe")
+    modules = powershell_7_module_folder()
+    if not desktop or modules is None:
+        pytest.skip("needs Windows PowerShell 5.1 and the module folder of an installed PowerShell 7")
+    control = subprocess.run(
+        [desktop, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Get-ExecutionPolicy -Scope LocalMachine"],
+        env=clean_env(PSModulePath=str(modules)), capture_output=True, text=True, timeout=120, check=False)
+    if control.returncode == 0 and not control.stderr.strip():
+        pytest.skip("this host loads the policy command through a PowerShell 7 module path")
+    package = Package(tmp_path)
+    result, call = entry(desktop, package, extra={"PSModulePath": str(modules)})
+    assert "Get-ExecutionPolicy" not in result.stdout + result.stderr
+    assert call is not None and result.returncode == 0, result.stdout
+    assert "Mind owner: STARTING" in result.stdout
 
 
 def test_the_bundle_installs_the_owner_window_and_the_auto_wrapper_opens_it_after_the_worker_lanes():

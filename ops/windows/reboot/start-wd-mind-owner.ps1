@@ -79,8 +79,15 @@ function Get-WdMindOwnerChildExecutionPolicy {
   # Start-WdMindManualOwner starts its child shell with a narrowed environment, so the child does
   # not inherit this window's -ExecutionPolicy Bypass: it runs under the machine and user
   # policy of this PowerShell edition, the same policy a hand-typed start ran under.
+  # The policy command is loaded from this edition's own $PSHOME, never through the inherited
+  # module path: a Windows PowerShell 5.1 tab may inherit a PowerShell 7 module path, through
+  # which 5.1 cannot load it (the Get-FileHash miss of 2026-11-30).
+  $security = Import-Module -PassThru -Force -ErrorAction Stop `
+    (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1')
+  $read = $security.ExportedCommands['Get-ExecutionPolicy']
+  if ($null -eq $read) { throw 'this PowerShell has no execution policy command in its own home' }
   foreach ($scope in @('MachinePolicy', 'UserPolicy', 'CurrentUser', 'LocalMachine')) {
-    $policy = [string](Get-ExecutionPolicy -Scope $scope)
+    $policy = [string](& $read -Scope $scope)
     if ($policy -cne 'Undefined') { return $policy }
   }
   if ($PSVersionTable.PSEdition -ceq 'Core') { return 'RemoteSigned' }

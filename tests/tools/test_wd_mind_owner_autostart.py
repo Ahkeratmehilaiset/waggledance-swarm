@@ -173,11 +173,16 @@ def test_open_names_every_reason_in_one_line_and_never_throws(tmp_path, shell, c
 
 
 def entry(shell: str, package: Package, *, anchor: str | None = None, policy: Path | None = None,
-          state: str = "STARTING", diagnostic: str = "", checks: int = 1, extra: dict | None = None):
+          state: str = "STARTING", diagnostic: str = "", checks: int = 1, extra: dict | None = None,
+          child_policy: str | None = "RemoteSigned"):
+    # child_policy fixes the window's policy preflight, so a synthetic case does not depend on this
+    # machine's execution policy; None reads the machine's real policy.
     call = package.root.parent / "owner-call.json"
     arguments = ["-ExpectedManifestHash", anchor or package.anchor,
                  "-OperatorPolicyPath", str(policy or package.policy),
                  "-StatusIntervalSeconds", "1", "-MaxStatusChecks", str(checks)]
+    if child_policy is not None:
+        arguments += ["-ChildExecutionPolicyForTest", child_policy]
     variables = {"WD_TEST_OWNER_CALL": str(call), "WD_TEST_OWNER_STATE": state}
     if diagnostic:
         variables["WD_TEST_OWNER_DIAGNOSTIC"] = diagnostic
@@ -321,7 +326,7 @@ def test_the_real_owner_start_reaches_its_child_or_names_the_blocking_policy(tmp
                              "schema": "wd.mind-identifier-policy-approval.v1"}, separators=(",", ":"))
     package.put("wd-mind-identifier-policy-approval.json", descriptor.encode("utf-8"))
     package.reseal(python=str(python), python_sha=sha(python.read_bytes()))
-    result, _ = entry(shell, package, checks=20)
+    result, _ = entry(shell, package, checks=20, child_policy=None)
     reached = package.root / "child-reached.txt"
     if child_policy(shell) in {"Restricted", "AllSigned"}:
         assert result.returncode == 1 and not reached.exists()
@@ -356,10 +361,24 @@ def test_a_windows_powershell_tab_with_a_powershell_7_module_path_still_reads_th
     if control.returncode == 0 and not control.stderr.strip():
         pytest.skip("this host loads the policy command through a PowerShell 7 module path")
     package = Package(tmp_path)
-    result, call = entry(desktop, package, extra={"PSModulePath": str(modules)})
+    result, call = entry(desktop, package, extra={"PSModulePath": str(modules)}, child_policy=None)
     assert "Get-ExecutionPolicy" not in result.stdout + result.stderr
-    assert call is not None and result.returncode == 0, result.stdout
-    assert "Mind owner: STARTING" in result.stdout
+    if child_policy(desktop) in {"Restricted", "AllSigned"}:
+        # The command loaded and read this machine's policy, which blocks the child: named, no start.
+        assert call is None and result.returncode == 1
+        assert "the PowerShell execution policy for a new process is" in result.stdout
+    else:
+        assert call is not None and result.returncode == 0, result.stdout
+        assert "Mind owner: STARTING" in result.stdout
+
+
+@needs_ordinary
+@pytest.mark.parametrize("blocking", ["Restricted", "AllSigned"])
+def test_a_blocking_child_policy_is_named_before_any_start(tmp_path, shell, blocking):
+    result, call = entry(shell, Package(tmp_path), child_policy=blocking)
+    assert call is None and result.returncode == 1
+    assert (f"Mind owner: NOT running. the PowerShell execution policy for a new process is {blocking}, "
+            "so the Mind owner's child cannot run its pinned wrapper script") in result.stdout
 
 
 def test_the_bundle_installs_the_owner_window_and_the_auto_wrapper_opens_it_after_the_worker_lanes():

@@ -33,7 +33,11 @@ param(
   [int] $StatusIntervalSeconds = 60,
   # For tests only: return after this many status checks. 0 watches for as long as the owner lives.
   [ValidateRange(0, 1000000)]
-  [int] $MaxStatusChecks = 0
+  [int] $MaxStatusChecks = 0,
+  # For tests only: the policy a new process gets, instead of reading this machine's. It only
+  # decides this window's early refusal; the owner's child still runs under the real policy.
+  [ValidateSet('', 'Restricted', 'AllSigned', 'RemoteSigned', 'Unrestricted', 'Bypass')]
+  [string] $ChildExecutionPolicyForTest = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -155,7 +159,14 @@ try {
     throw 'the deployment manifest names no bridge Python'
   }
 
-  $childPolicy = Get-WdMindOwnerChildExecutionPolicy
+  # Loaded exactly as pinned: Start-WdMindManualOwner compares its own source with these bytes.
+  # Read before the policy check, so a changed helper is named as such on any machine.
+  $helper = Read-WdMindOwnerEntryPinned -Root $root -Manifest $manifest -Name 'Start-WdMindManualOwner.ps1'
+
+  $childPolicy = $ChildExecutionPolicyForTest
+  if (-not $childPolicy) {
+    $childPolicy = Get-WdMindOwnerChildExecutionPolicy
+  }
   if (@('Restricted', 'AllSigned') -ccontains $childPolicy) {
     throw ("the PowerShell execution policy for a new process is $childPolicy, so the Mind owner's child " +
       'cannot run its pinned wrapper script (it needs RemoteSigned, Unrestricted or Bypass)')
@@ -167,8 +178,6 @@ try {
     throw 'a Mind owner window is already open'
   }
 
-  # Loaded exactly as pinned: Start-WdMindManualOwner compares its own source with these bytes.
-  $helper = Read-WdMindOwnerEntryPinned -Root $root -Manifest $manifest -Name 'Start-WdMindManualOwner.ps1'
   . ([scriptblock]::Create($utf8.GetString($helper).TrimStart([char]0xFEFF)))
 
   Write-Host ('{0:u} Mind owner: starting from {1}' -f [DateTime]::UtcNow, $root) -ForegroundColor Cyan

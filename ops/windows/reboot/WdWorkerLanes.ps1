@@ -25,6 +25,11 @@
     fallback to a copy in a repository checkout. While wd-worker-lanes.json says
     enabled=false, nothing opens and nothing starts.
 
+    Open-WdMindOwner asks Windows Terminal, the same way, for one tab that runs the installed
+    start-wd-mind-owner.ps1, which starts the Mind owner (the operator's decision of
+    2026-12-01: no manual steps at boot). It never starts Mind itself and never fails the
+    fleet start.
+
     Processes, the terminal, the bridge bootstrap and the "is this lane open" probe are
     injected ports, so fakes prove every refusal without a window or a vendor program.
 #>
@@ -199,6 +204,15 @@ function Get-WdWorkerLanePorts {
             $found = @(Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue)
             if ($found.Count -gt 0) { return [string]$found[0].Source }
             return ''
+        }
+        # The Mind owner window holds Local\WaggleDanceMindOwner for as long as it lives.
+        TestMindOwnerOpen  = {
+            $existing = $null
+            if ([Threading.Mutex]::TryOpenExisting('Local\WaggleDanceMindOwner', [ref]$existing)) {
+                $existing.Dispose()
+                return $true
+            }
+            return $false
         }
         # A lane window holds a named kernel object for as long as its process lives.
         TestLaneOpen       = {
@@ -406,6 +420,64 @@ function Initialize-WdWorkerLaneBridge {
         PrimaryRepoRoot          = [string]$Bundle.fleet.primary_repo_root
     }
     . (Join-Path $bridgeBin 'Start-AgentBridgeSession.ps1') @session | Out-Null
+}
+
+function Open-WdMindOwner {
+    # Asks Windows Terminal for the Mind owner tab and returns one line. Never throws: a Mind
+    # owner that cannot open is named in the line, and the fleet start still succeeds.
+    param(
+        [Parameter(Mandatory)] [string] $BundleRoot,
+        [AllowEmptyString()] [string] $ExpectedManifestHash = '',
+        [Parameter(Mandatory)] [string] $HostPath,
+        [hashtable] $Ports = @{},
+        [switch] $DryRun
+    )
+
+    try {
+        $port = Get-WdWorkerLanePorts -Override $Ports
+        if ($ExpectedManifestHash -cnotmatch '^[0-9A-Fa-f]{64}$') {
+            throw 'the deployment manifest is not externally anchored'
+        }
+        $manifestPath = Join-Path $BundleRoot 'deployment-manifest.json'
+        if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+            throw 'deployment-manifest.json is missing'
+        }
+        $manifestBytes = [IO.File]::ReadAllBytes($manifestPath)
+        if ((Get-WdWorkerSha256 -Bytes $manifestBytes) -cne $ExpectedManifestHash.ToUpperInvariant()) {
+            throw 'the deployment manifest is not externally anchored'
+        }
+        $deployment = ConvertFrom-WdWorkerJsonBytes -Bytes $manifestBytes
+        foreach ($name in @('start-wd-mind-owner.ps1', 'Start-WdMindManualOwner.ps1')) {
+            [void](Read-WdWorkerPinnedBytes -BundleRoot $BundleRoot -Deployment $deployment -RelativeName $name)
+        }
+        $terminal = [string](& $port.ResolveApplication 'wt.exe')
+        if (-not $terminal) {
+            throw 'Windows Terminal (wt.exe) was not found'
+        }
+        if (& $port.TestMindOwnerOpen) {
+            return 'Mind owner: already open.'
+        }
+        if ($DryRun) {
+            return 'Mind owner: would open (dry run; nothing was started).'
+        }
+        $arguments = @(
+            '-w', 'wd-mind',
+            'new-tab',
+            '--title', 'wd-mind-owner',
+            '--suppressApplicationTitle',
+            '-d', $BundleRoot,
+            $HostPath,
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', (Join-Path $BundleRoot 'start-wd-mind-owner.ps1'),
+            '-ExpectedManifestHash', $ExpectedManifestHash.ToUpperInvariant()
+        )
+        & $port.StartTab $terminal (Join-WdWorkerTerminalArguments -Arguments $arguments)
+        return 'Mind owner: window requested; it checks the package and then starts the Mind owner itself.'
+    }
+    catch {
+        return ('Mind owner: NOT opened; {0}.' -f $_.Exception.Message)
+    }
 }
 
 function Start-WdWorkerLane {

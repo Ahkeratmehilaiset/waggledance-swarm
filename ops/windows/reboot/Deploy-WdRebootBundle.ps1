@@ -1433,6 +1433,11 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
     catch {
         Write-Warning ('Worker lanes were not opened: ' + $_.Exception.Message)
     }
+    # The Mind owner starts in its own tab too (no manual steps at boot); it never fails the restore.
+    Write-Host ([string](Open-WdMindOwner `
+            -BundleRoot $wdBridgeBundleRoot `
+            -ExpectedManifestHash $env:WD_REBOOT_EXPECTED_MANIFEST_HASH `
+            -HostPath $elevationHost))
     return
 }
 if ($Auto) {
@@ -1918,6 +1923,7 @@ foreach ($required in @(
         'WdBridgeLimitedBootstrap.ps1',
         'WdWorkerLanes.ps1',
         'start-wd-worker-lane.ps1',
+        'start-wd-mind-owner.ps1',
         'wd-worker-lanes.json',
         'wd-worker-role-grok-build-1.md',
         'wd-worker-role-gemini-build-1.md',

@@ -636,6 +636,25 @@ that Windows finds on `PATH`.
 While a Grok Build window is open, the Grok CLI update at startup is deferred, as it is
 for any other live Grok process.
 
+## Mind owner: starts itself at boot
+
+After the worker lanes, `-Auto` asks Windows Terminal for one more tab, `wd-mind-owner`, which
+runs the installed `start-wd-mind-owner.ps1`. Nothing is typed by hand (the operator's
+decision of 2026-12-01: no manual steps at boot). The tab checks the installed manifest,
+loads the pinned `Start-WdMindManualOwner.ps1` and starts the Mind owner with the inputs the
+package names: the policy and approval hashes from `wd-mind-identifier-policy-approval.json`,
+the bridge Python from the manifest, and the operator's private identifier policy at
+`C:\Python\wd-mind-identifier-policy.json`, whose bytes stay outside the package and must
+match the approved hash.
+
+The owner lives as long as that tab, so keep it open. The tab prints the owner state when it
+changes. A ready Mind also shows `STARTING`: the owner never reports ready on its state line;
+lanes see Mind in their startup read. With an unchanged package and inputs the owner reuses
+its vector cache and encodes only new bridge rows; a changed roster, model, policy or Mind
+code means one full build, which took about 1 h 25 min on 2026-11-26. A refusal or an owner
+that ended is printed in red and the tab stays open with a nonzero status. It never fails the
+fleet start, and a second Mind owner tab refuses while one is open.
+
 ## Source and integrity
 
 ### Grok: passive recovery and optional fleet consultations

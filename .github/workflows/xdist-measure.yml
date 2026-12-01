@@ -1,0 +1,277 @@
+name: xdist measurement advisory
+
+# A measurement, not a check. Deliberately not a PR or push trigger, so the six required PR checks
+# stay unchanged; dispatch it on the reviewed default workflow ref and supply the exact head.
+# It runs the same two test roots as the required jobs (the full tests/ suite and the explicit
+# sandbox/mind selection) on the same commit twice, serial and with two pytest-xdist workers (one
+# test file per worker), and compares runner, time, memory, the collected test IDs with their
+# multiplicities, and the complete phase record of every executed test.
+on:
+  workflow_dispatch:
+    inputs:
+      head:
+        description: Exact 40-character source commit to measure (not a branch)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  # The explicit Mind selection of ci.yml and tests.yml.
+  MIND_TESTS: >-
+    sandbox/mind/test_mind_capture_producer_reader.py
+    sandbox/mind/test_mind_capture_producer_state.py
+    sandbox/mind/test_join_turn.py
+    sandbox/mind/test_join_card.py
+    sandbox/mind/test_join_card_delivery.py
+    sandbox/mind/step1/test_adapter.py
+    sandbox/mind/step1/test_lane_view.py
+    sandbox/mind/capture/test_capacity_lens.py
+    sandbox/mind/capture/test_overlap_lens.py
+    sandbox/mind/test_mind_chain_driver.py
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [serial, xdist2]
+    env:
+      EXPECTED_HEAD: ${{ inputs.head }}
+    steps:
+      - name: Validate exact requested head
+        run: |
+          if ! [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Measurement requires an exact lowercase commit SHA, never a ref"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.head }}
+          fetch-depth: 0  # full history needed by tests/phase10/test_truth_regression.py
+          persist-credentials: false
+
+      - name: Confirm the checked-out head
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvoikko1 voikko-fi
+
+      - name: Install Python dependencies
+        run: |
+          pip install -r requirements-ci.txt
+          # Only this measurement installs the plugin; the required jobs do not have it.
+          pip install pytest-xdist==3.6.1
+
+      - name: Record the runner
+        run: |
+          mkdir -p measure
+          {
+            echo "mode=${{ matrix.mode }}"
+            echo "head=$EXPECTED_HEAD"
+            echo "cpus=$(nproc)"
+            free -m | awk '/^Mem:/ {print "ram_total_mib=" $2}'
+            python --version
+            python -m pip show pytest pytest-xdist | grep -E '^(Name|Version):'
+          } | tee measure/runner.txt
+
+      - name: Collect test IDs
+        run: |
+          # A failed or empty collection of either root fails this leg; it is never measured.
+          for scope in tests mind; do
+            if [ "$scope" = tests ]; then PATHS="tests/"; else PATHS="$MIND_TESTS"; fi
+            python -m pytest $PATHS --collect-only -q -p no:warnings > "measure/$scope-collected_raw.txt"
+            tail -1 "measure/$scope-collected_raw.txt"
+            grep -F '::' "measure/$scope-collected_raw.txt" > "measure/$scope-collected.txt" || true
+            COUNT=$(wc -l < "measure/$scope-collected.txt")
+            echo "collected_ids_$scope=$COUNT" | tee -a measure/runner.txt
+            if [ "$COUNT" -lt 1 ]; then
+              echo "No test IDs were collected for $scope"
+              exit 1
+            fi
+          done
+
+      - name: Write the report recorder
+        run: |
+          # Records every test report with its exact pytest node ID, on the controlling process only,
+          # so two workers write no duplicate lines.
+          cat > measure/wd_measure_reports.py <<'EOF'
+          import json
+          import os
+
+          _out = None
+
+
+          def pytest_configure(config):
+              global _out
+              if not hasattr(config, "workerinput"):
+                  _out = open(os.environ["WD_MEASURE_REPORTS"], "w", encoding="utf-8")
+
+
+          def pytest_runtest_logreport(report):
+              if _out is not None:
+                  _out.write(json.dumps({"nodeid": report.nodeid, "when": report.when,
+                                         "outcome": report.outcome}) + "\n")
+                  _out.flush()
+
+
+          def pytest_unconfigure(config):
+              if _out is not None and not hasattr(config, "workerinput"):
+                  _out.close()
+          EOF
+
+      - name: Run both test roots
+        run: |
+          if [ "${{ matrix.mode }}" = serial ]; then ARGS="-p no:xdist"; else ARGS="-n 2 --dist loadfile"; fi
+          echo "pytest_args=$ARGS" | tee -a measure/runner.txt
+          # Sample used memory every 5 s while the suites run.
+          ( while true; do free -m | awk '/^Mem:/ {print $3}' >> measure/used_mib.txt; sleep 5; done ) &
+          SAMPLER=$!
+          WORST=0
+          for scope in tests mind; do
+            if [ "$scope" = tests ]; then PATHS="tests/"; else PATHS="$MIND_TESTS"; fi
+            START=$(date +%s)
+            set +e
+            WD_MEASURE_REPORTS="measure/$scope-reports.jsonl" PYTHONPATH="$PWD/measure${PYTHONPATH:+:$PYTHONPATH}" \
+              python -m pytest $PATHS -q --tb=short -p no:warnings -p wd_measure_reports $ARGS \
+              --junitxml="measure/$scope-junit.xml"
+            CODE=$?
+            set -e
+            END=$(date +%s)
+            {
+              echo "pytest_exit_$scope=$CODE"
+              echo "elapsed_seconds_$scope=$((END - START))"
+            } | tee -a measure/runner.txt
+            if [ "$CODE" -ne 0 ]; then WORST=$CODE; fi
+          done
+          kill "$SAMPLER" || true
+          echo "peak_used_mib=$(sort -n measure/used_mib.txt | tail -1)" | tee -a measure/runner.txt
+          exit "$WORST"
+
+      - name: Upload the measurement
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xdist-measure-${{ matrix.mode }}
+          path: measure/
+
+  compare:
+    needs: measure
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: runs
+
+      - name: Compare serial and two workers
+        run: |
+          python - <<'EOF'
+          import collections
+          import json
+          import pathlib
+
+          MODES = ("serial", "xdist2")
+          SCOPES = ("tests", "mind")
+          problems = []
+
+
+          def complete(phases):
+              # pytest reports setup and teardown for every executed test, and a call exactly when
+              # setup passed. Anything else is incomplete evidence.
+              whens = [when for when, _ in phases]
+              setup = [outcome for when, outcome in phases if when == "setup"]
+              if whens.count("setup") != 1 or whens.count("teardown") != 1:
+                  return False
+              if whens[0] != "setup" or whens[-1] != "teardown":
+                  return False
+              return whens.count("call") == (1 if setup == ["passed"] else 0)
+
+
+          def final(phases):
+              # A summary for the printed counts only; the comparison uses the full phase record.
+              outcomes = dict(phases)
+              if "failed" in (outcomes.get("setup"), outcomes.get("teardown")):
+                  return "error"
+              if outcomes.get("setup") == "skipped":
+                  return "skipped"
+              return outcomes.get("call", "incomplete")
+
+
+          legs = {}
+          for mode in MODES:
+              folder = pathlib.Path("runs") / ("xdist-measure-" + mode)
+              print("==", mode)
+              runner_file = folder / "runner.txt"
+              runner = runner_file.read_text() if runner_file.is_file() else ""
+              print(runner or "no runner record")
+              record = dict(line.split("=", 1) for line in runner.splitlines() if "=" in line)
+              for scope in SCOPES:
+                  label = mode + "/" + scope
+                  if record.get("pytest_exit_" + scope) != "0":
+                      problems.append(label + ": pytest did not exit 0 (" + record.get("pytest_exit_" + scope, "no record") + ")")
+                  collected_file = folder / (scope + "-collected.txt")
+                  reports_file = folder / (scope + "-reports.jsonl")
+                  if not collected_file.is_file() or not reports_file.is_file():
+                      problems.append(label + ": no collection or no report record")
+                      continue
+                  collected = collections.Counter(line for line in collected_file.read_text().splitlines() if line)
+                  if not collected:
+                      problems.append(label + ": empty collection")
+                  runs = collections.defaultdict(list)  # node ID -> one phase list per execution
+                  for line in reports_file.read_text().splitlines():
+                      entry = json.loads(line)
+                      if entry["when"] == "setup" or not runs[entry["nodeid"]]:
+                          runs[entry["nodeid"]].append([])
+                      runs[entry["nodeid"]][-1].append((entry["when"], entry["outcome"]))
+                  incomplete = sorted(node for node, items in runs.items() if not all(complete(p) for p in items))
+                  if incomplete:
+                      problems.append("%s: %d tests with incomplete phase evidence, e.g. %s"
+                                      % (label, len(incomplete), incomplete[:20]))
+                  executed = collections.Counter({node: len(items) for node, items in runs.items()})
+                  counts = collections.Counter(final(p) for items in runs.values() for p in items)
+                  print(label, "collected", sum(collected.values()), "executed", sum(executed.values()), dict(counts))
+                  if collected != executed:
+                      missing = sorted((collected - executed).elements())
+                      extra = sorted((executed - collected).elements())
+                      problems.append("%s: collected and executed differ (%d not run, %d not collected), e.g. %s %s"
+                                      % (label, len(missing), len(extra), missing[:20], extra[:20]))
+                  # Compared: the full ordered (phase, outcome) sequence of every execution, with multiplicity.
+                  outcomes = {node: sorted(tuple(p) for p in items) for node, items in runs.items()}
+                  legs[(mode, scope)] = (collected, outcomes)
+
+          for scope in SCOPES:
+              if ("serial", scope) not in legs or ("xdist2", scope) not in legs:
+                  problems.append(scope + ": a leg has no record to compare")
+                  continue
+              (c1, o1), (c2, o2) = legs[("serial", scope)], legs[("xdist2", scope)]
+              if c1 != c2:
+                  only1 = sorted((c1 - c2).elements())
+                  only2 = sorted((c2 - c1).elements())
+                  problems.append("%s: collections differ: %d only serial, %d only with two workers, e.g. %s %s"
+                                  % (scope, len(only1), len(only2), only1[:20], only2[:20]))
+              changed = sorted(node for node in set(o1) | set(o2) if o1.get(node) != o2.get(node))
+              print(scope, "different phase outcomes:", len(changed))
+              for node in changed[:100]:
+                  print("  ", node, o1.get(node), "->", o2.get(node))
+              if changed:
+                  problems.append("%s: %d tests have different phase outcomes" % (scope, len(changed)))
+
+          for problem in problems:
+              print("DIFFERENCE:", problem)
+          if problems:
+              raise SystemExit("the two runs are not shown equivalent")
+          print("both roots: the two runs collected and completely executed the same tests with the same outcomes")
+          EOF

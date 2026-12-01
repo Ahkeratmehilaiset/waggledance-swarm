@@ -3,7 +3,8 @@ name: xdist measurement advisory
 # A measurement, not a check. Deliberately not a PR or push trigger, so the six required PR checks
 # stay unchanged; dispatch it on the reviewed default workflow ref and supply the exact head.
 # It runs the same full tests/ suite on the same commit twice, serial and with two pytest-xdist
-# workers (one test file per worker), and compares runner, time, memory and test outcomes.
+# workers (one test file per worker), and compares runner, time, memory, the collected test IDs
+# with their multiplicities, and the actual outcome of every executed test.
 on:
   workflow_dispatch:
     inputs:
@@ -72,8 +73,44 @@ jobs:
 
       - name: Collect test IDs
         run: |
-          python -m pytest tests/ --collect-only -q -p no:warnings > measure/collected.txt || true
-          tail -1 measure/collected.txt
+          # A failed or empty collection fails this leg; it is never measured.
+          python -m pytest tests/ --collect-only -q -p no:warnings > measure/collected_raw.txt
+          tail -1 measure/collected_raw.txt
+          grep -F '::' measure/collected_raw.txt > measure/collected.txt || true
+          COUNT=$(wc -l < measure/collected.txt)
+          echo "collected_ids=$COUNT" | tee -a measure/runner.txt
+          if [ "$COUNT" -lt 1 ]; then
+            echo "No test IDs were collected"
+            exit 1
+          fi
+
+      - name: Write the report recorder
+        run: |
+          # Records every test report with its exact pytest node ID, on the controlling process only,
+          # so two workers write no duplicate lines.
+          cat > measure/wd_measure_reports.py <<'EOF'
+          import json
+
+          _out = None
+
+
+          def pytest_configure(config):
+              global _out
+              if not hasattr(config, "workerinput"):
+                  _out = open("measure/reports.jsonl", "w", encoding="utf-8")
+
+
+          def pytest_runtest_logreport(report):
+              if _out is not None:
+                  _out.write(json.dumps({"nodeid": report.nodeid, "when": report.when,
+                                         "outcome": report.outcome}) + "\n")
+                  _out.flush()
+
+
+          def pytest_unconfigure(config):
+              if _out is not None and not hasattr(config, "workerinput"):
+                  _out.close()
+          EOF
 
       - name: Run the full suite
         run: |
@@ -83,7 +120,8 @@ jobs:
           SAMPLER=$!
           START=$(date +%s)
           set +e
-          python -m pytest tests/ -q --tb=short -p no:warnings $ARGS --junitxml=measure/junit.xml
+          PYTHONPATH="$PWD/measure${PYTHONPATH:+:$PYTHONPATH}" python -m pytest tests/ -q --tb=short -p no:warnings \
+            -p wd_measure_reports $ARGS --junitxml=measure/junit.xml
           CODE=$?
           set -e
           END=$(date +%s)
@@ -116,45 +154,75 @@ jobs:
       - name: Compare serial and two workers
         run: |
           python - <<'EOF'
+          import collections
+          import json
           import pathlib
-          import xml.etree.ElementTree as ET
 
-          def outcomes(path):
-              result = {}
-              for case in ET.parse(path).getroot().iter("testcase"):
-                  key = case.get("classname", "") + "::" + case.get("name", "")
-                  state = "passed"
-                  for child in case:
-                      if child.tag in ("failure", "error", "skipped"):
-                          state = child.tag
-                  result[key] = state
-              return result
+          MODES = ("serial", "xdist2")
+          problems = []
 
-          runs = {}
-          for mode in ("serial", "xdist2"):
+
+          def final(phases):
+              # One executed test: an error in setup or teardown, else the call outcome.
+              outcomes = dict()
+              for when, outcome in phases:
+                  outcomes.setdefault(when, []).append(outcome)
+              if "failed" in outcomes.get("setup", []) or "failed" in outcomes.get("teardown", []):
+                  return "error"
+              if "skipped" in outcomes.get("setup", []):
+                  return "skipped"
+              calls = outcomes.get("call", [])
+              return calls[0] if len(calls) == 1 else "incomplete"
+
+
+          legs = {}
+          for mode in MODES:
               folder = pathlib.Path("runs") / ("xdist-measure-" + mode)
               print("==", mode)
               runner = folder / "runner.txt"
               print(runner.read_text() if runner.is_file() else "no runner record")
-              junit = folder / "junit.xml"
-              runs[mode] = outcomes(junit) if junit.is_file() else None
+              collected_file = folder / "collected.txt"
+              reports_file = folder / "reports.jsonl"
+              if not collected_file.is_file() or not reports_file.is_file():
+                  problems.append(mode + ": no collection or no report record")
+                  continue
+              collected = collections.Counter(line for line in collected_file.read_text().splitlines() if line)
+              runs = collections.defaultdict(list)  # node ID -> one list of phases per execution
+              for line in reports_file.read_text().splitlines():
+                  record = json.loads(line)
+                  if record["when"] == "setup":
+                      runs[record["nodeid"]].append([])
+                  if not runs[record["nodeid"]]:
+                      runs[record["nodeid"]].append([])
+                  runs[record["nodeid"]][-1].append((record["when"], record["outcome"]))
+              executed = collections.Counter({node: len(items) for node, items in runs.items()})
+              outcomes = {node: sorted(final(phases) for phases in items) for node, items in runs.items()}
+              counts = collections.Counter(state for states in outcomes.values() for state in states)
+              print(mode, "collected", sum(collected.values()), "executed", sum(executed.values()), dict(counts))
+              if collected != executed:
+                  missing = sorted((collected - executed).elements())
+                  extra = sorted((executed - collected).elements())
+                  problems.append("%s: collected and executed differ (%d not run, %d not collected), e.g. %s %s"
+                                  % (mode, len(missing), len(extra), missing[:20], extra[:20]))
+              legs[mode] = (collected, outcomes)
 
-          if runs["serial"] is None or runs["xdist2"] is None:
-              raise SystemExit("one run left no junit record; nothing to compare")
-          serial, parallel = runs["serial"], runs["xdist2"]
-          for mode, run in runs.items():
-              counts = {}
-              for state in run.values():
-                  counts[state] = counts.get(state, 0) + 1
-              print(mode, "executed", len(run), counts)
-          only_serial = sorted(set(serial) - set(parallel))
-          only_parallel = sorted(set(parallel) - set(serial))
-          changed = sorted(k for k in set(serial) & set(parallel) if serial[k] != parallel[k])
-          print("only in serial:", len(only_serial), only_serial[:50])
-          print("only with two workers:", len(only_parallel), only_parallel[:50])
-          print("different outcome:", len(changed))
-          for key in changed[:100]:
-              print("  ", key, serial[key], "->", parallel[key])
-          if only_serial or only_parallel or changed:
-              raise SystemExit("the two runs differ")
+          if len(legs) == 2:
+              (c1, o1), (c2, o2) = legs["serial"], legs["xdist2"]
+              if c1 != c2:
+                  only1 = sorted((c1 - c2).elements())
+                  only2 = sorted((c2 - c1).elements())
+                  problems.append("collections differ: %d only serial, %d only with two workers, e.g. %s %s"
+                                  % (len(only1), len(only2), only1[:20], only2[:20]))
+              changed = sorted(node for node in set(o1) | set(o2) if o1.get(node) != o2.get(node))
+              print("different outcome:", len(changed))
+              for node in changed[:100]:
+                  print("  ", node, o1.get(node), "->", o2.get(node))
+              if changed:
+                  problems.append("%d tests have a different outcome" % len(changed))
+
+          for problem in problems:
+              print("DIFFERENCE:", problem)
+          if problems:
+              raise SystemExit("the two runs are not equivalent")
+          print("the two runs collected and executed the same tests with the same outcomes")
           EOF

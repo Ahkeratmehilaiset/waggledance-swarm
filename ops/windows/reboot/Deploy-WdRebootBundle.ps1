@@ -262,7 +262,8 @@ function Assert-WdMindRuntimeMessagePolicy {
         $Policy.max_chunk_chars -isnot [int] -or $Policy.max_chunk_chars -lt 16 -or $Policy.max_chunk_chars -gt 300) {
         throw 'Mind message policy schema or budget differs'
     }
-    $buildLanes = @('codex-lead-1', 'codex-tools-1', 'fable-5')
+    $coreBuildLanes = @('codex-lead-1', 'codex-tools-1', 'fable-5')
+    $buildLanes = $coreBuildLanes
     if ($WithMindWorkers) { $buildLanes += @('grok-build-1', 'gemini-build-1') }
     foreach ($name in @('lanes', 'types', 'removed_source_refs', 'approved_source_refs')) {
         $property = $Policy.PSObject.Properties[$name]
@@ -280,7 +281,9 @@ function Assert-WdMindRuntimeMessagePolicy {
                 }
             } elseif ($value -cnotmatch '^[0-9a-f]{64}\z') { throw 'Mind message policy source ref differs' }
         }
-        if ($name -ceq 'lanes' -and $values.Count -ne $buildLanes.Count) { throw 'Mind full runtime policy requires every enrolled build lane' }
+        if ($name -ceq 'lanes' -and -not $seen.SetEquals([string[]]$coreBuildLanes) -and -not $seen.SetEquals([string[]]$buildLanes)) {
+            throw 'Mind full runtime policy requires the three core sources, optionally with both enrolled workers'
+        }
         if ($name -ceq 'types' -and ($values.Count -lt 1 -or $values.Count -gt 11)) { throw 'Mind message policy type set differs' }
     }
 }
@@ -440,6 +443,7 @@ function Read-WdMindRuntimeDescriptorSet {
             throw 'Mind runtime and interpreter roots must be disjoint'
         }
         Assert-WdMindRuntimeMessagePolicy $parsed['wd-mind-message-policy.json'] -WithMindWorkers:$WithMindWorkers
+        Write-Host ('Mind message sources: ' + ($parsed['wd-mind-message-policy.json'].lanes -join ', '))
         $result | Add-Member -NotePropertyName LocationRoots -NotePropertyValue @($runtimeRoot, $interpreterRoot)
     }
     return $result

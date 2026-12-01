@@ -586,8 +586,11 @@ review slot, merge authority or wake watcher. The installed `mind_read` capabili
 the optional startup status read. The Mind message policy controls which worker messages
 enter shared memory. The voting roster stays in `wd-fleet.json`.
 
-When deploying Mind with both workers enrolled, the full runtime's message policy
-must list the three existing build lanes plus `gemini-build-1` and `grok-build-1`.
+The existing message policy can stay in place when both workers enroll as readers.
+Its three core sources are `codex-lead-1`, `codex-tools-1` and `fable-5`.
+To include worker-authored messages, the operator can add both enrolled workers
+(`gemini-build-1` and `grok-build-1`) to those sources. A policy naming just
+one worker is refused. Deployment prints the sources accepted by the validator.
 The resulting roster changes the vector cache key. Plan for one rebuild when the
 operator deploys the new package. Earlier packages continue using their original roster.
 

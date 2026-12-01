@@ -86,7 +86,9 @@
       "cli": "agy",
       "start": "operator",
       "environment": {},
-      "arguments": [],
+      "arguments": [
+        "--dangerously-skip-permissions"
+      ],
       "worktree": "C:\\Python\\waggledance-agent-worktrees\\gemini-build-1",
       "branch": "gemini-build-1/work",
       "role_file": "wd-worker-role-gemini-build-1.md"

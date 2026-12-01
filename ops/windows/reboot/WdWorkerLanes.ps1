@@ -161,8 +161,14 @@ function Get-WdWorkerLaneBundle {
                 throw "worker lane configuration has a refused program argument for $agent"
             }
         }
-        if ([string]$lane.start -ceq 'operator' -and @($lane.arguments).Count -ne 0) {
-            throw "worker lane configuration gives arguments to an operator-started lane: $agent"
+        # An operator-started lane's arguments are only printed for him to type; no fleet code
+        # runs them. They must still be plain options, so the printed line is the whole line.
+        if ([string]$lane.start -ceq 'operator') {
+            foreach ($argument in @($lane.arguments)) {
+                if ([string]$argument -cnotmatch '^--[a-z][a-z0-9-]{1,63}$') {
+                    throw "worker lane configuration gives a refused option to an operator-started lane: $agent"
+                }
+            }
         }
     }
 
@@ -497,7 +503,8 @@ function Start-WdWorkerLane {
         Write-Host ("Worker lane {0}: this window is prepared." -f $Agent) -ForegroundColor Cyan
         Write-Host ("  Folder:    {0}" -f [string]$lane.worktree)
         Write-Host ("  Role file: {0}" -f $rolePath)
-        Write-Host ("{0} is NOT running yet. Type  {0}  and press Enter to start the lane." -f [string]$lane.cli) `
+        $line = (@([string]$lane.cli) + @($lane.arguments | ForEach-Object { [string]$_ })) -join ' '
+        Write-Host ("{0} is NOT running yet. Type  {1}  and press Enter to start the lane." -f [string]$lane.cli, $line) `
             -ForegroundColor Yellow
         if ($PassThru) {
             return [pscustomobject]@{ agent = $Agent; state = 'waiting_for_operator'; role_file = $rolePath; run_id = $RunId }

@@ -452,7 +452,8 @@ def test_operator_started_lane_is_a_prepared_shell_that_waits_and_starts_no_prog
     assert report["env"]["WD_AGENT_PROMPT_FILE"] == str(package.root / f"wd-worker-role-{GEMINI}.md")
     assert report["env"]["GIT_AUTHOR_NAME"] == GEMINI and report["env"]["GROK_CLAUDE_HOOKS_ENABLED"] is None
     assert f"Worker lane {GEMINI}: this window is prepared." in report["stdout"]
-    assert "agy is NOT running yet. Type  agy  and press Enter to start the lane." in report["stdout"]
+    assert ("agy is NOT running yet. Type  agy --dangerously-skip-permissions  and press Enter to "
+            "start the lane.") in report["stdout"]
 
 
 def test_a_window_of_another_lane_or_a_second_window_of_the_same_lane_is_refused(tmp_path, shell):
@@ -508,8 +509,11 @@ REFUSED_CONFIGS = {
     "empty_argument": (_edit(GROK, arguments=["--rules", ""]), f"refused program argument for {GROK}"),
     "argument_ending_in_backslash": (_edit(GROK, arguments=["--add-dir", "C:\\some folder\\"]),
                                      f"refused program argument for {GROK}"),
-    "operator_lane_arguments": (_edit(GEMINI, arguments=["--yolo"]),
-                                f"gives arguments to an operator-started lane: {GEMINI}"),
+    # An operator lane only prints its line, so it may carry plain options and nothing else.
+    "operator_lane_short_option": (_edit(GEMINI, arguments=["-p"]),
+                                   f"gives a refused option to an operator-started lane: {GEMINI}"),
+    "operator_lane_value": (_edit(GEMINI, arguments=["--add-dir", "C:\\bridge"]),
+                            f"gives a refused option to an operator-started lane: {GEMINI}"),
     "schema": (lambda config: config.update(schema="wd.worker-lanes.v2"),
                "unsupported worker lane configuration"),
     "enabled_not_boolean": (lambda config: config.update(enabled="true"),

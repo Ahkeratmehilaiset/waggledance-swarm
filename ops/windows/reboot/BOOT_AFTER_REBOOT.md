@@ -666,8 +666,15 @@ gh gist --help
   guide says the deny rows above still refuse in this mode; that is expected, not yet
   observed, until the first-session check above shows each row refused.
 - `gemini-build-1`: its window is only prepared (bridge identity, role file, git name).
-  No fleet code starts Antigravity. Type `agy` in that window to start the lane. Until
-  then the start reports the lane as waiting, not as ready.
+  No fleet code starts Antigravity, wakes it, writes its input or reads its output. Type
+  `agy --dangerously-skip-permissions` in that window to start the lane; the window prints
+  that line. It runs without permission questions (the operator's decision of 2026-11-30);
+  its deny rules are set at Project scope before its first start, and its first task lists
+  them and probes each one. Until then the start reports the lane as waiting, not as ready.
+  It reads the whole bridge on its own schedule and takes work only from requests that
+  `codex-lead-1` or `fable-5` address to it. Google's pages neither forbid nor approve an
+  agent working from a task board written mostly by other AI agents; the operator took that
+  risk to his Google account on 2026-12-01.
 
 The start only asks Windows Terminal for each window, so its line says `window requested`.
 Each window then checks the package itself and says in its own first lines whether it is

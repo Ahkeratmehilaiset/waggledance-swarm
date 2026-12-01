@@ -131,6 +131,10 @@ def test_no_worker_lane_carries_a_deny_list():
         # For now Lead or fable-5 pushes a worker branch, after reading the diff (operator, 2026-12-01).
         assert "Nothing personal, and nothing unrelated to WaggleDance, goes to the internet or to GitHub." in text
         assert "For now you do not push." in text
+        # savepoint.ps1 pushes, so a worker keeps its checkpoint local (codex-tools-1, 10:33Z).
+        assert "that script pushes, so you do not run it. Your checkpoint is a local commit on your own branch." in text
+        # Each commit is read, not only the final diff, which can hide what an earlier commit added.
+        assert "They read every one of those commits with its message, and the text, before they push exactly that tip." in text
         assert "you open pull requests" not in text
         assert "the little money the busy bees of this swarm have, and this project would end." in text
     assert "grok-first-session-check" not in guide

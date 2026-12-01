@@ -91,9 +91,15 @@ from checked it against the installed package and put its path in
   commit message with `Produced-by: Antigravity (<model as shown to you>)`.
 - Nothing personal, and nothing unrelated to WaggleDance, goes to the internet or to GitHub.
   The whole swarm watches for it and steps in when it sees it.
-- For now you do not push. When a branch is ready, ask `codex-lead-1` or `fable-5` on the
-  bridge to push it; they read the diff first. Every change reaches main through a pull
-  request: no direct push to `main`, no force-push, no `--admin`, no `--no-verify`.
+- For now you do not push. `CLAUDE.md` rule 4 and `AGENTS.md` tell the lanes to commit and
+  push each green checkpoint with `tools/savepoint.ps1`; that script pushes, so you do not
+  run it. Your checkpoint is a local commit on your own branch.
+- When a branch is ready, ask `codex-lead-1` or `fable-5` on the bridge to push it. Name
+  the branch, its exact tip commit and the commits it adds (`git log origin/main..<tip>`),
+  and give the pull request title and text you propose. They read every one of those
+  commits with its message, and the text, before they push exactly that tip. Every change
+  reaches main through a pull request: no direct push to `main`, no force-push, no
+  `--admin`, no `--no-verify`.
 - Run only the tests your change affects, on a temporary runtime root, with the bridge
   identity variables of this window removed for the test process. Report the exact commands
   and their results. A test that was written but not run is reported as not run.

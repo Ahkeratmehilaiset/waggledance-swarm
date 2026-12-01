@@ -224,7 +224,7 @@ def test_dormant_package_opens_no_window_and_prepares_no_lane(tmp_path, shell):
 
 
 def test_the_tracked_configuration_ships_enabled():
-    # Enabled together with the deny rows of the Grok lane; test_wd_worker_lanes.py pins the rows.
+    # Enabled since PR 2222.
     assert json.loads((REBOOT / "wd-worker-lanes.json").read_text(encoding="utf-8"))["enabled"] is True
 
 
@@ -767,12 +767,12 @@ ARGV_PROBE = "import sys, json; open(sys.argv[1], 'w', encoding='utf-8').write(j
 
 
 def test_the_tracked_launch_line_reaches_the_program_argument_for_argument(tmp_path, shell):
-    """A deny row holds spaces, stars, brackets and a plus, and must arrive as the one argument it is.
+    """The rules text and the first message hold spaces, and each must arrive as the one argument it is.
 
     The real program port runs this Python in place of Grok Build, and Python records what it was given.
     """
     tracked = json.loads((REBOOT / "wd-worker-lanes.json").read_text(encoding="utf-8"))["lanes"][0]["arguments"]
-    assert tracked.count("--deny") >= 4
+    assert len([text for text in tracked if " " in text]) == 2
     seen = tmp_path / "argv.json"
     package = Package(tmp_path, edit=_edit(GROK, arguments=["-I", "-B", "-c", ARGV_PROBE, str(seen), *tracked]))
     window = tmp_path / "window.ps1"

@@ -196,8 +196,10 @@ jobs:
                       runs[record["nodeid"]].append([])
                   runs[record["nodeid"]][-1].append((record["when"], record["outcome"]))
               executed = collections.Counter({node: len(items) for node, items in runs.items()})
-              outcomes = {node: sorted(final(phases) for phases in items) for node, items in runs.items()}
-              counts = collections.Counter(state for states in outcomes.values() for state in states)
+              # Compared: the full ordered (phase, outcome) sequence of every execution, with multiplicity.
+              outcomes = {node: sorted(tuple(phases) for phases in items) for node, items in runs.items()}
+              # Shown only: one summary outcome per execution.
+              counts = collections.Counter(final(phases) for items in runs.values() for phases in items)
               print(mode, "collected", sum(collected.values()), "executed", sum(executed.values()), dict(counts))
               if collected != executed:
                   missing = sorted((collected - executed).elements())
@@ -214,7 +216,7 @@ jobs:
                   problems.append("collections differ: %d only serial, %d only with two workers, e.g. %s %s"
                                   % (len(only1), len(only2), only1[:20], only2[:20]))
               changed = sorted(node for node in set(o1) | set(o2) if o1.get(node) != o2.get(node))
-              print("different outcome:", len(changed))
+              print("different phase outcomes:", len(changed))
               for node in changed[:100]:
                   print("  ", node, o1.get(node), "->", o2.get(node))
               if changed:

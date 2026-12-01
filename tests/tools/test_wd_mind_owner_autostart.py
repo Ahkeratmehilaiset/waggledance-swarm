@@ -103,6 +103,14 @@ class Package:
         if pin:
             self.files[name] = sha(data)
 
+    def reseal(self, *, python: str, python_sha: str) -> None:
+        self.python = python
+        manifest = json.dumps({"schema_version": 1, "files": self.files,
+                               "bridge_code_package": {"python_executable": python,
+                                                       "python_executable_sha256": python_sha}})
+        (self.root / "deployment-manifest.json").write_bytes(manifest.encode("utf-8"))
+        self.anchor = sha(manifest.encode("utf-8"))
+
 
 @pytest.fixture(params=SHELLS or [None], ids=lambda value: Path(value).stem if value else "none")
 def shell(request):
@@ -186,8 +194,12 @@ def entry(shell: str, package: Package, *, anchor: str | None = None, policy: Pa
 def run_ordinary(folder: Path, command: list[str], **variables: str) -> SimpleNamespace:
     """The owner window refuses an elevated session, so from an elevated test run the window runs
     with an ordinary user token (runas /trustlevel:0x20000) and reports through files. That token
-    may not read an elevated test folder, so the folder is first opened to the local Users group."""
-    grant = subprocess.run(["icacls", str(folder.parent), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/T", "/Q"],
+    may not read a folder an elevated run created, so this case's own folder (and nothing above or
+    beside it) is first opened to the current user's own account."""
+    user = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True,
+                          timeout=60, check=True).stdout.strip().split(",")[-1].strip('"')
+    assert user.startswith("S-1-5-21-"), user
+    grant = subprocess.run(["icacls", str(folder), "/grant", f"*{user}:(OI)(CI)M", "/T", "/Q"],
                            capture_output=True, text=True, timeout=60, check=False)
     assert grant.returncode == 0, grant.stdout + grant.stderr
     out, code, script = folder / "ordinary-out.txt", folder / "ordinary-code.txt", folder / "ordinary.cmd"
@@ -276,6 +288,47 @@ def test_owner_window_refuses_before_any_start(tmp_path, shell, case):
         "relative_policy": "Mind owner: NOT running. the policy path must be an absolute .json path",
         "changed_helper": "Mind owner: NOT running. bundle integrity mismatch: Start-WdMindManualOwner.ps1",
     }[case] in result.stdout
+
+
+# An inert stand-in for the pinned bridge Python wrapper: it records that the real owner child
+# reached it, and ends, so the real Start-WdMindManualOwner reports an ended owner.
+INERT_WRAPPER = "[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'child-reached.txt'), ($args -join ' '))\r\nexit 0\r\n"
+
+
+def child_policy(shell: str) -> str:
+    probe = ("foreach ($s in 'MachinePolicy','UserPolicy','CurrentUser','LocalMachine') "
+             "{ $p = [string](Get-ExecutionPolicy -Scope $s); if ($p -ne 'Undefined') { $p; exit } }; "
+             "if ($PSVersionTable.PSEdition -eq 'Core') { 'RemoteSigned' } else { 'Restricted' }")
+    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", probe],
+                            capture_output=True, text=True, timeout=60, check=True)
+    return result.stdout.strip()
+
+
+@needs_ordinary
+def test_the_real_owner_start_reaches_its_child_or_names_the_blocking_policy(tmp_path, shell):
+    # The real pinned helper, not a stand-in: its child shell runs the pinned wrapper, here an inert one.
+    package = Package(tmp_path, helper=(REBOOT / "Start-WdMindManualOwner.ps1").read_text(encoding="utf-8"))
+    policy_bytes = b'{"synthetic": true}'
+    package.policy.write_bytes(policy_bytes)
+    python = tmp_path / "python.exe"
+    python.write_bytes(b"synthetic python")
+    package.put("Invoke-WdBridgePython.ps1", INERT_WRAPPER.encode("utf-8"))
+    (package.root / "tools-bootstrap" / "tools").mkdir(parents=True)
+    package.put("tools-bootstrap/tools/wd_mind_runtime_child.py", b"# inert\n")
+    descriptor = json.dumps({"approval_reference_sha256": APPROVAL_SHA,
+                             "identifier_policy_sha256": hashlib.sha256(policy_bytes).hexdigest(),
+                             "schema": "wd.mind-identifier-policy-approval.v1"}, separators=(",", ":"))
+    package.put("wd-mind-identifier-policy-approval.json", descriptor.encode("utf-8"))
+    package.reseal(python=str(python), python_sha=sha(python.read_bytes()))
+    result, _ = entry(shell, package, checks=20)
+    reached = package.root / "child-reached.txt"
+    if child_policy(shell) in {"Restricted", "AllSigned"}:
+        assert result.returncode == 1 and not reached.exists()
+        assert "so the Mind owner's child cannot run its pinned wrapper script" in result.stdout
+    else:
+        assert reached.is_file(), result.stdout
+        assert reached.read_text(encoding="utf-8").startswith("tools/wd_mind_runtime_child.py -VerifyPackage")
+        assert result.returncode == 1 and "Mind owner: NOT running. the Mind owner ended" in result.stdout
 
 
 def test_the_bundle_installs_the_owner_window_and_the_auto_wrapper_opens_it_after_the_worker_lanes():

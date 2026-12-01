@@ -75,6 +75,18 @@ function Read-WdMindOwnerEntryPinned {
   return , $bytes
 }
 
+function Get-WdMindOwnerChildExecutionPolicy {
+  # Start-WdMindManualOwner starts its child shell with a narrowed environment, so the child does
+  # not inherit this window's -ExecutionPolicy Bypass: it runs under the machine and user
+  # policy of this PowerShell edition, the same policy a hand-typed start ran under.
+  foreach ($scope in @('MachinePolicy', 'UserPolicy', 'CurrentUser', 'LocalMachine')) {
+    $policy = [string](Get-ExecutionPolicy -Scope $scope)
+    if ($policy -cne 'Undefined') { return $policy }
+  }
+  if ($PSVersionTable.PSEdition -ceq 'Core') { return 'RemoteSigned' }
+  return 'Restricted'
+}
+
 $hold = $null
 try {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -134,6 +146,12 @@ try {
   $pythonSha = [string]$package.Value.python_executable_sha256
   if (-not $python -or $pythonSha -cnotmatch '^[0-9A-Fa-f]{64}$') {
     throw 'the deployment manifest names no bridge Python'
+  }
+
+  $childPolicy = Get-WdMindOwnerChildExecutionPolicy
+  if (@('Restricted', 'AllSigned') -ccontains $childPolicy) {
+    throw ("the PowerShell execution policy for a new process is $childPolicy, so the Mind owner's child " +
+      'cannot run its pinned wrapper script (it needs RemoteSigned, Unrestricted or Bypass)')
   }
 
   $created = $false

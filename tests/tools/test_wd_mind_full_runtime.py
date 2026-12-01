@@ -4309,8 +4309,7 @@ def test_full_runtime_message_sources(synthetic_bundle, enrolled, extra, omit_co
         assert result['verified'] == 'MATCH'
 
     # Exercise the deployment validator without running the installer.
-    shell = shutil.which('powershell.exe') or shutil.which('pwsh')
-    if shell:
+    for shell in filter(None, (shutil.which('powershell.exe'), shutil.which('pwsh'))):
         command = r"""
         $ErrorActionPreference = 'Stop'
         $tokens = $errors = $null
@@ -4334,7 +4333,11 @@ def test_full_runtime_message_sources(synthetic_bundle, enrolled, extra, omit_co
         if accepted:
             assert run.stdout.strip() == 'ok'
         else:
-            assert run.stdout.strip().startswith(('Mind message policy', 'Mind full runtime policy'))
+            assert run.stdout.strip() in {
+                'Mind message policy duplicate or invalid item',
+                'Mind message policy lane differs',
+                'Mind full runtime policy requires the three core sources, optionally with both enrolled workers',
+            }
 
 
 def test_manifest_runtime_location_verifies_both_synthetic_trees(synthetic_bundle):

@@ -258,8 +258,10 @@ function Assert-WdMindRuntimeMessagePolicy {
     Assert-WdMindRuntimeKeys $Policy $keys
     if ($Policy.schema -isnot [string] -or $Policy.schema -cne 'wd.mind-content-policy.v3' -or
         $Policy.task_scope -isnot [string] -or $Policy.task_scope -cne 'all_tasks' -or
-        $Policy.max_message_chars -isnot [int] -or $Policy.max_message_chars -lt 1 -or $Policy.max_message_chars -gt 4096 -or
-        $Policy.max_chunk_chars -isnot [int] -or $Policy.max_chunk_chars -lt 16 -or $Policy.max_chunk_chars -gt 300) {
+        ($Policy.max_message_chars -isnot [int] -and $Policy.max_message_chars -isnot [long]) -or
+        $Policy.max_message_chars -lt 1 -or $Policy.max_message_chars -gt 4096 -or
+        ($Policy.max_chunk_chars -isnot [int] -and $Policy.max_chunk_chars -isnot [long]) -or
+        $Policy.max_chunk_chars -lt 16 -or $Policy.max_chunk_chars -gt 300) {
         throw 'Mind message policy schema or budget differs'
     }
     $coreBuildLanes = @('codex-lead-1', 'codex-tools-1', 'fable-5')
@@ -417,8 +419,10 @@ function Read-WdMindRuntimeDescriptorSet {
         if ($policy.prefix -isnot [string] -or $policy.dtype -isnot [string] -or
             $policy.prefix -cne ($name + ': ') -or $policy.dtype -cne 'float32' -or
             $policy.normalize -isnot [bool] -or -not $policy.normalize -or
-            $policy.truncate_chars -isnot [int] -or $policy.truncate_chars -ne 2000 -or
-            $policy.dim -isnot [int] -or $policy.dim -ne 384) { throw 'Mind encoder policy differs' }
+            ($policy.truncate_chars -isnot [int] -and $policy.truncate_chars -isnot [long]) -or
+            $policy.truncate_chars -ne 2000 -or
+            ($policy.dim -isnot [int] -and $policy.dim -isnot [long]) -or
+            $policy.dim -ne 384) { throw 'Mind encoder policy differs' }
     }
     $result = [pscustomobject]@{ Outer = $outer; Files = $snapshots }
     if ($v2) {

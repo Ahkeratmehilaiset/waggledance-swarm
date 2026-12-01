@@ -1,0 +1,160 @@
+name: xdist measurement advisory
+
+# A measurement, not a check. Deliberately not a PR or push trigger, so the six required PR checks
+# stay unchanged; dispatch it on the reviewed default workflow ref and supply the exact head.
+# It runs the same full tests/ suite on the same commit twice, serial and with two pytest-xdist
+# workers (one test file per worker), and compares runner, time, memory and test outcomes.
+on:
+  workflow_dispatch:
+    inputs:
+      head:
+        description: Exact 40-character source commit to measure (not a branch)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [serial, xdist2]
+    env:
+      EXPECTED_HEAD: ${{ inputs.head }}
+    steps:
+      - name: Validate exact requested head
+        run: |
+          if ! [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Measurement requires an exact lowercase commit SHA, never a ref"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.head }}
+          fetch-depth: 0  # full history needed by tests/phase10/test_truth_regression.py
+          persist-credentials: false
+
+      - name: Confirm the checked-out head
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvoikko1 voikko-fi
+
+      - name: Install Python dependencies
+        run: |
+          pip install -r requirements-ci.txt
+          # Only this measurement installs the plugin; the required jobs do not have it.
+          pip install pytest-xdist==3.6.1
+
+      - name: Record the runner
+        run: |
+          mkdir -p measure
+          {
+            echo "mode=${{ matrix.mode }}"
+            echo "head=$EXPECTED_HEAD"
+            echo "cpus=$(nproc)"
+            free -m | awk '/^Mem:/ {print "ram_total_mib=" $2}'
+            python --version
+            python -m pip show pytest pytest-xdist | grep -E '^(Name|Version):'
+          } | tee measure/runner.txt
+
+      - name: Collect test IDs
+        run: |
+          python -m pytest tests/ --collect-only -q -p no:warnings > measure/collected.txt || true
+          tail -1 measure/collected.txt
+
+      - name: Run the full suite
+        run: |
+          if [ "${{ matrix.mode }}" = serial ]; then ARGS="-p no:xdist"; else ARGS="-n 2 --dist loadfile"; fi
+          # Sample used memory every 5 s while the suite runs.
+          ( while true; do free -m | awk '/^Mem:/ {print $3}' >> measure/used_mib.txt; sleep 5; done ) &
+          SAMPLER=$!
+          START=$(date +%s)
+          set +e
+          python -m pytest tests/ -q --tb=short -p no:warnings $ARGS --junitxml=measure/junit.xml
+          CODE=$?
+          set -e
+          END=$(date +%s)
+          kill "$SAMPLER" || true
+          {
+            echo "pytest_args=$ARGS"
+            echo "pytest_exit=$CODE"
+            echo "elapsed_seconds=$((END - START))"
+            echo "peak_used_mib=$(sort -n measure/used_mib.txt | tail -1)"
+          } | tee -a measure/runner.txt
+          exit "$CODE"
+
+      - name: Upload the measurement
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xdist-measure-${{ matrix.mode }}
+          path: measure/
+
+  compare:
+    needs: measure
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: runs
+
+      - name: Compare serial and two workers
+        run: |
+          python - <<'EOF'
+          import pathlib
+          import xml.etree.ElementTree as ET
+
+          def outcomes(path):
+              result = {}
+              for case in ET.parse(path).getroot().iter("testcase"):
+                  key = case.get("classname", "") + "::" + case.get("name", "")
+                  state = "passed"
+                  for child in case:
+                      if child.tag in ("failure", "error", "skipped"):
+                          state = child.tag
+                  result[key] = state
+              return result
+
+          runs = {}
+          for mode in ("serial", "xdist2"):
+              folder = pathlib.Path("runs") / ("xdist-measure-" + mode)
+              print("==", mode)
+              runner = folder / "runner.txt"
+              print(runner.read_text() if runner.is_file() else "no runner record")
+              junit = folder / "junit.xml"
+              runs[mode] = outcomes(junit) if junit.is_file() else None
+
+          if runs["serial"] is None or runs["xdist2"] is None:
+              raise SystemExit("one run left no junit record; nothing to compare")
+          serial, parallel = runs["serial"], runs["xdist2"]
+          for mode, run in runs.items():
+              counts = {}
+              for state in run.values():
+                  counts[state] = counts.get(state, 0) + 1
+              print(mode, "executed", len(run), counts)
+          only_serial = sorted(set(serial) - set(parallel))
+          only_parallel = sorted(set(parallel) - set(serial))
+          changed = sorted(k for k in set(serial) & set(parallel) if serial[k] != parallel[k])
+          print("only in serial:", len(only_serial), only_serial[:50])
+          print("only with two workers:", len(only_parallel), only_parallel[:50])
+          print("different outcome:", len(changed))
+          for key in changed[:100]:
+              print("  ", key, serial[key], "->", parallel[key])
+          if only_serial or only_parallel or changed:
+              raise SystemExit("the two runs differ")
+          EOF

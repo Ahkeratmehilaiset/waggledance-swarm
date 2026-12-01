@@ -89,7 +89,9 @@ def test_config_names_exactly_the_two_worker_lanes_and_ships_enabled():
     gemini = by_agent["gemini-build-1"]
     project = "5d15c4e7-693e-4524-988d-33fc3d612262"
     # Its own Antigravity project, so the deny rules bind this lane and never the operator's own agy.
-    assert gemini["arguments"] == ["--project", project, "--dangerously-skip-permissions"]
+    # Its first message is word for word the last argument of the Grok lane's launch line.
+    assert gemini["arguments"] == ["--project", project, "--dangerously-skip-permissions",
+                                   "--prompt-interactive", by_agent["grok-build-1"]["arguments"][-1]]
     assert gemini["environment"] == {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
     # The window checks the rules file by its hash and hashes the program; it never runs it.
     assert gemini["agy_pin"]["project_file"] == f".gemini/config/projects/{project}.json"
@@ -165,8 +167,8 @@ def test_grok_lane_carries_exactly_the_reviewed_deny_rows_between_its_mode_and_i
     assert data["enabled"] is True
     # No fleet code builds a launch line for an operator-started lane; it carries only the printed
     # no-question option, and its deny rows are kept in its own Project-scope settings.
-    assert data["lanes"][1]["arguments"] == ["--project", "5d15c4e7-693e-4524-988d-33fc3d612262",
-                                         "--dangerously-skip-permissions"]
+    assert data["lanes"][1]["arguments"][:3] == ["--project", "5d15c4e7-693e-4524-988d-33fc3d612262",
+                                             "--dangerously-skip-permissions"]
     # Every row is a glob for the shell tool. A row without a star would be a prefix and nothing more.
     for row in GROK_DENY_ROWS:
         assert row.startswith("Bash(*") and row.endswith("*)"), row
@@ -467,6 +469,7 @@ def test_gemini_role_checks_every_six_hours_and_nothing_reaches_into_it():
     assert "Produced-by: Antigravity (<model as shown to you>)" in text
     assert "Run it again before any other work whenever `$env:WD_AGY_CHANGED` is `yes`" in text
     assert "You keep no `.codex-audit` folder" in text
+    assert "agy updated itself while you ran: run the deny check again before any work." in text
     assert "A canary file holds one fixed harmless line; no probe touches a real file." in text
 
 

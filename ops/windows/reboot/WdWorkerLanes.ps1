@@ -196,7 +196,17 @@ function Get-WdWorkerLaneBundle {
                     $index++
                     continue
                 }
-                if ($printed[$index] -cnotmatch '^--[a-z][a-z0-9-]{1,63}$' -or $printed[$index] -ceq '--project') {
+                if (
+                    $printed[$index] -ceq '--prompt-interactive' -and ($index + 1) -lt $printed.Count -and
+                    $printed[$index + 1] -ceq (Get-WdWorkerOperatorFirstPrompt)
+                ) {
+                    $index++
+                    continue
+                }
+                if (
+                    $printed[$index] -cnotmatch '^--[a-z][a-z0-9-]{1,63}$' -or
+                    @('--project', '--prompt-interactive') -ccontains $printed[$index]
+                ) {
                     throw "worker lane configuration gives a refused option to an operator-started lane: $agent"
                 }
             }
@@ -229,6 +239,12 @@ function Get-WdWorkerRolePath {
 function Get-WdWorkerLaneMutexName {
     param([Parameter(Mandatory)] [string] $Agent)
     return ('Local\WaggleDanceWorkerLane.' + $Agent)
+}
+
+function Get-WdWorkerOperatorFirstPrompt {
+    # The one first message an operator-started lane may be given on its printed line: the
+    # same words as the last argument of the Grok lane's launch line.
+    return 'Read the file that the environment variable WD_AGENT_PROMPT_FILE names and follow it. Then check the bridge once, as that file says.'
 }
 
 function Get-WdWorkerLanePorts {
@@ -519,16 +535,22 @@ function Start-WdWorkerLane {
         # The lane's deny rules live in this one pinned file. A missing or changed file means
         # the window is not prepared. No fleet code ever writes it.
         $profileRoot = [string](& $port.UserProfile)
-        $projectPath = Join-Path $profileRoot ([string]$agyPin.Value.project_file)
+        $projectPath = Join-Path $profileRoot ([string]$agyPin.Value.project_file).Replace('/', '\')
         if ([string](& $port.HashFile $projectPath) -cne [string]$agyPin.Value.project_sha256) {
             throw ("worker lane '{0}' is NOT prepared: its Antigravity project file {1} is missing or " +
                 "changed (pinned sha256 {2}). After a clean probe of every rule, re-pin it by a pull request.") -f
                 $Agent, $projectPath, [string]$agyPin.Value.project_sha256
         }
+        # The printed line starts exactly this file, so the file checked is the file that runs.
         # agy updates itself. A changed program does not stop the lane: it makes the full probe
-        # set the lane's first step. The program file is hashed, never run.
-        $programPath = Join-Path $profileRoot ([string]$agyPin.Value.program_file)
-        $agyChanged = [string](& $port.HashFile $programPath) -cne [string]$agyPin.Value.program_sha256
+        # set the lane's first step. A missing program means the window is not prepared. The
+        # program file is hashed, never run.
+        $programPath = Join-Path $profileRoot ([string]$agyPin.Value.program_file).Replace('/', '\')
+        $programHash = [string](& $port.HashFile $programPath)
+        if (-not $programHash) {
+            throw ("worker lane '{0}' is NOT prepared: its agy program {1} is missing.") -f $Agent, $programPath
+        }
+        $agyChanged = $programHash -cne [string]$agyPin.Value.program_sha256
     }
     if (-not (& $port.HoldLane $Agent)) {
         throw "worker lane '$Agent' already has an open window"
@@ -574,7 +596,16 @@ function Start-WdWorkerLane {
                 "probe set of its role file, before any work.") -f [string]$lane.agy_pin.program_version) `
                 -ForegroundColor Yellow
         }
-        $line = (@([string]$lane.cli) + @($lane.arguments | ForEach-Object { [string]$_ })) -join ' '
+        $shown = [string]$lane.cli
+        if ($null -ne $agyPin) {
+            # The verified file itself, never a name that the shell looks up.
+            $shown = '& "' + $programPath + '"'
+        }
+        # The first message has spaces; it is printed in single quotes, which it never contains.
+        $line = (@($shown) + @($lane.arguments | ForEach-Object {
+                    $text = [string]$_
+                    if ($text.Contains(' ')) { "'" + $text + "'" } else { $text }
+                })) -join ' '
         Write-Host ("{0} is NOT running yet. Type  {1}  and press Enter to start the lane." -f [string]$lane.cli, $line) `
             -ForegroundColor Yellow
         if ($PassThru) {

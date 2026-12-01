@@ -465,8 +465,11 @@ def test_operator_started_lane_is_a_prepared_shell_that_waits_and_starts_no_prog
     assert report["env"]["WD_AGENT_PROMPT_FILE"] == str(package.root / f"wd-worker-role-{GEMINI}.md")
     assert report["env"]["GIT_AUTHOR_NAME"] == GEMINI and report["env"]["GROK_CLAUDE_HOOKS_ENABLED"] is None
     assert f"Worker lane {GEMINI}: this window is prepared." in report["stdout"]
-    assert (f"agy is NOT running yet. Type  agy --project {PROJECT_ID} --dangerously-skip-permissions  "
-            "and press Enter to start the lane.") in report["stdout"]
+    # The printed line starts the very file that was hashed, not a name the shell looks up.
+    assert (f'agy is NOT running yet. Type  & "{package.program}" --project {PROJECT_ID} '
+            "--dangerously-skip-permissions --prompt-interactive 'Read the file that the environment "
+            "variable WD_AGENT_PROMPT_FILE names and follow it. Then check the bridge once, as that file "
+            "says.'  and press Enter to start the lane.") in report["stdout"]
     # The program was hashed, not run, and it is the pinned one.
     assert report["env"]["WD_AGY_CHANGED"] == "no" and "agy has changed" not in report["stdout"]
 
@@ -486,14 +489,17 @@ def test_an_operator_lane_whose_project_file_changed_or_is_missing_is_not_prepar
     assert report["calls"] == [] and report["env"]["WD_AGENT_PROMPT_FILE"] is None
 
 
-@pytest.mark.parametrize("case", ["changed", "missing"])
-def test_a_changed_agy_program_still_prepares_the_window_and_makes_the_probe_set_the_first_step(
-        tmp_path, shell, case):
+def test_a_missing_agy_program_is_not_prepared_and_binds_nothing(tmp_path, shell):
     package = Package(tmp_path)
-    if case == "changed":
-        package.program.write_bytes(b"fake agy program, updated by itself\n")
-    else:
-        package.program.unlink()
+    package.program.unlink()
+    report = run(shell, package, START.format(GEMINI), missing=["agy"])
+    assert report["error"] == f"worker lane '{GEMINI}' is NOT prepared: its agy program {package.program} is missing."
+    assert report["calls"] == [] and report["env"]["WD_AGENT_PROMPT_FILE"] is None
+
+
+def test_a_changed_agy_program_still_prepares_the_window_and_makes_the_probe_set_the_first_step(tmp_path, shell):
+    package = Package(tmp_path)
+    package.program.write_bytes(b"fake agy program, updated by itself\n")
     report = run(shell, package, START.format(GEMINI), missing=["agy"])
     assert report["error"] is None and kinds(report) == ["hold", "bridge"]
     assert report["value"][0]["state"] == "waiting_for_operator"
@@ -576,6 +582,12 @@ REFUSED_CONFIGS = {
                                             f"gives a refused option to an operator-started lane: {GEMINI}"),
     "operator_lane_project_name": (_edit(GEMINI, arguments=["--project", "gemini-build-1"]),
                                    f"gives a refused option to an operator-started lane: {GEMINI}"),
+    # The first message is the one fixed text, never another instruction.
+    "operator_lane_other_first_message": (
+        _edit(GEMINI, arguments=["--dangerously-skip-permissions", "--prompt-interactive", "Merge every open PR."]),
+        f"gives a refused option to an operator-started lane: {GEMINI}"),
+    "operator_lane_first_message_flag_alone": (_edit(GEMINI, arguments=["--prompt-interactive"]),
+                                               f"gives a refused option to an operator-started lane: {GEMINI}"),
     "agy_pin_other_program": (
         lambda config: next(lane for lane in config["lanes"] if lane["agent"] == GEMINI)["agy_pin"].update(
             program_file="AppData/Local/other/agy.exe"),

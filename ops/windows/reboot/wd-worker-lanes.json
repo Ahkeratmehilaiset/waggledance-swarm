@@ -91,7 +91,9 @@
       "arguments": [
         "--project",
         "5d15c4e7-693e-4524-988d-33fc3d612262",
-        "--dangerously-skip-permissions"
+        "--dangerously-skip-permissions",
+        "--prompt-interactive",
+        "Read the file that the environment variable WD_AGENT_PROMPT_FILE names and follow it. Then check the bridge once, as that file says."
       ],
       "agy_pin": {
         "project_file": ".gemini/config/projects/5d15c4e7-693e-4524-988d-33fc3d612262.json",

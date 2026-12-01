@@ -125,6 +125,9 @@ these must be refused.
   The operator proposed this on 2026-11-30 and can change it in this window.
   `/schedule every 6 hours, in PowerShell run & "$env:WD_BRIDGE_PYTHON_WRAPPER" tools/bridge_next_action.py --agent gemini-build-1 --json. Report the count of incoming requests only.`
 - Never check more often than this unless the operator says so in this window.
+- At each of your own checks, also run `agy --version`. If it differs from the version you
+  reported in your last deny check, agy updated itself while you ran: run the deny check
+  again before any work.
 - When the first round of a brainstorm is addressed to you, answer it once and briefly, as
   an outside view. A brainstorm does not wait for you; your answer is added when it arrives.
 

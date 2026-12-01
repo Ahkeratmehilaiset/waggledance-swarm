@@ -85,23 +85,12 @@
       ],
       "cli": "agy",
       "start": "operator",
-      "environment": {
-        "AGY_CLI_DISABLE_AUTO_UPDATE": "1"
-      },
+      "environment": {},
       "arguments": [
-        "--project",
-        "5d15c4e7-693e-4524-988d-33fc3d612262",
         "--dangerously-skip-permissions",
         "--prompt-interactive",
         "Read the file that the environment variable WD_AGENT_PROMPT_FILE names and follow it. Then check the bridge once, as that file says."
       ],
-      "agy_pin": {
-        "project_file": ".gemini/config/projects/5d15c4e7-693e-4524-988d-33fc3d612262.json",
-        "project_sha256": "77B01F5583E57E1FCBEE0A98D4C6C5B1C8874289875CEBB7AAEEB29822755AA1",
-        "program_file": "AppData/Local/agy/bin/agy.exe",
-        "program_sha256": "937CB9AE141B4FF2E0488BBDFE348E534728F5A16FFF3241B162B6D23A4C74E4",
-        "program_version": "1.5.21"
-      },
       "worktree": "C:\\Python\\waggledance-agent-worktrees\\gemini-build-1",
       "branch": "gemini-build-1/work",
       "role_file": "wd-worker-role-gemini-build-1.md"

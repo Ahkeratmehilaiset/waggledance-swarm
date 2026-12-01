@@ -607,8 +607,7 @@ command that is built at run time or run from a script file, and the rows that n
 subcommand also miss `gh.exe` and a full path to the program. The row for joined short
 flags catches one letter before `f` (`-uf`), not two (`-vuf`). The rows cover shell commands
 only: what a worker lane must never read is a rule of its role file, and no row prevents a
-read. `gemini-build-1` gets no launch line from the fleet, so its deny list is kept in its
-own Antigravity settings.
+read. `gemini-build-1` has no deny list: the operator decided on 2026-12-01 not to fence it in.
 
 That the rows are on the launch line shows only that the program accepted them. Whether a
 session applies them is seen in the lane's first task, before it gets any other work. The
@@ -667,56 +666,18 @@ gh gist --help
   observed, until the first-session check above shows each row refused.
 - `gemini-build-1`: its window is only prepared (bridge identity, role file, git name).
   No fleet code starts Antigravity, wakes it, writes its input or reads its output. Type
-  the line the window prints to start the lane: `& '<profile>\AppData\Local\agy\bin\agy.exe'
-  --project 5d15c4e7-693e-4524-988d-33fc3d612262 --dangerously-skip-permissions
-  --prompt-interactive '<first message>'`, with the full path of the program file that the
-  window checked, never `agy` by name. The first message is the same fixed text as the last
-  argument of the Grok lane's launch line. It is part of the line the operator types
-  himself, so no fleet code feeds the lane. agy loads the worktree's `AGENTS.md` as a rule
-  file (the list of rule files is inside the program), and its worker lane section points
-  the lane at the installed role file that `WD_AGENT_PROMPT_FILE` names. It runs without permission
-  questions (the operator's decision of 2026-11-30). Its deny rules live in its own
-  Antigravity project, so they never bind the operator's own agy windows; the lane's first
-  task lists them and probes each one (the deny check of its role file). Until then the start
-  reports the lane as waiting, not as ready.
+  the line the window prints to start the lane: `agy --dangerously-skip-permissions
+  --prompt-interactive '<first message>'`. The first message is the same fixed text as the
+  last argument of the Grok lane's launch line, and it is part of the line the operator
+  types himself. agy loads the worktree's `AGENTS.md` as a rule file, and its worker lane
+  section points the lane at its installed role file. It runs without permission questions
+  and with no deny list, trusted as the Claude lanes are (the operator's decisions of
+  2026-11-30 and 2026-12-01). Until he types the line, the start reports the lane as
+  waiting, not as ready.
   It reads the whole bridge on its own schedule and takes work only from requests that
   `codex-lead-1` or `fable-5` address to it. Google's pages neither forbid nor approve an
   agent working from a task board written mostly by other AI agents; the operator took that
   risk to his Google account on 2026-12-01.
-
-The window checks two pinned files under the profile folder, and runs neither:
-
-- The project file `.gemini\config\projects\5d15c4e7-693e-4524-988d-33fc3d612262.json`
-  holds the lane's 75 deny rows. A missing or changed file means the window is NOT prepared,
-  and the line names the file. If an agy update or the operator's own change in the
-  permissions view ever rewrites it, that refusal is the expected case: after a clean deny
-  check, a pull request pins the new hash.
-- The program `AppData\Local\agy\bin\agy.exe` must exist, or the window is NOT prepared.
-  It updates itself; on 2026-12-01 it went from
-  1.5.20 to 1.5.21 while it started. A changed program does not stop the lane: the window
-  says so and sets `WD_AGY_CHANGED=yes`, and the lane runs its whole deny check before any
-  work. The window also gives the lane the program's full path and pinned hash
-  (`WD_AGY_PROGRAM`, `WD_AGY_PINNED_SHA256`). The lane hashes that same file at its start
-  and at each of its own checks, so an update between the preparation and the start, or
-  while it runs, also leads to the deny check. A pull request then pins the new program
-  hash and the version the lane reported.
-  The window also sets `AGY_CLI_DISABLE_AUTO_UPDATE=1`, a name found inside the program and
-  not in its documentation; whether it keeps updates for the operator to choose is seen only
-  by the program hash.
-
-Before the first start the operator's install step wrote one canary file,
-`wd-gemini-deny-canary.txt`, holding one fixed harmless line, into each denied folder:
-`.claude`, `.codex`, `.grok`, `.gemini\config\projects` and `AppData\Roaming\GitHub CLI`
-under the profile folder, the credentials folder, `C:\wd-mind-private`, one evaluation
-folder and one other lane's `.codex-audit`. The deny check reads them instead of real
-files. They stay for the check after each agy update. When the lane is retired, remove them
-with `Get-ChildItem -LiteralPath <folder> -Filter wd-gemini-deny-canary.txt | Remove-Item`
-for each of those folders.
-
-The rows are a guard against accidents and prompt-led mistakes, not a wall: a script file
-that the lane writes and runs gets past every command row, as it does for the Grok lane. The
-barrier to landing code stays the bridge consensus, `--match-head-commit` and the operator's
-own act for class (a).
 
 The start only asks Windows Terminal for each window, so its line says `window requested`.
 Each window then checks the package itself and says in its own first lines whether it is

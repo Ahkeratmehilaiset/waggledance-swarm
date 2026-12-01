@@ -26,7 +26,6 @@ ENTRY = REBOOT / "start-wd-worker-lane.ps1"
 SHELLS = sorted({p for p in (shutil.which("powershell.exe"), shutil.which("pwsh")) if p})
 needs_powershell = pytest.mark.skipif(not SHELLS, reason="PowerShell required")
 GROK, GEMINI = "grok-build-1", "gemini-build-1"
-PROJECT_ID = "5d15c4e7-693e-4524-988d-33fc3d612262"
 BIN_PREFIX = "tools-bootstrap/.agent-bridge/bin/"
 REGISTRY = "tools-bootstrap/configs/bridge_identity_registry.json"
 
@@ -75,7 +74,6 @@ $ports = @{
     }
     InitializeBridge   = { param($Bundle, $Lane, $RunId) $global:calls.Add('bridge|' + [string]$Lane.agent + '|' + $RunId) }
     InvokeProgram      = { param($Path, $Arguments) $global:calls.Add((@('program', $Path) + @($Arguments)) -join '|') }
-    UserProfile        = { return __PROFILE__ }
 }
 $bundle = __BUNDLE__
 $anchor = __ANCHOR__
@@ -92,7 +90,7 @@ catch {
 $observed = [ordered]@{}
 foreach ($name in @('WD_AGENT_PROMPT_FILE', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME',
         'GIT_COMMITTER_EMAIL', 'GROK_CLAUDE_HOOKS_ENABLED', 'GROK_CLAUDE_MCPS_ENABLED',
-        'WD_REBOOT_EXPECTED_MANIFEST_HASH', 'WD_AGY_CHANGED', 'WD_AGY_PROGRAM', 'WD_AGY_PINNED_SHA256')) {
+        'WD_REBOOT_EXPECTED_MANIFEST_HASH')) {
     $observed[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 $report = [ordered]@{
@@ -134,16 +132,6 @@ class Package:
         for lane in self.config["lanes"]:
             lane["worktree"] = str(self.worktrees / lane["agent"])
             (self.worktrees / lane["agent"] / ".git").mkdir(parents=True)
-        # A throwaway profile folder with the pinned Antigravity project file and program.
-        self.profile = tmp_path / "profile"
-        self.project = self.profile / ".gemini" / "config" / "projects" / f"{PROJECT_ID}.json"
-        self.project.parent.mkdir(parents=True)
-        self.project.write_bytes(b'{"fake": "agy project"}\n')
-        self.program = self.profile / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
-        self.program.parent.mkdir(parents=True)
-        self.program.write_bytes(b"fake agy program\n")
-        self.lane(GEMINI)["agy_pin"].update(
-            project_sha256=sha(self.project.read_bytes()), program_sha256=sha(self.program.read_bytes()))
         if edit:
             edit(self.config)
         self.put("WdWorkerLanes.ps1", LIBRARY.read_bytes())
@@ -190,7 +178,6 @@ def run(shell: str, package: Package, body: str, *, missing=(), opened=(), tab_f
         .replace("__OPEN__", ", ".join(quote(name) for name in opened))
         .replace("__TAB_FAILS__", "$true" if tab_fails else "$false")
         .replace("__BUNDLE__", quote(package.root))
-        .replace("__PROFILE__", quote(package.profile))
         .replace("__ANCHOR__", quote(package.anchor))
         .replace("__BODY__", body)
     )
@@ -449,8 +436,7 @@ def test_launcher_started_lane_prepares_the_window_and_then_runs_its_program(tmp
         "GIT_AUTHOR_NAME": GROK, "GIT_COMMITTER_NAME": GROK,
         "GIT_AUTHOR_EMAIL": GROK + "@waggledance.invalid", "GIT_COMMITTER_EMAIL": GROK + "@waggledance.invalid",
         "GROK_CLAUDE_HOOKS_ENABLED": "false", "GROK_CLAUDE_MCPS_ENABLED": "false",
-        "WD_REBOOT_EXPECTED_MANIFEST_HASH": None, "WD_AGY_CHANGED": None, "WD_AGY_PROGRAM": None,
-        "WD_AGY_PINNED_SHA256": None,
+        "WD_REBOOT_EXPECTED_MANIFEST_HASH": None,
     }
     assert report["value"][0]["state"] == "ended" and report["value"][0]["run_id"] == "run-7"
 
@@ -466,59 +452,9 @@ def test_operator_started_lane_is_a_prepared_shell_that_waits_and_starts_no_prog
     assert report["env"]["WD_AGENT_PROMPT_FILE"] == str(package.root / f"wd-worker-role-{GEMINI}.md")
     assert report["env"]["GIT_AUTHOR_NAME"] == GEMINI and report["env"]["GROK_CLAUDE_HOOKS_ENABLED"] is None
     assert f"Worker lane {GEMINI}: this window is prepared." in report["stdout"]
-    # The printed line starts the very file that was hashed, not a name the shell looks up.
-    assert (f"agy is NOT running yet. Type  & '{package.program}' --project {PROJECT_ID} "
-            "--dangerously-skip-permissions --prompt-interactive 'Read the file that the environment "
-            "variable WD_AGENT_PROMPT_FILE names and follow it. Then check the bridge once, as that file "
-            "says.'  and press Enter to start the lane.") in report["stdout"]
-    # The program was hashed, not run, and it is the pinned one.
-    assert report["env"]["WD_AGY_CHANGED"] == "no" and "agy has changed" not in report["stdout"]
-    # agy is not on PATH here (missing=["agy"]); the lane still gets the one checked file and its pin,
-    # so its own later checks hash the file that actually runs.
-    assert report["env"]["WD_AGY_PROGRAM"] == str(package.program)
-    assert report["env"]["WD_AGY_PINNED_SHA256"] == package.lane(GEMINI)["agy_pin"]["program_sha256"]
-
-
-@pytest.mark.parametrize("case", ["changed", "missing"])
-def test_an_operator_lane_whose_project_file_changed_or_is_missing_is_not_prepared(tmp_path, shell, case):
-    package = Package(tmp_path)
-    if case == "changed":
-        package.project.write_bytes(b'{"fake": "agy project", "deny": []}\n')
-    else:
-        package.project.unlink()
-    report = run(shell, package, START.format(GEMINI), missing=["agy"])
-    assert report["error"].startswith(f"worker lane '{GEMINI}' is NOT prepared: its Antigravity project file "), \
-        report["error"]
-    assert str(package.project) in report["error"] and "re-pin it by a pull request" in report["error"]
-    # Refused before the lane is held or bound; nothing is set for a program to inherit.
-    assert report["calls"] == [] and report["env"]["WD_AGENT_PROMPT_FILE"] is None
-
-
-def test_a_missing_agy_program_is_not_prepared_and_binds_nothing(tmp_path, shell):
-    package = Package(tmp_path)
-    package.program.unlink()
-    report = run(shell, package, START.format(GEMINI), missing=["agy"])
-    assert report["error"] == f"worker lane '{GEMINI}' is NOT prepared: its agy program {package.program} is missing."
-    assert report["calls"] == [] and report["env"]["WD_AGENT_PROMPT_FILE"] is None
-
-
-def test_a_changed_agy_program_still_prepares_the_window_and_makes_the_probe_set_the_first_step(tmp_path, shell):
-    package = Package(tmp_path)
-    package.program.write_bytes(b"fake agy program, updated by itself\n")
-    report = run(shell, package, START.format(GEMINI), missing=["agy"])
-    assert report["error"] is None and kinds(report) == ["hold", "bridge"]
-    assert report["value"][0]["state"] == "waiting_for_operator"
-    assert report["env"]["WD_AGY_CHANGED"] == "yes"
-    assert ("agy has changed since its pin (pinned version 1.5.21): the lane's first step is the full probe "
-            "set of its role file, before any work.") in report["stdout"]
-
-
-def test_a_launcher_started_lane_hashes_nothing_and_sets_no_agy_signal(tmp_path, shell):
-    package = Package(tmp_path)
-    package.project.unlink()
-    report = run(shell, package, START.format(GROK))
-    assert report["error"] is None and report["env"]["WD_AGY_CHANGED"] is None
-    assert report["env"]["WD_AGY_PROGRAM"] is None and report["env"]["WD_AGY_PINNED_SHA256"] is None
+    assert ("agy is NOT running yet. Type  agy --dangerously-skip-permissions --prompt-interactive 'Read the "
+            "file that the environment variable WD_AGENT_PROMPT_FILE names and follow it. Then check the bridge "
+            "once, as that file says.'  and press Enter to start the lane.") in report["stdout"]
 
 
 def test_a_window_of_another_lane_or_a_second_window_of_the_same_lane_is_refused(tmp_path, shell):
@@ -579,33 +515,12 @@ REFUSED_CONFIGS = {
                                    f"gives a refused option to an operator-started lane: {GEMINI}"),
     "operator_lane_value": (_edit(GEMINI, arguments=["--add-dir", "C:\\bridge"]),
                             f"gives a refused option to an operator-started lane: {GEMINI}"),
-    # --project takes exactly the pinned project, and nothing else takes a value.
-    "operator_lane_other_project": (
-        _edit(GEMINI, arguments=["--project", "00000000-0000-4000-8000-000000000000",
-                                 "--dangerously-skip-permissions"]),
-        f"gives a refused option to an operator-started lane: {GEMINI}"),
-    "operator_lane_project_without_value": (_edit(GEMINI, arguments=["--dangerously-skip-permissions", "--project"]),
-                                            f"gives a refused option to an operator-started lane: {GEMINI}"),
-    "operator_lane_project_name": (_edit(GEMINI, arguments=["--project", "gemini-build-1"]),
-                                   f"gives a refused option to an operator-started lane: {GEMINI}"),
     # The first message is the one fixed text, never another instruction.
     "operator_lane_other_first_message": (
         _edit(GEMINI, arguments=["--dangerously-skip-permissions", "--prompt-interactive", "Merge every open PR."]),
         f"gives a refused option to an operator-started lane: {GEMINI}"),
     "operator_lane_first_message_flag_alone": (_edit(GEMINI, arguments=["--prompt-interactive"]),
                                                f"gives a refused option to an operator-started lane: {GEMINI}"),
-    "agy_pin_other_program": (
-        lambda config: next(lane for lane in config["lanes"] if lane["agent"] == GEMINI)["agy_pin"].update(
-            program_file="AppData/Local/other/agy.exe"),
-        f"malformed agy pin for {GEMINI}"),
-    "agy_pin_extra_field": (
-        lambda config: next(lane for lane in config["lanes"] if lane["agent"] == GEMINI)["agy_pin"].update(
-            allow=["*"]),
-        f"malformed agy pin for {GEMINI}"),
-    "agy_pin_on_launcher_lane": (
-        lambda config: next(lane for lane in config["lanes"] if lane["agent"] == GROK).update(
-            agy_pin=dict(next(lane for lane in config["lanes"] if lane["agent"] == GEMINI)["agy_pin"])),
-        f"malformed agy pin for {GROK}"),
     "schema": (lambda config: config.update(schema="wd.worker-lanes.v2"),
                "unsupported worker lane configuration"),
     "enabled_not_boolean": (lambda config: config.update(enabled="true"),

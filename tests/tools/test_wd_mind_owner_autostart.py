@@ -42,8 +42,19 @@ function Start-WdMindManualOwner {
     [IO.File]::WriteAllText($env:WD_TEST_OWNER_CALL, ($call | ConvertTo-Json -Compress))
     return [pscustomobject]@{ Token = 'fake' }
 }
-function Get-WdMindManualOwnerStatus { param($Owner) [pscustomobject]@{ state = $env:WD_TEST_OWNER_STATE } }
-function Get-WdMindManualOwnerStartDiagnostic { param($Owner) [pscustomobject]@{ stage = 'HANDLER_BUILD' } }
+$global:fakeOwnerState = $env:WD_TEST_OWNER_STATE
+function Get-WdMindManualOwnerStatus { param($Owner) [pscustomobject]@{ state = $global:fakeOwnerState } }
+function Get-WdMindManualOwnerStartDiagnostic {
+    param($Owner)
+    if ($env:WD_TEST_OWNER_DIAGNOSTIC) { return [pscustomobject]@{ stage = $env:WD_TEST_OWNER_DIAGNOSTIC } }
+    return $null
+}
+function Stop-WdMindManualOwner {
+    param($Owner)
+    [IO.File]::AppendAllText($env:WD_TEST_OWNER_CALL + '.stop', "stop`n")
+    $global:fakeOwnerState = 'STOPPED'
+    [pscustomobject]@{ state = 'STOPPED' }
+}
 function Get-WdMindManualOwnerCloseDiagnostic { param($Owner) [pscustomobject]@{ reason = 'fake' } }
 """
 
@@ -154,33 +165,43 @@ def test_open_names_every_reason_in_one_line_and_never_throws(tmp_path, shell, c
 
 
 def entry(shell: str, package: Package, *, anchor: str | None = None, policy: Path | None = None,
-          state: str = "STARTING"):
+          state: str = "STARTING", diagnostic: str = "", checks: int = 1):
     call = package.root.parent / "owner-call.json"
     arguments = ["-ExpectedManifestHash", anchor or package.anchor,
                  "-OperatorPolicyPath", str(policy or package.policy),
-                 "-StatusIntervalSeconds", "1", "-MaxStatusChecks", "1"]
+                 "-StatusIntervalSeconds", "1", "-MaxStatusChecks", str(checks)]
+    variables = {"WD_TEST_OWNER_CALL": str(call), "WD_TEST_OWNER_STATE": state}
+    if diagnostic:
+        variables["WD_TEST_OWNER_DIAGNOSTIC"] = diagnostic
     command = [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                "-File", str(package.root / "start-wd-mind-owner.ps1"), *arguments]
     if elevated():
-        result = run_ordinary(package.root.parent, command, WD_TEST_OWNER_CALL=str(call), WD_TEST_OWNER_STATE=state)
+        result = run_ordinary(package.root.parent, command, **variables)
     else:
-        result = subprocess.run(command, env=clean_env(WD_TEST_OWNER_CALL=str(call), WD_TEST_OWNER_STATE=state),
+        result = subprocess.run(command, env=clean_env(**variables),
                                 capture_output=True, text=True, timeout=120)
     return result, (json.loads(call.read_text(encoding="utf-8")) if call.is_file() else None)
 
 
 def run_ordinary(folder: Path, command: list[str], **variables: str) -> SimpleNamespace:
     """The owner window refuses an elevated session, so from an elevated test run the window runs
-    with an ordinary user token (runas /trustlevel:0x20000) and reports through files."""
+    with an ordinary user token (runas /trustlevel:0x20000) and reports through files. That token
+    may not read an elevated test folder, so the folder is first opened to the local Users group."""
+    grant = subprocess.run(["icacls", str(folder.parent), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/T", "/Q"],
+                           capture_output=True, text=True, timeout=60, check=False)
+    assert grant.returncode == 0, grant.stdout + grant.stderr
     out, code, script = folder / "ordinary-out.txt", folder / "ordinary-code.txt", folder / "ordinary.cmd"
     lines = ["@echo off", *(f"set {name}={value}" for name, value in variables.items()),
              " ".join(f'"{part}"' for part in command) + f' > "{out}" 2>&1',
              f'>"{code}" echo %ERRORLEVEL%']
     script.write_bytes(("\r\n".join(lines) + "\r\n").encode("ascii"))
-    subprocess.run(["runas", "/trustlevel:0x20000", str(script)], capture_output=True, timeout=60, check=False)
-    deadline = time.monotonic() + 120
+    started = subprocess.run(["runas", "/trustlevel:0x20000", str(script)], capture_output=True, text=True,
+                             timeout=60, check=False)
+    assert started.returncode == 0, started.stdout + started.stderr
+    deadline = time.monotonic() + 60
     while not (code.is_file() and code.read_text(encoding="ascii").strip()):
-        assert time.monotonic() < deadline, "the ordinary-token run did not finish"
+        assert time.monotonic() < deadline, (
+            "the ordinary-token run did not finish: " + (out.read_text(errors="replace") if out.is_file() else "no output"))
         time.sleep(0.25)
     time.sleep(0.25)
     return SimpleNamespace(returncode=int(code.read_text(encoding="ascii").strip()),
@@ -214,10 +235,24 @@ def test_an_owner_that_ended_is_reported_and_the_window_exits_nonzero(tmp_path, 
 
 
 @needs_ordinary
-def test_a_hold_prints_its_start_diagnostic(tmp_path, shell):
-    result, _ = entry(shell, Package(tmp_path), state="HOLD")
-    assert result.returncode == 0
-    assert 'start diagnostic: {"stage":"HANDLER_BUILD"}' in result.stdout
+def test_a_hold_with_a_start_diagnostic_asks_the_owner_once_to_close_and_ends_nonzero(tmp_path, shell):
+    package = Package(tmp_path)
+    result, call = entry(shell, package, state="HOLD", diagnostic="ADMISSION_MISSING", checks=5)
+    assert call is not None and result.returncode == 1
+    assert 'start diagnostic: {"stage":"ADMISSION_MISSING"}' in result.stdout
+    assert "asking it to close (cooperative; no process is terminated)" in result.stdout
+    assert "Mind owner: NOT running. the Mind owner ended (STOPPED)" in result.stdout
+    stops = package.root.parent / "owner-call.json.stop"
+    assert stops.read_text(encoding="utf-8").split() == ["stop"]
+
+
+@needs_ordinary
+def test_a_hold_without_a_diagnostic_is_only_reported(tmp_path, shell):
+    package = Package(tmp_path)
+    result, call = entry(shell, package, state="HOLD", checks=2)
+    assert call is not None and result.returncode == 0
+    assert "Mind owner: HOLD" in result.stdout and "asking it to close" not in result.stdout
+    assert not (package.root.parent / "owner-call.json.stop").exists()
 
 
 @needs_ordinary

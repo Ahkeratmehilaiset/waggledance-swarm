@@ -18,8 +18,12 @@
 
   The owner is a child of this window, so the window stays open and prints the owner state
   whenever it changes. A ready Mind also shows STARTING: the owner never reports ready on its
-  state line. A refusal or an owner that ended is printed in red and the window exits with a
-  nonzero status, so Windows Terminal keeps the tab. A failure here never touches the fleet.
+  state line. While the owner is in HOLD the window reads its start diagnostic on every check;
+  a diagnostic confirms a refused start, so the window asks the owner once to close through
+  the cooperative Stop-WdMindManualOwner (no process is terminated). A HOLD with no diagnostic
+  stays HOLD and is only reported. A refusal or an owner that ended is printed in red and the
+  window exits with a nonzero status, so Windows Terminal keeps the tab. A failure here never
+  touches the fleet.
 #>
 [CmdletBinding()]
 param(
@@ -151,16 +155,28 @@ try {
   Write-Host 'Keep this window open: the Mind owner lives as long as this window.'
 
   $last = ''
+  $lastDiagnostic = ''
+  $closeRequested = $false
   $checks = 0
   while ($true) {
     $state = [string](Get-WdMindManualOwnerStatus -Owner $owner).state
     if ($state -cne $last) {
       Write-Host ('{0:u} Mind owner: {1}' -f [DateTime]::UtcNow, $state)
       $last = $state
-      if ($state -ceq 'HOLD') {
-        $diagnostic = Get-WdMindManualOwnerStartDiagnostic -Owner $owner
-        if ($null -ne $diagnostic) {
-          Write-Host ('  start diagnostic: ' + ($diagnostic | ConvertTo-Json -Compress -Depth 4)) -ForegroundColor Yellow
+    }
+    if ($state -ceq 'HOLD') {
+      $diagnostic = $null
+      try { $diagnostic = Get-WdMindManualOwnerStartDiagnostic -Owner $owner } catch { $diagnostic = $null }
+      if ($null -ne $diagnostic) {
+        $text = $diagnostic | ConvertTo-Json -Compress -Depth 4
+        if ($text -cne $lastDiagnostic) {
+          Write-Host ('  start diagnostic: ' + $text) -ForegroundColor Yellow
+          $lastDiagnostic = $text
+        }
+        if (-not $closeRequested) {
+          Write-Host '  The Mind owner refused its start; asking it to close (cooperative; no process is terminated).' -ForegroundColor Yellow
+          [void](Stop-WdMindManualOwner -Owner $owner)
+          $closeRequested = $true
         }
       }
     }

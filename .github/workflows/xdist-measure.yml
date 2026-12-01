@@ -2,9 +2,10 @@ name: xdist measurement advisory
 
 # A measurement, not a check. Deliberately not a PR or push trigger, so the six required PR checks
 # stay unchanged; dispatch it on the reviewed default workflow ref and supply the exact head.
-# It runs the same full tests/ suite on the same commit twice, serial and with two pytest-xdist
-# workers (one test file per worker), and compares runner, time, memory, the collected test IDs
-# with their multiplicities, and the actual outcome of every executed test.
+# It runs the same two test roots as the required jobs (the full tests/ suite and the explicit
+# sandbox/mind selection) on the same commit twice, serial and with two pytest-xdist workers (one
+# test file per worker), and compares runner, time, memory, the collected test IDs with their
+# multiplicities, and the complete phase record of every executed test.
 on:
   workflow_dispatch:
     inputs:
@@ -15,6 +16,20 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # The explicit Mind selection of ci.yml and tests.yml.
+  MIND_TESTS: >-
+    sandbox/mind/test_mind_capture_producer_reader.py
+    sandbox/mind/test_mind_capture_producer_state.py
+    sandbox/mind/test_join_turn.py
+    sandbox/mind/test_join_card.py
+    sandbox/mind/test_join_card_delivery.py
+    sandbox/mind/step1/test_adapter.py
+    sandbox/mind/step1/test_lane_view.py
+    sandbox/mind/capture/test_capacity_lens.py
+    sandbox/mind/capture/test_overlap_lens.py
+    sandbox/mind/test_mind_chain_driver.py
 
 jobs:
   measure:
@@ -73,16 +88,19 @@ jobs:
 
       - name: Collect test IDs
         run: |
-          # A failed or empty collection fails this leg; it is never measured.
-          python -m pytest tests/ --collect-only -q -p no:warnings > measure/collected_raw.txt
-          tail -1 measure/collected_raw.txt
-          grep -F '::' measure/collected_raw.txt > measure/collected.txt || true
-          COUNT=$(wc -l < measure/collected.txt)
-          echo "collected_ids=$COUNT" | tee -a measure/runner.txt
-          if [ "$COUNT" -lt 1 ]; then
-            echo "No test IDs were collected"
-            exit 1
-          fi
+          # A failed or empty collection of either root fails this leg; it is never measured.
+          for scope in tests mind; do
+            if [ "$scope" = tests ]; then PATHS="tests/"; else PATHS="$MIND_TESTS"; fi
+            python -m pytest $PATHS --collect-only -q -p no:warnings > "measure/$scope-collected_raw.txt"
+            tail -1 "measure/$scope-collected_raw.txt"
+            grep -F '::' "measure/$scope-collected_raw.txt" > "measure/$scope-collected.txt" || true
+            COUNT=$(wc -l < "measure/$scope-collected.txt")
+            echo "collected_ids_$scope=$COUNT" | tee -a measure/runner.txt
+            if [ "$COUNT" -lt 1 ]; then
+              echo "No test IDs were collected for $scope"
+              exit 1
+            fi
+          done
 
       - name: Write the report recorder
         run: |
@@ -90,6 +108,7 @@ jobs:
           # so two workers write no duplicate lines.
           cat > measure/wd_measure_reports.py <<'EOF'
           import json
+          import os
 
           _out = None
 
@@ -97,7 +116,7 @@ jobs:
           def pytest_configure(config):
               global _out
               if not hasattr(config, "workerinput"):
-                  _out = open("measure/reports.jsonl", "w", encoding="utf-8")
+                  _out = open(os.environ["WD_MEASURE_REPORTS"], "w", encoding="utf-8")
 
 
           def pytest_runtest_logreport(report):
@@ -112,27 +131,33 @@ jobs:
                   _out.close()
           EOF
 
-      - name: Run the full suite
+      - name: Run both test roots
         run: |
           if [ "${{ matrix.mode }}" = serial ]; then ARGS="-p no:xdist"; else ARGS="-n 2 --dist loadfile"; fi
-          # Sample used memory every 5 s while the suite runs.
+          echo "pytest_args=$ARGS" | tee -a measure/runner.txt
+          # Sample used memory every 5 s while the suites run.
           ( while true; do free -m | awk '/^Mem:/ {print $3}' >> measure/used_mib.txt; sleep 5; done ) &
           SAMPLER=$!
-          START=$(date +%s)
-          set +e
-          PYTHONPATH="$PWD/measure${PYTHONPATH:+:$PYTHONPATH}" python -m pytest tests/ -q --tb=short -p no:warnings \
-            -p wd_measure_reports $ARGS --junitxml=measure/junit.xml
-          CODE=$?
-          set -e
-          END=$(date +%s)
+          WORST=0
+          for scope in tests mind; do
+            if [ "$scope" = tests ]; then PATHS="tests/"; else PATHS="$MIND_TESTS"; fi
+            START=$(date +%s)
+            set +e
+            WD_MEASURE_REPORTS="measure/$scope-reports.jsonl" PYTHONPATH="$PWD/measure${PYTHONPATH:+:$PYTHONPATH}" \
+              python -m pytest $PATHS -q --tb=short -p no:warnings -p wd_measure_reports $ARGS \
+              --junitxml="measure/$scope-junit.xml"
+            CODE=$?
+            set -e
+            END=$(date +%s)
+            {
+              echo "pytest_exit_$scope=$CODE"
+              echo "elapsed_seconds_$scope=$((END - START))"
+            } | tee -a measure/runner.txt
+            if [ "$CODE" -ne 0 ]; then WORST=$CODE; fi
+          done
           kill "$SAMPLER" || true
-          {
-            echo "pytest_args=$ARGS"
-            echo "pytest_exit=$CODE"
-            echo "elapsed_seconds=$((END - START))"
-            echo "peak_used_mib=$(sort -n measure/used_mib.txt | tail -1)"
-          } | tee -a measure/runner.txt
-          exit "$CODE"
+          echo "peak_used_mib=$(sort -n measure/used_mib.txt | tail -1)" | tee -a measure/runner.txt
+          exit "$WORST"
 
       - name: Upload the measurement
         if: always()
@@ -159,72 +184,94 @@ jobs:
           import pathlib
 
           MODES = ("serial", "xdist2")
+          SCOPES = ("tests", "mind")
           problems = []
 
 
+          def complete(phases):
+              # pytest reports setup and teardown for every executed test, and a call exactly when
+              # setup passed. Anything else is incomplete evidence.
+              whens = [when for when, _ in phases]
+              setup = [outcome for when, outcome in phases if when == "setup"]
+              if whens.count("setup") != 1 or whens.count("teardown") != 1:
+                  return False
+              if whens[0] != "setup" or whens[-1] != "teardown":
+                  return False
+              return whens.count("call") == (1 if setup == ["passed"] else 0)
+
+
           def final(phases):
-              # One executed test: an error in setup or teardown, else the call outcome.
-              outcomes = dict()
-              for when, outcome in phases:
-                  outcomes.setdefault(when, []).append(outcome)
-              if "failed" in outcomes.get("setup", []) or "failed" in outcomes.get("teardown", []):
+              # A summary for the printed counts only; the comparison uses the full phase record.
+              outcomes = dict(phases)
+              if "failed" in (outcomes.get("setup"), outcomes.get("teardown")):
                   return "error"
-              if "skipped" in outcomes.get("setup", []):
+              if outcomes.get("setup") == "skipped":
                   return "skipped"
-              calls = outcomes.get("call", [])
-              return calls[0] if len(calls) == 1 else "incomplete"
+              return outcomes.get("call", "incomplete")
 
 
           legs = {}
           for mode in MODES:
               folder = pathlib.Path("runs") / ("xdist-measure-" + mode)
               print("==", mode)
-              runner = folder / "runner.txt"
-              print(runner.read_text() if runner.is_file() else "no runner record")
-              collected_file = folder / "collected.txt"
-              reports_file = folder / "reports.jsonl"
-              if not collected_file.is_file() or not reports_file.is_file():
-                  problems.append(mode + ": no collection or no report record")
-                  continue
-              collected = collections.Counter(line for line in collected_file.read_text().splitlines() if line)
-              runs = collections.defaultdict(list)  # node ID -> one list of phases per execution
-              for line in reports_file.read_text().splitlines():
-                  record = json.loads(line)
-                  if record["when"] == "setup":
-                      runs[record["nodeid"]].append([])
-                  if not runs[record["nodeid"]]:
-                      runs[record["nodeid"]].append([])
-                  runs[record["nodeid"]][-1].append((record["when"], record["outcome"]))
-              executed = collections.Counter({node: len(items) for node, items in runs.items()})
-              # Compared: the full ordered (phase, outcome) sequence of every execution, with multiplicity.
-              outcomes = {node: sorted(tuple(phases) for phases in items) for node, items in runs.items()}
-              # Shown only: one summary outcome per execution.
-              counts = collections.Counter(final(phases) for items in runs.values() for phases in items)
-              print(mode, "collected", sum(collected.values()), "executed", sum(executed.values()), dict(counts))
-              if collected != executed:
-                  missing = sorted((collected - executed).elements())
-                  extra = sorted((executed - collected).elements())
-                  problems.append("%s: collected and executed differ (%d not run, %d not collected), e.g. %s %s"
-                                  % (mode, len(missing), len(extra), missing[:20], extra[:20]))
-              legs[mode] = (collected, outcomes)
+              runner_file = folder / "runner.txt"
+              runner = runner_file.read_text() if runner_file.is_file() else ""
+              print(runner or "no runner record")
+              record = dict(line.split("=", 1) for line in runner.splitlines() if "=" in line)
+              for scope in SCOPES:
+                  label = mode + "/" + scope
+                  if record.get("pytest_exit_" + scope) != "0":
+                      problems.append(label + ": pytest did not exit 0 (" + record.get("pytest_exit_" + scope, "no record") + ")")
+                  collected_file = folder / (scope + "-collected.txt")
+                  reports_file = folder / (scope + "-reports.jsonl")
+                  if not collected_file.is_file() or not reports_file.is_file():
+                      problems.append(label + ": no collection or no report record")
+                      continue
+                  collected = collections.Counter(line for line in collected_file.read_text().splitlines() if line)
+                  if not collected:
+                      problems.append(label + ": empty collection")
+                  runs = collections.defaultdict(list)  # node ID -> one phase list per execution
+                  for line in reports_file.read_text().splitlines():
+                      entry = json.loads(line)
+                      if entry["when"] == "setup" or not runs[entry["nodeid"]]:
+                          runs[entry["nodeid"]].append([])
+                      runs[entry["nodeid"]][-1].append((entry["when"], entry["outcome"]))
+                  incomplete = sorted(node for node, items in runs.items() if not all(complete(p) for p in items))
+                  if incomplete:
+                      problems.append("%s: %d tests with incomplete phase evidence, e.g. %s"
+                                      % (label, len(incomplete), incomplete[:20]))
+                  executed = collections.Counter({node: len(items) for node, items in runs.items()})
+                  counts = collections.Counter(final(p) for items in runs.values() for p in items)
+                  print(label, "collected", sum(collected.values()), "executed", sum(executed.values()), dict(counts))
+                  if collected != executed:
+                      missing = sorted((collected - executed).elements())
+                      extra = sorted((executed - collected).elements())
+                      problems.append("%s: collected and executed differ (%d not run, %d not collected), e.g. %s %s"
+                                      % (label, len(missing), len(extra), missing[:20], extra[:20]))
+                  # Compared: the full ordered (phase, outcome) sequence of every execution, with multiplicity.
+                  outcomes = {node: sorted(tuple(p) for p in items) for node, items in runs.items()}
+                  legs[(mode, scope)] = (collected, outcomes)
 
-          if len(legs) == 2:
-              (c1, o1), (c2, o2) = legs["serial"], legs["xdist2"]
+          for scope in SCOPES:
+              if ("serial", scope) not in legs or ("xdist2", scope) not in legs:
+                  problems.append(scope + ": a leg has no record to compare")
+                  continue
+              (c1, o1), (c2, o2) = legs[("serial", scope)], legs[("xdist2", scope)]
               if c1 != c2:
                   only1 = sorted((c1 - c2).elements())
                   only2 = sorted((c2 - c1).elements())
-                  problems.append("collections differ: %d only serial, %d only with two workers, e.g. %s %s"
-                                  % (len(only1), len(only2), only1[:20], only2[:20]))
+                  problems.append("%s: collections differ: %d only serial, %d only with two workers, e.g. %s %s"
+                                  % (scope, len(only1), len(only2), only1[:20], only2[:20]))
               changed = sorted(node for node in set(o1) | set(o2) if o1.get(node) != o2.get(node))
-              print("different phase outcomes:", len(changed))
+              print(scope, "different phase outcomes:", len(changed))
               for node in changed[:100]:
                   print("  ", node, o1.get(node), "->", o2.get(node))
               if changed:
-                  problems.append("%d tests have a different outcome" % len(changed))
+                  problems.append("%s: %d tests have different phase outcomes" % (scope, len(changed)))
 
           for problem in problems:
               print("DIFFERENCE:", problem)
           if problems:
-              raise SystemExit("the two runs are not equivalent")
-          print("the two runs collected and executed the same tests with the same outcomes")
+              raise SystemExit("the two runs are not shown equivalent")
+          print("both roots: the two runs collected and completely executed the same tests with the same outcomes")
           EOF

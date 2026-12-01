@@ -662,8 +662,9 @@ gh gist --help
 
 - `grok-build-1`: its window starts Grok Build itself, in the lane's own worktree, without
   permission questions (`--always-approve` and `--no-plan`, the operator's decision of
-  2026-11-30: no worker lane stops at a question, as the Claude lanes do not). The deny rows
-  above still refuse in this mode.
+  2026-11-30: no worker lane stops at a question, as the Claude lanes do not). The vendor's
+  guide says the deny rows above still refuse in this mode; that is expected, not yet
+  observed, until the first-session check above shows each row refused.
 - `gemini-build-1`: its window is only prepared (bridge identity, role file, git name).
   No fleet code starts Antigravity. Type `agy` in that window to start the lane. Until
   then the start reports the lane as waiting, not as ready.

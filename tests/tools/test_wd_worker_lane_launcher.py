@@ -53,6 +53,7 @@ $global:calls = New-Object 'System.Collections.Generic.List[string]'
 $global:missing = @(__MISSING__)
 $global:open = @(__OPEN__)
 $global:tabFails = __TAB_FAILS__
+$global:programExit = __EXIT__
 $global:context = $null
 $global:session = $null
 $ports = @{
@@ -73,7 +74,11 @@ $ports = @{
         $global:calls.Add('tab|' + $Terminal + '|' + $CommandLine)
     }
     InitializeBridge   = { param($Bundle, $Lane, $RunId) $global:calls.Add('bridge|' + [string]$Lane.agent + '|' + $RunId) }
-    InvokeProgram      = { param($Path, $Arguments) $global:calls.Add((@('program', $Path) + @($Arguments)) -join '|') }
+    InvokeProgram      = {
+        param($Path, $Arguments)
+        $global:calls.Add((@('program', $Path) + @($Arguments)) -join '|')
+        $global:LASTEXITCODE = $global:programExit
+    }
 }
 $bundle = __BUNDLE__
 $anchor = __ANCHOR__
@@ -171,12 +176,14 @@ class Package:
         return next(lane for lane in self.config["lanes"] if lane["agent"] == agent)
 
 
-def run(shell: str, package: Package, body: str, *, missing=(), opened=(), tab_fails=False, extra_env=None):
+def run(shell: str, package: Package, body: str, *, missing=(), opened=(), tab_fails=False, extra_env=None,
+        program_exit=0):
     script = (
         HARNESS.replace("__LIBRARY__", quote(package.root / "WdWorkerLanes.ps1"))
         .replace("__MISSING__", ", ".join(quote(name) for name in missing))
         .replace("__OPEN__", ", ".join(quote(name) for name in opened))
         .replace("__TAB_FAILS__", "$true" if tab_fails else "$false")
+        .replace("__EXIT__", str(int(program_exit)))
         .replace("__BUNDLE__", quote(package.root))
         .replace("__ANCHOR__", quote(package.anchor))
         .replace("__BODY__", body)
@@ -594,6 +601,33 @@ def entry(shell: str, root: Path, *arguments: str):
          str(root / "start-wd-worker-lane.ps1"), *arguments],
         cwd=root, env=clean_env(), capture_output=True, text=True, timeout=120, check=False,
     )
+
+
+@pytest.mark.parametrize("agent", [GROK, GEMINI])
+def test_a_program_that_fails_is_reported_and_its_status_is_not_lost(tmp_path, shell, agent):
+    # A lane program that ends with a nonzero status is a failed start, never "ended".
+    package = Package(tmp_path)
+    report = run(shell, package, START.format(agent), program_exit=23)
+    assert kinds(report) == ["hold", "bridge", "program"]
+    assert report["error"] == (
+        f"worker lane program ended with exit code 23: {package.lane(agent)['cli']}")
+    assert report["value"] == []
+    clean = run(shell, package, START.format(agent))
+    assert clean["error"] is None and clean["value"][0]["state"] == "ended"
+
+
+def test_entry_script_hands_a_failed_program_status_on_as_the_window_status(tmp_path, shell):
+    package = Package(tmp_path)
+    # A sealed stand-in library whose lane start reports what the real one reports when the
+    # program ends with status 23.
+    package.put("WdWorkerLanes.ps1", (
+        "function Start-WdWorkerLane { param($BundleRoot, $ExpectedManifestHash, $Agent, $RunId) "
+        "throw 'worker lane program ended with exit code 23: agy' }\n").encode("utf-8"))
+    package.seal()
+    failed = entry(shell, package.root, "-Agent", GEMINI, "-ExpectedManifestHash", package.anchor)
+    assert failed.returncode == 23
+    assert f"Worker lane {GEMINI}: worker lane program ended with exit code 23: agy" in failed.stdout
+    assert "NOT prepared" not in failed.stdout
 
 
 def test_entry_script_refuses_outside_an_installed_package_and_on_a_changed_library(tmp_path, shell):

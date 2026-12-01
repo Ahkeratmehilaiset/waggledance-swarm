@@ -474,8 +474,14 @@ function Start-WdWorkerLane {
 
     Write-Host ("Worker lane {0}: starting {1}..." -f $Agent, [string]$lane.cli) -ForegroundColor Cyan
     # The program owns this window: its output is never captured here, or it would lose
-    # the console. The caller therefore runs this function as a plain statement.
+    # the console. The caller therefore runs this function as a plain statement, and the
+    # program's exit status is read from LASTEXITCODE instead.
+    $global:LASTEXITCODE = 0
     & $port.InvokeProgram $program @($lane.arguments | ForEach-Object { [string]$_ })
+    $exitCode = [int]$global:LASTEXITCODE
+    if ($exitCode -ne 0) {
+        throw ('worker lane program ended with exit code {0}: {1}' -f $exitCode, [string]$lane.cli)
+    }
     if ($PassThru) {
         return [pscustomobject]@{ agent = $Agent; state = 'ended'; role_file = $rolePath; run_id = $RunId }
     }

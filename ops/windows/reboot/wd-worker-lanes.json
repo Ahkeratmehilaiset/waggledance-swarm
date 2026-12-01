@@ -44,7 +44,7 @@
         "work_queue"
       ],
       "cli": "agy",
-      "start": "operator",
+      "start": "launcher",
       "environment": {},
       "arguments": [
         "--dangerously-skip-permissions",

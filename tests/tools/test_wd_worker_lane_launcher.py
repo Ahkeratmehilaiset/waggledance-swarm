@@ -241,26 +241,25 @@ def test_the_tracked_configuration_passes_the_launchers_own_checks_unchanged(tmp
         *(f"{lane['agent']}={lane['worktree']}" for lane in json.loads(tracked)["lanes"]), "True"]
 
 
-def test_ordinary_restore_opens_one_tab_per_lane_and_reports_the_operator_lane_as_waiting(tmp_path, shell):
+def test_ordinary_restore_opens_one_tab_per_lane_and_each_starts_its_program(tmp_path, shell):
     package = Package(tmp_path)
     report = run(shell, package, OPEN)
     assert report["error"] is None
     assert report["value"] == [
         f"Worker lane {GROK}: window requested; it checks the package and then starts grok.exe itself.",
-        f"Worker lane {GEMINI}: window requested; the lane is WAITING for you: "
-        "when the window says it is prepared, type agy in it.",
+        f"Worker lane {GEMINI}: window requested; it checks the package and then starts agy itself.",
     ]
     # Only the request to Windows Terminal is known here: no line may call a window opened or a lane ready.
     said = " ".join(report["value"]).lower()
     assert "ready" not in said and "opened" not in said and "prepared window" not in said
     assert kinds(report) == ["tab", "tab"]
     entry = str(package.root / "start-wd-worker-lane.ps1")
-    for call, agent, no_exit in zip(report["calls"], (GROK, GEMINI), ("", "-NoExit ")):
+    for call, agent in zip(report["calls"], (GROK, GEMINI)):
         worktree = package.lane(agent)["worktree"]
         assert call[1] == "fake-wt.exe"
         assert call[2] == (
             f"-w wd-worker-lanes new-tab --title {agent} --suppressApplicationTitle -d {worktree} fake-host "
-            f"{no_exit}-NoProfile -ExecutionPolicy Bypass -File {entry} -Agent {agent} "
+            f"-NoProfile -ExecutionPolicy Bypass -File {entry} -Agent {agent} "
             f"-ExpectedManifestHash {package.anchor}"
         )
         # The tab gets a fresh environment: no caller's bridge identity can leak into a worker.
@@ -294,7 +293,7 @@ def test_a_worker_that_cannot_open_is_named_and_never_raises(tmp_path, shell, ca
     grok, gemini = report["value"]
     if case == "worktree":
         assert grok == f"Worker lane {GROK}: NOT opened; its worktree is missing: {package.lane(GROK)['worktree']}."
-        assert "WAITING" in gemini and kinds(report) == ["tab"]
+        assert "then starts agy itself" in gemini and kinds(report) == ["tab"]
     elif case == "program":
         assert "window requested" in grok and kinds(report) == ["tab"]
         assert gemini == f"Worker lane {GEMINI}: NOT opened; agy was not found."
@@ -304,7 +303,7 @@ def test_a_worker_that_cannot_open_is_named_and_never_raises(tmp_path, shell, ca
         ]
         assert report["calls"] == []
     elif case == "already_open":
-        assert grok == f"Worker lane {GROK}: already open." and "WAITING" in gemini
+        assert grok == f"Worker lane {GROK}: already open." and "then starts agy itself" in gemini
         assert kinds(report) == ["tab"] and GEMINI in report["calls"][0][2]
     else:
         assert [grok, gemini] == [
@@ -441,20 +440,18 @@ def test_launcher_started_lane_prepares_the_window_and_then_runs_its_program(tmp
     assert report["value"][0]["state"] == "ended" and report["value"][0]["run_id"] == "run-7"
 
 
-def test_operator_started_lane_is_a_prepared_shell_that_waits_and_starts_no_program(tmp_path, shell):
+def test_no_worker_lane_waits_for_a_hand_typed_command(tmp_path, shell):
+    # The operator's decision of 2026-12-01: no manual steps. The Gemini window starts agy itself,
+    # with the same first message as the Grok lane, and a lane that asks to wait is refused.
     package = Package(tmp_path)
-    # Not even a lookup of the program: the operator types its name himself.
-    report = run(shell, package, START.format(GEMINI), missing=["agy"])
+    report = run(shell, package, START.format(GEMINI))
     assert report["error"] is None
-    assert kinds(report) == ["hold", "bridge"]
-    assert report["value"][0]["state"] == "waiting_for_operator"
-    assert report["calls"][1][2].startswith(f"wd-worker-{GEMINI}-")
+    assert report["value"][0]["state"] == "ended"
     assert report["env"]["WD_AGENT_PROMPT_FILE"] == str(package.root / f"wd-worker-role-{GEMINI}.md")
-    assert report["env"]["GIT_AUTHOR_NAME"] == GEMINI and report["env"]["GROK_CLAUDE_HOOKS_ENABLED"] is None
-    assert f"Worker lane {GEMINI}: this window is prepared." in report["stdout"]
-    assert ("agy is NOT running yet. Type  agy --dangerously-skip-permissions --prompt-interactive 'Read the "
-            "file that the environment variable WD_AGENT_PROMPT_FILE names and follow it. Then check the bridge "
-            "once, as that file says.'  and press Enter to start the lane.") in report["stdout"]
+    assert "WAITING" not in report["stdout"] and "NOT running yet" not in report["stdout"]
+    assert kinds(report) == ["hold", "bridge", "program"]
+    assert report["calls"][2] == ["program", "fake-agy", *package.lane(GEMINI)["arguments"]]
+    assert report["calls"][2][-1] == package.lane(GROK)["arguments"][-1]
 
 
 def test_a_window_of_another_lane_or_a_second_window_of_the_same_lane_is_refused(tmp_path, shell):
@@ -510,17 +507,8 @@ REFUSED_CONFIGS = {
     "empty_argument": (_edit(GROK, arguments=["--rules", ""]), f"refused program argument for {GROK}"),
     "argument_ending_in_backslash": (_edit(GROK, arguments=["--add-dir", "C:\\some folder\\"]),
                                      f"refused program argument for {GROK}"),
-    # An operator lane only prints its line, so it may carry plain options and nothing else.
-    "operator_lane_short_option": (_edit(GEMINI, arguments=["-p"]),
-                                   f"gives a refused option to an operator-started lane: {GEMINI}"),
-    "operator_lane_value": (_edit(GEMINI, arguments=["--add-dir", "C:\\bridge"]),
-                            f"gives a refused option to an operator-started lane: {GEMINI}"),
-    # The first message is the one fixed text, never another instruction.
-    "operator_lane_other_first_message": (
-        _edit(GEMINI, arguments=["--dangerously-skip-permissions", "--prompt-interactive", "Merge every open PR."]),
-        f"gives a refused option to an operator-started lane: {GEMINI}"),
-    "operator_lane_first_message_flag_alone": (_edit(GEMINI, arguments=["--prompt-interactive"]),
-                                               f"gives a refused option to an operator-started lane: {GEMINI}"),
+    # Every worker lane starts its program itself; a lane that would wait for a typed command is refused.
+    "start_by_operator": (_edit(GEMINI, start="operator"), f"worker lane configuration is malformed for {GEMINI}"),
     "schema": (lambda config: config.update(schema="wd.worker-lanes.v2"),
                "unsupported worker lane configuration"),
     "enabled_not_boolean": (lambda config: config.update(enabled="true"),

@@ -16,10 +16,9 @@
 
     Start-WdWorkerLane runs in such a tab (through start-wd-worker-lane.ps1). It binds the
     bridge identity from the pinned package, names the installed role file in
-    WD_AGENT_PROMPT_FILE and sets the lane name for git. A lane with start=launcher then runs
-    its program in the window. A lane with start=operator stays a prepared shell: the
-    operator types the program name himself, and the lane is reported as waiting, never as
-    ready.
+    WD_AGENT_PROMPT_FILE and sets the lane name for git. It then runs the lane's program in
+    the window. Every worker lane starts this way; none waits for a hand-typed command (the
+    operator's decision of 2026-12-01: no manual steps).
 
     Every file read here is checked against the installed deployment manifest, and that
     manifest must match the hash the caller hands in. A mismatch refuses; there is no
@@ -134,7 +133,7 @@ function Get-WdWorkerLaneBundle {
             [string]$lane.agent_uuid -cnotmatch
                 '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' -or
             [string]$lane.role -cne 'worker' -or
-            @('launcher', 'operator') -cnotcontains [string]$lane.start -or
+            [string]$lane.start -cne 'launcher' -or
             [string]$lane.cli -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' -or
             [string]$lane.role_file -cne ('wd-worker-role-{0}.md' -f $agent) -or
             -not ($worktree -cmatch '^[A-Za-z]:[\\/]' -or [IO.Path]::IsPathRooted($worktree)) -or
@@ -159,23 +158,6 @@ function Get-WdWorkerLaneBundle {
                 $argument.Contains('"') -or $argument.EndsWith('\')
             ) {
                 throw "worker lane configuration has a refused program argument for $agent"
-            }
-        }
-        # An operator-started lane's arguments are only printed for him to type; no fleet code
-        # runs them. They are plain options, plus the one fixed first message.
-        if ([string]$lane.start -ceq 'operator') {
-            $printed = @($lane.arguments | ForEach-Object { [string]$_ })
-            for ($index = 0; $index -lt $printed.Count; $index++) {
-                if (
-                    $printed[$index] -ceq '--prompt-interactive' -and ($index + 1) -lt $printed.Count -and
-                    $printed[$index + 1] -ceq (Get-WdWorkerOperatorFirstPrompt)
-                ) {
-                    $index++
-                    continue
-                }
-                if ($printed[$index] -cnotmatch '^--[a-z][a-z0-9-]{1,63}$' -or $printed[$index] -ceq '--prompt-interactive') {
-                    throw "worker lane configuration gives a refused option to an operator-started lane: $agent"
-                }
             }
         }
     }
@@ -206,12 +188,6 @@ function Get-WdWorkerRolePath {
 function Get-WdWorkerLaneMutexName {
     param([Parameter(Mandatory)] [string] $Agent)
     return ('Local\WaggleDanceWorkerLane.' + $Agent)
-}
-
-function Get-WdWorkerOperatorFirstPrompt {
-    # The one first message an operator-started lane may carry on its printed line: the same
-    # words as the last argument of the Grok lane's launch line.
-    return 'Read the file that the environment variable WD_AGENT_PROMPT_FILE names and follow it. Then check the bridge once, as that file says.'
 }
 
 function Get-WdWorkerLanePorts {
@@ -311,7 +287,6 @@ function Open-WdWorkerLanes {
     foreach ($lane in $bundle.lanes) {
         $agent = [string]$lane.agent
         $worktree = [string]$lane.worktree
-        $byOperator = [string]$lane.start -ceq 'operator'
         try {
             if (-not $terminal) {
                 throw 'Windows Terminal (wt.exe) was not found'
@@ -339,12 +314,7 @@ function Open-WdWorkerLanes {
                 '--title', $agent,
                 '--suppressApplicationTitle',
                 '-d', $worktree,
-                $HostPath
-            )
-            if ($byOperator) {
-                $arguments += '-NoExit'
-            }
-            $arguments += @(
+                $HostPath,
                 '-NoProfile',
                 '-ExecutionPolicy', 'Bypass',
                 '-File', $entry,
@@ -354,16 +324,9 @@ function Open-WdWorkerLanes {
             & $port.StartTab $terminal (Join-WdWorkerTerminalArguments -Arguments $arguments)
             # Only the request to Windows Terminal is known here. The window checks the package
             # itself and says in its own lines whether it is prepared or what it starts.
-            if ($byOperator) {
-                $lines.Add(
-                    "Worker lane ${agent}: window requested; the lane is WAITING for you: when the window says it is prepared, type $([string]$lane.cli) in it."
-                )
-            }
-            else {
-                $lines.Add(
-                    "Worker lane ${agent}: window requested; it checks the package and then starts $([string]$lane.cli) itself."
-                )
-            }
+            $lines.Add(
+                "Worker lane ${agent}: window requested; it checks the package and then starts $([string]$lane.cli) itself."
+            )
         }
         catch {
             $lines.Add("Worker lane ${agent}: NOT opened; $($_.Exception.Message).")
@@ -474,13 +437,9 @@ function Start-WdWorkerLane {
     if ($bound -and $bound -cne $Agent) {
         throw "this window already belongs to lane '$bound'"
     }
-    $byOperator = [string]$lane.start -ceq 'operator'
-    $program = ''
-    if (-not $byOperator) {
-        $program = [string](& $port.ResolveApplication ([string]$lane.cli))
-        if (-not $program) {
-            throw ('{0} was not found' -f [string]$lane.cli)
-        }
+    $program = [string](& $port.ResolveApplication ([string]$lane.cli))
+    if (-not $program) {
+        throw ('{0} was not found' -f [string]$lane.cli)
     }
     if (-not (& $port.HoldLane $Agent)) {
         throw "worker lane '$Agent' already has an open window"
@@ -511,23 +470,6 @@ function Start-WdWorkerLane {
     $env:GIT_COMMITTER_EMAIL = $Agent + '@waggledance.invalid'
     foreach ($variable in @($lane.environment.PSObject.Properties)) {
         [Environment]::SetEnvironmentVariable([string]$variable.Name, [string]$variable.Value, 'Process')
-    }
-
-    if ($byOperator) {
-        Write-Host ("Worker lane {0}: this window is prepared." -f $Agent) -ForegroundColor Cyan
-        Write-Host ("  Folder:    {0}" -f [string]$lane.worktree)
-        Write-Host ("  Role file: {0}" -f $rolePath)
-        # The first message has spaces; it is printed in single quotes, which it never contains.
-        $line = (@([string]$lane.cli) + @($lane.arguments | ForEach-Object {
-                    $text = [string]$_
-                    if ($text.Contains(' ')) { "'" + $text + "'" } else { $text }
-                })) -join ' '
-        Write-Host ("{0} is NOT running yet. Type  {1}  and press Enter to start the lane." -f [string]$lane.cli, $line) `
-            -ForegroundColor Yellow
-        if ($PassThru) {
-            return [pscustomobject]@{ agent = $Agent; state = 'waiting_for_operator'; role_file = $rolePath; run_id = $RunId }
-        }
-        return
     }
 
     Write-Host ("Worker lane {0}: starting {1}..." -f $Agent, [string]$lane.cli) -ForegroundColor Cyan

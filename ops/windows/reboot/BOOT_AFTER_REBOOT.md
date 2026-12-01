@@ -601,16 +601,14 @@ login.
   permission questions (`--always-approve` and `--no-plan`, the operator's decision of
   2026-11-30: no worker lane stops at a question, as the Claude lanes do not), and with no
   deny rows (his decision of 2026-12-01).
-- `gemini-build-1`: its window is only prepared (bridge identity, role file, git name).
-  No fleet code starts Antigravity, wakes it, writes its input or reads its output. Type
-  the line the window prints to start the lane: `agy --dangerously-skip-permissions
-  --prompt-interactive '<first message>'`. The first message is the same fixed text as the
-  last argument of the Grok lane's launch line, and it is part of the line the operator
-  types himself. agy loads the worktree's `AGENTS.md` as a rule file, and its worker lane
-  section points the lane at its installed role file. It runs without permission questions
-  and with no deny list, trusted as the Claude lanes are (the operator's decisions of
-  2026-11-30 and 2026-12-01). Until he types the line, the start reports the lane as
-  waiting, not as ready.
+- `gemini-build-1`: its window starts Antigravity itself, in the lane's own worktree:
+  `agy --dangerously-skip-permissions --prompt-interactive '<first message>'`, where the
+  first message is the same fixed text as the last argument of the Grok lane's launch line.
+  Nothing is typed by hand (the operator's decision of 2026-12-01: no manual steps). agy
+  loads the worktree's `AGENTS.md` as a rule file, and its worker lane section points the
+  lane at its installed role file. It runs without permission questions and with no deny
+  list, trusted as the Claude lanes are (the operator's decisions of 2026-11-30 and
+  2026-12-01).
   It reads the whole bridge on its own schedule and takes work only from requests that
   `codex-lead-1` or `fable-5` address to it. Google's pages neither forbid nor approve an
   agent working from a task board written mostly by other AI agents; the operator took that
@@ -618,8 +616,7 @@ login.
 
 The start only asks Windows Terminal for each window, so its line says `window requested`.
 Each window then checks the package itself and says in its own first lines whether it is
-prepared. A window that prints `this window is NOT prepared` in red is not a lane: start no
-agent program in it.
+prepared. A window that prints `this window is NOT prepared` in red started no lane.
 
 A worker lane that cannot open is named in one line, and the fleet start still succeeds.
 The reasons are a missing worktree, a program that is not installed, a missing Windows

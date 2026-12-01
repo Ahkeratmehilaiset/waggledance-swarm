@@ -161,8 +161,22 @@ function Get-WdWorkerLaneBundle {
                 throw "worker lane configuration has a refused program argument for $agent"
             }
         }
-        if ([string]$lane.start -ceq 'operator' -and @($lane.arguments).Count -ne 0) {
-            throw "worker lane configuration gives arguments to an operator-started lane: $agent"
+        # An operator-started lane's arguments are only printed for him to type; no fleet code
+        # runs them. They are plain options, plus the one fixed first message.
+        if ([string]$lane.start -ceq 'operator') {
+            $printed = @($lane.arguments | ForEach-Object { [string]$_ })
+            for ($index = 0; $index -lt $printed.Count; $index++) {
+                if (
+                    $printed[$index] -ceq '--prompt-interactive' -and ($index + 1) -lt $printed.Count -and
+                    $printed[$index + 1] -ceq (Get-WdWorkerOperatorFirstPrompt)
+                ) {
+                    $index++
+                    continue
+                }
+                if ($printed[$index] -cnotmatch '^--[a-z][a-z0-9-]{1,63}$' -or $printed[$index] -ceq '--prompt-interactive') {
+                    throw "worker lane configuration gives a refused option to an operator-started lane: $agent"
+                }
+            }
         }
     }
 
@@ -192,6 +206,12 @@ function Get-WdWorkerRolePath {
 function Get-WdWorkerLaneMutexName {
     param([Parameter(Mandatory)] [string] $Agent)
     return ('Local\WaggleDanceWorkerLane.' + $Agent)
+}
+
+function Get-WdWorkerOperatorFirstPrompt {
+    # The one first message an operator-started lane may carry on its printed line: the same
+    # words as the last argument of the Grok lane's launch line.
+    return 'Read the file that the environment variable WD_AGENT_PROMPT_FILE names and follow it. Then check the bridge once, as that file says.'
 }
 
 function Get-WdWorkerLanePorts {
@@ -497,7 +517,12 @@ function Start-WdWorkerLane {
         Write-Host ("Worker lane {0}: this window is prepared." -f $Agent) -ForegroundColor Cyan
         Write-Host ("  Folder:    {0}" -f [string]$lane.worktree)
         Write-Host ("  Role file: {0}" -f $rolePath)
-        Write-Host ("{0} is NOT running yet. Type  {0}  and press Enter to start the lane." -f [string]$lane.cli) `
+        # The first message has spaces; it is printed in single quotes, which it never contains.
+        $line = (@([string]$lane.cli) + @($lane.arguments | ForEach-Object {
+                    $text = [string]$_
+                    if ($text.Contains(' ')) { "'" + $text + "'" } else { $text }
+                })) -join ' '
+        Write-Host ("{0} is NOT running yet. Type  {1}  and press Enter to start the lane." -f [string]$lane.cli, $line) `
             -ForegroundColor Yellow
         if ($PassThru) {
             return [pscustomobject]@{ agent = $Agent; state = 'waiting_for_operator'; role_file = $rolePath; run_id = $RunId }

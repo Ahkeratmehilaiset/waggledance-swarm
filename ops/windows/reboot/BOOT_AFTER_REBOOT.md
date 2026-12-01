@@ -607,8 +607,7 @@ command that is built at run time or run from a script file, and the rows that n
 subcommand also miss `gh.exe` and a full path to the program. The row for joined short
 flags catches one letter before `f` (`-uf`), not two (`-vuf`). The rows cover shell commands
 only: what a worker lane must never read is a rule of its role file, and no row prevents a
-read. `gemini-build-1` gets no launch line from the fleet, so its deny list is kept in its
-own Antigravity settings.
+read. `gemini-build-1` has no deny list: the operator decided on 2026-12-01 not to fence it in.
 
 That the rows are on the launch line shows only that the program accepted them. Whether a
 session applies them is seen in the lane's first task, before it gets any other work. The
@@ -666,8 +665,19 @@ gh gist --help
   guide says the deny rows above still refuse in this mode; that is expected, not yet
   observed, until the first-session check above shows each row refused.
 - `gemini-build-1`: its window is only prepared (bridge identity, role file, git name).
-  No fleet code starts Antigravity. Type `agy` in that window to start the lane. Until
-  then the start reports the lane as waiting, not as ready.
+  No fleet code starts Antigravity, wakes it, writes its input or reads its output. Type
+  the line the window prints to start the lane: `agy --dangerously-skip-permissions
+  --prompt-interactive '<first message>'`. The first message is the same fixed text as the
+  last argument of the Grok lane's launch line, and it is part of the line the operator
+  types himself. agy loads the worktree's `AGENTS.md` as a rule file, and its worker lane
+  section points the lane at its installed role file. It runs without permission questions
+  and with no deny list, trusted as the Claude lanes are (the operator's decisions of
+  2026-11-30 and 2026-12-01). Until he types the line, the start reports the lane as
+  waiting, not as ready.
+  It reads the whole bridge on its own schedule and takes work only from requests that
+  `codex-lead-1` or `fable-5` address to it. Google's pages neither forbid nor approve an
+  agent working from a task board written mostly by other AI agents; the operator took that
+  risk to his Google account on 2026-12-01.
 
 The start only asks Windows Terminal for each window, so its line says `window requested`.
 Each window then checks the package itself and says in its own first lines whether it is

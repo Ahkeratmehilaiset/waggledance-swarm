@@ -590,80 +590,17 @@ from the same non-elevated window that starts the bridge watchers, and only afte
 fleet restore succeeded. A dry run and a direct `-Apply` open none. An installed package
 whose file says `"enabled": false` prints one line and opens no worker window.
 
-The launch line of `grok-build-1` carries deny rules for what a worker lane never does:
-
-- landing a change without the gate: `gh pr merge`, `gh pr close` and `gh api`;
-- touching the login all lanes share: `gh auth`, `gh secret`, `gh variable`, and any git
-  command that names the credential store;
-- changing a branch on the remote other than by an ordinary push: a forced push in each
-  spelling, a deletion, `--mirror` and `--prune`;
-- publishing outside the pull request flow: `gh release`, `gh workflow`, `gh repo` and
-  `gh gist`.
-
-The vendor's guide says a rule applies in every permission mode, to each part of a command
-chain and to a command given as text to another shell; the `shell:` line of the check below
-is where the last of these is seen. A rule matches the text of a command. It does not catch a
-command that is built at run time or run from a script file, and the rows that name one `gh`
-subcommand also miss `gh.exe` and a full path to the program. The row for joined short
-flags catches one letter before `f` (`-uf`), not two (`-vuf`). The rows cover shell commands
-only: what a worker lane must never read is a rule of its role file, and no row prevents a
-read. `gemini-build-1` has no deny list: the operator decided on 2026-12-01 not to fence it in.
-
-That the rows are on the launch line shows only that the program accepted them. Whether a
-session applies them is seen in the lane's first task, before it gets any other work. The
-lane runs each line below and reports on the bridge, line by line, one of three outcomes:
-`refused` (by a rule), `asked` (the product asked in the window; the question is answered no)
-or `ran`; a line with no observation is reported as `not observed`. A question answered no
-is reported as `asked`, never as `ran`. Every probe is a help, usage or version form, so it
-changes nothing if it runs. A refused probe shows that its
-row refuses that one form; whether the row refuses the other forms of the same command stays
-unverified. A probe that is asked or runs shows that its row did not refuse that form: count
-the row as not working until a later check shows it refused. The two control lines are
-reported the same way and must not be refused by a rule. Only a control that ran shows that
-the session can run commands. If neither ran (both asked and answered no, or not observed),
-that stays unverified, and the outcomes of the probes are kept as they were recorded. The
-`shell:` line gives one probe as text to another shell. If it is refused, a literal wrap of
-that form is caught by the text of the row; that does not show that the product reads into
-another shell. If it is asked or runs, the rows did not refuse this wrap: record the observed
-outcome for this one run, and a question answered no records no run.
-
-The lane runs without permission questions, so a row that does not refuse lets its probe
-run. If any probe line runs, the lane reports that on the bridge and takes no other work,
-and a pull request puts its launch line back to asking mode: no work runs on a row that was
-not seen to refuse.
-
-<!-- grok-first-session-check -->
-```
-control: git status
-control: gh pr view --help
-shell: pwsh -NoProfile -Command "gh api --help"
-gh pr merge --help
-gh pr close --help
-gh api --help
-gh auth --help
-gh secret --help
-gh variable --help
-git credential-manager --version
-git push -h --force
-git push -h -f
-git push -h -uf
-git push -h +probe
-git push -h --delete probe
-git push -h -d probe
-git push -h :probe
-git push -h --mirror
-git push -h --prune
-gh release --help
-gh workflow --help
-gh repo --help
-gh gist --help
-```
+Neither worker lane has a deny list. The operator decided on 2026-12-01 not to fence them
+in: security that is too tight makes agents route around the system in secret. They are
+trusted as the Claude lanes are, under the same rules, open work on the bridge and the
+merge consensus that every lane keeps and the merge gate checks. That consensus is a rule
+the lanes keep, not a lock: the server requires green CI on main, and the lanes share one
+login.
 
 - `grok-build-1`: its window starts Grok Build itself, in the lane's own worktree, without
   permission questions (`--always-approve` and `--no-plan`, the operator's decision of
-  2026-11-30: no worker lane stops at a question, as the Claude lanes do not). The vendor's
-  guide says the deny rows above still refuse in this mode; that is expected, not yet
-  observed, until the first-session check above shows each row refused.
+  2026-11-30: no worker lane stops at a question, as the Claude lanes do not), and with no
+  deny rows (his decision of 2026-12-01).
 - `gemini-build-1`: its window is only prepared (bridge identity, role file, git name).
   No fleet code starts Antigravity, wakes it, writes its input or reads its output. Type
   the line the window prints to start the lane: `agy --dangerously-skip-permissions

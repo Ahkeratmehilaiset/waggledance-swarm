@@ -223,9 +223,9 @@ def test_dormant_package_opens_no_window_and_prepares_no_lane(tmp_path, shell):
         assert started["calls"] == [] and started["env"]["WD_AGENT_PROMPT_FILE"] is None
 
 
-def test_the_tracked_configuration_ships_dormant():
-    # PR 1 installs the files; the lanes start only after the Grok deny rules are reviewed too.
-    assert json.loads((REBOOT / "wd-worker-lanes.json").read_text(encoding="utf-8"))["enabled"] is False
+def test_the_tracked_configuration_ships_enabled():
+    # Enabled together with the deny rows of the Grok lane; test_wd_worker_lanes.py pins the rows.
+    assert json.loads((REBOOT / "wd-worker-lanes.json").read_text(encoding="utf-8"))["enabled"] is True
 
 
 def test_the_tracked_configuration_passes_the_launchers_own_checks_unchanged(tmp_path, shell):
@@ -238,7 +238,7 @@ def test_the_tracked_configuration_passes_the_launchers_own_checks_unchanged(tmp
     report = run(shell, package, body)
     assert report["error"] is None
     assert report["value"] == [
-        *(f"{lane['agent']}={lane['worktree']}" for lane in json.loads(tracked)["lanes"]), "False"]
+        *(f"{lane['agent']}={lane['worktree']}" for lane in json.loads(tracked)["lanes"]), "True"]
 
 
 def test_ordinary_restore_opens_one_tab_per_lane_and_reports_the_operator_lane_as_waiting(tmp_path, shell):
@@ -750,6 +750,38 @@ def test_the_lanes_program_gets_the_console_itself_and_not_a_pipe(tmp_path, shel
     )
     assert result.returncode == 0
     assert seen.read_text(encoding="utf-8") == "True True True"
+
+
+ARGV_PROBE = "import sys, json; open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(sys.argv[2:]))"
+
+
+def test_the_tracked_launch_line_reaches_the_program_argument_for_argument(tmp_path, shell):
+    """A deny row holds spaces, stars, brackets and a plus, and must arrive as the one argument it is.
+
+    The real program port runs this Python in place of Grok Build, and Python records what it was given.
+    """
+    tracked = json.loads((REBOOT / "wd-worker-lanes.json").read_text(encoding="utf-8"))["lanes"][0]["arguments"]
+    assert tracked.count("--deny") >= 4
+    seen = tmp_path / "argv.json"
+    package = Package(tmp_path, edit=_edit(GROK, arguments=["-I", "-B", "-c", ARGV_PROBE, str(seen), *tracked]))
+    window = tmp_path / "window.ps1"
+    window.write_text("\n".join([
+        "$ErrorActionPreference = 'Stop'",
+        ". " + quote(package.root / "WdWorkerLanes.ps1"),
+        "$ports = @{",
+        "    ResolveApplication = { param($Name) return " + quote(sys.executable) + " }",
+        "    HoldLane           = { param($Agent) return $true }",
+        "    InitializeBridge   = { param($Bundle, $Lane, $RunId) }",
+        "}",
+        f"Start-WdWorkerLane -BundleRoot {quote(package.root)} -ExpectedManifestHash {quote(package.anchor)} "
+        f"-Agent {quote(GROK)} -Ports $ports",
+    ]), encoding="utf-8-sig")
+    result = subprocess.run(
+        [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(window)],
+        cwd=tmp_path, env=clean_env(), capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert json.loads(seen.read_text(encoding="utf-8")) == tracked
 
 
 def test_the_entry_script_runs_the_lane_as_a_plain_statement():

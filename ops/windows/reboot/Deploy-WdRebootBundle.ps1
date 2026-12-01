@@ -1919,6 +1919,8 @@ foreach ($required in @(
         'WdWorkerLanes.ps1',
         'start-wd-worker-lane.ps1',
         'wd-worker-lanes.json',
+        'wd-worker-role-grok-build-1.md',
+        'wd-worker-role-gemini-build-1.md',
         'Resolve-WdGrokModel.ps1',
         'Register-WdScheduledTasks.ps1',
         'Set-WdTaskConsoleContainment.ps1',

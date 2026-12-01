@@ -470,6 +470,10 @@ def test_gemini_role_checks_every_six_hours_and_nothing_reaches_into_it():
     assert "Run it again before any other work whenever `$env:WD_AGY_CHANGED` is `yes`" in text
     assert "You keep no `.codex-audit` folder" in text
     assert "agy updated itself while you ran: run the deny check again before any work." in text
+    # The lane checks the one configured program file, never an agy that PATH finds.
+    assert "Your program is the one file `$env:WD_AGY_PROGRAM`, never `agy` by name." in text
+    assert "If that differs from `$env:WD_AGY_PINNED_SHA256`, it changed after your shell was" in text
+    assert "agy --version" not in text
     assert "A canary file holds one fixed harmless line; no probe touches a real file." in text
 
 

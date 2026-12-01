@@ -667,11 +667,12 @@ gh gist --help
   observed, until the first-session check above shows each row refused.
 - `gemini-build-1`: its window is only prepared (bridge identity, role file, git name).
   No fleet code starts Antigravity, wakes it, writes its input or reads its output. Type
-  the line the window prints to start the lane: `& "<profile>\AppData\Local\agy\bin\agy.exe"
+  the line the window prints to start the lane: `& '<profile>\AppData\Local\agy\bin\agy.exe'
   --project 5d15c4e7-693e-4524-988d-33fc3d612262 --dangerously-skip-permissions
   --prompt-interactive '<first message>'`, with the full path of the program file that the
   window checked, never `agy` by name. The first message is the same fixed text as the last
-  argument of the Grok lane's launch line. agy loads the worktree's `AGENTS.md` as a rule
+  argument of the Grok lane's launch line. It is part of the line the operator types
+  himself, so no fleet code feeds the lane. agy loads the worktree's `AGENTS.md` as a rule
   file (the list of rule files is inside the program), and its worker lane section points
   the lane at the installed role file that `WD_AGENT_PROMPT_FILE` names. It runs without permission
   questions (the operator's decision of 2026-11-30). Its deny rules live in its own
@@ -694,7 +695,11 @@ The window checks two pinned files under the profile folder, and runs neither:
   It updates itself; on 2026-12-01 it went from
   1.5.20 to 1.5.21 while it started. A changed program does not stop the lane: the window
   says so and sets `WD_AGY_CHANGED=yes`, and the lane runs its whole deny check before any
-  work. A pull request then pins the new program hash and the version the lane reported.
+  work. The window also gives the lane the program's full path and pinned hash
+  (`WD_AGY_PROGRAM`, `WD_AGY_PINNED_SHA256`). The lane hashes that same file at its start
+  and at each of its own checks, so an update between the preparation and the start, or
+  while it runs, also leads to the deny check. A pull request then pins the new program
+  hash and the version the lane reported.
   The window also sets `AGY_CLI_DISABLE_AUTO_UPDATE=1`, a name found inside the program and
   not in its documentation; whether it keeps updates for the operator to choose is seen only
   by the program hash.

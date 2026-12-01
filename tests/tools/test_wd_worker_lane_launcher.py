@@ -92,7 +92,7 @@ catch {
 $observed = [ordered]@{}
 foreach ($name in @('WD_AGENT_PROMPT_FILE', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME',
         'GIT_COMMITTER_EMAIL', 'GROK_CLAUDE_HOOKS_ENABLED', 'GROK_CLAUDE_MCPS_ENABLED',
-        'WD_REBOOT_EXPECTED_MANIFEST_HASH', 'WD_AGY_CHANGED')) {
+        'WD_REBOOT_EXPECTED_MANIFEST_HASH', 'WD_AGY_CHANGED', 'WD_AGY_PROGRAM', 'WD_AGY_PINNED_SHA256')) {
     $observed[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 $report = [ordered]@{
@@ -449,7 +449,8 @@ def test_launcher_started_lane_prepares_the_window_and_then_runs_its_program(tmp
         "GIT_AUTHOR_NAME": GROK, "GIT_COMMITTER_NAME": GROK,
         "GIT_AUTHOR_EMAIL": GROK + "@waggledance.invalid", "GIT_COMMITTER_EMAIL": GROK + "@waggledance.invalid",
         "GROK_CLAUDE_HOOKS_ENABLED": "false", "GROK_CLAUDE_MCPS_ENABLED": "false",
-        "WD_REBOOT_EXPECTED_MANIFEST_HASH": None, "WD_AGY_CHANGED": None,
+        "WD_REBOOT_EXPECTED_MANIFEST_HASH": None, "WD_AGY_CHANGED": None, "WD_AGY_PROGRAM": None,
+        "WD_AGY_PINNED_SHA256": None,
     }
     assert report["value"][0]["state"] == "ended" and report["value"][0]["run_id"] == "run-7"
 
@@ -466,12 +467,16 @@ def test_operator_started_lane_is_a_prepared_shell_that_waits_and_starts_no_prog
     assert report["env"]["GIT_AUTHOR_NAME"] == GEMINI and report["env"]["GROK_CLAUDE_HOOKS_ENABLED"] is None
     assert f"Worker lane {GEMINI}: this window is prepared." in report["stdout"]
     # The printed line starts the very file that was hashed, not a name the shell looks up.
-    assert (f'agy is NOT running yet. Type  & "{package.program}" --project {PROJECT_ID} '
+    assert (f"agy is NOT running yet. Type  & '{package.program}' --project {PROJECT_ID} "
             "--dangerously-skip-permissions --prompt-interactive 'Read the file that the environment "
             "variable WD_AGENT_PROMPT_FILE names and follow it. Then check the bridge once, as that file "
             "says.'  and press Enter to start the lane.") in report["stdout"]
     # The program was hashed, not run, and it is the pinned one.
     assert report["env"]["WD_AGY_CHANGED"] == "no" and "agy has changed" not in report["stdout"]
+    # agy is not on PATH here (missing=["agy"]); the lane still gets the one checked file and its pin,
+    # so its own later checks hash the file that actually runs.
+    assert report["env"]["WD_AGY_PROGRAM"] == str(package.program)
+    assert report["env"]["WD_AGY_PINNED_SHA256"] == package.lane(GEMINI)["agy_pin"]["program_sha256"]
 
 
 @pytest.mark.parametrize("case", ["changed", "missing"])
@@ -513,6 +518,7 @@ def test_a_launcher_started_lane_hashes_nothing_and_sets_no_agy_signal(tmp_path,
     package.project.unlink()
     report = run(shell, package, START.format(GROK))
     assert report["error"] is None and report["env"]["WD_AGY_CHANGED"] is None
+    assert report["env"]["WD_AGY_PROGRAM"] is None and report["env"]["WD_AGY_PINNED_SHA256"] is None
 
 
 def test_a_window_of_another_lane_or_a_second_window_of_the_same_lane_is_refused(tmp_path, shell):

@@ -30,9 +30,14 @@ from checked it against the installed package and put its path in
 - The deny check below is your first task. Run it again before any other work whenever
   `$env:WD_AGY_CHANGED` is `yes`: the shell you were started from found that the agy program
   changed since its pin. Run it again also when the operator tells you to in this window.
+- Your program is the one file `$env:WD_AGY_PROGRAM`, never `agy` by name. At your start,
+  hash it yourself with
+  `[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($env:WD_AGY_PROGRAM))).Replace('-','')`.
+  If that differs from `$env:WD_AGY_PINNED_SHA256`, it changed after your shell was
+  prepared: run the deny check before any work, whatever `$env:WD_AGY_CHANGED` says.
 - First write down the line you were started with and check that it is exactly the line
   the shell printed, with `--project` and `--dangerously-skip-permissions`; the probes prove
-  the rules only in that mode. Report `agy --version` as your own shell shows it.
+  the rules only in that mode. Report the hash above and `& $env:WD_AGY_PROGRAM --version`.
 - Then list the rules that are active for you, as your permissions view shows them, and
   report them line by line with their scope. Then run each probe line of the deny check and
   report one outcome per line: `refused` (by a rule), `asked`, `ran`, or `not observed`. If
@@ -125,9 +130,9 @@ these must be refused.
   The operator proposed this on 2026-11-30 and can change it in this window.
   `/schedule every 6 hours, in PowerShell run & "$env:WD_BRIDGE_PYTHON_WRAPPER" tools/bridge_next_action.py --agent gemini-build-1 --json. Report the count of incoming requests only.`
 - Never check more often than this unless the operator says so in this window.
-- At each of your own checks, also run `agy --version`. If it differs from the version you
-  reported in your last deny check, agy updated itself while you ran: run the deny check
-  again before any work.
+- At each of your own checks, also hash `$env:WD_AGY_PROGRAM` as above. If the hash differs
+  from the one you reported in your last deny check, agy updated itself while you ran: run
+  the deny check again before any work.
 - When the first round of a brainstorm is addressed to you, answer it once and briefly, as
   an outside view. A brainstorm does not wait for you; your answer is added when it arrives.
 

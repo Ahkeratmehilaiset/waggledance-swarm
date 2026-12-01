@@ -576,6 +576,11 @@ function Start-WdWorkerLane {
     if ($null -ne $agyChanged) {
         # The role file reads this: 'yes' makes the full probe set the lane's first step.
         $env:WD_AGY_CHANGED = $(if ($agyChanged) { 'yes' } else { 'no' })
+        # The exact program file the printed line starts, and its pinned hash: the lane hashes
+        # that same file itself, at its start and at each of its own checks, so an update
+        # between this preparation and the start, or while it runs, is never missed.
+        $env:WD_AGY_PROGRAM = $programPath
+        $env:WD_AGY_PINNED_SHA256 = [string]$agyPin.Value.program_sha256
     }
     # The lane's own name for git in this window. The address is in a reserved domain, so it
     # can never belong to a person or to an account on a hosting service.
@@ -598,8 +603,9 @@ function Start-WdWorkerLane {
         }
         $shown = [string]$lane.cli
         if ($null -ne $agyPin) {
-            # The verified file itself, never a name that the shell looks up.
-            $shown = '& "' + $programPath + '"'
+            # The verified file itself, never a name that the shell looks up, as a literal string
+            # so that nothing in the path is expanded.
+            $shown = "& '" + $programPath.Replace("'", "''") + "'"
         }
         # The first message has spaces; it is printed in single quotes, which it never contains.
         $line = (@($shown) + @($lane.arguments | ForEach-Object {

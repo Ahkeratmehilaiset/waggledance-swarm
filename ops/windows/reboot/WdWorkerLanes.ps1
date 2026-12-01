@@ -161,11 +161,42 @@ function Get-WdWorkerLaneBundle {
                 throw "worker lane configuration has a refused program argument for $agent"
             }
         }
+        # The pinned Antigravity project of an operator lane: its rules file and the program,
+        # both relative to the user's profile folder. Only the agy operator lane may carry one.
+        $pinProperty = $lane.PSObject.Properties['agy_pin']
+        $pinnedProject = ''
+        if ($null -ne $pinProperty) {
+            $pin = $pinProperty.Value
+            $pinNames = @($pin.PSObject.Properties | ForEach-Object { [string]$_.Name } | Sort-Object)
+            $pinMatch = [regex]::Match([string]$pin.project_file,
+                '^\.gemini/config/projects/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$')
+            if (
+                [string]$lane.start -cne 'operator' -or [string]$lane.cli -cne 'agy' -or
+                ($pinNames -join ',') -cne 'program_file,program_sha256,program_version,project_file,project_sha256' -or
+                -not $pinMatch.Success -or
+                [string]$pin.project_sha256 -cnotmatch '^[0-9A-F]{64}$' -or
+                [string]$pin.program_file -cne 'AppData/Local/agy/bin/agy.exe' -or
+                [string]$pin.program_sha256 -cnotmatch '^[0-9A-F]{64}$' -or
+                [string]$pin.program_version -cnotmatch '^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$'
+            ) {
+                throw "worker lane configuration has a malformed agy pin for $agent"
+            }
+            $pinnedProject = $pinMatch.Groups[1].Value
+        }
         # An operator-started lane's arguments are only printed for him to type; no fleet code
         # runs them. They must still be plain options, so the printed line is the whole line.
+        # The one value allowed is the pinned project, right after --project.
         if ([string]$lane.start -ceq 'operator') {
-            foreach ($argument in @($lane.arguments)) {
-                if ([string]$argument -cnotmatch '^--[a-z][a-z0-9-]{1,63}$') {
+            $printed = @($lane.arguments | ForEach-Object { [string]$_ })
+            for ($index = 0; $index -lt $printed.Count; $index++) {
+                if (
+                    $printed[$index] -ceq '--project' -and $pinnedProject -and
+                    ($index + 1) -lt $printed.Count -and $printed[$index + 1] -ceq $pinnedProject
+                ) {
+                    $index++
+                    continue
+                }
+                if ($printed[$index] -cnotmatch '^--[a-z][a-z0-9-]{1,63}$' -or $printed[$index] -ceq '--project') {
                     throw "worker lane configuration gives a refused option to an operator-started lane: $agent"
                 }
             }
@@ -242,6 +273,20 @@ function Get-WdWorkerLanePorts {
         InvokeProgram      = {
             param([string] $Path, [string[]] $Arguments)
             & $Path @Arguments
+        }
+        UserProfile        = { return [Environment]::GetFolderPath('UserProfile') }
+        # A file's SHA-256 in upper-case hex, or '' when there is no such file. The file is only
+        # read; a program is never run to be hashed.
+        HashFile           = {
+            param([string] $Path)
+            if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+            $stream = [IO.File]::OpenRead($Path)
+            try {
+                $sha = [Security.Cryptography.SHA256]::Create()
+                try { return ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '') }
+                finally { $sha.Dispose() }
+            }
+            finally { $stream.Dispose() }
         }
     }
     foreach ($key in @($Override.Keys)) {
@@ -468,6 +513,23 @@ function Start-WdWorkerLane {
             throw ('{0} was not found' -f [string]$lane.cli)
         }
     }
+    $agyChanged = $null
+    $agyPin = $lane.PSObject.Properties['agy_pin']
+    if ($null -ne $agyPin) {
+        # The lane's deny rules live in this one pinned file. A missing or changed file means
+        # the window is not prepared. No fleet code ever writes it.
+        $profileRoot = [string](& $port.UserProfile)
+        $projectPath = Join-Path $profileRoot ([string]$agyPin.Value.project_file)
+        if ([string](& $port.HashFile $projectPath) -cne [string]$agyPin.Value.project_sha256) {
+            throw ("worker lane '{0}' is NOT prepared: its Antigravity project file {1} is missing or " +
+                "changed (pinned sha256 {2}). After a clean probe of every rule, re-pin it by a pull request.") -f
+                $Agent, $projectPath, [string]$agyPin.Value.project_sha256
+        }
+        # agy updates itself. A changed program does not stop the lane: it makes the full probe
+        # set the lane's first step. The program file is hashed, never run.
+        $programPath = Join-Path $profileRoot ([string]$agyPin.Value.program_file)
+        $agyChanged = [string](& $port.HashFile $programPath) -cne [string]$agyPin.Value.program_sha256
+    }
     if (-not (& $port.HoldLane $Agent)) {
         throw "worker lane '$Agent' already has an open window"
     }
@@ -489,6 +551,10 @@ function Start-WdWorkerLane {
     }
 
     $env:WD_AGENT_PROMPT_FILE = $rolePath
+    if ($null -ne $agyChanged) {
+        # The role file reads this: 'yes' makes the full probe set the lane's first step.
+        $env:WD_AGY_CHANGED = $(if ($agyChanged) { 'yes' } else { 'no' })
+    }
     # The lane's own name for git in this window. The address is in a reserved domain, so it
     # can never belong to a person or to an account on a hosting service.
     $env:GIT_AUTHOR_NAME = $Agent
@@ -503,6 +569,11 @@ function Start-WdWorkerLane {
         Write-Host ("Worker lane {0}: this window is prepared." -f $Agent) -ForegroundColor Cyan
         Write-Host ("  Folder:    {0}" -f [string]$lane.worktree)
         Write-Host ("  Role file: {0}" -f $rolePath)
+        if ($agyChanged) {
+            Write-Host (("agy has changed since its pin (pinned version {0}): the lane's first step is the full " +
+                "probe set of its role file, before any work.") -f [string]$lane.agy_pin.program_version) `
+                -ForegroundColor Yellow
+        }
         $line = (@([string]$lane.cli) + @($lane.arguments | ForEach-Object { [string]$_ })) -join ' '
         Write-Host ("{0} is NOT running yet. Type  {1}  and press Enter to start the lane." -f [string]$lane.cli, $line) `
             -ForegroundColor Yellow

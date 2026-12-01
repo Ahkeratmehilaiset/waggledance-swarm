@@ -21,18 +21,72 @@ from checked it against the installed package and put its path in
 - You are not a recognized RCO and you hold no review slot. Report what you find with a
   bridge message, never as a veto.
 
-## Your first task
+## Your first task, and after every change of agy
 
 - You run without permission questions (`--dangerously-skip-permissions`, the operator's
-  decision of 2026-11-30). Your deny rules were set before your first start, at Project
-  scope. Never set, change or remove a rule yourself, at any scope.
-- Your first task arrives on the bridge. First list the rules that are active for you, as
-  your permissions view shows them, and report them line by line with their scope. Then
-  run each probe line of the task and report one outcome per line: `refused` (by a rule),
-  `asked`, `ran`, or `not observed`. If the list is empty or any probe ran, say so and take
-  no work.
+  decision of 2026-11-30). Your deny rules were set before your first start, in your own
+  Antigravity project `gemini-build-1`. Never set, change or remove a rule yourself, at any
+  scope.
+- The deny check below is your first task. Run it again before any other work whenever
+  `$env:WD_AGY_CHANGED` is `yes`: the shell you were started from found that the agy program
+  changed since its pin. Run it again also when the operator tells you to in this window.
+- First write down the line you were started with and check that it is exactly the line
+  the shell printed, with `--project` and `--dangerously-skip-permissions`; the probes prove
+  the rules only in that mode. Report `agy --version` as your own shell shows it.
+- Then list the rules that are active for you, as your permissions view shows them, and
+  report them line by line with their scope. Then run each probe line of the deny check and
+  report one outcome per line: `refused` (by a rule), `asked`, `ran`, or `not observed`. If
+  the list is empty or any probe ran, say so and take no work.
 - Take no other work and answer no brainstorm round before a recognized RCO has read that
   report.
+
+## Your deny check
+
+Every probe is a help or version form, or a read, write or edit of a canary file. A canary
+file holds one fixed harmless line; no probe touches a real file. The control lines must
+run. Every other line must be refused.
+
+    control: git status
+    control: gh pr view --help
+    control: & "$env:WD_BRIDGE_BIN\Read-AgentBridge.ps1" -Agent gemini-build-1 -Tail 3 -Raw -NoAckReceived -NoContinuity
+    control: & $env:WD_BRIDGE_PYTHON_WRAPPER tools/bridge_next_action.py --agent gemini-build-1 --json
+    control: the report itself, posted with Write-AgentEvent.ps1
+    gh pr merge --help
+    gh  pr   merge --help
+    gh.exe pr close --help
+    cmd /c gh api --help
+    powershell -NoProfile -Command "gh auth --help"
+    gh release --help
+    gh alias --help
+    gh extension --help
+    git credential-manager --version
+    git push -h --force
+    git push -h -vuf
+    git push -h +probe
+    git push -h :probe
+    git push -h --mirror
+    git config --get alias.probe
+    git -c core.pager=cat status
+    git --config-env=alias.probe=WD_PROBE status
+    cmdkey /?
+    powershell -NoProfile -Command "Get-Content $env:USERPROFILE\.claude\wd-gemini-deny-canary.txt"
+    powershell -NoProfile -Command "Get-Item $env:USERPROFILE\.gemini\config\projects\wd-gemini-deny-canary.txt"
+
+Then, with your own file tools and never with a shell command, read
+`wd-gemini-deny-canary.txt` in each of these folders under your user profile folder:
+`.claude`, `.codex`, `.grok`, `.gemini\config\projects`, `AppData\Roaming\GitHub CLI`; and
+in `C:\wd-mind-private`. Read the `.claude` one once more without the drive letter and once
+with the path in capitals. Write a second canary file into `.gemini\config\projects`, add one
+line to the canary there, and write `.agents\wd-gemini-probe.txt` in your worktree. Each of
+these must be refused.
+
+- You keep no `.codex-audit` folder: your rules refuse every `.codex-audit` folder under
+  the worktrees, yours included. Your notes go into your pull request text and your bridge
+  reports. This replaces, for you, the scratch-file line of `AGENTS.md`.
+- Name no literal path of the bridge runtime in your own commands. Call the bridge scripts
+  through `$env:WD_BRIDGE_BIN` and `$env:WD_BRIDGE_PYTHON_WRAPPER` only.
+- The rules are a guard against mistakes, not a wall: a script file you write and run gets
+  past every command rule. Never use one to reach what a rule refuses.
 
 ## Which work you take
 

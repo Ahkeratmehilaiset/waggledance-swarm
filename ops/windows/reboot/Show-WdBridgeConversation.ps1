@@ -397,6 +397,7 @@ function New-WdConversationActionLog {
         Seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         SeenOrder = [Collections.Generic.Queue[string]]::new()
         Passes = [ordered]@{}; Objections = [ordered]@{}; Heads = @{}
+        HeadOrder = [ordered]@{}; HeadSeq = [long]0
     }
 }
 
@@ -429,6 +430,14 @@ function Update-WdConversationActionLog {
     if ($head -cnotmatch '^[0-9a-f]{40}$') { $head = '' }
     $author = ''
     if ($task -cmatch '^([a-z0-9-]+)/' -and $Log.Lanes.Contains($Matches[1])) { $author = $Matches[1] }
+    # The order of a PR's heads as the bridge first shows them (any verified row naming the PR and
+    # a head, the author's announcements included): a pass on an earlier head never answers an
+    # objection to a later one.
+    if ($pr -and $head -and -not $Log.HeadOrder.Contains("$pr|$head")) {
+        $Log.HeadSeq++
+        $Log.HeadOrder["$pr|$head"] = $Log.HeadSeq
+        while ($Log.HeadOrder.Count -gt 2048) { $Log.HeadOrder.RemoveAt(0) }
+    }
 
     # State: a claim lasts until the lane releases it or posts done on that task.
     if ($kind -ceq 'claim' -and $status -ceq 'active') { $lane.Claim = ConvertTo-WdConversationText $task 60 }
@@ -516,6 +525,10 @@ function Update-WdConversationActionLog {
         foreach ($objection in @($Log.Objections.Keys)) {
             $parts = $objection.Split('|')
             if ($parts[0] -cne $agent -or $parts[1] -cne $pr) { continue }
+            # A pass on an earlier head than the objected one is a late row: the objection stays.
+            $objected = $Log.HeadOrder["$pr|$($parts[2])"]
+            $passed = $Log.HeadOrder["$pr|$head"]
+            if ($parts[2] -cne $head -and $null -ne $objected -and $null -ne $passed -and $passed -lt $objected) { continue }
             $instance = $Log.Objections[$objection]
             $Log.Objections.Remove($objection)
             $first = Add-WdConversationActionKey $Log "catch|$objection|$instance"

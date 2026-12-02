@@ -15,6 +15,7 @@ pytestmark = pytest.mark.skipif(not SHELLS, reason="PowerShell required")
 IDENTITIES = json.loads((ROOT / "configs/bridge_identity_registry.json").read_text(encoding="utf-8"))["identities"]
 HEAD_A = "2a30233282a95688a330b5dc192edfb67a58d4ae"
 HEAD_B = "38ef1f63aaaabbbbccccddddeeeeffff00001111"
+HEAD_C = "c" * 40
 NOW = "2026-12-02T13:00:00Z"
 
 
@@ -206,6 +207,30 @@ def test_the_backup_reviewer_has_a_fixed_row_and_its_objection_counts_like_the_o
     assert "| 2 verdict 1h, 2 24h |" in lanes["RCO3"]["text"]
     assert lanes["RCO3"]["text"].endswith("| catches fixed 1, misses 0")
     assert lanes["RCO1"]["text"].endswith("| catches fixed 0, misses 1")
+
+
+
+def test_a_late_pass_on_an_earlier_head_leaves_a_newer_objection_open(shell):
+    # Tools precheck of PR 2231 at 7dc5e880: the author announces A then B; RCO2 passes B and
+    # RCO1 objects to B; a late ordinary RCO1 pass for A must count no catch and no miss.
+    rows = [
+        row("fable-5", 1, "message", "info", "fable-5/strip", payload=dict(pr=2229, head=HEAD_A)),
+        row("fable-5", 2, "message", "info", "fable-5/strip", payload=dict(pr=2229, head=HEAD_B)),
+        row("claude-rco-2", 3, "decision", "rco_pass", "fable-5/strip", payload=dict(pr=2229, head=HEAD_B)),
+        row("claude-rco-1", 4, "decision", "changes_requested", "fable-5/strip", payload=dict(pr=2229, head=HEAD_B)),
+        row("claude-rco-1", 5, "decision", "rco_pass", "fable-5/strip", payload=dict(pr=2229, head=HEAD_A)),
+    ]
+    lanes, _ = log_lines(shell, rows)
+    assert lanes["RCO1"]["text"].endswith("| catches fixed 0, misses 0")
+    assert lanes["RCO2"]["text"].endswith("| catches fixed 0, misses 0")
+    # The objection stayed open: the author's head C and RCO1's pass on it answer it.
+    rows += [
+        row("fable-5", 6, "message", "info", "fable-5/strip", payload=dict(pr=2229, head=HEAD_C)),
+        row("claude-rco-1", 7, "decision", "rco_pass", "fable-5/strip", payload=dict(pr=2229, head=HEAD_C)),
+    ]
+    lanes, _ = log_lines(shell, rows)
+    assert lanes["RCO1"]["text"].endswith("| catches fixed 1, misses 0")
+    assert lanes["RCO2"]["text"].endswith("| catches fixed 0, misses 1")
 
 
 def test_an_author_head_and_a_reply_with_a_verdict_at_a_head_count(shell):

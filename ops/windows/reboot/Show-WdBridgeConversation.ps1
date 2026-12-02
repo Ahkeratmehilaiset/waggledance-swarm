@@ -58,6 +58,30 @@ function Get-WdConversationSuppression {
     return ''
 }
 
+function Get-WdConversationLaneStyle {
+    param([string] $Agent)
+    switch -Regex ($Agent) {
+        '^codex-lead-'   { @{ Vendor='CX'; Role='LEAD';   Color='Cyan';        Voting=$true }; break }
+        '^codex-tools-'  { @{ Vendor='CX'; Role='TOOLS';  Color='Green';       Voting=$true }; break }
+        '^claude-rco-1$' { @{ Vendor='CL'; Role='RCO1';   Color='Yellow';      Voting=$true }; break }
+        '^claude-rco-2$' { @{ Vendor='CL'; Role='RCO2';   Color='Magenta';     Voting=$true }; break }
+        '^claude-rco-3$' { @{ Vendor='CL'; Role='RCO3';   Color='DarkYellow';  Voting=$true }; break }
+        '^fable-'        { @{ Vendor='CL'; Role='FABLE';  Color='Blue';        Voting=$true }; break }
+        '^grok-build-'   { @{ Vendor='GR'; Role='GROKB';  Color='DarkGreen';   Voting=$false }; break }
+        '^gemini-build-' { @{ Vendor='GE'; Role='GEMINI'; Color='DarkMagenta'; Voting=$false }; break }
+        '^grok-'         { @{ Vendor='GR'; Role='GROK';   Color='DarkCyan';    Voting=$false }; break }
+        default          { @{ Vendor='';   Role='OTHER'; Color='Gray';        Voting=$false } }
+    }
+}
+
+function Format-WdConversationLaneName {
+    param([string] $Agent, $Style)
+    if ($Agent -cnotmatch '\A[a-z0-9][a-z0-9_-]*\z') { return 'UNKNOWN' }
+    if ($Style.Vendor -and $Agent -cmatch '-[0-9]+\z') { return "$($Style.Vendor) $($Style.Role)" }
+    if ($Agent.Length -gt 12) { return ($Agent.Substring(0, 11) + '~') }
+    return $Agent
+}
+
 function Format-WdConversationEvent {
     param($Event)
     $kind = Get-WdConversationField $Event 'type'
@@ -71,30 +95,11 @@ function Format-WdConversationEvent {
         ($kindKey -eq 'finding' -or ($kindKey -in @('decision', 'rco_review') -and
             $status -in @('changes_requested', 'rco_reject', 'rco_fail', 'review_failed')))
     $severity = Get-WdConversationField $Event 'severity'
-    $color = switch -Regex ($agent) {
-        '^codex-lead-' { 'Cyan'; break }
-        '^codex-tools-' { 'Green'; break }
-        '^claude-rco-1$' { 'Yellow'; break }
-        '^claude-rco-2$' { 'Magenta'; break }
-        '^claude-rco-3$' { 'DarkYellow'; break }
-        '^fable-' { 'Blue'; break }
-        '^grok-build-' { 'DarkGreen'; break }
-        '^gemini-build-' { 'DarkMagenta'; break }
-        '^grok-' { 'DarkCyan'; break }
-        default { 'Gray' }
-    }
-    $role = switch -Regex ($agent) {
-        '^codex-lead-' { 'LEAD'; break }
-        '^codex-tools-' { 'TOOLS'; break }
-        '^claude-rco-1$' { 'RCO1'; break }
-        '^claude-rco-2$' { 'RCO2'; break }
-        '^claude-rco-3$' { 'RCO3'; break }
-        '^fable-' { 'FABLE'; break }
-        '^grok-build-' { 'GROKB'; break }
-        '^gemini-build-' { 'GEMINI'; break }
-        '^grok-' { 'GROK'; break }
-        default { 'OTHER' }
-    }
+    $style = Get-WdConversationLaneStyle $agent
+    $color = $style.Color
+    $role = $style.Role
+    $sender = Format-WdConversationLaneName $agentKey $style
+    $speaker = if ($style.Voting -and $sender -ceq "$($style.Vendor) $role") { "[$sender]" } else { "<$sender>" }
     $alert = ''
     if ($severity -in @('error', 'critical', 'fatal') -or $status -in @('error', 'failed', 'failure')) {
         $color = 'Red'
@@ -108,12 +113,17 @@ function Format-WdConversationEvent {
         $alert = ' [OBJ]' + $alert
     }
     $timestamp = ConvertTo-WdConversationText (Get-WdConversationField $Event 'ts_utc') 64
-    $screenTime = $timestamp -replace '^\d{4}-\d{2}-\d{2}T', ''
+    $screenTime = '--:--'
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $parsedTime = [DateTimeOffset]::MinValue
     # PowerShell versions differ: ConvertFrom-Json may materialize ISO dates.
     $timeProperty = $Event.PSObject.Properties['ts_utc']
     if ($null -ne $timeProperty -and
         ($timeProperty.Value -is [DateTime] -or $timeProperty.Value -is [DateTimeOffset])) {
-        $screenTime = $timeProperty.Value.ToUniversalTime().ToString("HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+        $screenTime = $timeProperty.Value.ToUniversalTime().ToString("HH:mm'Z'", $culture)
+    } elseif ($timestamp -cmatch '^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$' -and
+        [DateTimeOffset]::TryParse($timestamp, $culture, [Globalization.DateTimeStyles]::None, [ref]$parsedTime)) {
+        $screenTime = $parsedTime.ToUniversalTime().ToString("HH:mm'Z'", $culture)
     }
     $agent = ConvertTo-WdConversationText $agent 80
     $kind = ConvertTo-WdConversationText $kind 80
@@ -124,13 +134,27 @@ function Format-WdConversationEvent {
     if (-not $kind) { $kind = 'unknown-type' }
     if (-not $status) { $status = 'unknown-status' }
     $severityLabel = if ($severity) { " [severity:$severity]" } else { '' }
-    $recipient = ConvertTo-WdConversationText (Get-WdConversationField $Event 'to') 80
-    $task = ConvertTo-WdConversationText (Get-WdConversationField $Event 'task_id') 160
+    $recipientField = Get-WdConversationField $Event 'to'
+    $taskId = Get-WdConversationField $Event 'task_id'
+    $recipient = ConvertTo-WdConversationText $recipientField 80
+    $task = ConvertTo-WdConversationText $taskId 160
     $routing = if ($recipient) { " [to:$recipient]" } else { '' }
     if ($task) { $routing += " [task:$task]" }
+    $screenRouting = ''
+    $recipients = @($recipientField -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($recipients.Count) {
+        $recipientStyle = Get-WdConversationLaneStyle $recipients[0]
+        $screenRouting = " -> $(Format-WdConversationLaneName $recipients[0] $recipientStyle)"
+        if ($recipients.Count -gt 1) { $screenRouting += "+$($recipients.Count - 1)" }
+    }
+    $taskTail = ($taskId.TrimEnd('/') -split '/')[-1] -replace '[^a-zA-Z0-9_.-]', '_'
+    if ($taskTail) {
+        if ($taskTail.Length -gt 15) { $taskTail = '~' + $taskTail.Substring($taskTail.Length - 14) }
+        $screenRouting += " #$taskTail"
+    }
     [pscustomobject]@{
         Text = "$timestamp [$agent] [$kind/$status] [$role]$alert$severityLabel$routing $message"
-        ScreenText = "$screenTime [$role] [$kind/$status]$alert $message"
+        ScreenText = "$screenTime $speaker$alert$screenRouting [$kind/$status] $message"
         Color = $color
         Agent = $agentKey
         Kind = $kindKey

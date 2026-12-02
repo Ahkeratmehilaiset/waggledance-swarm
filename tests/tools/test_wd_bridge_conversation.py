@@ -539,12 +539,39 @@ Format-WdConversationEvent $event | ConvertTo-Json -Compress
     assert report["Color"] == "Yellow"
     assert "[codex-tools-1]" in report["Text"]
     assert "[to:codex-lead-1]" in report["Text"] and "[task:ordinary-review]" in report["Text"]
+    assert "[TOOLS]" in report["Text"]
+    assert "[CX TOOLS] [WARN] -> CX LEAD #ordinary-review" in report["ScreenText"]
     for text in [report["Text"], report["ScreenText"]]:
-        assert "[TOOLS]" in text and "[WARN]" in text and "[message/warn]" in text
+        assert "[WARN]" in text and "[message/warn]" in text
         assert "first line second line " in text
         assert "[truncated]" in text
         assert "\n" not in text and "\t" not in text
     assert len(report["ScreenText"]) < len(report["Text"])
+
+
+def test_compact_rows_show_routing_and_lane_roles_at_80_columns_without_color(runtime):
+    rows = run_view_functions(runtime, r"""
+$events = @(
+    @{ts_utc='2026-09-13T12:00:00.1234567Z'; agent='claude-rco-2'; type='decision'; status='rco_fail';
+      to='codex-lead-1'; task_id='operator/filters'; message='request changes'}
+    @{ts_utc='2026-09-13T12:01:00Z'; agent='gemini-build-1'; type='message'; status='done';
+      to='fable-5,codex-tools-1'; task_id='operator/handoff'; message='smoke passed'}
+    @{ts_utc='2026-09-13T12:02:00Z'; agent='grok-build-1'; type='message'; status='done';
+      task_id='operator/upstream-long-compact-review'; message='fixture ready'}
+)
+$rows = @(foreach ($event in $events) {
+    $formatted = Format-WdConversationEvent ([pscustomobject]$event)
+    $rendered = ConvertTo-WdConversationCellText $formatted.ScreenText 79
+    @{text=$rendered.TrimEnd(); cells=$Host.UI.RawUI.LengthInBufferCells($rendered)}
+})
+ConvertTo-Json -InputObject $rows -Compress
+""")
+    assert [row["cells"] for row in rows] == [79, 79, 79]
+    assert [row["text"] for row in rows] == [
+        "12:00Z [CL RCO2] [OBJ] -> CX LEAD #filters [decision/rco_fail] request changes",
+        "12:01Z <GE GEMINI> -> CL FABLE+1 #handoff [message/done] smoke passed",
+        "12:02Z <GR GROKB> #~compact-review [message/done] fixture ready",
+    ]
 
 
 def test_dashboard_geometry_offsets_and_resizes_redraw_without_idle_repaints(runtime):

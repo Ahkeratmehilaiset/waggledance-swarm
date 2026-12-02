@@ -815,11 +815,16 @@ function Show-WdConversationFrame {
         $strip = @(Get-WdConversationForYouLines $View.ForYou ([DateTime]::UtcNow))
         foreach ($line in @($strip | Select-Object -First ($height - 5))) { $frame.Add($line) }
         if ($View.ShowActions) {
-            # The action log keeps at least three stream rows below it.
-            $room = $height - $frame.Count - 3
-            if ($room -ge 2) {
-                $actions = @(Get-WdConversationActionLines $View.ActionLog ([DateTime]::UtcNow))
-                foreach ($line in @($actions | Select-Object -First $room)) { $frame.Add($line) }
+            # The action log is drawn whole or not at all, and never takes more rows than the
+            # conversation keeps below it: on a short window the stream wins. While the stream
+            # still keeps that many rows, one line says the log is hidden and why.
+            $actions = @(Get-WdConversationActionLines $View.ActionLog ([DateTime]::UtcNow))
+            $free = $height - $frame.Count
+            if ($free - $actions.Count -ge $actions.Count) {
+                foreach ($line in $actions) { $frame.Add($line) }
+            } elseif ($free - 1 -ge $actions.Count) {
+                $frame.Add([pscustomobject]@{ Color = 'DarkGray'
+                    Text = 'ACTIONS hidden: the window is too short for both the log and the stream' })
             }
         }
         $take = $height - $frame.Count

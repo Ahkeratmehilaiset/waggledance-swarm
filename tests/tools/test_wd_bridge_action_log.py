@@ -183,12 +183,18 @@ def test_dashboard_places_the_log_below_for_you_above_the_stream_and_l_toggles_i
             f". '{SCRIPT}' -RuntimeRoot '{directory}' -PlainText\n"
             r"""
 $global:writes = [Collections.Generic.List[object]]::new()
-function Get-WdConversationGeometry { [pscustomobject]@{Width=79; Height=20; Left=0; Top=0} }
+function Get-WdConversationGeometry { [pscustomobject]@{Width=79; Height=$global:height; Left=0; Top=0} }
 function Write-WdConversationScreenLine { param($X, $Y, $Text, $Color, $Width) $global:writes.Add(@{y=$Y; text=$Text}) }
 $view = New-WdConversationView
 $view.Interactive = $true
 $view.Controls = $true
 Add-WdConversationLine $view 'ordinary visible discussion' 'Green'
+$global:height = 20
+Show-WdConversationFrame $view
+$short = @($global:writes.ToArray() | Sort-Object { $_.y } | ForEach-Object { $_.text })
+$global:writes.Clear()
+$view.Geometry = ''
+$global:height = 24
 Show-WdConversationFrame $view
 $shown = @($global:writes.ToArray() | Sort-Object { $_.y } | ForEach-Object { $_.text })
 Update-WdConversationControl $view 'L'
@@ -196,7 +202,7 @@ $global:writes.Clear()
 $view.Geometry = ''
 Show-WdConversationFrame $view
 $hidden = @($global:writes.ToArray() | Sort-Object { $_.y } | ForEach-Object { $_.text })
-@{shown=$shown; hidden=$hidden} | ConvertTo-Json -Compress
+@{short=$short; shown=$shown; hidden=$hidden} | ConvertTo-Json -Compress
 """)
         result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command],
                                 cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=60)
@@ -208,3 +214,9 @@ $hidden = @($global:writes.ToArray() | Sort-Object { $_.y } | ForEach-Object { $
     assert shown[6].startswith("LEAD   ") and shown.index("ordinary visible discussion") > 6
     assert not any(text.startswith("ACTIONS") for text in report["hidden"])
     assert report["hidden"][5] == "ordinary visible discussion"
+    # 20 rows: header 4 + strip 1 leave 15, so the 8-line log would leave the stream only 7:
+    # the log yields whole and one line says so; the stream keeps the rest.
+    short = report["short"]
+    assert short[5] == "ACTIONS hidden: the window is too short for both the log and the stream"
+    assert short[6] == "ordinary visible discussion"
+    assert not any(text.startswith(("ACTIONS last hour", "LEAD   ")) for text in short)

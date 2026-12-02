@@ -855,9 +855,10 @@ def test_a_backup_reviewer_objection_blocks_ready_and_its_pass_only_retires_it(r
         "#2242 @2a302332 | RCO1 pass 11:00Z RCO2 pass 11:01Z | LEAD no build row TOOLS no build row"
         " | CI ? | RCO passes 2/2",
     ]
-    # A backup pass alone never makes a head ready.
+    # A backup pass alone never makes a head ready: the strip stays at its empty state, which
+    # plain mode never prints, since it prints the strip only when it changes.
     write_rows(runtime, [
         decision("claude-rco-1", "rco_pass", "2026-12-02T11:00:00Z", dict(pr=2243, head=HEAD_B)),
         decision("claude-rco-3", "rco_pass", "2026-12-02T11:01:00Z", dict(pr=2243, head=HEAD_B)),
     ])
-    assert strip(run_view(runtime, extra="-PlainText")) == ["FOR YOU 0 | from reviewer decisions only"]
+    assert strip(run_view(runtime, extra="-PlainText")) == []

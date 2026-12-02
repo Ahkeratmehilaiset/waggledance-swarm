@@ -495,3 +495,136 @@ Show-WdConversationFrame $view
     assert [line["y"] for line in report["resized"]] == list(range(3, 11))
     assert report["resized_idle_writes"] == 0
     assert report["notices"] == []
+
+
+HEAD_A = "2a30233282a95688a330b5dc192edfb67a58d4ae"
+HEAD_B = "38ef1f63aaaabbbbccccddddeeeeffff00001111"
+
+
+def decision(agent, status, ts, payload, kind="decision", task="fable-5/ordinary-pr"):
+    return event("reviewer decision", agent=agent, type=kind, status=status, ts_utc=ts,
+                 task_id=task, payload=payload)
+
+
+def strip(output):
+    return [item for item in output
+            if item["text"].startswith(("FOR YOU", "OBJECTION", "#", "+"))]
+
+
+def test_for_you_lists_a_class_a_head_only_with_both_reviewer_passes(runtime):
+    write_rows(runtime, [
+        decision("claude-rco-1", "rco_pass", "2026-12-02T10:31:34Z",
+                 dict(pr=2228, head=HEAD_A, ci="6/6 green", **{"class": "a"},
+                      evidence="C:\\private\\review.json")),
+        decision("claude-rco-2", "rco_pass", "2026-12-02T10:32:28Z",
+                 dict(pr=2228, exact_head=HEAD_A, **{"class": "a"})),
+    ])
+    output = strip(run_view(runtime, extra="-PlainText"))
+    texts = [item["text"] for item in output]
+    assert texts == [
+        "FOR YOU 1 | from reviewer decisions only",
+        "#2228 @2a302332 | RCO1 pass 10:31Z RCO2 pass 10:32Z | CI reported 6/6 green by RCO1 10:31Z"
+        " | class a | waiting for your merge",
+    ]
+    assert [item["color"] for item in output] == ["Yellow", "White"]
+    assert not any("private" in item["text"] for item in run_view(runtime, extra="-PlainText"))
+
+
+def test_one_pass_an_older_head_or_an_unrecognized_lane_never_reaches_for_you(runtime):
+    write_rows(runtime, [
+        decision("claude-rco-1", "rco_pass", "2026-12-02T10:00:00Z", dict(pr=2228, head=HEAD_B, **{"class": "a"})),
+        decision("claude-rco-2", "rco_pass", "2026-12-02T10:30:00Z", dict(pr=2228, head=HEAD_A, **{"class": "a"})),
+        decision("Claude-RCO-1", "rco_pass", "2026-12-02T10:31:00Z", dict(pr=2228, head=HEAD_A)),
+        decision("codex-lead-1", "rco_pass", "2026-12-02T10:32:00Z", dict(pr=2228, head=HEAD_A)),
+        decision("claude-rco-1", "rco_pass", "2026-12-02T10:33:00Z", dict(pr=2229)),
+        event("PR 2230 rco_pass at " + HEAD_A + " by claude-rco-1", agent="claude-rco-1"),
+    ])
+    output = run_view(runtime, extra="-PlainText")
+    assert strip(output) == []
+
+
+def test_class_b_needs_one_pass_and_an_unknown_class_needs_both(runtime):
+    write_rows(runtime, [
+        decision("claude-rco-2", "rco_pass", "2026-12-02T09:00:00Z", dict(pr=2224, head=HEAD_B, **{"class": "b"})),
+        decision("claude-rco-1", "rco_pass", "2026-12-02T09:05:00Z", dict(pr=2225, head=HEAD_A)),
+    ])
+    texts = [item["text"] for item in strip(run_view(runtime, extra="-PlainText"))]
+    assert texts == [
+        "FOR YOU 1 | from reviewer decisions only",
+        "#2224 @38ef1f63 | RCO1 ? RCO2 pass 09:00Z | CI ? | class b | waiting for your merge",
+    ]
+
+
+def test_an_objection_outranks_a_pass_shows_under_any_filter_and_clears_only_by_its_reviewer(runtime):
+    path = write_rows(runtime, [
+        decision("claude-rco-1", "rco_pass", "2026-12-02T11:00:00Z", dict(pr=2231, head=HEAD_A, **{"class": "a"})),
+        decision("claude-rco-2", "changes_requested", "2026-12-02T11:05:00Z",
+                 dict(pr_number=2231, head_sha=HEAD_A)),
+        decision("claude-rco-1", "rco_pass", "2026-12-02T11:06:00Z", dict(pr=2231, head=HEAD_A, **{"class": "a"})),
+    ])
+    output = run_view(runtime, extra="-PlainText -AgentFilter codex-tools-1 -TypeFilter test")
+    texts = [item["text"] for item in strip(output)]
+    assert texts == [
+        "FOR YOU 0 | open objections 1 | from reviewer decisions only",
+        "OBJECTION #2231 RCO2 decision/changes_requested at 2a302332 11:05Z",
+    ]
+    assert {item["color"] for item in strip(output)} == {"Red"}
+    rows = path.read_text(encoding="utf-8")
+    path.write_text(rows + json.dumps(decision(
+        "claude-rco-2", "rco_pass", "2026-12-02T11:20:00Z", dict(pr=2231, head=HEAD_A, **{"class": "a"}))) + "\n",
+        encoding="utf-8")
+    texts = [item["text"] for item in strip(run_view(runtime, extra="-PlainText"))]
+    assert texts == [
+        "FOR YOU 1 | historical objections 1 | from reviewer decisions only",
+        "#2231 @2a302332 | RCO1 pass 11:06Z RCO2 pass 11:20Z | CI ? | class a | waiting for your merge",
+    ]
+
+
+def test_an_objection_without_a_pr_joins_by_task_and_a_merge_commit_clears_the_pr(runtime):
+    path = write_rows(runtime, [
+        decision("claude-rco-1", "rco_pass", "2026-12-02T12:00:00Z", dict(pr=2232, head=HEAD_A, **{"class": "a"}),
+                 task="fable-5/monitor-strip"),
+        decision("claude-rco-2", "finding", "2026-12-02T12:01:00Z", dict(), kind="finding",
+                 task="fable-5/monitor-strip"),
+    ])
+    texts = [item["text"] for item in strip(run_view(runtime, extra="-PlainText"))]
+    assert texts[1] == "OBJECTION #2232 RCO2 finding/finding at ? 12:01Z"
+    path.write_text(path.read_text(encoding="utf-8") + "".join(json.dumps(row) + "\n" for row in [
+        decision("codex-lead-1", "done", "2026-12-02T12:30:00Z", dict(pr=2232, merge_commit=HEAD_B)),
+    ]), encoding="utf-8")
+    assert [item["text"] for item in strip(run_view(runtime, extra="-PlainText"))][1].startswith("OBJECTION #2232")
+    path.write_text(path.read_text(encoding="utf-8") + json.dumps(decision(
+        "claude-rco-1", "info", "2026-12-02T12:31:00Z", dict(pr=2232, merge_commit=HEAD_B), kind="message")) + "\n",
+        encoding="utf-8")
+    assert [item["text"] for item in strip(run_view(runtime, extra="-PlainText"))] == [
+        "FOR YOU 0 | historical objections 1 | from reviewer decisions only"]
+
+
+def test_for_you_frame_lines_carry_ages_stay_above_the_stream_and_strip_escapes(runtime):
+    report = run_view_functions(runtime, r"""
+$tracker = New-WdConversationForYou
+$pass = { param($agent, $ts, $ci) [pscustomobject]@{ agent=$agent; type='decision'; status='rco_pass'; ts_utc=$ts;
+    task_id='t'; payload=[pscustomobject]@{ pr=2228; head='HEAD'; class='a'; ci=$ci } } }
+Update-WdConversationForYou $tracker (& $pass 'claude-rco-1' '2026-12-02T10:31:00Z' ([string][char]27 + '[31m6/6 green'))
+Update-WdConversationForYou $tracker (& $pass 'claude-rco-2' '2026-12-02T10:32:00Z' '')
+$now = [DateTime]::new(2026, 12, 2, 12, 47, 0, [DateTimeKind]::Utc)
+$lines = Get-WdConversationForYouLines $tracker $now
+$global:writes = [Collections.Generic.List[object]]::new()
+function Get-WdConversationGeometry { [pscustomobject]@{Width=79; Height=10; Left=0; Top=0} }
+function Write-WdConversationScreenLine { param($X, $Y, $Text, $Color, $Width) $global:writes.Add(@{y=$Y; text=$Text}) }
+$view = New-WdConversationView
+$view.Interactive = $true
+$view.ForYou = $tracker
+Add-WdConversationLine $view 'ordinary visible discussion' 'Green'
+Show-WdConversationFrame $view
+@{lines=@($lines | ForEach-Object { $_.Text }); frame=@($global:writes.ToArray())} | ConvertTo-Json -Depth 4 -Compress
+""".replace("HEAD", HEAD_A))
+    assert report["lines"] == [
+        "FOR YOU 1 | oldest 2h15m | from reviewer decisions only",
+        "#2228 @2a302332 | RCO1 pass 10:31Z RCO2 pass 10:32Z | CI reported 6/6 green by RCO1 10:31Z"
+        " | class a | waiting for your merge",
+    ]
+    rows = sorted(report["frame"], key=lambda line: line["y"])
+    texts = [row["text"] for row in rows]
+    assert texts[4].startswith("FOR YOU 1 | oldest ") and texts[5].startswith("#2228 @2a302332")
+    assert texts.index("ordinary visible discussion") > 5

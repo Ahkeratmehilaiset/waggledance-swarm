@@ -10,6 +10,13 @@
     history gap before a fresh bounded replay; invalid records retain the cursor.
     InitialTail 0 skips existing rows. A local named mutex prevents duplicate
     viewers for the same normalized runtime path in this Windows session.
+    A FOR YOU strip above the stream lists what waits for the operator, computed
+    only from structured decisions of the recognized reviewers (claude-rco-1,
+    claude-rco-2): each PR head with the passes its class needs and no open
+    objection, and every open objection. Agent and type filters never hide it. A
+    newer head drops the passes of the older one; an objection stays until the same
+    reviewer passes again and then counts as historical; a reviewer row whose payload
+    names a merge_commit clears the PR. CI is shown only as a reviewer reported it.
     This script never starts processes, consumes queues, or writes runtime files.
 #>
 [CmdletBinding()]
@@ -58,6 +65,179 @@ function Get-WdConversationSuppression {
     if (($Agent -and (Get-WdConversationField $Event 'agent') -cne $Agent) -or
         ($KindFilter -and $kind -cne $KindFilter)) { return 'filter' }
     return ''
+}
+
+# The FOR YOU strip: what waits for the operator, computed only from structured reviewer
+# decisions (payload pr/head, never message text). Recognized reviewers are matched exactly.
+function Get-WdConversationReviewer {
+    param([string] $Agent)
+    if ($Agent -ceq 'claude-rco-1') { return 'RCO1' }
+    if ($Agent -ceq 'claude-rco-2') { return 'RCO2' }
+    return ''
+}
+
+function Get-WdConversationPayloadField {
+    param($Event, [string[]] $Names)
+    if ($null -eq $Event -or $null -eq $Event.PSObject.Properties['payload']) { return '' }
+    $payload = $Event.PSObject.Properties['payload'].Value
+    if ($null -eq $payload -or $payload -is [string] -or $payload -is [ValueType]) { return '' }
+    foreach ($name in $Names) {
+        $property = $payload.PSObject.Properties[$name]
+        if ($null -eq $property -or $null -eq $property.Value) { continue }
+        $value = $property.Value
+        if ($value -is [string] -or $value -is [int] -or $value -is [long]) { return [string]$value }
+    }
+    return ''
+}
+
+function Get-WdConversationUtc {
+    param($Event)
+    $property = if ($null -ne $Event) { $Event.PSObject.Properties['ts_utc'] } else { $null }
+    if ($null -eq $property -or $null -eq $property.Value) { return $null }
+    if ($property.Value -is [DateTime]) { return $property.Value.ToUniversalTime() }
+    if ($property.Value -is [DateTimeOffset]) { return $property.Value.UtcDateTime }
+    $parsed = [DateTimeOffset]::MinValue
+    if ([DateTimeOffset]::TryParse([string]$property.Value, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)) { return $parsed.UtcDateTime }
+    return $null
+}
+
+function New-WdConversationForYou {
+    [pscustomobject]@{ Items = [ordered]@{}; Tasks = @{}; Historical = [long]0 }
+}
+
+function Update-WdConversationForYou {
+    param($Tracker, $Event)
+    $reviewer = Get-WdConversationReviewer (Get-WdConversationField $Event 'agent')
+    if (-not $reviewer) { return }
+    $kind = Get-WdConversationField $Event 'type'
+    $status = Get-WdConversationField $Event 'status'
+    $task = Get-WdConversationField $Event 'task_id'
+    $pr = Get-WdConversationPayloadField $Event @('pr', 'pr_number')
+    if ($pr -cnotmatch '^[1-9][0-9]{0,6}$') { $pr = '' }
+    if (-not $pr -and $task -and $Tracker.Tasks.ContainsKey($task)) { $pr = [string]$Tracker.Tasks[$task] }
+    if (-not $pr) { return }
+    $head = (Get-WdConversationPayloadField $Event @('head', 'exact_head', 'head_sha')).ToLowerInvariant()
+    if ($head -cnotmatch '^[0-9a-f]{40}$') { $head = '' }
+    $merged = (Get-WdConversationPayloadField $Event @('merge_commit')).ToLowerInvariant()
+    $at = Get-WdConversationUtc $Event
+    $isPass = $kind -ceq 'decision' -and $status -ceq 'rco_pass'
+    $isObjection = $kind -ceq 'finding' -or $status -cin @('changes_requested', 'rco_reject')
+    $isMerge = $merged -cmatch '^[0-9a-f]{40}$'
+    if (-not ($isPass -or $isObjection -or $isMerge)) { return }
+    if ($isPass -and -not $head) { return }
+    $item = $Tracker.Items[$pr]
+    if ($null -eq $item) {
+        if ($isMerge -and -not ($isPass -or $isObjection)) { return }
+        $item = [pscustomobject]@{ Pr = $pr; Head = $head; Class = ''; Passes = @{}; Ci = ''; CiBy = ''
+            CiAt = $null; Objections = [ordered]@{}; Merged = $false }
+        $Tracker.Items[$pr] = $item
+        while ($Tracker.Items.Count -gt 8) { $Tracker.Items.RemoveAt(0) }
+    }
+    if ($task) { $Tracker.Tasks[$task] = $pr }
+    if ($isMerge) {
+        $item.Merged = $true
+        $Tracker.Historical += $item.Objections.Count
+        $item.Objections.Clear()
+        return
+    }
+    if ($head -and $item.Head -cne $head) {
+        # A new head: the passes, CI and merge state of the old head no longer apply.
+        $item.Head = $head
+        $item.Passes = @{}
+        $item.Ci = ''; $item.CiBy = ''; $item.CiAt = $null
+        $item.Merged = $false
+    }
+    if ($isObjection) {
+        # An objection outranks a pass and stays until the same reviewer passes again.
+        $item.Passes.Remove($reviewer)
+        $item.Objections[$reviewer] = [pscustomobject]@{ Head = $head; At = $at
+            Kind = ConvertTo-WdConversationText "$kind/$status" 60 }
+        return
+    }
+    $item.Passes[$reviewer] = $at
+    if ($item.Objections.Contains($reviewer)) {
+        $item.Objections.Remove($reviewer)
+        $Tracker.Historical++
+    }
+    $class = Get-WdConversationPayloadField $Event @('class')
+    if ($class -cin @('a', 'b')) { $item.Class = $class }
+    $ci = Get-WdConversationPayloadField $Event @('ci')
+    if ($ci) {
+        $item.Ci = ConvertTo-WdConversationText $ci 24
+        $item.CiBy = $reviewer
+        $item.CiAt = $at
+    }
+}
+
+function Format-WdConversationClock {
+    param($At)
+    if ($null -eq $At) { return '?' }
+    return $At.ToString("HH:mm'Z'", [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Format-WdConversationAge {
+    param($At, [DateTime] $Now)
+    if ($null -eq $At -or $Now -eq [DateTime]::MinValue) { return '' }
+    $minutes = [long][Math]::Max(0, [Math]::Floor(($Now - $At).TotalMinutes))
+    if ($minutes -lt 60) { return "${minutes}m" }
+    return ('{0}h{1:00}m' -f [Math]::Floor($minutes / 60), ($minutes % 60))
+}
+
+function Get-WdConversationForYouLines {
+    # $Now = MinValue leaves ages out, so a plain stream reprints only when the state changes.
+    param($Tracker, [DateTime] $Now = [DateTime]::MinValue)
+    $ready = [Collections.Generic.List[object]]::new()
+    $objections = [Collections.Generic.List[string]]::new()
+    foreach ($item in @($Tracker.Items.Values)) {
+        if ($item.Merged) { continue }
+        foreach ($name in @($item.Objections.Keys)) {
+            $objection = $item.Objections[$name]
+            $chip = if ($objection.Head) { $objection.Head.Substring(0, 8) } else { '?' }
+            $text = "OBJECTION #$($item.Pr) $name $($objection.Kind) at $chip $(Format-WdConversationClock $objection.At) $(Format-WdConversationAge $objection.At $Now)"
+            $objections.Add($text.TrimEnd())
+        }
+        if ($item.Objections.Count -gt 0) { continue }
+        $need = if ($item.Class -ceq 'b') { 1 } else { 2 }
+        if ($item.Passes.Count -ge $need) { $ready.Add($item) }
+    }
+    # The oldest wait: the item whose last needed pass came earliest.
+    $oldest = $null
+    foreach ($item in $ready) {
+        $latest = $null
+        foreach ($at in @($item.Passes.Values)) {
+            if ($null -ne $at -and ($null -eq $latest -or $at -gt $latest)) { $latest = $at }
+        }
+        if ($null -ne $latest -and ($null -eq $oldest -or $latest -lt $oldest)) { $oldest = $latest }
+    }
+    $header = "FOR YOU $($ready.Count)"
+    $age = Format-WdConversationAge $oldest $Now
+    if ($ready.Count -gt 0 -and $age) { $header += " | oldest $age" }
+    if ($objections.Count -gt 0) { $header += " | open objections $($objections.Count)" }
+    if ($Tracker.Historical -gt 0) { $header += " | historical objections $($Tracker.Historical)" }
+    $header += ' | from reviewer decisions only'
+    $color = if ($objections.Count -gt 0) { 'Red' } elseif ($ready.Count -gt 0) { 'Yellow' } else { 'DarkGray' }
+    $lines = [Collections.Generic.List[object]]::new()
+    $lines.Add([pscustomobject]@{ Text = $header; Color = $color })
+    foreach ($text in @($objections | Select-Object -First 2)) {
+        $lines.Add([pscustomobject]@{ Text = $text; Color = 'Red' })
+    }
+    if ($objections.Count -gt 2) {
+        $lines.Add([pscustomobject]@{ Text = "+$($objections.Count - 2) more objections"; Color = 'Red' })
+    }
+    foreach ($item in @($ready | Select-Object -First 3)) {
+        $marks = foreach ($name in @('RCO1', 'RCO2')) {
+            if ($item.Passes.ContainsKey($name)) { "$name pass $(Format-WdConversationClock $item.Passes[$name])" } else { "$name ?" }
+        }
+        $ci = if ($item.Ci) { "CI reported $($item.Ci) by $($item.CiBy) $(Format-WdConversationClock $item.CiAt)" } else { 'CI ?' }
+        $class = if ($item.Class) { "class $($item.Class)" } else { 'class ?' }
+        $lines.Add([pscustomobject]@{ Color = 'White'
+            Text = "#$($item.Pr) @$($item.Head.Substring(0, 8)) | $($marks -join ' ') | $ci | $class | waiting for your merge" })
+    }
+    if ($ready.Count -gt 3) {
+        $lines.Add([pscustomobject]@{ Text = "+$($ready.Count - 3) more ready"; Color = 'White' })
+    }
+    return $lines.ToArray()
 }
 
 function Format-WdConversationEvent {
@@ -148,6 +328,8 @@ function New-WdConversationView {
         Lag = $null; Reader = 'unknown'; Reason = ''; Diagnostic = ''; DiagnosticColor = 'Gray'
         Entries = [Collections.Generic.List[object]]::new()
         Frame = @(); Geometry = ''; Controls = $interactive
+        # A plain stream prints the strip only once something waits.
+        ForYou = New-WdConversationForYou; ForYouText = 'FOR YOU 0 | from reviewer decisions only'
     }
 }
 
@@ -254,7 +436,9 @@ function Show-WdConversationFrame {
         $frame.Add([pscustomobject]@{ Text="agent=$agent type=$kind | $keys | counts=read observations, not work"; Color='Gray' })
         $reason = ConvertTo-WdConversationText "$($View.Reader)/$($View.Reason) $($View.Diagnostic)" 500
         $frame.Add([pscustomobject]@{ Text=$reason; Color=$View.DiagnosticColor })
-        $take = $height - 4
+        $strip = @(Get-WdConversationForYouLines $View.ForYou ([DateTime]::UtcNow))
+        foreach ($line in @($strip | Select-Object -First ($height - 5))) { $frame.Add($line) }
+        $take = $height - $frame.Count
         $start = [Math]::Max(0, $View.Entries.Count - $take)
         for ($i = $start; $i -lt $View.Entries.Count; $i++) { $frame.Add($View.Entries[$i]) }
         while ($frame.Count -lt $height) { $frame.Add([pscustomobject]@{ Text=''; Color='Gray' }) }
@@ -341,6 +525,8 @@ function Invoke-WdConversationLoop {
             if ($result.status -in @('OK', 'IDLE')) {
                 foreach ($row in @($result.rows)) {
                     $view.Counts.rows++
+                    # Before skip and filters: the strip shows what waits for him under any view.
+                    Update-WdConversationForYou $view.ForYou $row
                     if ($skipInitial) { $view.Counts.skipped++; continue }
                     $hidden = Get-WdConversationSuppression $row $view.Agent $view.Kind
                     if ($hidden) { $view.Counts[$hidden]++; continue }
@@ -348,6 +534,14 @@ function Invoke-WdConversationLoop {
                     $line = Format-WdConversationEvent $row
                     $displayText = if ($view.Interactive) { $line.ScreenText } else { $line.Text }
                     Add-WdConversationLine $view $displayText $line.Color
+                }
+                if (-not $view.Interactive) {
+                    $strip = @(Get-WdConversationForYouLines $view.ForYou)
+                    $stripText = ($strip | ForEach-Object { $_.Text }) -join "`n"
+                    if ($stripText -cne $view.ForYouText) {
+                        foreach ($line in $strip) { Write-Host $line.Text -ForegroundColor $line.Color }
+                        $view.ForYouText = $stripText
+                    }
                 }
                 if ($null -ne $result.candidate_cursor) {
                     $cursor = $result.candidate_cursor

@@ -368,11 +368,14 @@ function Get-WdConversationForYouLines {
 # by a key), a five-minute spark trail for the last hour, a state, and a quality line in words.
 # Bookkeeping (heartbeats, acks, renewals, closeouts, monitor re-arms, plain info rows) never
 # counts, and local work without a bridge row is not seen.
+# Every recognized reviewer has a fixed row, the backup RCO3 included, so the block never shifts
+# when a lane posts its first row.
 $script:WdConversationLanes = @(
     @{ Agent = 'codex-lead-1'; Label = 'LEAD'; Color = 'Cyan' }
     @{ Agent = 'codex-tools-1'; Label = 'TOOLS'; Color = 'Green' }
     @{ Agent = 'claude-rco-1'; Label = 'RCO1'; Color = 'Yellow' }
     @{ Agent = 'claude-rco-2'; Label = 'RCO2'; Color = 'Magenta' }
+    @{ Agent = 'claude-rco-3'; Label = 'RCO3'; Color = 'DarkYellow' }
     @{ Agent = 'fable-5'; Label = 'FABLE'; Color = 'Blue' }
     @{ Agent = 'gemini-build-1'; Label = 'GEMINI'; Color = 'DarkMagenta' }
     @{ Agent = 'grok-build-1'; Label = 'GROKB'; Color = 'DarkGreen' }
@@ -453,7 +456,7 @@ function Update-WdConversationActionLog {
     $isPass = $kind -ceq 'decision' -and $status -ceq 'rco_pass'
     # A content-identical renewal re-binds an earlier verdict; it is bookkeeping, not new work.
     $renewal = [bool](Get-WdConversationPayloadField $Event @('renewal_of'))
-    $isObjection = (Get-WdConversationReviewer $agent) -and
+    $isObjection = (Get-WdConversationObjector $agent) -and
         ($kind -eq 'finding' -or $status -in @('changes_requested', 'rco_reject', 'rco_fail', 'review_failed'))
     if ($renewal) {
         $outcome = ''

@@ -56,7 +56,8 @@ def log_lines(shell, rows, now=NOW):
 def test_header_says_what_is_counted_and_every_lane_has_a_row(shell):
     lanes, header = log_lines(shell, [])
     assert "outcomes from verified bridge rows" in header and "not counted" in header
-    assert list(lanes) == ["LEAD", "TOOLS", "RCO1", "RCO2", "FABLE", "GEMINI", "GROKB"]
+    assert list(lanes) == ["LEAD", "TOOLS", "RCO1", "RCO2", "RCO3", "FABLE", "GEMINI", "GROKB"]
+    assert lanes["RCO3"]["text"].endswith("| catches fixed 0, misses 0")
     assert lanes["LEAD"]["text"] == "LEAD   ............ | no outcome 1h, 0 24h | no row seen"
     assert lanes["RCO1"]["text"].endswith("| catches fixed 0, misses 0")
     assert lanes["LEAD"]["color"] == "DarkGray"
@@ -186,6 +187,21 @@ def test_a_withdrawn_objection_is_no_catch_later_but_a_new_objection_is(shell):
     assert lanes["RCO2"]["text"].endswith("| catches fixed 0, misses 1")
 
 
+
+def test_the_backup_reviewer_has_a_fixed_row_and_its_objection_counts_like_the_others(shell):
+    # Lead on PR 2231: the roster mirrors the recognized reviewers (CI identity parity), and the
+    # backup RCO3 objection, answered by a newer head, is a catch for it and a miss for RCO1.
+    rows = [
+        row("claude-rco-1", 10, "decision", "rco_pass", "fable-5/strip", payload=dict(pr=2229, head=HEAD_A)),
+        row("claude-rco-3", 11, "finding", "open", "fable-5/strip", payload=dict(pr=2229, head=HEAD_A)),
+        row("claude-rco-3", 20, "decision", "rco_pass", "fable-5/strip", payload=dict(pr=2229, head=HEAD_B)),
+    ]
+    lanes, _ = log_lines(shell, rows)
+    assert "| 2 verdict 1h, 2 24h |" in lanes["RCO3"]["text"]
+    assert lanes["RCO3"]["text"].endswith("| catches fixed 1, misses 0")
+    assert lanes["RCO1"]["text"].endswith("| catches fixed 0, misses 1")
+
+
 def test_an_author_head_and_a_reply_with_a_verdict_at_a_head_count(shell):
     rows = [
         row("fable-5", 10, "message", "requested", "fable-5/strip", request_id="r-1",
@@ -243,7 +259,7 @@ $hidden = @($global:writes.ToArray() | Sort-Object { $_.y } | ForEach-Object { $
     assert shown[6].startswith("LEAD   ") and shown.index("ordinary visible discussion") > 6
     assert not any(text.startswith("ACTIONS") for text in report["hidden"])
     assert report["hidden"][5] == "ordinary visible discussion"
-    # 20 rows: header 4 + strip 1 leave 15, so the 8-line log would leave the stream only 7:
+    # 20 rows: header 4 + strip 1 leave 15, so the 9-line log would leave the stream only 6:
     # the log yields whole and one line says so; the stream keeps the rest.
     short = report["short"]
     assert short[5] == "ACTIONS hidden: the window is too short for both the log and the stream"

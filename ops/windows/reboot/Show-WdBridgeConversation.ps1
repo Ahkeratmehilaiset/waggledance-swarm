@@ -77,6 +77,16 @@ function Get-WdConversationReviewer {
     return ''
 }
 
+function Get-WdConversationObjector {
+    # Objections come from every reviewer the stream marks [OBJ], the backup reviewer included:
+    # a wider set can only block more. Passes count only from the two recognized RCOs.
+    param([string] $Agent)
+    $reviewer = Get-WdConversationReviewer $Agent
+    if ($reviewer) { return $reviewer }
+    if ($Agent -ceq 'claude-rco-3') { return 'RCO3' }
+    return ''
+}
+
 function Get-WdConversationBuilder {
     param([string] $Agent)
     if ($Agent -ceq 'codex-lead-1') { return 'LEAD' }
@@ -176,8 +186,9 @@ function Update-WdConversationForYou {
     if ($null -ne $at -and ($null -eq $Tracker.LastAt -or $at -gt $Tracker.LastAt)) { $Tracker.LastAt = $at }
     $agent = Get-WdConversationField $Event 'agent'
     $reviewer = Get-WdConversationReviewer $agent
+    $objector = Get-WdConversationObjector $agent
     $builder = Get-WdConversationBuilder $agent
-    if (-not ($reviewer -or $builder -or $agent -ceq 'fable-5')) { return }
+    if (-not ($objector -or $builder -or $agent -ceq 'fable-5')) { return }
     $kind = Get-WdConversationField $Event 'type'
     $status = Get-WdConversationField $Event 'status'
     $task = Get-WdConversationField $Event 'task_id'
@@ -188,11 +199,11 @@ function Update-WdConversationForYou {
     $head = (Get-WdConversationPayloadField $Event @('head', 'exact_head', 'head_sha')).ToLowerInvariant()
     if ($head -cnotmatch '^[0-9a-f]{40}$') { $head = '' }
     $merged = (Get-WdConversationPayloadField $Event @('merge_commit')).ToLowerInvariant()
-    $isPass = $reviewer -and $kind -ceq 'decision' -and $status -ceq 'rco_pass'
+    $isPass = $objector -and $kind -ceq 'decision' -and $status -ceq 'rco_pass'
     $isBuild = $builder -and $kind -ceq 'decision' -and $status -ceq 'build_consensus_pass'
     # Objection types and statuses match case-insensitively, as the stream's objection rows do:
     # a wider match can only block more, never hide an objection.
-    $isObjection = $reviewer -and ($kind -eq 'finding' -or $status -in @('changes_requested', 'rco_reject', 'rco_fail', 'review_failed'))
+    $isObjection = $objector -and ($kind -eq 'finding' -or $status -in @('changes_requested', 'rco_reject', 'rco_fail', 'review_failed'))
     $isMerge = $merged -cmatch '^[0-9a-f]{40}$'
     if (-not ($isPass -or $isBuild -or $isObjection -or $isMerge -or $head)) { return }
     if (($isPass -or $isBuild) -and -not $head) { return }
@@ -236,8 +247,8 @@ function Update-WdConversationForYou {
     if ($isObjection) {
         # An objection outranks a pass and stays until the same reviewer passes again. One
         # whose identity is not proven still shows, marked, and still blocks.
-        $item.Passes.Remove($reviewer)
-        $item.Objections[$reviewer] = [pscustomobject]@{ Head = $head; At = $at; Verified = $verified
+        $item.Passes.Remove($objector)
+        $item.Objections[$objector] = [pscustomobject]@{ Head = $head; At = $at; Verified = $verified
             Kind = ConvertTo-WdConversationText "$kind/$status" 60 }
         return
     }
@@ -246,11 +257,13 @@ function Update-WdConversationForYou {
         return
     }
     if (-not $isPass) { return }
-    $item.Passes[$reviewer] = $at
-    if ($item.Objections.Contains($reviewer)) {
-        $item.Objections.Remove($reviewer)
+    if ($item.Objections.Contains($objector)) {
+        $item.Objections.Remove($objector)
         $Tracker.Historical++
     }
+    # The backup reviewer's pass only retires its own objection; it never fills a pass slot.
+    if (-not $reviewer) { return }
+    $item.Passes[$reviewer] = $at
     $class = Get-WdConversationPayloadField $Event @('class')
     if ($class -cin @('a', 'b')) { $item.Class = $class }
     $ci = Get-WdConversationPayloadField $Event @('ci')

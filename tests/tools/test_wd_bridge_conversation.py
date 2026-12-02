@@ -832,3 +832,32 @@ def test_every_objection_status_of_the_stream_blocks_in_the_strip_too(runtime):
         "OBJECTION #2240 RCO2 decision/RCO_FAIL at 2a302332 11:02Z",
         "OBJECTION #2241 RCO1 decision/review_failed at 38ef1f63 11:03Z",
     ]
+
+
+def test_a_backup_reviewer_objection_blocks_ready_and_its_pass_only_retires_it(runtime):
+    # Lead early read of PR 2229 at aa11b910: the stream marks a registry-matched claude-rco-3
+    # objection [OBJ], so the strip must not list that head as ready.
+    rows = [
+        decision("claude-rco-1", "rco_pass", "2026-12-02T11:00:00Z", dict(pr=2242, head=HEAD_A)),
+        decision("claude-rco-2", "rco_pass", "2026-12-02T11:01:00Z", dict(pr=2242, head=HEAD_A)),
+        decision("claude-rco-3", "open", "2026-12-02T11:02:00Z", dict(pr=2242, head=HEAD_A), kind="finding"),
+    ]
+    write_rows(runtime, rows)
+    assert strip(run_view(runtime, extra="-PlainText")) == [
+        "FOR YOU 0 | open objections 1 | from reviewer decisions only",
+        "OBJECTION #2242 RCO3 finding/open at 2a302332 11:02Z",
+    ]
+    # Its own pass retires the objection, but fills no pass slot: still RCO1 and RCO2 only.
+    write_rows(runtime, rows + [
+        decision("claude-rco-3", "rco_pass", "2026-12-02T11:05:00Z", dict(pr=2242, head=HEAD_A))])
+    assert strip(run_view(runtime, extra="-PlainText")) == [
+        "FOR YOU 1 | historical objections 1 | from reviewer decisions only",
+        "#2242 @2a302332 | RCO1 pass 11:00Z RCO2 pass 11:01Z | LEAD no build row TOOLS no build row"
+        " | CI ? | RCO passes 2/2",
+    ]
+    # A backup pass alone never makes a head ready.
+    write_rows(runtime, [
+        decision("claude-rco-1", "rco_pass", "2026-12-02T11:00:00Z", dict(pr=2243, head=HEAD_B)),
+        decision("claude-rco-3", "rco_pass", "2026-12-02T11:01:00Z", dict(pr=2243, head=HEAD_B)),
+    ])
+    assert strip(run_view(runtime, extra="-PlainText")) == ["FOR YOU 0 | from reviewer decisions only"]

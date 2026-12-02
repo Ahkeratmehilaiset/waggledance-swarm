@@ -485,13 +485,17 @@ function Update-WdConversationActionLog {
         $Log.Objections["$agent|$pr|$head"] = $true
     } else {
         $Log.Passes["$agent|$pr|$head"] = $true
-        # A catch: this reviewer objected to an earlier head of the PR and now passes a newer one,
-        # so the author answered the objection. Only then does every other reviewer who passed the
-        # objected head get a miss: a withdrawn objection (a pass at the same head) charges none.
+        # This reviewer's open objections on the PR end with this pass. One at this very head is
+        # withdrawn: its catch key is spent, so neither this pass nor a later one (nor a replayed
+        # objection row) turns it into a catch or a miss. One at an earlier head is a catch: the
+        # author answered it, and only then does every other reviewer who passed the objected
+        # head get a miss.
         foreach ($objection in @($Log.Objections.Keys)) {
             $parts = $objection.Split('|')
-            if ($parts[0] -cne $agent -or $parts[1] -cne $pr -or $parts[2] -ceq $head) { continue }
-            if (-not (Add-WdConversationActionKey $Log "catch|$objection")) { continue }
+            if ($parts[0] -cne $agent -or $parts[1] -cne $pr) { continue }
+            $Log.Objections.Remove($objection)
+            $first = Add-WdConversationActionKey $Log "catch|$objection"
+            if ($parts[2] -ceq $head -or -not $first) { continue }
             $lane.Catches++
             foreach ($passer in @($Log.Passes.Keys)) {
                 $other = $passer.Split('|')

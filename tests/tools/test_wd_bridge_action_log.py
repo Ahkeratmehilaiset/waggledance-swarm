@@ -157,6 +157,26 @@ def test_a_withdrawn_objection_charges_no_miss_and_a_renewal_is_not_new_work(she
     assert lanes["FABLE"]["text"].endswith("| review rounds 1, merged 0")
 
 
+
+def test_a_withdrawn_objection_never_turns_into_a_catch_on_a_later_ordinary_pass(shell):
+    # Lead early read of PR 2231 at 3401ad3f: after a same-head withdrawal, a later ordinary
+    # pass on a new head must not count a catch for the withdrawer or a miss for the others.
+    objection = row("claude-rco-1", 11, "decision", "changes_requested", "fable-5/strip",
+                    payload=dict(pr=2229, head=HEAD_A))
+    rows = [
+        row("claude-rco-2", 10, "decision", "rco_pass", "fable-5/strip", payload=dict(pr=2229, head=HEAD_A)),
+        objection,
+        row("claude-rco-1", 12, "decision", "rco_pass", "fable-5/strip", payload=dict(pr=2229, head=HEAD_A)),
+        dict(objection),  # a replayed objection row stays withdrawn
+        row("claude-rco-1", 20, "decision", "rco_pass", "fable-5/strip", payload=dict(pr=2229, head=HEAD_B)),
+    ]
+    lanes, _ = log_lines(shell, rows)
+    assert lanes["RCO1"]["text"].endswith("| catches fixed 0, misses 0")
+    assert lanes["RCO2"]["text"].endswith("| catches fixed 0, misses 0")
+    assert "| 3 verdict 1h, 3 24h |" in lanes["RCO1"]["text"]
+    assert lanes["FABLE"]["text"].endswith("| review rounds 2, merged 0")
+
+
 def test_an_author_head_and_a_reply_with_a_verdict_at_a_head_count(shell):
     rows = [
         row("fable-5", 10, "message", "requested", "fable-5/strip", request_id="r-1",

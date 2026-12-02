@@ -58,14 +58,12 @@ function ConvertTo-WdConversationText {
 }
 
 function Get-WdConversationSuppression {
-    param($Event, [string] $Agent = '', [string] $KindFilter = '')
+    param($Event)
     $kind = Get-WdConversationField $Event 'type'
     $status = Get-WdConversationField $Event 'status'
     if ($kind -in @('heartbeat', 'liveness')) { return 'hb' }
     if ($kind -in @('wake', 'wake_request') -or $kind -like 'wake_*' -or $status -like 'wake_*') { return 'wake' }
     if ($kind -eq 'message' -and $status -in @('ack', 'received', 'seen', 'acknowledged')) { return 'ack' }
-    if (($Agent -and (Get-WdConversationField $Event 'agent') -cne $Agent) -or
-        ($KindFilter -and $kind -cne $KindFilter)) { return 'filter' }
     return ''
 }
 
@@ -358,6 +356,13 @@ function Format-WdConversationEvent {
     $kind = Get-WdConversationField $Event 'type'
     $status = Get-WdConversationField $Event 'status'
     $agent = Get-WdConversationField $Event 'agent'
+    # Match the original identifiers, never a lookalike produced by sanitizing text.
+    $agentKey = if ($agent.Length -le 128 -and $agent -cnotmatch '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]') { $agent }
+    $kindKey = if ($kind.Length -le 128 -and $kind -cnotmatch '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]') { $kind }
+    # Reviewer names are exact; bridge event types and statuses are case-insensitive.
+    $objection = $agentKey -cin @('claude-rco-1', 'claude-rco-2', 'claude-rco-3') -and
+        ($kindKey -eq 'finding' -or ($kindKey -in @('decision', 'rco_review') -and
+            $status -in @('changes_requested', 'rco_reject', 'rco_fail', 'review_failed')))
     $severity = Get-WdConversationField $Event 'severity'
     $color = switch -Regex ($agent) {
         '^codex-lead-' { 'Cyan'; break }
@@ -391,6 +396,10 @@ function Format-WdConversationEvent {
         $color = 'Yellow'
         $alert = ' [WARN]'
     }
+    if ($objection) {
+        $color = 'Red'
+        $alert = ' [OBJ]' + $alert
+    }
     $timestamp = ConvertTo-WdConversationText (Get-WdConversationField $Event 'ts_utc') 64
     $screenTime = $timestamp -replace '^\d{4}-\d{2}-\d{2}T', ''
     # PowerShell versions differ: ConvertFrom-Json may materialize ISO dates.
@@ -416,6 +425,9 @@ function Format-WdConversationEvent {
         Text = "$timestamp [$agent] [$kind/$status] [$role]$alert$severityLabel$routing $message"
         ScreenText = "$screenTime [$role] [$kind/$status]$alert $message"
         Color = $color
+        Agent = $agentKey
+        Kind = $kindKey
+        AlwaysVisible = $objection
     }
 }
 
@@ -440,6 +452,7 @@ function New-WdConversationView {
         Counts = @{ rows=[long]0; visible=[long]0; hb=[long]0; wake=[long]0; ack=[long]0; filter=[long]0; skipped=[long]0 }
         Lag = $null; Reader = 'unknown'; Reason = ''; Diagnostic = ''; DiagnosticColor = 'Gray'
         Entries = [Collections.Generic.List[object]]::new()
+        RecentObjections = [Collections.Generic.Queue[object]]::new()
         Frame = @(); Geometry = ''; Controls = $interactive
         # A plain stream prints the strip only once something waits.
         ForYou = New-WdConversationForYou (Get-WdConversationIdentityRegistry)
@@ -458,9 +471,30 @@ function Get-WdConversationSummary {
 function Add-WdConversationLine {
     param($View, [string] $Text, [string] $Color = 'Gray')
     if ($View.Interactive) {
-        $View.Entries.Add([pscustomobject]@{ Text=$Text; Color=$Color })
-        if ($View.Entries.Count -gt 200) { $View.Entries.RemoveAt(0) }
+        Add-WdConversationEntry $View ([pscustomobject]@{ Text=$Text; Color=$Color; AlwaysVisible=$true })
     } else { Write-Host $Text -ForegroundColor $Color }
+}
+
+function Add-WdConversationEntry {
+    param($View, $Entry, [switch] $Objection)
+    $View.Entries.Add($Entry)
+    if ($Objection) {
+        $View.RecentObjections.Enqueue($Entry)
+        if ($View.RecentObjections.Count -gt 10) { [void]$View.RecentObjections.Dequeue() }
+    }
+    if ($View.Entries.Count -gt 200) {
+        # Keep the latest ten objections within the same chronological history.
+        $oldest = 0
+        while ($View.RecentObjections.Contains($View.Entries[$oldest])) { $oldest++ }
+        $View.Entries.RemoveAt($oldest)
+    }
+}
+
+function Test-WdConversationEntryVisible {
+    param($View, $Entry)
+    return $Entry.AlwaysVisible -or (
+        (-not $View.Agent -or $Entry.Agent -ceq $View.Agent) -and
+        (-not $View.Kind -or $Entry.Kind -ceq $View.Kind))
 }
 
 function Get-WdConversationKey {
@@ -477,14 +511,10 @@ function Update-WdConversationControl {
         'A' {
             $agents = @('', 'codex-lead-1', 'codex-tools-1', 'claude-rco-1', 'claude-rco-2', 'claude-rco-3', 'fable-5', 'grok-scout-1', 'grok-build-1', 'gemini-build-1')
             $View.Agent = $agents[([array]::IndexOf($agents, $View.Agent) + 1) % $agents.Count]
-            $View.Entries.Clear()
-            Add-WdConversationLine $View '[viewer] Sender filter changed; applies to subsequent reads. No history rescan.' 'Yellow'
         }
         'T' {
             $kinds = @('', 'message', 'finding', 'decision', 'test', 'blocked', 'handoff', 'done')
             $View.Kind = $kinds[([array]::IndexOf($kinds, $View.Kind) + 1) % $kinds.Count]
-            $View.Entries.Clear()
-            Add-WdConversationLine $View '[viewer] Type filter changed; applies to subsequent reads. No history rescan.' 'Yellow'
         }
     }
 }
@@ -553,8 +583,9 @@ function Show-WdConversationFrame {
         $strip = @(Get-WdConversationForYouLines $View.ForYou ([DateTime]::UtcNow))
         foreach ($line in @($strip | Select-Object -First ($height - 5))) { $frame.Add($line) }
         $take = $height - $frame.Count
-        $start = [Math]::Max(0, $View.Entries.Count - $take)
-        for ($i = $start; $i -lt $View.Entries.Count; $i++) { $frame.Add($View.Entries[$i]) }
+        $visible = @($View.Entries | Where-Object { Test-WdConversationEntryVisible $View $_ })
+        $start = [Math]::Max(0, $visible.Count - $take)
+        for ($i = $start; $i -lt $visible.Count; $i++) { $frame.Add($visible[$i]) }
         while ($frame.Count -lt $height) { $frame.Add([pscustomobject]@{ Text=''; Color='Gray' }) }
         for ($i = 0; $i -lt $frame.Count; $i++) {
             $line = $frame[$i]
@@ -571,8 +602,11 @@ function Show-WdConversationFrame {
         $View.Controls = $false
         $View.Paused = $false
         Write-Host '[viewer] Interactive display unavailable; continuing plain stream without keyboard controls.' -ForegroundColor Yellow
-        foreach ($line in $View.Entries) { Write-Host $line.Text -ForegroundColor $line.Color }
+        foreach ($line in $View.Entries) {
+            if (Test-WdConversationEntryVisible $View $line) { Write-Host $line.Text -ForegroundColor $line.Color }
+        }
         $View.Entries.Clear()
+        $View.RecentObjections.Clear()
     }
 }
 
@@ -642,12 +676,17 @@ function Invoke-WdConversationLoop {
                     # Before skip and filters: the strip shows what waits for him under any view.
                     Update-WdConversationForYou $view.ForYou $row
                     if ($skipInitial) { $view.Counts.skipped++; continue }
-                    $hidden = Get-WdConversationSuppression $row $view.Agent $view.Kind
+                    $hidden = Get-WdConversationSuppression $row
                     if ($hidden) { $view.Counts[$hidden]++; continue }
-                    $view.Counts.visible++
                     $line = Format-WdConversationEvent $row
-                    $displayText = if ($view.Interactive) { $line.ScreenText } else { $line.Text }
-                    Add-WdConversationLine $view $displayText $line.Color
+                    if ($view.Interactive) {
+                        $line.Text = $line.ScreenText
+                        Add-WdConversationEntry $view $line -Objection:$line.AlwaysVisible
+                    }
+                    if (Test-WdConversationEntryVisible $view $line) {
+                        $view.Counts.visible++
+                        if (-not $view.Interactive) { Write-Host $line.Text -ForegroundColor $line.Color }
+                    } else { $view.Counts.filter++ }
                 }
                 if (-not $view.Interactive) {
                     $strip = @(Get-WdConversationForYouLines $view.ForYou)

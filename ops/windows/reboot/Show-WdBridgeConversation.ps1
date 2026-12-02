@@ -362,7 +362,6 @@ $script:WdConversationLanes = @(
     @{ Agent = 'codex-tools-1'; Label = 'TOOLS'; Color = 'Green' }
     @{ Agent = 'claude-rco-1'; Label = 'RCO1'; Color = 'Yellow' }
     @{ Agent = 'claude-rco-2'; Label = 'RCO2'; Color = 'Magenta' }
-    @{ Agent = 'claude-rco-3'; Label = 'RCO3'; Color = 'DarkYellow' }
     @{ Agent = 'fable-5'; Label = 'FABLE'; Color = 'Blue' }
     @{ Agent = 'gemini-build-1'; Label = 'GEMINI'; Color = 'DarkMagenta' }
     @{ Agent = 'grok-build-1'; Label = 'GROKB'; Color = 'DarkGreen' }
@@ -383,7 +382,7 @@ function New-WdConversationActionLog {
         Registry = $Registry; Lanes = $lanes
         Seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         SeenOrder = [Collections.Generic.Queue[string]]::new()
-        Passes = @{}; Objections = @{}; Heads = @{}
+        Passes = [ordered]@{}; Objections = [ordered]@{}; Heads = @{}
     }
 }
 
@@ -441,10 +440,14 @@ function Update-WdConversationActionLog {
     $outcome = ''
     $key = ''
     $isPass = $kind -ceq 'decision' -and $status -ceq 'rco_pass'
+    # A content-identical renewal re-binds an earlier verdict; it is bookkeeping, not new work.
+    $renewal = [bool](Get-WdConversationPayloadField $Event @('renewal_of'))
     $isObjection = (Get-WdConversationReviewer $agent) -and
-        ($kind -ceq 'finding' -or $status -cin @('changes_requested', 'rco_reject'))
-    if ($kind -ceq 'decision' -and $pr -and $head -and
-        $status -cin @('rco_pass', 'changes_requested', 'rco_reject', 'build_consensus_pass')) {
+        ($kind -eq 'finding' -or $status -in @('changes_requested', 'rco_reject', 'rco_fail', 'review_failed'))
+    if ($renewal) {
+        $outcome = ''
+    } elseif ($kind -ceq 'decision' -and $pr -and $head -and
+        $status -cin @('rco_pass', 'changes_requested', 'rco_reject', 'rco_fail', 'review_failed', 'build_consensus_pass')) {
         $outcome = 'verdict'; $key = "verdict|$agent|$status|$pr|$head"
     } elseif ($isObjection) {
         $outcome = 'verdict'; $key = "verdict|$agent|objection|$pr|$head|$task"
@@ -452,8 +455,15 @@ function Update-WdConversationActionLog {
         $outcome = 'test'; $key = "test|$agent|$pr|$head"
     } elseif ($kind -ceq 'done' -and $task) {
         $outcome = 'done'; $key = "done|$agent|$task"
-    } elseif ($replyTo -and $status -cin @('answered', 'done', 'accepted', 'rejected')) {
-        $outcome = 'reply'; $key = "reply|$agent|$replyTo"
+    } elseif ($replyTo -and $pr -and $head -and $status -cin @('answered', 'done', 'accepted', 'rejected')) {
+        # A bound reply is work only when it gives a verdict at a PR head; acknowledgements and
+        # discussion replies are not counted.
+        $outcome = 'verdict'; $key = "verdict|$agent|reply|$pr|$head"
+    } elseif ($author -ceq $agent -and $pr -and $head) {
+        # The author's own row naming a new head of its PR: a pushed head.
+        $outcome = 'head'; $key = "head|$pr|$head"
+    }
+    if ($replyTo) {
         foreach ($other in $Log.Lanes.Values) {
             if ($other.Requests.Contains($replyTo)) { [void]$other.Requests[$replyTo].Replies.Add($agent) }
         }
@@ -470,29 +480,30 @@ function Update-WdConversationActionLog {
         $owner = $Log.Heads["author|$pr"]
         if ($owner -and $Log.Lanes.Contains($owner)) { $Log.Lanes[$owner].Merged++ }
     }
-    if (-not ($pr -and $head -and ($isPass -or $isObjection))) { return }
+    if ($renewal -or -not ($pr -and $head -and ($isPass -or $isObjection))) { return }
     if ($author) { $Log.Heads["author|$pr"] = $author }
     if ($author -and (Add-WdConversationActionKey $Log "round|$pr|$head")) { $Log.Lanes[$author].Rounds++ }
     if ($isObjection) {
-        # A miss: another reviewer passed this very head.
-        foreach ($passer in @($Log.Passes.Keys)) {
-            $parts = $passer.Split('|')
-            if ($parts[1] -ceq $pr -and $parts[2] -ceq $head -and $parts[0] -cne $agent -and
-                (Add-WdConversationActionKey $Log "miss|$passer")) { $Log.Lanes[$parts[0]].Misses++ }
-        }
         $Log.Objections["$agent|$pr|$head"] = $true
     } else {
         $Log.Passes["$agent|$pr|$head"] = $true
-        # A catch: this reviewer objected to an earlier head of the PR and now passes a newer one.
+        # A catch: this reviewer objected to an earlier head of the PR and now passes a newer one,
+        # so the author answered the objection. Only then does every other reviewer who passed the
+        # objected head get a miss: a withdrawn objection (a pass at the same head) charges none.
         foreach ($objection in @($Log.Objections.Keys)) {
             $parts = $objection.Split('|')
-            if ($parts[0] -ceq $agent -and $parts[1] -ceq $pr -and $parts[2] -cne $head -and
-                (Add-WdConversationActionKey $Log "catch|$objection")) { $lane.Catches++ }
+            if ($parts[0] -cne $agent -or $parts[1] -cne $pr -or $parts[2] -ceq $head) { continue }
+            if (-not (Add-WdConversationActionKey $Log "catch|$objection")) { continue }
+            $lane.Catches++
+            foreach ($passer in @($Log.Passes.Keys)) {
+                $other = $passer.Split('|')
+                if ($other[1] -ceq $pr -and $other[2] -ceq $parts[2] -and $other[0] -cne $agent -and
+                    (Add-WdConversationActionKey $Log "miss|$passer")) { $Log.Lanes[$other[0]].Misses++ }
+            }
         }
     }
-    foreach ($table in @($Log.Passes, $Log.Objections)) {
-        if ($table.Count -gt 512) { foreach ($old in @($table.Keys | Select-Object -First 128)) { $table.Remove($old) } }
-    }
+    # Oldest first, so a fresh pass is never the one trimmed.
+    foreach ($table in @($Log.Passes, $Log.Objections)) { while ($table.Count -gt 512) { $table.RemoveAt(0) } }
 }
 
 function Get-WdConversationActionLines {
@@ -501,11 +512,10 @@ function Get-WdConversationActionLines {
     $lines.Add([pscustomobject]@{ Color = 'DarkGray'
         Text = 'ACTIONS last hour, 5-minute trail | outcomes from verified bridge rows; local work without a row is not counted' })
     foreach ($lane in $Log.Lanes.Values) {
-        if ($lane.Label -ceq 'RCO3' -and $null -eq $lane.LastRow) { continue }
         $buckets = New-Object int[] 12
         $hour = 0
         $day = 0
-        $kinds = [ordered]@{ verdict = 0; test = 0; reply = 0; done = 0 }
+        $kinds = [ordered]@{ head = 0; verdict = 0; test = 0; done = 0 }
         foreach ($outcome in $lane.Outcomes) {
             $age = ($Now - $outcome.At).TotalMinutes
             if ($age -lt 0 -or $age -ge 1440) { continue }

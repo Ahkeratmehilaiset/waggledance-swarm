@@ -79,7 +79,8 @@ def test_outcomes_count_once_by_key_and_bookkeeping_never_counts(shell):
     ]
     lanes, _ = log_lines(shell, rows)
     text = lanes["RCO1"]["text"]
-    assert text.startswith("RCO1   ") and "| 1 verdict 1 test 1 reply 1 done 1h, 4 24h |" in text
+    # The bound replies carry no verdict at a head, so they are not counted.
+    assert text.startswith("RCO1   ") and "| 1 verdict 1 test 1 done 1h, 3 24h |" in text
     assert "no bridge action since 12:18Z" in text
 
 
@@ -138,6 +139,40 @@ def test_quality_counts_catches_misses_rounds_and_merges_in_words(shell):
     assert lanes["RCO2"]["text"].endswith("| catches fixed 1, misses 0")
     assert lanes["FABLE"]["text"].endswith("| review rounds 2, merged 1")
     assert "lazy" not in json.dumps(lanes).lower()
+
+
+def test_a_withdrawn_objection_charges_no_miss_and_a_renewal_is_not_new_work(shell):
+    rows = [
+        row("claude-rco-1", 10, "decision", "rco_pass", "fable-5/strip", payload=dict(pr=2229, head=HEAD_A)),
+        row("claude-rco-2", 11, "decision", "changes_requested", "fable-5/strip", payload=dict(pr=2229, head=HEAD_A)),
+        # RCO2 withdraws by passing the same head: no catch, and RCO1 gets no miss.
+        row("claude-rco-2", 12, "decision", "rco_pass", "fable-5/strip", payload=dict(pr=2229, head=HEAD_A)),
+        row("claude-rco-1", 20, "decision", "rco_pass", "fable-5/strip",
+            payload=dict(pr=2229, head=HEAD_B, renewal_of=HEAD_A)),
+    ]
+    lanes, _ = log_lines(shell, rows)
+    assert lanes["RCO1"]["text"].endswith("| catches fixed 0, misses 0")
+    assert lanes["RCO2"]["text"].endswith("| catches fixed 0, misses 0")
+    assert "| 1 verdict 1h, 1 24h |" in lanes["RCO1"]["text"]
+    assert lanes["FABLE"]["text"].endswith("| review rounds 1, merged 0")
+
+
+def test_an_author_head_and_a_reply_with_a_verdict_at_a_head_count(shell):
+    rows = [
+        row("fable-5", 10, "message", "requested", "fable-5/strip", request_id="r-1",
+            payload=dict(pr=2229, head=HEAD_A)),
+        row("fable-5", 11, "message", "requested", "fable-5/strip", request_id="r-2",
+            payload=dict(pr=2229, head=HEAD_A)),
+        row("codex-lead-1", 12, "message", "answered", "fable-5/strip", in_reply_to_request_id="r-1",
+            payload=dict(pr=2229, head=HEAD_A)),
+        row("codex-lead-1", 13, "message", "answered", "fable-5/strip", in_reply_to_request_id="r-2"),
+        row("codex-tools-1", 14, "message", "requested", "fable-5/strip", request_id="r-3",
+            payload=dict(pr=2229, head=HEAD_B)),
+    ]
+    lanes, _ = log_lines(shell, rows)
+    assert "| 1 head 1h, 1 24h |" in lanes["FABLE"]["text"]
+    assert "| 1 verdict 1h, 1 24h |" in lanes["LEAD"]["text"]
+    assert "| no outcome 1h, 0 24h |" in lanes["TOOLS"]["text"]
 
 
 def test_dashboard_places_the_log_below_for_you_above_the_stream_and_l_toggles_it(shell):

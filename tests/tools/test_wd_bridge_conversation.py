@@ -574,6 +574,30 @@ ConvertTo-Json -InputObject $rows -Compress
     ]
 
 
+def test_compact_rows_distinguish_unregistered_senders_and_recipients(runtime):
+    rows = run_view_functions(runtime, r"""
+$pairs = @(
+    @{sender='fable-4'; recipient='fable-5'}
+    @{sender='fable-5'; recipient='fable-4'}
+    @{sender='codex-tools-2'; recipient='codex-tools-1'}
+    @{sender='codex-tools-1'; recipient='codex-tools-2'}
+)
+$rows = @(foreach ($pair in $pairs) {
+    $event = [pscustomobject]@{ts_utc='2026-09-13T12:00:00Z'; agent=$pair.sender; to=$pair.recipient;
+        type='message'; status='done'; message='reply'}
+    $formatted = Format-WdConversationEvent $event
+    (ConvertTo-WdConversationCellText $formatted.ScreenText 79).TrimEnd()
+})
+ConvertTo-Json -InputObject $rows -Compress
+""")
+    assert rows == [
+        "12:00Z <fable-4> -> CL FABLE [message/done] reply",
+        "12:00Z [CL FABLE] -> <fable-4> [message/done] reply",
+        "12:00Z <codex-tools-2> -> CX TOOLS [message/done] reply",
+        "12:00Z [CX TOOLS] -> <codex-tools-2> [message/done] reply",
+    ]
+
+
 def test_dashboard_geometry_offsets_and_resizes_redraw_without_idle_repaints(runtime):
     report = run_view_functions(runtime, r"""
 $global:geometry = [pscustomobject]@{Width=79; Height=10; Left=20; Top=0}

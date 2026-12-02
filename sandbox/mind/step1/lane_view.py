@@ -62,6 +62,7 @@ SCHEMA = "wd.mind-lane-view.v1a"
 SCOPE = "advisory_lane_view_not_gate"
 UNKNOWN = ws.UNKNOWN
 LANES = ("codex-lead-1", "codex-tools-1", *sorted(ws.RECOGNIZED_RCOS), "fable-5")
+READ_LANES = LANES + ("gemini-build-1", "grok-build-1")
 SLOT_OWNER = {**{slot: agent for agent, slot in ws.BUILD_SLOT.items()}, **{rco: rco for rco in ws.RECOGNIZED_RCOS}}
 # Ordering is not the quorum: the workspace's VOTE_SLOTS deliberately contains only the two build slots.
 SLOT_ORDER = (*ws.VOTE_SLOTS, *sorted(ws.RECOGNIZED_RCOS))

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -59,7 +60,7 @@ def _fixture(tmp_path, documents=None, raw=None, outer_change=None, version=1):
     return path
 
 
-def _probe(tmp_path, path, *, mutate="", omit=False, redirect=False, main=False, redirect_root=False, enable_guardian=False, enable_fast=False):
+def _probe(tmp_path, path, *, mutate="", omit=False, redirect=False, main=False, redirect_root=False, enable_guardian=False, enable_fast=False, shell=POWERSHELL):
     # Load only the actual helper definitions and the actual StageOnly output
     # block. Git, wheel staging, install, processes and runtime assets stay out.
     script = tmp_path / "probe.ps1"
@@ -110,11 +111,11 @@ def _probe(tmp_path, path, *, mutate="", omit=False, redirect=False, main=False,
         " $sha=[Security.Cryptography.SHA256]::Create();try{$installedManifestHash=[BitConverter]::ToString($sha.ComputeHash($manifestBytes)).Replace('-','')}finally{$sha.Dispose()}\n"
         " $out=@($ast.FindAll({param($n)$n -is [Management.Automation.Language.IfStatementAst] -and $n.Extent.Text.StartsWith('if ($StageOnly)') -and $n.Extent.Text.Contains('STAGE ONLY:')},$true))\n"
         " if($out.Count -ne 1){throw 'STAGE_ONLY_BLOCK_MISSING'}\n"
-        " $StageOnly=$true;& ([scriptblock]::Create($out[0].Extent.Text))\n"
+        " $hostStage=$null;$StageOnly=$true;& ([scriptblock]::Create($out[0].Extent.Text))\n"
         " [ordered]@{accepted=$true;hashes=$hashes;paths=$paths;manifest_sha256=$installedManifestHash;manifest=$manifest}|ConvertTo-Json -Compress -Depth 8\n"
         "} catch { [ordered]@{accepted=$false;reason=$_.Exception.Message;stage_exists=(Test-Path -LiteralPath $stage)}|ConvertTo-Json -Compress;exit 23 }\n",
         encoding="utf-8")
-    run = subprocess.run([str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+    run = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
                          capture_output=True, text=True, timeout=45)
     assert "HELPER_MISSING" not in run.stderr, run.stderr
     assert run.stdout.strip(), run.stderr
@@ -321,10 +322,13 @@ def _location_documents(tmp_path):
     return docs
 
 
-def test_runtime_location_v2_exact_bytes_no_asset_copy(tmp_path):
+@pytest.mark.parametrize("shell", [POWERSHELL, shutil.which("pwsh")], ids=["windows-powershell", "pwsh"])
+def test_runtime_location_v2_exact_bytes_no_asset_copy(tmp_path, shell):
+    if not shell:
+        pytest.skip("PowerShell Core is unavailable")
     docs = _location_documents(tmp_path)
     path = _fixture(tmp_path, docs, version=2)
-    run, result = _probe(tmp_path, path, main=True)
+    run, result = _probe(tmp_path, path, main=True, shell=shell)
     assert run.returncode == 0, result
     assert set(result["hashes"]) == {RUNTIME, IDENTITY, ENCODER, LOCATION, MESSAGE_POLICY, "tools-bootstrap/tools/wd_mind_e5_worker.py"}
     assert Path(result["paths"][LOCATION]).read_bytes() == (tmp_path / LOCATION).read_bytes()

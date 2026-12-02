@@ -128,7 +128,8 @@ def _guardian_entrypoint(argv, stdin, stdout):
 
 _LOCAL_CANDIDATE_PIPE_PREFIX = r"\\.\pipe\wd-mind-"
 _LOCAL_CANDIDATE_MAX_BYTES = 4096
-_LOCAL_CANDIDATE_LANES = frozenset(('codex-lead-1', 'codex-tools-1', 'claude-rco-1', 'claude-rco-2', 'fable-5'))
+_LOCAL_CANDIDATE_LANES = frozenset(('codex-lead-1', 'codex-tools-1', 'claude-rco-1', 'claude-rco-2',
+                                   'fable-5', 'gemini-build-1', 'grok-build-1'))
 
 
 def local_candidate_pipe_name(*, manifest_sha256):

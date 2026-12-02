@@ -62,6 +62,8 @@ from tools import wd_bridge_mind as core
 SCHEMA = "wd.bridge-mind-lane-read.v1"
 SCOPE = "read_only_lane_view_not_gate"
 LANES = ("codex-lead-1", "codex-tools-1", "claude-rco-1", "claude-rco-2", "fable-5")
+WORKER_LANES = ("gemini-build-1", "grok-build-1")
+READ_LANES = LANES + WORKER_LANES
 LATEST_SCHEMA = "wd.bridge-mind-shadow-latest.v2"
 STATE_SCHEMA = "wd.bridge-mind-producer-state.v1"
 STATE_HEAD_SCHEMA = "wd.bridge-mind-producer-state-head.v1"
@@ -375,7 +377,8 @@ def _roster(roster: Any) -> dict[str, str]:
         raise LaneReadRefused("roster_invalid")
     bound = {}
     for lane, uuid in roster.items():
-        if lane not in LANES or not isinstance(uuid, str) or not _UUID.fullmatch(uuid):
+        if (lane not in READ_LANES or not isinstance(uuid, str) or not _UUID.fullmatch(uuid)
+                or uuid.lower() in bound.values()):
             raise LaneReadRefused("roster_invalid")
         bound[lane] = uuid.lower()
     return bound
@@ -388,13 +391,14 @@ def _lanes(snapshot: Mapping[str, Any], roster: Mapping[str, str]) -> dict:
     # (identity_verification roster_bound); a declared row with any other uuid is ignored for that lane and can never
     # override or blank the view; without a roster entry the lane is reported UNKNOWN / declared_not_authenticated with
     # no body at all. Identity-less rows never mark a lane.
-    result: dict[str, dict] = {lane: {"observed_in_window": False, "status": "not_seen_in_window"} for lane in LANES}
+    included = LANES + tuple(lane for lane in WORKER_LANES if lane in roster)
+    result: dict[str, dict] = {lane: {"observed_in_window": False, "status": "not_seen_in_window"} for lane in included}
     newest: dict[str, datetime] = {}
     for record in snapshot.get("lanes", {}).values():
         if not isinstance(record, Mapping):
             raise LaneReadRefused("field_not_allowlisted")
         agent = record.get("agent")
-        if agent not in LANES:
+        if agent not in included:
             continue  # a pseudo or unknown agent is not a lane; nothing of it is emitted
         uuid = record.get("agent_uuid")
         if record.get("verification") != "declared" or not isinstance(uuid, str) or not _UUID.fullmatch(uuid):
@@ -497,11 +501,14 @@ def lane_read(*, latest_path: Path, audit_root: Path, lane: Any, as_of: datetime
     """One verified, allowlisted projection; neither origin nor rotation continuity is authenticated.
 
     ``roster`` is the caller's own ``{lane: agent_uuid}`` trust map (its pinned fleet roster). Lane rows are emitted
-    only for roster-bound identities; without an entry the lane is UNKNOWN / declared_not_authenticated and bodyless.
+    only for roster-bound identities. Core lanes without an entry can only report unauthenticated observations.
+    Optional workers appear in the projection only when the caller binds their identities.
     """
-    if not isinstance(lane, str) or lane not in LANES:
+    if not isinstance(lane, str) or lane not in READ_LANES:
         raise LaneReadRefused("lane_unknown")
     bound = _roster(roster)
+    if lane in WORKER_LANES and lane not in bound:
+        raise LaneReadRefused("lane_unknown")
     if not isinstance(as_of, datetime) or as_of.tzinfo is None or as_of.utcoffset() is None:
         raise LaneReadRefused("invalid_context")
     if not isinstance(max_age, timedelta) or max_age <= timedelta(0) or max_age > MAX_AGE:

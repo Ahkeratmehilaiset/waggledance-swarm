@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import py_compile
+import shutil
 import subprocess
 from wd_mind_owned_compat import run_owned
 import sys
@@ -4269,6 +4270,74 @@ def test_invoke_direct_fixture_gate_and_single_prewarm_are_in_process():
 def test_synthetic_manifest_bound_runtime_accepts_screened_records(synthetic_bundle):
     result = invoke(synthetic_bundle)
     assert result == {'result': 'ok', 'records': 1, 'verified': 'MATCH', 'authority': 'none', 'safe_repr': True}
+
+
+@pytest.mark.parametrize(('enrolled', 'extra', 'omit_core', 'accepted'), [
+    (False, [], False, True),
+    (False, ['grok-build-1', 'gemini-build-1'], False, False),
+    (True, [], False, True),
+    (True, ['gemini-build-1', 'grok-build-1'], False, True),
+    (True, ['grok-build-1'], False, False),
+    (True, ['gemini-build-1'], True, False),
+    (True, ['fable-5'], False, False),
+])
+def test_full_runtime_message_sources(synthetic_bundle, enrolled, extra, omit_core, accepted):
+    case = synthetic_bundle
+    bundle = case['bundle']
+    policy_path = bundle / 'wd-mind-message-policy.json'
+    policy = json.loads(policy_path.read_bytes())
+    if omit_core:
+        policy['lanes'].remove('codex-tools-1')
+    policy['lanes'].extend(extra)
+    policy_path.write_bytes(canonical(policy))
+
+    manifest_path = bundle / 'deployment-manifest.json'
+    manifest = json.loads(manifest_path.read_bytes())
+    files = [policy_path]
+    if enrolled:
+        worker_path = bundle / 'wd-worker-lanes.json'
+        shutil.copyfile(ROOT / 'ops/windows/reboot' / worker_path.name, worker_path)
+        files.append(worker_path)
+    for path in files:
+        manifest['files'][path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest_path.write_bytes(canonical(manifest))
+    case['digest'] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+
+    result = invoke(case)
+    assert result['result'] == ('ok' if accepted else 'refused')
+    if accepted:
+        assert result['verified'] == 'MATCH'
+
+    # Exercise the deployment validator without running the installer.
+    for shell in filter(None, (shutil.which('powershell.exe'), shutil.which('pwsh'))):
+        command = r"""
+        $ErrorActionPreference = 'Stop'
+        $tokens = $errors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseFile(
+            $env:WD_TEST_DEPLOY, [ref]$tokens, [ref]$errors)
+        if ($errors) { throw $errors[0] }
+        foreach ($name in 'Assert-WdMindRuntimeKeys','Assert-WdMindRuntimeMessagePolicy') {
+            $fn = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
+            . ([scriptblock]::Create($fn.Extent.Text))
+        }
+        $policy = Get-Content -Raw -LiteralPath $env:WD_TEST_POLICY | ConvertFrom-Json
+        try {
+            Assert-WdMindRuntimeMessagePolicy $policy -WithMindWorkers:($env:WD_TEST_ENROLLED -eq '1')
+            'ok'
+        } catch { $_.Exception.Message }
+        """
+        env = dict(os.environ, WD_TEST_DEPLOY=str(ROOT / 'ops/windows/reboot/Deploy-WdRebootBundle.ps1'),
+                   WD_TEST_POLICY=str(policy_path), WD_TEST_ENROLLED=str(int(enrolled)))
+        run = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command', command],
+                             env=env, capture_output=True, text=True, check=True, timeout=30)
+        if accepted:
+            assert run.stdout.strip() == 'ok'
+        else:
+            assert run.stdout.strip() in {
+                'Mind message policy duplicate or invalid item',
+                'Mind message policy lane differs',
+                'Mind full runtime policy requires the three core sources, optionally with both enrolled workers',
+            }
 
 
 def test_manifest_runtime_location_verifies_both_synthetic_trees(synthetic_bundle):

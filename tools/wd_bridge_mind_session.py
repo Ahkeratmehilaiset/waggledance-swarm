@@ -3,7 +3,7 @@
 
 This command does not start or install a producer and cannot authenticate an
 agent. The compact cursor is read by this invocation from the session's bridge
-root. The fleet hash is caller supplied and is not an authority check.
+root. The caller supplies the fleet hash and, for workers, a separate worker roster hash.
 Only allowlisted projections are printed. Heartbeat or bootstrap-liveness
 references in the optional status observation identify those events alone, not the
 publication's other facts. Any refusal is a fixed token, never raw input,
@@ -48,15 +48,22 @@ def _bounded_json(path: Path, limit: int) -> tuple[object, bytes]:
         raw = stream.read(limit + 1)
     if len(raw) > limit:
         raise ValueError("input_too_large")
-    return json.loads(raw.decode("utf-8")), raw
+    return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_selected_unique_pairs), raw
 
 
-def _fleet_roster(path: Path, expected_sha256: str) -> dict[str, str]:
+def _fleet_roster(path: Path, expected_sha256: str, workers_path: Path | None = None,
+                 workers_sha256: str | None = None) -> dict[str, str]:
     if not _SHA256.fullmatch(expected_sha256):
         raise ValueError("fleet_pin_invalid")
     fleet, raw = _bounded_json(path, _FLEET_LIMIT)
     if hashlib.sha256(raw).hexdigest() != expected_sha256:
         raise ValueError("fleet_pin_mismatch")
+    if workers_path is not None or workers_sha256 is not None:
+        if workers_path is None or workers_sha256 is None or not _SHA256.fullmatch(workers_sha256):
+            raise ValueError("worker_lanes_pin_invalid")
+        worker_raw = _selected_pin_read(workers_path, workers_sha256, _FLEET_LIMIT)
+        from tools import wd_mind_content_query_readonly as reader
+        return reader._roster(reader._bundle_roster(fleet, worker_raw))
     if not isinstance(fleet, dict) or not isinstance(fleet.get("lanes"), list):
         raise ValueError("fleet_invalid")
     supervisor = fleet.get("tools_supervisor")
@@ -799,13 +806,13 @@ class _SelectedRowResolver:
     def _context(self):
         from tools import wd_mind_content_query_readonly as reader
         source, sidecar, _, roster_bytes, policy_bytes = self._controls
-        roster = json.loads(roster_bytes.decode('utf-8'), object_pairs_hook=reader._unique_pairs,
-                            parse_constant=reader._bad_constant)
+        roster = reader._roster(json.loads(roster_bytes.decode('utf-8'), object_pairs_hook=reader._unique_pairs,
+                                           parse_constant=reader._bad_constant))
         policy = json.loads(policy_bytes.decode('utf-8'), object_pairs_hook=reader._unique_pairs,
                             parse_constant=reader._bad_constant)
         return {'messages': {'source_path':source, 'generation_path':sidecar, 'end_cursor':self._cursor},
                 'decision': {'source_prefix': {'sha256':self._prefix_sha}},
-                'policy':reader._message_policy(policy, None), 'roster':reader._roster(roster),
+                'policy':reader._message_policy(policy, None, roster), 'roster':roster,
                 'private':self._private}
 
     def _selected(self, context, candidates, lane, scope, when):
@@ -872,7 +879,7 @@ class _SelectedRowResolver:
         try:
             if (type(ipc_bytes) is not bytes or not 0 < len(ipc_bytes) <= 4096
                     or type(expected_nonce) is not str or not _SHA256.fullmatch(expected_nonce)
-                    or type(lane) is not str or lane not in {'codex-lead-1','codex-tools-1','claude-rco-1','claude-rco-2','fable-5'}
+                    or type(lane) is not str or lane not in lane_reader.READ_LANES
                     or type(scope) is not str or scope not in ('own','shared')
                     or type(deadline_monotonic) not in (int,float) or not math.isfinite(deadline_monotonic)
                     or not 0 < deadline_monotonic - time.monotonic() <= 90):
@@ -912,6 +919,8 @@ class _SelectedRowResolver:
             self._check_controls(); deadline()
             from tools import wd_mind_retained_query as retained
             context = self._context()
+            if lane not in context['roster']:
+                raise ValueError('lane')
             if self._source_budget is not None:
                 self._source_budget.reserve(self._cursor.offset)
             retained._source_check(context); deadline()
@@ -1336,7 +1345,7 @@ def _startup_scope_for_lane(lane):
         raise ValueError('lane')
     if lane in ('claude-rco-1', 'claude-rco-2'):
         return 'shared'
-    if lane in ('codex-lead-1', 'codex-tools-1', 'fable-5'):
+    if lane in ('codex-lead-1', 'codex-tools-1', 'fable-5', *lane_reader.WORKER_LANES):
         return 'own'
     raise ValueError('lane')
 
@@ -1819,13 +1828,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--audit-root", required=True, type=Path)
     parser.add_argument("--fleet", required=True, type=Path)
     parser.add_argument("--fleet-sha256", required=True)
+    parser.add_argument("--worker-lanes", type=Path)
+    parser.add_argument("--worker-lanes-sha256", type=str.lower)
     args = parser.parse_args(argv)
     try:
         if os.environ.get("WD_MIND_READ_ENABLED") != "1":
             raise ValueError("mind_read_not_enabled")
         agent = os.environ.get("AGENT_BRIDGE_AGENT")
         uuid = os.environ.get("AGENT_BRIDGE_AGENT_UUID")
-        roster = _fleet_roster(args.fleet, args.fleet_sha256.lower())
+        roster = _fleet_roster(args.fleet, args.fleet_sha256.lower(), args.worker_lanes, args.worker_lanes_sha256)
         if agent not in roster or not isinstance(uuid, str) or roster[agent].lower() != uuid.lower():
             raise ValueError("session_identity_unmatched")
         bridge_root = os.environ.get("AGENT_BRIDGE_RUNTIME_ROOT")
@@ -1852,6 +1863,10 @@ def main(argv: list[str] | None = None) -> int:
             result["fleet_sha256"] = observation["fleet_sha256"]
             result["source_event_refs"] = [fact["event_ref"] for fact in observation["facts"]]
             result["status_observation"] = observation
+        if args.worker_lanes_sha256 is not None:
+            result["worker_lanes_sha256"] = args.worker_lanes_sha256
+            if "status_observation" in result:
+                result["status_observation"]["worker_lanes_sha256"] = args.worker_lanes_sha256
         print(json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
         return 0
     except lane_reader.LaneReadRefused as exc:

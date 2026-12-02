@@ -59,7 +59,7 @@ def _same_path(left: Path, right: Path) -> bool:
     return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
 
 
-def _check_packaged_code(bundle: Path, manifest_sha256: str) -> None:
+def _deployment_files(bundle: Path, manifest_sha256: str) -> dict:
     manifest_bytes = prefix._read_pinned(bundle / 'deployment-manifest.json', manifest_sha256,
                                          prefix.MAX_CONTROL_BYTES)
     manifest = json.loads(manifest_bytes.decode('utf-8-sig'), object_pairs_hook=prefix._unique_object,
@@ -67,11 +67,16 @@ def _check_packaged_code(bundle: Path, manifest_sha256: str) -> None:
     if (type(manifest) is not dict or type(manifest.get('schema_version')) is not int
             or manifest['schema_version'] != 1 or type(manifest.get('files')) is not dict):
         raise ValueError('manifest')
+    return manifest['files']
+
+
+def _check_packaged_code(bundle: Path, manifest_sha256: str) -> None:
+    files = _deployment_files(bundle, manifest_sha256)
     for name, relative in _CODE:
         module = sys.modules.get(name)
         origin = getattr(module, '__file__', None)
         expected = bundle.joinpath(*relative.split('/'))
-        pin = manifest['files'].get(relative)
+        pin = files.get(relative)
         if (type(origin) is not str or not _same_path(Path(origin), expected)
                 or type(pin) is not str or _HEX.fullmatch(pin) is None):
             raise ValueError('code_origin_or_pin')
@@ -141,6 +146,7 @@ def bind_startup_source(*, enabled=False, bundle_root=None, expected_manifest_sh
 
 
 _LANES = ('codex-lead-1', 'codex-tools-1', 'fable-5', 'claude-rco-1', 'claude-rco-2')
+_WORKER_LANES = ('gemini-build-1', 'grok-build-1')
 _TASK_EVENTS = frozenset(('message', 'claim', 'release', 'done', 'decision', 'blocked', 'finding', 'wake_request'))
 _DECISION_STATUSES = frozenset(('rco_pass', 'rco_reject', 'changes_requested', 'blocked', 'build_consensus_pass',
                                 'approved', 'rejected', 'hold', 'pass', 'fail'))
@@ -162,9 +168,20 @@ def _metadata_time(value):
 
 
 def _metadata_roster(binding):
-    raw = prefix._read_pinned(Path(binding.bundle_root) / 'wd-fleet.json', binding.fleet_sha256, 1024 * 1024)
+    bundle = Path(binding.bundle_root)
+    files = _deployment_files(bundle, binding.manifest_sha256)
+    raw = prefix._read_pinned(bundle / 'wd-fleet.json', binding.fleet_sha256, 1024 * 1024)
     fleet = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=prefix._unique_object,
                        parse_constant=lambda _: (_ for _ in ()).throw(ValueError('constant')))
+    if 'wd-worker-lanes.json' in files:
+        workers = prefix._read_pinned(bundle / 'wd-worker-lanes.json', files['wd-worker-lanes.json'], 1024 * 1024)
+        relative = 'tools-bootstrap/tools/wd_mind_content_query_readonly.py'
+        expected = bundle.joinpath(*relative.split('/'))
+        prefix._read_pinned(expected, files.get(relative), 8 * 1024 * 1024)
+        from tools import wd_mind_content_query_readonly as reader
+        if not _same_path(Path(reader.__file__), expected):
+            raise ValueError('roster_code_origin')
+        return reader._roster(reader._bundle_roster(fleet, workers))
     if (type(fleet) is not dict or type(fleet.get('lanes')) is not list
             or type(fleet.get('tools_supervisor')) is not dict):
         raise ValueError('roster')
@@ -206,7 +223,7 @@ def project_lane_metadata(*, enabled=False, binding=None, as_of_utc=None, max_ag
         roster = _metadata_roster(binding)
         rows = prefix.read_complete_generationless_prefix_rows(
             binding.source_path, binding.generation_path, binding.cursor, binding.prefix_sha256)
-        selected = {lane: {} for lane in _LANES}
+        selected = {lane: {} for lane in roster}
         for reference, row in rows.items():
             if type(row) is not dict or reference != bridge_compact_view.event_id(row):
                 raise ValueError('reference')
@@ -240,7 +257,7 @@ def project_lane_metadata(*, enabled=False, binding=None, as_of_utc=None, max_ag
                 if old is None or key > old[0]:
                     selected[lane][category] = (key, item)
         lanes = {}
-        for lane in _LANES:
+        for lane in roster:
             observations = selected[lane]
             lanes[lane] = {name:(observations[name][1] if name in observations else 'UNKNOWN')
                            for name in ('task_observation', 'claim_observation', 'decision_observation')}
@@ -284,7 +301,7 @@ def project_lane_situation(*, enabled=False, binding=None, bundle_root=None, exp
                     or not hmac.compare_digest(hashlib.sha256(identifier_policy_bytes).hexdigest(),
                                                expected_identifier_policy_sha256)):
                 raise ValueError('identifier_policy_pin')
-        if (enabled is not True or type(bundle_root) is not str or lane not in _LANES
+        if (enabled is not True or type(bundle_root) is not str or lane not in _LANES + _WORKER_LANES
                 or type(lane) is not str or type(expected_policy_sha256) is not str
                 or not re.fullmatch(r'[0-9a-f]{64}', expected_policy_sha256)
                 or type(max_age_seconds) is not int or not 1 <= max_age_seconds <= 86400):
@@ -309,8 +326,8 @@ def project_lane_situation(*, enabled=False, binding=None, bundle_root=None, exp
                 raise ValueError('identifier_policy_mismatch')
         if snapshot['messages']['policy_sha256'] != expected_policy_sha256:
             raise ValueError('policy_pin')
-        projection, _, report = reader._verified_complete(snapshot)
-        if report['status'] != 'MATCH':
+        projection, context, report = reader._verified_complete(snapshot)
+        if report['status'] != 'MATCH' or lane not in context['roster']:
             raise ValueError('projection')
         source = snapshot['messages']
         rows = prefix.read_complete_generationless_prefix_rows(
@@ -382,7 +399,7 @@ def project_lane_situation(*, enabled=False, binding=None, bundle_root=None, exp
     except Exception:
         pass
     finally:
-        identifier_policy_bytes = policy_binding = snapshot = binding = projection = rows = None
+        identifier_policy_bytes = policy_binding = snapshot = binding = projection = context = rows = None
     if output is None:
         raise StartupSourceRefused('mind_startup_source_refused') from None
     return output

@@ -519,7 +519,7 @@ def test_cli_prints_the_card_and_refuses_with_fixed_reasons(monkeypatch, sandbox
     elsewhere = tjd.outside(sandbox_root.parent, "outside")  # outside every audit root whatever the basetemp
     with tjd.writes_only_in_audit(monkeypatch):
         for bad, reason in ((args[:3] + ["other"] + args[4:], "the cycle is not exactly once"),
-                            (["--lane", "nobody"] + args[2:], "the lane is not a fleet"),
+                            (["--lane", "nobody"] + args[2:], "the lane is not in the Mind read roster"),
                             (args + ["--now", "yesterday"], "an explicit now_utc is required"),
                             (args + ["--out", str(sandbox_root / "cli")], "the output directory already holds a turn"),
                             (args + ["--out", str(sandbox_root / "empty")], "the output directory already exists"),

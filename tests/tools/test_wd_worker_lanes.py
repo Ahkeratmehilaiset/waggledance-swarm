@@ -2,7 +2,7 @@
 
 The two worker lanes (operator plan of 2026-11-30) have a bridge identity, their own
 worktree and an installed role file. They have no vote, no review slot, no merge, no wake
-watcher and no Mind read, and nothing in the fleet waits for them. These tests pin that
+watcher, and nothing in the fleet waits for them. These tests pin that
 separation in the tracked files; the launcher behaviour is tested in
 test_wd_worker_lane_launcher.py.
 """
@@ -22,7 +22,7 @@ UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9
 LANE_KEYS = {"agent", "agent_uuid", "role", "capabilities", "cli", "start", "environment", "arguments",
              "worktree", "branch", "role_file"}
 
-# Files that decide who is a windowed fleet lane, who is watched, who reads Mind, who may ask
+# Files that decide who is a windowed fleet lane, who is watched, who may ask
 # the Grok helper, and who counts in a review or merge decision. None may name a worker lane.
 SEPARATE = (
     "ops/windows/reboot/wd-fleet.json",
@@ -30,15 +30,7 @@ SEPARATE = (
     "ops/windows/reboot/wd_supervisor.ps1",
     "ops/windows/reboot/WdBridgeLimitedBootstrap.ps1",
     "ops/windows/reboot/start-wd-agent.ps1",
-    "ops/windows/reboot/Invoke-WdMindStartupRead.ps1",
     "ops/windows/reboot/Invoke-WdGrok.ps1",
-    "tools/wd_mind_startup_content.py",
-    "tools/wd_mind_content_query_readonly.py",
-    "tools/wd_mind_full_runtime.py",
-    "tools/wd_mind_content_snapshot_package.py",
-    "tools/wd_bridge_mind_lane_read.py",
-    "tools/wd_mind_runtime_process.py",
-    "tools/wd_bridge_mind_session.py",
     "tools/wd_grok_helper.py",
     "tools/idle_consensus_auto_merge.py",
     "tools/bridge_rule12_review_eligibility.py",
@@ -73,6 +65,7 @@ def test_config_names_exactly_the_two_worker_lanes_and_ships_enabled():
         assert set(lane) == LANE_KEYS
         assert UUID4.match(lane["agent_uuid"])
         assert lane["role"] == "worker"
+        assert "mind_read" in lane["capabilities"]
         assert lane["worktree"] == "C:\\Python\\waggledance-agent-worktrees\\" + lane["agent"]
         assert lane["branch"] == lane["agent"] + "/work"
         assert lane["role_file"] == "wd-worker-role-" + lane["agent"] + ".md"
@@ -168,7 +161,7 @@ def test_powershell_roster_gives_the_same_class():
 
 
 @pytest.mark.parametrize("path", SEPARATE)
-def test_fleet_mind_watcher_helper_and_gate_files_never_name_a_worker_lane(path):
+def test_fleet_watcher_helper_and_gate_files_never_name_a_worker_lane(path):
     text = read(path)
     for agent in WORKERS:
         assert agent not in text, (path, agent)

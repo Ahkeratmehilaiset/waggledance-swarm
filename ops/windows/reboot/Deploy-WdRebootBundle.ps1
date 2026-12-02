@@ -252,16 +252,21 @@ namespace WaggleDance {
 }
 
 function Assert-WdMindRuntimeMessagePolicy {
-    param($Policy)
+    param($Policy, [switch] $WithMindWorkers)
     $keys = @('schema', 'lanes', 'types', 'task_scope', 'removed_source_refs', 'max_message_chars', 'max_chunk_chars')
     if ($null -ne $Policy -and $null -ne $Policy.PSObject.Properties['approved_source_refs']) { $keys += 'approved_source_refs' }
     Assert-WdMindRuntimeKeys $Policy $keys
     if ($Policy.schema -isnot [string] -or $Policy.schema -cne 'wd.mind-content-policy.v3' -or
         $Policy.task_scope -isnot [string] -or $Policy.task_scope -cne 'all_tasks' -or
-        $Policy.max_message_chars -isnot [int] -or $Policy.max_message_chars -lt 1 -or $Policy.max_message_chars -gt 4096 -or
-        $Policy.max_chunk_chars -isnot [int] -or $Policy.max_chunk_chars -lt 16 -or $Policy.max_chunk_chars -gt 300) {
+        ($Policy.max_message_chars -isnot [int] -and $Policy.max_message_chars -isnot [long]) -or
+        $Policy.max_message_chars -lt 1 -or $Policy.max_message_chars -gt 4096 -or
+        ($Policy.max_chunk_chars -isnot [int] -and $Policy.max_chunk_chars -isnot [long]) -or
+        $Policy.max_chunk_chars -lt 16 -or $Policy.max_chunk_chars -gt 300) {
         throw 'Mind message policy schema or budget differs'
     }
+    $coreBuildLanes = @('codex-lead-1', 'codex-tools-1', 'fable-5')
+    $buildLanes = $coreBuildLanes
+    if ($WithMindWorkers) { $buildLanes += @('grok-build-1', 'gemini-build-1') }
     foreach ($name in @('lanes', 'types', 'removed_source_refs', 'approved_source_refs')) {
         $property = $Policy.PSObject.Properties[$name]
         if ($null -eq $property) { continue }
@@ -271,14 +276,16 @@ function Assert-WdMindRuntimeMessagePolicy {
         foreach ($value in $values) {
             if ($value -isnot [string] -or -not $seen.Add($value)) { throw 'Mind message policy duplicate or invalid item' }
             if ($name -ceq 'lanes') {
-                if ($value -cnotin @('codex-lead-1', 'codex-tools-1', 'fable-5')) { throw 'Mind message policy lane differs' }
+                if ($value -cnotin $buildLanes) { throw 'Mind message policy lane differs' }
             } elseif ($name -ceq 'types') {
                 if ($value -cnotin @('message', 'wake_request', 'handoff', 'test', 'claim', 'release', 'done', 'milestone', 'status', 'progress', 'decision')) {
                     throw 'Mind message policy event type differs'
                 }
             } elseif ($value -cnotmatch '^[0-9a-f]{64}\z') { throw 'Mind message policy source ref differs' }
         }
-        if ($name -ceq 'lanes' -and $values.Count -ne 3) { throw 'Mind full runtime policy requires all three allowed lanes' }
+        if ($name -ceq 'lanes' -and -not $seen.SetEquals([string[]]$coreBuildLanes) -and -not $seen.SetEquals([string[]]$buildLanes)) {
+            throw 'Mind full runtime policy requires the three core sources, optionally with both enrolled workers'
+        }
         if ($name -ceq 'types' -and ($values.Count -lt 1 -or $values.Count -gt 11)) { throw 'Mind message policy type set differs' }
     }
 }
@@ -345,7 +352,7 @@ function Assert-WdMindRuntimeRecords {
 }
 
 function Read-WdMindRuntimeDescriptorSet {
-    param([string] $Path, [string] $SourceCommit, [string] $WorkerSha256)
+    param([string] $Path, [string] $SourceCommit, [string] $WorkerSha256, [switch] $WithMindWorkers)
     if ($Path -ceq '') { return $null }
     if ($SourceCommit -cnotmatch '^[0-9a-f]{40}\z' -or $WorkerSha256 -cnotmatch '^[0-9a-f]{64}\z') {
         throw 'Mind descriptors require exact archived source pins'
@@ -412,8 +419,10 @@ function Read-WdMindRuntimeDescriptorSet {
         if ($policy.prefix -isnot [string] -or $policy.dtype -isnot [string] -or
             $policy.prefix -cne ($name + ': ') -or $policy.dtype -cne 'float32' -or
             $policy.normalize -isnot [bool] -or -not $policy.normalize -or
-            $policy.truncate_chars -isnot [int] -or $policy.truncate_chars -ne 2000 -or
-            $policy.dim -isnot [int] -or $policy.dim -ne 384) { throw 'Mind encoder policy differs' }
+            ($policy.truncate_chars -isnot [int] -and $policy.truncate_chars -isnot [long]) -or
+            $policy.truncate_chars -ne 2000 -or
+            ($policy.dim -isnot [int] -and $policy.dim -isnot [long]) -or
+            $policy.dim -ne 384) { throw 'Mind encoder policy differs' }
     }
     $result = [pscustomobject]@{ Outer = $outer; Files = $snapshots }
     if ($v2) {
@@ -437,7 +446,8 @@ function Read-WdMindRuntimeDescriptorSet {
             $interpreterPrefix.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
             throw 'Mind runtime and interpreter roots must be disjoint'
         }
-        Assert-WdMindRuntimeMessagePolicy $parsed['wd-mind-message-policy.json']
+        Assert-WdMindRuntimeMessagePolicy $parsed['wd-mind-message-policy.json'] -WithMindWorkers:$WithMindWorkers
+        Write-Host ('Mind message sources: ' + ($parsed['wd-mind-message-policy.json'].lanes -join ', '))
         $result | Add-Member -NotePropertyName LocationRoots -NotePropertyValue @($runtimeRoot, $interpreterRoot)
     }
     return $result
@@ -1832,8 +1842,24 @@ if ($MindRuntimeDescriptorSetPath -cne '') {
     . (Join-Path $toolsBootstrapSource 'BridgeLogReader.ps1')
     $workerName = 'tools-bootstrap/tools/wd_mind_e5_worker.py'
     if (-not $sourceHashes.Contains($workerName)) { throw 'Mind runtime worker is absent from exact source package' }
+    $withMindWorkers = $false
+    if ($sourceHashes.Contains('wd-worker-lanes.json')) {
+        $rosterHelper = Read-Utf8DeploymentSnapshot -Path $sourcePaths['Invoke-WdMindStartupRead.ps1']
+        if ($rosterHelper.Hash -cne $sourceHashes['Invoke-WdMindStartupRead.ps1']) {
+            throw 'Mind startup helper differs from archived source'
+        }
+        . ([scriptblock]::Create($rosterHelper.Text))
+        $workerSnapshot = Read-Utf8DeploymentSnapshot -Path $sourcePaths['wd-worker-lanes.json']
+        if ($workerSnapshot.Hash -cne $sourceHashes['wd-worker-lanes.json'] -or
+            -not [WaggleDance.BridgeSnapshotDeltaV1.JsonContractValidator]::IsValid([string]$workerSnapshot.Text)) {
+            throw 'Mind worker configuration differs from archived source'
+        }
+        $workerConfig = ConvertFrom-Json -InputObject $workerSnapshot.Text -ErrorAction Stop
+        $mindWorkers = @(Get-WdMindEnrolledWorkerNames -Config $workerConfig -Fleet $materializedFleet)
+        $withMindWorkers = $mindWorkers.Count -gt 0
+    }
     $mindRuntimeDescriptors = Read-WdMindRuntimeDescriptorSet -Path $MindRuntimeDescriptorSetPath `
-        -SourceCommit $head -WorkerSha256 ([string]$sourceHashes[$workerName]).ToLowerInvariant()
+        -SourceCommit $head -WorkerSha256 ([string]$sourceHashes[$workerName]).ToLowerInvariant() -WithMindWorkers:$withMindWorkers
 }
 $mindPolicyApproval = New-WdMindPolicyApprovalDescriptor -PolicyPath $MindIdentifierPolicyPath `
     -ApprovalReferenceSha256 $MindApprovalReferenceSha256

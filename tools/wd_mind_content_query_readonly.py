@@ -629,7 +629,9 @@ _ALL_TASK_SCOPE_SHA256 = "ddd82fe77e79d296aa084eea19200a600442aa4462633648c94646
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}\Z")
 _GENERATION = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
-_LANES = frozenset(("codex-lead-1", "codex-tools-1", "fable-5", "claude-rco-1", "claude-rco-2"))
+_FLEET_LANES = frozenset(("codex-lead-1", "codex-tools-1", "fable-5", "claude-rco-1", "claude-rco-2"))
+_WORKER_LANES = frozenset(("gemini-build-1", "grok-build-1"))
+_LANES = _FLEET_LANES | _WORKER_LANES
 _BUILD_LANES = _LANES - {"claude-rco-1", "claude-rco-2"}
 _TYPES = frozenset(("message", "wake_request", "handoff", "test", "claim", "release", "done", "milestone",
                     "status", "progress"))
@@ -800,12 +802,23 @@ def _task(value):
 
 
 def _roster(document):
-    if (type(document) is not dict or set(document) != {"schema", "lanes", "tools_supervisor"}
-            or document["schema"] != "wd.q4-roster-snapshot.v1"
-            or type(document["lanes"]) is not list or len(document["lanes"]) != 4
+    if type(document) is not dict:
+        raise ValueError("invalid_roster")
+    keys = {"schema", "lanes", "tools_supervisor"}
+    workers = []
+    if document.get("schema") == "wd.mind-roster-snapshot.v2":
+        keys.add("workers")
+        workers = document.get("workers")
+        if (type(workers) is not list or len(workers) != len(_WORKER_LANES)
+                or any(type(entry) is not dict or set(entry) != {"agent", "agent_uuid"} for entry in workers)
+                or [entry["agent"] for entry in workers] != sorted(_WORKER_LANES)):
+            raise ValueError("invalid_worker_roster")
+    elif document.get("schema") != "wd.q4-roster-snapshot.v1":
+        raise ValueError("invalid_roster")
+    if (set(document) != keys or type(document["lanes"]) is not list or len(document["lanes"]) != 4
             or type(document["tools_supervisor"]) is not dict):
         raise ValueError("invalid_roster")
-    entries = document["lanes"] + [document["tools_supervisor"]]
+    entries = document["lanes"] + [document["tools_supervisor"]] + workers
     result = {}
     for entry in entries:
         if (type(entry) is not dict or set(entry) not in ({"agent", "agent_uuid"}, {"agent", "agent_uuid", "role"})
@@ -820,14 +833,53 @@ def _roster(document):
                 or identity in result.values()):
             raise ValueError("invalid_roster")
         result[agent] = identity
-    projection_lanes = _LANES - {"codex-tools-1"}
-    if (set(result) != _LANES or document["tools_supervisor"]["agent"] != "codex-tools-1"
+    projection_lanes = _FLEET_LANES - {"codex-tools-1"}
+    if (document["tools_supervisor"]["agent"] != "codex-tools-1"
             or [entry["agent"] for entry in document["lanes"]] != sorted(projection_lanes)):
         raise ValueError("invalid_roster_lane_set")
     return result
 
 
-def _message_policy(document, tasks):
+def _bundle_roster(fleet, worker_bytes=None):
+    """Project only pinned bridge identities into the read-only Mind roster."""
+    def identity(entry):
+        if (type(entry) is not dict or type(entry.get("agent")) is not str
+                or type(entry.get("agent_uuid")) is not str):
+            raise ValueError("invalid_roster")
+        return {"agent": entry["agent"], "agent_uuid": entry["agent_uuid"]}
+
+    if type(fleet) is not dict or type(fleet.get("lanes")) is not list:
+        raise ValueError("invalid_roster")
+    roster = {"schema": "wd.q4-roster-snapshot.v1",
+              "lanes": sorted(map(identity, fleet["lanes"]), key=lambda item: item["agent"]),
+              "tools_supervisor": identity(fleet.get("tools_supervisor"))}
+    if worker_bytes is None:
+        _roster(roster)
+        return roster
+
+    config = json.loads(worker_bytes.decode("utf-8-sig"), object_pairs_hook=_unique_pairs, parse_constant=_bad_constant)
+    if (type(config) is not dict or config.get("schema") != "wd.worker-lanes.v1"
+            or type(config.get("enabled")) is not bool or type(config.get("lanes")) is not list
+            or len(config["lanes"]) != len(_WORKER_LANES)):
+        raise ValueError("invalid_worker_config")
+    workers, mind_read = [], []
+    for entry in config["lanes"]:
+        workers.append(identity(entry))
+        capabilities = entry.get("capabilities")
+        if (entry.get("role") != "worker" or type(capabilities) is not list
+                or any(type(item) is not str for item in capabilities)
+                or len(set(capabilities)) != len(capabilities)):
+            raise ValueError("invalid_worker_config")
+        mind_read.append("mind_read" in capabilities)
+    if any(mind_read) != all(mind_read):
+        raise ValueError("inconsistent_worker_capabilities")
+    extended = dict(roster, schema="wd.mind-roster-snapshot.v2",
+                    workers=sorted(workers, key=lambda item: item["agent"]))
+    _roster(extended)
+    return extended if config["enabled"] and all(mind_read) else roster
+
+
+def _message_policy(document, tasks, roster=_FLEET_LANES):
     if type(document) is not dict:
         raise ValueError("invalid_message_policy")
     schema = document.get("schema")
@@ -840,7 +892,8 @@ def _message_policy(document, tasks):
             not (all_tasks and set(document) == keys | {"approved_source_refs"}))):
         raise ValueError("invalid_message_policy")
     result = {
-        "lanes": _strings(document["lanes"], lambda lane: lane in _BUILD_LANES, minimum=1, maximum=3),
+        "lanes": _strings(document["lanes"], lambda lane: lane in _BUILD_LANES and lane in roster,
+                          minimum=1, maximum=len(_BUILD_LANES)),
         "types": _strings(document["types"], lambda kind: kind in (_TYPES | {"decision"} if all_tasks else _TYPES),
                           minimum=1, maximum=len(_TYPES) + (1 if all_tasks else 0)),
         "removed_source_refs": _strings(document["removed_source_refs"], _hex),
@@ -895,7 +948,7 @@ def _inputs(values, *, complete_source=False):
     messages = values["messages"]
     if type(messages) is not dict or set(messages) != _MESSAGE_KEYS:
         raise ValueError("invalid_message_source")
-    message_policy = _message_policy(_pinned(messages["policy_bytes"], messages["policy_sha256"]), tasks)
+    message_policy = _message_policy(_pinned(messages["policy_bytes"], messages["policy_sha256"]), tasks, roster)
     binding = values["identifier_policy_binding"]
     if type(binding) is not tuple or len(binding) != 3:
         raise ValueError("missing_identifier_policy")
@@ -949,11 +1002,11 @@ def _unsafe_recipient(value):
     return True
 
 
-def _unsafe_responders(value):
+def _unsafe_responders(value, roster):
     if type(value) is not dict or not value:
         return True
     for lane, identity in value.items():
-        if (type(lane) is not str or lane not in _BUILD_LANES or type(identity) is not dict
+        if (type(lane) is not str or lane not in _BUILD_LANES or lane not in roster or type(identity) is not dict
                 or set(identity) != {"agent_uuid", "run_id", "session_id"}):
             return True
         for key, item in identity.items():
@@ -964,8 +1017,8 @@ def _unsafe_responders(value):
     return False
 
 
-def _excluded_route(event):
-    if type(event.get("agent")) is not str or event["agent"] not in _BUILD_LANES:
+def _excluded_route(event, roster):
+    if type(event.get("agent")) is not str or event["agent"] not in _BUILD_LANES or event["agent"] not in roster:
         return True
     if event.get("payload") is not None and type(event["payload"]) is not dict:
         return True
@@ -982,7 +1035,7 @@ def _excluded_route(event):
                     return True
                 normalized = key.lower().replace("-", "_")
                 if normalized == "expected_responders":
-                    if _unsafe_responders(item):
+                    if _unsafe_responders(item, roster):
                         return True
                 elif normalized in _ROUTING_KEYS and _unsafe_recipient(item):
                     return True
@@ -1007,7 +1060,7 @@ def _utc_text(value):
 
 
 def _fields(event, policy, roster):
-    if _excluded_route(event):
+    if _excluded_route(event, roster):
         return None
     agent = event.get("agent")
     if agent not in policy["lanes"]:

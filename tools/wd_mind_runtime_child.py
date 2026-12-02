@@ -879,8 +879,7 @@ class _RetainedParentPair:
         controls = runtime._bundle_inputs(Path(self._bundle), self._manifest)
         fleet_sha = hashlib.sha256(controls[0]).hexdigest()
         roster = json.loads(controls[1].decode('utf-8'), object_pairs_hook=runtime.prefix._unique_object)
-        lanes = {entry['agent'] for entry in roster['lanes']} | {roster['tools_supervisor']['agent']}
-        if self._metadata['lane'] not in lanes:
+        if self._metadata['lane'] not in runtime.reader._roster(roster):
             raise ValueError('lane')
         runtime.create_operator_pinned_policy_anchor(enabled=True, bundle_root=self._bundle,
             expected_manifest_sha256=self._manifest, operator_policy_sha256=self._metadata['identifier_policy_sha256'],
@@ -1029,7 +1028,7 @@ def _startup_scope_for_lane(lane):
         raise ValueError('lane')
     if lane in ('claude-rco-1', 'claude-rco-2'):
         return 'shared'
-    if lane in ('codex-lead-1', 'codex-tools-1', 'fable-5'):
+    if lane in ('codex-lead-1', 'codex-tools-1', 'fable-5', 'gemini-build-1', 'grok-build-1'):
         return 'own'
     raise ValueError('lane')
 

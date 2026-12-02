@@ -1,5 +1,42 @@
 #requires -Version 5.1
 
+function Get-WdMindEnrolledWorkerNames {
+    param($Config, $Fleet)
+    if ($Config -isnot [pscustomobject] -or $Config.schema -isnot [string] -or
+        $Config.schema -cne 'wd.worker-lanes.v1' -or $Config.enabled -isnot [bool] -or
+        $Config.lanes -isnot [array] -or $Config.lanes.Count -ne 2) { throw 'invalid Mind worker configuration' }
+    $uuidPattern='\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z'
+    if ($Fleet.lanes -isnot [array] -or $Fleet.lanes.Count -ne 4 -or
+        $Fleet.tools_supervisor.agent -cne 'codex-tools-1') { throw 'invalid Mind fleet roster' }
+    $coreLanes=@('codex-lead-1','codex-tools-1','claude-rco-1','claude-rco-2','fable-5')
+    $uuids=@()
+    $seen=@()
+    foreach ($row in (@($Fleet.lanes) + @($Fleet.tools_supervisor))) {
+        if ($row.agent -isnot [string] -or $coreLanes -cnotcontains $row.agent -or
+            $seen -ccontains $row.agent -or $row.agent_uuid -isnot [string] -or
+            $row.agent_uuid -cnotmatch $uuidPattern -or $uuids -ccontains $row.agent_uuid) { throw 'invalid Mind fleet identity' }
+        $seen+= $row.agent
+        $uuids+= $row.agent_uuid
+    }
+    $enrolled=@()
+    foreach ($row in $Config.lanes) {
+        if ($row.agent -isnot [string] -or @('grok-build-1','gemini-build-1') -cnotcontains $row.agent -or
+            $seen -ccontains $row.agent -or $row.role -isnot [string] -or $row.role -cne 'worker' -or
+            $row.agent_uuid -isnot [string] -or $row.agent_uuid -cnotmatch $uuidPattern -or
+            $uuids -ccontains $row.agent_uuid -or $row.capabilities -isnot [array]) { throw 'invalid Mind worker identity' }
+        $seen+= $row.agent
+        $uuids+= $row.agent_uuid
+        $capabilities=@()
+        foreach ($capability in $row.capabilities) {
+            if ($capability -isnot [string] -or $capabilities -ccontains $capability) { throw 'invalid Mind worker capability' }
+            $capabilities+= $capability
+        }
+        if ($capabilities -ccontains 'mind_read') { $enrolled+= $row.agent }
+    }
+    if ($enrolled.Count -eq 1) { throw 'partial Mind worker roster' }
+    if ($Config.enabled) { return $enrolled }
+}
+
 function Invoke-WdMindStartupRead {
     <# One optional, bounded status read through the manifest-pinned session CLI.
        This helper defines no writer/producer route and never starts an agent.
@@ -65,7 +102,10 @@ function Invoke-WdMindStartupRead {
     function Assert-WdMindDirectStatus($View, [string] $ExpectedLane, [string] $FleetHash, $Fleet) {
         # This is a separate observational schema; it cannot impersonate a
         # verified publication or carry free-form event bodies into prompts.
-        Assert-WdMindObject $View @('schema','authority','scope','lane','fleet_sha256','coverage','generation','continuity','sender_authentication','as_of_utc','observation_status','facts')
+        $keys=@('schema','authority','scope','lane','fleet_sha256','coverage','generation','continuity','sender_authentication','as_of_utc','observation_status','facts')
+        if ($workerHash) { $keys+='worker_lanes_sha256' }
+        Assert-WdMindObject $View $keys
+        if ($workerHash -and ($View.worker_lanes_sha256 -isnot [string] -or $View.worker_lanes_sha256 -cne $workerHash)) { throw 'shape' }
         foreach ($name in @('schema','authority','scope','lane','fleet_sha256','coverage','generation','continuity','sender_authentication','as_of_utc','observation_status')) {
             if ($View.PSObject.Properties[$name].Value -isnot [string]) { throw 'shape' }
         }
@@ -84,21 +124,20 @@ function Invoke-WdMindStartupRead {
             ($View.facts.Count -eq 0 -and $View.observation_status -cne 'UNKNOWN')) { throw 'shape' }
         if ($Fleet -isnot [pscustomobject] -or $Fleet.lanes -isnot [array] -or
             $Fleet.tools_supervisor -isnot [pscustomobject]) { throw 'shape' }
-        $knownLanes=@('codex-lead-1','codex-tools-1','claude-rco-1','claude-rco-2','fable-5')
         $roster=@($Fleet.lanes) + @($Fleet.tools_supervisor)
         $agents=@()
         foreach ($entry in $roster) {
             if ($entry -isnot [pscustomobject] -or $entry.agent -isnot [string] -or
-                $knownLanes -cnotcontains $entry.agent -or $agents -ccontains $entry.agent) { throw 'shape' }
+                $coreLanes -cnotcontains $entry.agent -or $agents -ccontains $entry.agent) { throw 'shape' }
             $agents+=@($entry.agent)
         }
-        if ($agents.Count -ne $knownLanes.Count -or $agents -cnotcontains $ExpectedLane) { throw 'shape' }
+        if ($agents.Count -ne $coreLanes.Count -or $knownLanes -cnotcontains $ExpectedLane) { throw 'shape' }
         foreach ($fact in $View.facts) {
             Assert-WdMindObject $fact @('agent','event_type','observed_utc','event_ref','age_seconds')
             foreach ($name in @('agent','event_type','observed_utc','event_ref')) {
                 if ($fact.PSObject.Properties[$name].Value -isnot [string]) { throw 'shape' }
             }
-            if ($fact.agent -cne $ExpectedLane -or $agents -cnotcontains $fact.agent -or
+            if ($fact.agent -cne $ExpectedLane -or
                 @('heartbeat','liveness') -cnotcontains $fact.event_type) { throw 'shape' }
             Assert-WdMindString $fact.observed_utc '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?(?:Z|\+00:00)\z'
             $observed=[DateTimeOffset]::MinValue
@@ -112,8 +151,7 @@ function Invoke-WdMindStartupRead {
                 ($calculatedAge -gt 900 -and $View.observation_status -cne 'UNKNOWN')) { throw 'shape' }
         }
     }
-    function Assert-WdMindNestedView($View) {
-        $lanes=@('codex-lead-1','codex-tools-1','claude-rco-1','claude-rco-2','fable-5')
+    function Assert-WdMindNestedView($View, [string[]] $lanes) {
         $identity='\A(?:windows-v1:[0-9a-f]{8}:[0-9a-f]{16}|posix-v1:[0-9a-f]{1,16}:[0-9a-f]{1,16})\z'
         $generation='\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z'
         $time='\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|\+00:00)\z'
@@ -233,19 +271,33 @@ function Invoke-WdMindStartupRead {
     }
     try {
         if ($Worktree) { [void](Get-WdMindReceiptAudit $Worktree) }
-        if (@('codex-lead-1','codex-tools-1','claude-rco-1','claude-rco-2','fable-5') -cnotcontains $Lane) { throw 'lane' }
+        $coreLanes=@('codex-lead-1','codex-tools-1','claude-rco-1','claude-rco-2','fable-5')
         $root = [IO.Path]::GetFullPath($BundleRoot).TrimEnd('\')
         $manifestPath = Join-Path $root 'deployment-manifest.json'
         $manifest = Read-WdMindPinnedSnapshot -Path $manifestPath -Pin $ExpectedManifestHash -Limit 4194304
         $deployment = $manifest.Text | ConvertFrom-Json -ErrorAction Stop
         $paths = @('wd-fleet.json','Get-WdMindReadConfig.ps1','Invoke-WdBridgePython.ps1',
             'tools-bootstrap/tools/wd_bridge_mind_session.py')
+        $workerFile='wd-worker-lanes.json'
+        if ($null -ne $deployment.files.PSObject.Properties[$workerFile]) { $paths+= $workerFile }
         $snapshots = @{}
         foreach ($relative in $paths) {
             $pin = $deployment.files.PSObject.Properties[$relative]
             if ($null -eq $pin -or $pin.Value -isnot [string]) { throw 'pin' }
             $snapshots[$relative] = Read-WdMindPinnedSnapshot -Path (Join-Path $root $relative) -Pin $pin.Value
         }
+        $fleet=$snapshots['wd-fleet.json'].Text | ConvertFrom-Json -ErrorAction Stop
+        $knownLanes=$coreLanes
+        $workerHash=''
+        if ($snapshots.ContainsKey($workerFile)) {
+            $workerConfig=$snapshots[$workerFile].Text | ConvertFrom-Json -ErrorAction Stop
+            $workers=@(Get-WdMindEnrolledWorkerNames -Config $workerConfig -Fleet $fleet)
+            if ($workers.Count) {
+                $knownLanes+= $workers
+                $workerHash=$snapshots[$workerFile].Hash
+            }
+        }
+        if ($knownLanes -cnotcontains $Lane) { throw 'lane' }
         # Evaluate the very helper bytes whose digest was checked above, not a second file read.
         . ([scriptblock]::Create([string]$snapshots['Get-WdMindReadConfig.ps1'].Text))
         $fleetPath = Join-Path $root 'wd-fleet.json'
@@ -267,7 +319,12 @@ function Invoke-WdMindStartupRead {
                 (ConvertTo-WdMindLiteral ([string]$settings.WD_MIND_LATEST)) + ' --audit-root ' +
                 (ConvertTo-WdMindLiteral ([string]$settings.WD_MIND_AUDIT_ROOT)) + ' --fleet ' +
                 (ConvertTo-WdMindLiteral $fleetPath) + ' --fleet-sha256 ' +
-                (ConvertTo-WdMindLiteral $snapshots['wd-fleet.json'].Hash) + '; exit $LASTEXITCODE'
+                (ConvertTo-WdMindLiteral $snapshots['wd-fleet.json'].Hash)
+            if ($workerHash) {
+                $command+= ' --worker-lanes ' + (ConvertTo-WdMindLiteral (Join-Path $root $workerFile)) +
+                    ' --worker-lanes-sha256 ' + (ConvertTo-WdMindLiteral $workerHash)
+            }
+            $command+= '; exit $LASTEXITCODE'
             $start = New-Object Diagnostics.ProcessStartInfo
             $shell = if ($PSVersionTable.PSEdition -ceq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
             $start.FileName = Join-Path $PSHOME $shell
@@ -337,13 +394,15 @@ function Invoke-WdMindStartupRead {
                     $view=ConvertFrom-Json @jsonArgs
                     if ($view -isnot [pscustomobject]) { throw 'shape' }
                     if ($view.PSObject.Properties['schema'] -and $view.schema -ceq 'wd.mind-direct-status.v1') {
-                        $fleet = $snapshots['wd-fleet.json'].Text | ConvertFrom-Json -ErrorAction Stop
                         Assert-WdMindDirectStatus $view $Lane $snapshots['wd-fleet.json'].Hash $fleet
                     } else {
                     $keys=@('schema','authority','scope','lane','as_of_utc','binding','pointer','freshness',
                         'identity','source','lanes','prs','refusal')
                     $extraKeys=@('fleet_sha256','source_event_refs','status_observation')
+                    if ($workerHash) { $extraKeys+='worker_lanes_sha256' }
                     $presentExtra=@($extraKeys | Where-Object { $null -ne $view.PSObject.Properties[$_] })
+                    if ($workerHash -and ($presentExtra.Count -ne $extraKeys.Count -or
+                        $view.worker_lanes_sha256 -isnot [string] -or $view.worker_lanes_sha256 -cne $workerHash)) { throw 'shape' }
                     if ($presentExtra.Count -ne 0) {
                         if ($presentExtra.Count -ne $extraKeys.Count) { throw 'shape' }
                         $keys += $extraKeys
@@ -359,9 +418,8 @@ function Invoke-WdMindStartupRead {
                     foreach ($name in @('binding','pointer','identity','source','lanes','prs')) {
                         if ($view.PSObject.Properties[$name].Value -isnot [pscustomobject]) { throw 'shape' }
                     }
-                    Assert-WdMindNestedView $view
+                    Assert-WdMindNestedView $view $knownLanes
                     if ($presentExtra.Count -ne 0) {
-                        $fleet = $snapshots['wd-fleet.json'].Text | ConvertFrom-Json -ErrorAction Stop
                         Assert-WdMindDirectStatus $view.status_observation $Lane $snapshots['wd-fleet.json'].Hash $fleet
                         $nestedRefs=@($view.status_observation.facts | ForEach-Object { $_.event_ref })
                         if ($view.fleet_sha256 -isnot [string] -or
@@ -417,6 +475,7 @@ function Invoke-WdMindStartupRead {
                 $record.source_event_refs=@($view.source_event_refs)
                 $record.observation_status=$view.status_observation.observation_status
             }
+            if ($result.outcome -ceq 'success' -and $workerHash) { $record.worker_lanes_sha256=$workerHash }
             $temp=$path+'.'+[Guid]::NewGuid().ToString('N')+'.tmp'
             $stream=[IO.File]::Open($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
             try {

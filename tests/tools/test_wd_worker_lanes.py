@@ -73,10 +73,9 @@ def test_config_names_exactly_the_two_worker_lanes_and_ships_enabled():
     assert len({lane["agent_uuid"] for lane in data["lanes"]}) == len(WORKERS)
     by_agent = {lane["agent"]: lane for lane in data["lanes"]}
     assert (by_agent["grok-build-1"]["cli"], by_agent["grok-build-1"]["start"]) == ("grok.exe", "launcher")
-    # No fleet code starts Antigravity; the operator types the command himself.
-    assert (by_agent["gemini-build-1"]["cli"], by_agent["gemini-build-1"]["start"]) == ("agy", "operator")
-    # Printed for the operator to type; no fleet code runs it (his decision of 2026-11-30: no lane
-    # stops at a permission question).
+    # Started by its launcher like the Grok lane: no manual steps (the operator's decision of
+    # 2026-12-01), and no permission questions (his decision of 2026-11-30).
+    assert (by_agent["gemini-build-1"]["cli"], by_agent["gemini-build-1"]["start"]) == ("agy", "launcher")
     # Its first message is word for word the last argument of the Grok lane's launch line.
     assert (by_agent["gemini-build-1"]["environment"], by_agent["gemini-build-1"]["arguments"]) == (
         {}, ["--dangerously-skip-permissions", "--prompt-interactive", by_agent["grok-build-1"]["arguments"][-1]])

@@ -78,7 +78,16 @@ try {
   Start-WdWorkerLane -BundleRoot $PSScriptRoot -ExpectedManifestHash $anchor -Agent $Agent -RunId $RunId
 }
 catch {
-  Write-Host ("Worker lane {0}: this window is NOT prepared. {1}" -f $Agent, $_.Exception.Message) `
+  $message = [string]$_.Exception.Message
+  # The lane's program ran and failed: say so, and hand its status on as the window's own,
+  # so Windows Terminal reports the failure instead of closing the tab as a clean exit.
+  if ($message -cmatch '^worker lane program ended with exit code (-?[0-9]+): ') {
+    Write-Host ("Worker lane {0}: {1}" -f $Agent, $message) -ForegroundColor Red
+    $status = [int]$Matches[1]
+    if ($status -eq 0) { $status = 1 }
+    exit $status
+  }
+  Write-Host ("Worker lane {0}: this window is NOT prepared. {1}" -f $Agent, $message) `
     -ForegroundColor Red
   Write-Host 'Start no agent program in this window.' -ForegroundColor Red
   exit 1

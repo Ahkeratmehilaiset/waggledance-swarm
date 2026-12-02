@@ -729,18 +729,11 @@ def _consumer_bundle_controls(bundle_root, manifest_pin):
                        parse_constant=reader._bad_constant)
     policy = json.loads(policy_raw.decode('utf-8'), object_pairs_hook=reader._unique_pairs,
                         parse_constant=reader._bad_constant)
-    if type(fleet) is not dict or type(fleet.get('lanes')) is not list or type(fleet.get('tools_supervisor')) is not dict:
-        raise ValueError('fleet')
-    lanes, supervisor = fleet['lanes'], fleet['tools_supervisor']
-    if any(type(item) is not dict or type(item.get('agent')) is not str or type(item.get('agent_uuid')) is not str
-           for item in lanes + [supervisor]):
-        raise ValueError('roster')
-    roster = {'schema': 'wd.q4-roster-snapshot.v1',
-              'lanes': sorted(({'agent': item['agent'], 'agent_uuid': item['agent_uuid']} for item in lanes),
-                              key=lambda item: item['agent']),
-              'tools_supervisor': {'agent': supervisor['agent'], 'agent_uuid': supervisor['agent_uuid']}}
-    reader._roster(roster)
-    reader._message_policy(policy, None)
+    worker_file = 'wd-worker-lanes.json'
+    worker_bytes = (absent._read_pinned(root / worker_file, files[worker_file], 1024 * 1024)
+                    if worker_file in files else None)
+    roster = reader._bundle_roster(fleet, worker_bytes)
+    reader._message_policy(policy, None, reader._roster(roster))
     return str(source), str(sidecar), fleet_pin, reader._canonical(roster), policy_raw
 
 
@@ -778,7 +771,8 @@ class _ConsumerSourceOwner:
         output = None
         try:
             if (_consumer_bundle_controls(self._root, self._pin) != self._controls
-                    or lane not in reader._LANES or scope not in ('own', 'shared')
+                    or lane not in reader._roster(reader._pinned(self._controls[3], self._snapshot['roster_sha256']))
+                    or scope not in ('own', 'shared')
                     or type(proposals) is not list or not 1 <= len(proposals) <= 3):
                 raise ValueError('request')
             candidates = []

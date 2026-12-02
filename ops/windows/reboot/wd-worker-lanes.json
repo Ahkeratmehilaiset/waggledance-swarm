@@ -1,6 +1,6 @@
 {
   "schema": "wd.worker-lanes.v1",
-  "purpose": "Optional worker lanes outside the four windowed fleet lanes. They have a bridge identity, their own worktree and a role file. They have no vote, no review slot, no merge, no wake watcher and no Mind read. Nothing in the fleet waits for them.",
+  "purpose": "Optional worker lanes outside the four windowed fleet lanes. Each has a Bridge identity, worktree and role file. The mind_read capability admits the worker to Mind under the build-lane content policy. Workers have no vote, review slot, merge or wake watcher.",
   "enabled": true,
   "lanes": [
     {
@@ -12,7 +12,8 @@
         "tests",
         "docs",
         "bridge_event",
-        "work_queue"
+        "work_queue",
+        "mind_read"
       ],
       "cli": "grok.exe",
       "start": "launcher",
@@ -41,7 +42,8 @@
         "tests",
         "docs",
         "bridge_event",
-        "work_queue"
+        "work_queue",
+        "mind_read"
       ],
       "cli": "agy",
       "start": "launcher",

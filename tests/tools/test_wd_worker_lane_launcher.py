@@ -46,6 +46,14 @@ $global:session = [ordered]@{}
 foreach ($key in @($PSBoundParameters.Keys | Sort-Object)) { $global:session[$key] = $PSBoundParameters[$key] }
 """
 
+FAKE_MIND_STARTUP = r"""
+function Invoke-WdMindStartupRead {
+    param($BundleRoot, $ExpectedManifestHash, $Lane, $Worktree)
+    $global:mindStartup = $PSBoundParameters
+    return [pscustomobject]@{outcome = 'success'; reason = 'synthetic'}
+}
+"""
+
 HARNESS = r"""
 $ErrorActionPreference = 'Stop'
 . __LIBRARY__
@@ -56,6 +64,7 @@ $global:tabFails = __TAB_FAILS__
 $global:programExit = __EXIT__
 $global:context = $null
 $global:session = $null
+$global:mindStartup = $null
 $ports = @{
     ResolveApplication = {
         param($Name)
@@ -105,6 +114,7 @@ $report = [ordered]@{
     env     = $observed
     context = $global:context
     session = $global:session
+    mind_startup = $global:mindStartup
 }
 'RESULT:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($report | ConvertTo-Json -Compress -Depth 6)))
 """
@@ -149,6 +159,7 @@ class Package:
         if with_bridge:
             registry = {"identities": {lane["agent"]: lane["agent_uuid"] for lane in self.config["lanes"]}}
             self.put("BridgeCodeContext.ps1", FAKE_CONTEXT.encode("utf-8"))
+            self.put("Invoke-WdMindStartupRead.ps1", FAKE_MIND_STARTUP.encode("utf-8"))
             self.put("bridge-code-files.json", b"{}")
             self.put("Invoke-WdBridgePython.ps1", b"# fake\n")
             self.put(BIN_PREFIX + "Start-AgentBridgeSession.ps1", FAKE_SESSION.encode("utf-8"))
@@ -532,9 +543,15 @@ def test_a_configuration_that_reaches_for_more_than_a_worker_lane_is_refused(tmp
     assert report["calls"] == []
 
 
-BRIDGE = ("$lane = @((Get-WdWorkerLaneBundle -BundleRoot $bundle -ExpectedManifestHash $anchor).lanes)[0]\n"
-          "Initialize-WdWorkerLaneBridge -Bundle (Get-WdWorkerLaneBundle -BundleRoot $bundle "
-          "-ExpectedManifestHash $anchor) -Lane $lane -RunId 'run-9'")
+def bind_bridge(agent=GROK):
+    return (
+        "$loaded = Get-WdWorkerLaneBundle -BundleRoot $bundle -ExpectedManifestHash $anchor\n"
+        f"$lane = $loaded.lanes | Where-Object agent -CEQ {quote(agent)}\n"
+        "Initialize-WdWorkerLaneBridge -Bundle $loaded -Lane $lane -RunId 'run-9'"
+    )
+
+
+BRIDGE = bind_bridge()
 
 
 def test_bridge_binding_uses_the_pinned_package_with_no_watcher_heartbeat_or_liveness(tmp_path, shell):
@@ -557,6 +574,52 @@ def test_bridge_binding_uses_the_pinned_package_with_no_watcher_heartbeat_or_liv
         "RuntimeRoot": fleet["runtime_root"],
     }
     assert report["env"]["WD_REBOOT_EXPECTED_MANIFEST_HASH"] == package.anchor
+
+
+@pytest.mark.parametrize("agent", [GROK, GEMINI])
+def test_enrolled_worker_reads_mind_through_the_pinned_helper(tmp_path, shell, agent):
+    package = Package(tmp_path, with_bridge=True)
+    lane = package.lane(agent)
+    assert "mind_read" in lane["capabilities"]
+    report = run(shell, package, bind_bridge(agent))
+    assert report["error"] is None
+    assert report["mind_startup"] == {
+        "BundleRoot": str(package.root),
+        "ExpectedManifestHash": package.anchor,
+        "Lane": agent,
+        "Worktree": lane["worktree"],
+    }
+
+
+@pytest.mark.parametrize("case", ["changed", "unpinned", "throws", "parse_error", "not_enrolled"])
+def test_worker_mind_startup_requires_enrollment_and_a_pinned_helper(tmp_path, shell, case):
+    package = Package(tmp_path, with_bridge=True)
+    helper = "Invoke-WdMindStartupRead.ps1"
+    if case == "changed":
+        package.change(helper)
+        expected = "helper_verification"
+    elif case == "unpinned":
+        del package.files[helper]
+        package.seal()
+        expected = "helper_verification"
+    elif case in {"throws", "parse_error"}:
+        body = b"function Invoke-WdMindStartupRead { throw 'synthetic read failure' }"
+        package.put(helper, body if case == "throws" else b"function {")
+        package.seal()
+        expected = "startup_read" if case == "throws" else "helper_load"
+    else:
+        package.lane(GROK)["capabilities"].remove("mind_read")
+        package.put("wd-worker-lanes.json", json.dumps(package.config).encode("utf-8"))
+        package.seal()
+        expected = None
+    report = run(shell, package, BRIDGE)
+    assert report["error"] is None
+    assert report["session"]["Agent"] == GROK
+    if expected:
+        assert f"Mind startup status for {GROK}: refused ({expected})" in report["stdout"]
+    else:
+        assert "Mind startup status" not in report["stdout"]
+    assert report["mind_startup"] is None
 
 
 @pytest.mark.parametrize("case", ["changed_script", "extra_script", "hidden_extra_script", "starter_not_pinned",
@@ -901,10 +964,10 @@ def test_the_bridge_binding_passes_only_parameters_the_pinned_scripts_have():
         assert re.search(rf"^\s{{8}}{switch}\s+= \$true$", binding, re.M), switch
 
 
-def test_no_worker_lane_code_reads_mind_starts_a_watcher_or_writes_on_the_bridge():
+def test_worker_lane_code_does_not_start_a_watcher_or_write_on_the_bridge():
     for path in (LIBRARY, ENTRY):
         text = path.read_text(encoding="utf-8")
-        for needle in ("Invoke-WdMindStartupRead", "Get-WdMindReadConfig", "wd_mind", "Watch-Bridge",
+        for needle in ("Get-WdMindReadConfig", "wd_mind", "Watch-Bridge",
                        "Start-BridgeHeartbeat", "Send-Liveness", "Write-AgentEvent", "Invoke-WdGrok",
                        "wd_supervisor", "--inheritEnvironment", "RunAs", "grok-scout", "hourly"):
             assert needle not in text, (path.name, needle)

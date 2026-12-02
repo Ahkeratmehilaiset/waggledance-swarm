@@ -814,7 +814,8 @@ def test_selected_row_resolver_scope_and_rco_shared_access(flat_consumer_case, m
     result = resolver.resolve(ipc_bytes=content._canonical(frame), expected_nonce='1'*64,
                               lane='claude-rco-1', scope='shared', deadline_monotonic=time.monotonic()+60)
     assert result['results'] and all(row['source_agent'] in content._BUILD_LANES for row in result['results'])
-    other = next(lane for lane in content._BUILD_LANES if lane != result['results'][0]['source_agent'])
+    enrolled_build_lanes = content._BUILD_LANES.intersection(resolver._context()['roster'])
+    other = min(enrolled_build_lanes - {result['results'][0]['source_agent']})
     frame['lane'], frame['scope'] = other, 'own'
     with pytest.raises(session.MindContentSessionRefused):
         resolver.resolve(ipc_bytes=content._canonical(frame), expected_nonce='1'*64,

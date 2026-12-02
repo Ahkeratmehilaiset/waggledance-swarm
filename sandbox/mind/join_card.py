@@ -114,8 +114,8 @@ class JoinCardError(ValueError):
 # --- inputs -----------------------------------------------------------------------------------------------------------
 
 def _check_inputs(lane: Any, delivery: Any, view: Any, remember: Any, learn_ref: Any) -> None:
-    if lane not in lv.LANES:
-        raise JoinCardError("the lane is not a fleet lane")
+    if lane not in lv.READ_LANES:
+        raise JoinCardError("the lane is not in the Mind read roster")
     if not isinstance(view, Mapping) or view.get("schema") != lv.SCHEMA or not isinstance(view.get("prs"), Mapping) \
             or not isinstance(view.get("as_of_utc"), str) or not isinstance(view.get("abstained"), list) \
             or not isinstance(view.get("coverage", UNKNOWN), str) or jcd.view_digest(view) is None:

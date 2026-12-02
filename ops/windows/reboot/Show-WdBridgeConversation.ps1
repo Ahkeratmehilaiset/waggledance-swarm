@@ -58,14 +58,12 @@ function ConvertTo-WdConversationText {
 }
 
 function Get-WdConversationSuppression {
-    param($Event, [string] $Agent = '', [string] $KindFilter = '')
+    param($Event)
     $kind = Get-WdConversationField $Event 'type'
     $status = Get-WdConversationField $Event 'status'
     if ($kind -in @('heartbeat', 'liveness')) { return 'hb' }
     if ($kind -in @('wake', 'wake_request') -or $kind -like 'wake_*' -or $status -like 'wake_*') { return 'wake' }
     if ($kind -eq 'message' -and $status -in @('ack', 'received', 'seen', 'acknowledged')) { return 'ack' }
-    if (($Agent -and (Get-WdConversationField $Event 'agent') -cne $Agent) -or
-        ($KindFilter -and $kind -cne $KindFilter)) { return 'filter' }
     return ''
 }
 
@@ -558,36 +556,48 @@ function Get-WdConversationActionLines {
     return $lines.ToArray()
 }
 
+function Get-WdConversationLaneStyle {
+    param([string] $Agent)
+    switch -Regex ($Agent) {
+        '^codex-lead-'   { @{ Vendor='CX'; Role='LEAD';   Color='Cyan';        Voting=$true }; break }
+        '^codex-tools-'  { @{ Vendor='CX'; Role='TOOLS';  Color='Green';       Voting=$true }; break }
+        '^claude-rco-1$' { @{ Vendor='CL'; Role='RCO1';   Color='Yellow';      Voting=$true }; break }
+        '^claude-rco-2$' { @{ Vendor='CL'; Role='RCO2';   Color='Magenta';     Voting=$true }; break }
+        '^claude-rco-3$' { @{ Vendor='CL'; Role='RCO3';   Color='DarkYellow';  Voting=$true }; break }
+        '^fable-'        { @{ Vendor='CL'; Role='FABLE';  Color='Blue';        Voting=$true }; break }
+        '^grok-build-'   { @{ Vendor='GR'; Role='GROKB';  Color='DarkGreen';   Voting=$false }; break }
+        '^gemini-build-' { @{ Vendor='GE'; Role='GEMINI'; Color='DarkMagenta'; Voting=$false }; break }
+        '^grok-'         { @{ Vendor='GR'; Role='GROK';   Color='DarkCyan';    Voting=$false }; break }
+        default          { @{ Vendor='';   Role='OTHER'; Color='Gray';        Voting=$false } }
+    }
+}
+
+function Format-WdConversationLaneName {
+    param([string] $Agent, $Style)
+    if ($Agent -cnotmatch '\A[a-z0-9][a-z0-9_-]*\z') { return 'UNKNOWN' }
+    if ($Style.Vendor -and $Agent -cmatch '-[0-9]+\z') { return "$($Style.Vendor) $($Style.Role)" }
+    if ($Agent.Length -gt 12) { return ($Agent.Substring(0, 11) + '~') }
+    return $Agent
+}
+
 function Format-WdConversationEvent {
     param($Event)
     $kind = Get-WdConversationField $Event 'type'
     $status = Get-WdConversationField $Event 'status'
     $agent = Get-WdConversationField $Event 'agent'
+    # Match the original identifiers, never a lookalike produced by sanitizing text.
+    $agentKey = if ($agent.Length -le 128 -and $agent -cnotmatch '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]') { $agent }
+    $kindKey = if ($kind.Length -le 128 -and $kind -cnotmatch '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]') { $kind }
+    # Reviewer names are exact; bridge event types and statuses are case-insensitive.
+    $objection = $agentKey -cin @('claude-rco-1', 'claude-rco-2', 'claude-rco-3') -and
+        ($kindKey -eq 'finding' -or ($kindKey -in @('decision', 'rco_review') -and
+            $status -in @('changes_requested', 'rco_reject', 'rco_fail', 'review_failed')))
     $severity = Get-WdConversationField $Event 'severity'
-    $color = switch -Regex ($agent) {
-        '^codex-lead-' { 'Cyan'; break }
-        '^codex-tools-' { 'Green'; break }
-        '^claude-rco-1$' { 'Yellow'; break }
-        '^claude-rco-2$' { 'Magenta'; break }
-        '^claude-rco-3$' { 'DarkYellow'; break }
-        '^fable-' { 'Blue'; break }
-        '^grok-build-' { 'DarkGreen'; break }
-        '^gemini-build-' { 'DarkMagenta'; break }
-        '^grok-' { 'DarkCyan'; break }
-        default { 'Gray' }
-    }
-    $role = switch -Regex ($agent) {
-        '^codex-lead-' { 'LEAD'; break }
-        '^codex-tools-' { 'TOOLS'; break }
-        '^claude-rco-1$' { 'RCO1'; break }
-        '^claude-rco-2$' { 'RCO2'; break }
-        '^claude-rco-3$' { 'RCO3'; break }
-        '^fable-' { 'FABLE'; break }
-        '^grok-build-' { 'GROKB'; break }
-        '^gemini-build-' { 'GEMINI'; break }
-        '^grok-' { 'GROK'; break }
-        default { 'OTHER' }
-    }
+    $style = Get-WdConversationLaneStyle $agent
+    $color = $style.Color
+    $role = $style.Role
+    $sender = Format-WdConversationLaneName $agentKey $style
+    $speaker = if ($style.Voting -and $sender -ceq "$($style.Vendor) $role") { "[$sender]" } else { "<$sender>" }
     $alert = ''
     if ($severity -in @('error', 'critical', 'fatal') -or $status -in @('error', 'failed', 'failure')) {
         $color = 'Red'
@@ -596,13 +606,22 @@ function Format-WdConversationEvent {
         $color = 'Yellow'
         $alert = ' [WARN]'
     }
+    if ($objection) {
+        $color = 'Red'
+        $alert = ' [OBJ]' + $alert
+    }
     $timestamp = ConvertTo-WdConversationText (Get-WdConversationField $Event 'ts_utc') 64
-    $screenTime = $timestamp -replace '^\d{4}-\d{2}-\d{2}T', ''
+    $screenTime = '--:--'
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $parsedTime = [DateTimeOffset]::MinValue
     # PowerShell versions differ: ConvertFrom-Json may materialize ISO dates.
     $timeProperty = $Event.PSObject.Properties['ts_utc']
     if ($null -ne $timeProperty -and
         ($timeProperty.Value -is [DateTime] -or $timeProperty.Value -is [DateTimeOffset])) {
-        $screenTime = $timeProperty.Value.ToUniversalTime().ToString("HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+        $screenTime = $timeProperty.Value.ToUniversalTime().ToString("HH:mm'Z'", $culture)
+    } elseif ($timestamp -cmatch '^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$' -and
+        [DateTimeOffset]::TryParse($timestamp, $culture, [Globalization.DateTimeStyles]::None, [ref]$parsedTime)) {
+        $screenTime = $parsedTime.ToUniversalTime().ToString("HH:mm'Z'", $culture)
     }
     $agent = ConvertTo-WdConversationText $agent 80
     $kind = ConvertTo-WdConversationText $kind 80
@@ -613,14 +632,31 @@ function Format-WdConversationEvent {
     if (-not $kind) { $kind = 'unknown-type' }
     if (-not $status) { $status = 'unknown-status' }
     $severityLabel = if ($severity) { " [severity:$severity]" } else { '' }
-    $recipient = ConvertTo-WdConversationText (Get-WdConversationField $Event 'to') 80
-    $task = ConvertTo-WdConversationText (Get-WdConversationField $Event 'task_id') 160
+    $recipientField = Get-WdConversationField $Event 'to'
+    $taskId = Get-WdConversationField $Event 'task_id'
+    $recipient = ConvertTo-WdConversationText $recipientField 80
+    $task = ConvertTo-WdConversationText $taskId 160
     $routing = if ($recipient) { " [to:$recipient]" } else { '' }
     if ($task) { $routing += " [task:$task]" }
+    $screenRouting = ''
+    $recipients = @($recipientField -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($recipients.Count) {
+        $recipientStyle = Get-WdConversationLaneStyle $recipients[0]
+        $screenRouting = " -> $(Format-WdConversationLaneName $recipients[0] $recipientStyle)"
+        if ($recipients.Count -gt 1) { $screenRouting += "+$($recipients.Count - 1)" }
+    }
+    $taskTail = ($taskId.TrimEnd('/') -split '/')[-1] -replace '[^a-zA-Z0-9_.-]', '_'
+    if ($taskTail) {
+        if ($taskTail.Length -gt 15) { $taskTail = '~' + $taskTail.Substring($taskTail.Length - 14) }
+        $screenRouting += " #$taskTail"
+    }
     [pscustomobject]@{
         Text = "$timestamp [$agent] [$kind/$status] [$role]$alert$severityLabel$routing $message"
-        ScreenText = "$screenTime [$role] [$kind/$status]$alert $message"
+        ScreenText = "$screenTime $speaker$alert$screenRouting [$kind/$status] $message"
         Color = $color
+        Agent = $agentKey
+        Kind = $kindKey
+        AlwaysVisible = $objection
     }
 }
 
@@ -646,6 +682,7 @@ function New-WdConversationView {
         Counts = @{ rows=[long]0; visible=[long]0; hb=[long]0; wake=[long]0; ack=[long]0; filter=[long]0; skipped=[long]0 }
         Lag = $null; Reader = 'unknown'; Reason = ''; Diagnostic = ''; DiagnosticColor = 'Gray'
         Entries = [Collections.Generic.List[object]]::new()
+        RecentObjections = [Collections.Generic.Queue[object]]::new()
         Frame = @(); Geometry = ''; Controls = $interactive
         # A plain stream prints the strip only once something waits.
         ForYou = New-WdConversationForYou $registry
@@ -665,9 +702,30 @@ function Get-WdConversationSummary {
 function Add-WdConversationLine {
     param($View, [string] $Text, [string] $Color = 'Gray')
     if ($View.Interactive) {
-        $View.Entries.Add([pscustomobject]@{ Text=$Text; Color=$Color })
-        if ($View.Entries.Count -gt 200) { $View.Entries.RemoveAt(0) }
+        Add-WdConversationEntry $View ([pscustomobject]@{ Text=$Text; Color=$Color; AlwaysVisible=$true })
     } else { Write-Host $Text -ForegroundColor $Color }
+}
+
+function Add-WdConversationEntry {
+    param($View, $Entry, [switch] $Objection)
+    $View.Entries.Add($Entry)
+    if ($Objection) {
+        $View.RecentObjections.Enqueue($Entry)
+        if ($View.RecentObjections.Count -gt 10) { [void]$View.RecentObjections.Dequeue() }
+    }
+    if ($View.Entries.Count -gt 200) {
+        # Keep the latest ten objections within the same chronological history.
+        $oldest = 0
+        while ($View.RecentObjections.Contains($View.Entries[$oldest])) { $oldest++ }
+        $View.Entries.RemoveAt($oldest)
+    }
+}
+
+function Test-WdConversationEntryVisible {
+    param($View, $Entry)
+    return $Entry.AlwaysVisible -or (
+        (-not $View.Agent -or $Entry.Agent -ceq $View.Agent) -and
+        (-not $View.Kind -or $Entry.Kind -ceq $View.Kind))
 }
 
 function Get-WdConversationKey {
@@ -685,14 +743,10 @@ function Update-WdConversationControl {
         'A' {
             $agents = @('', 'codex-lead-1', 'codex-tools-1', 'claude-rco-1', 'claude-rco-2', 'claude-rco-3', 'fable-5', 'grok-scout-1', 'grok-build-1', 'gemini-build-1')
             $View.Agent = $agents[([array]::IndexOf($agents, $View.Agent) + 1) % $agents.Count]
-            $View.Entries.Clear()
-            Add-WdConversationLine $View '[viewer] Sender filter changed; applies to subsequent reads. No history rescan.' 'Yellow'
         }
         'T' {
             $kinds = @('', 'message', 'finding', 'decision', 'test', 'blocked', 'handoff', 'done')
             $View.Kind = $kinds[([array]::IndexOf($kinds, $View.Kind) + 1) % $kinds.Count]
-            $View.Entries.Clear()
-            Add-WdConversationLine $View '[viewer] Type filter changed; applies to subsequent reads. No history rescan.' 'Yellow'
         }
     }
 }
@@ -769,8 +823,9 @@ function Show-WdConversationFrame {
             }
         }
         $take = $height - $frame.Count
-        $start = [Math]::Max(0, $View.Entries.Count - $take)
-        for ($i = $start; $i -lt $View.Entries.Count; $i++) { $frame.Add($View.Entries[$i]) }
+        $visible = @($View.Entries | Where-Object { Test-WdConversationEntryVisible $View $_ })
+        $start = [Math]::Max(0, $visible.Count - $take)
+        for ($i = $start; $i -lt $visible.Count; $i++) { $frame.Add($visible[$i]) }
         while ($frame.Count -lt $height) { $frame.Add([pscustomobject]@{ Text=''; Color='Gray' }) }
         for ($i = 0; $i -lt $frame.Count; $i++) {
             $line = $frame[$i]
@@ -787,8 +842,11 @@ function Show-WdConversationFrame {
         $View.Controls = $false
         $View.Paused = $false
         Write-Host '[viewer] Interactive display unavailable; continuing plain stream without keyboard controls.' -ForegroundColor Yellow
-        foreach ($line in $View.Entries) { Write-Host $line.Text -ForegroundColor $line.Color }
+        foreach ($line in $View.Entries) {
+            if (Test-WdConversationEntryVisible $View $line) { Write-Host $line.Text -ForegroundColor $line.Color }
+        }
         $View.Entries.Clear()
+        $View.RecentObjections.Clear()
     }
 }
 
@@ -859,12 +917,17 @@ function Invoke-WdConversationLoop {
                     Update-WdConversationForYou $view.ForYou $row
                     Update-WdConversationActionLog $view.ActionLog $row
                     if ($skipInitial) { $view.Counts.skipped++; continue }
-                    $hidden = Get-WdConversationSuppression $row $view.Agent $view.Kind
+                    $hidden = Get-WdConversationSuppression $row
                     if ($hidden) { $view.Counts[$hidden]++; continue }
-                    $view.Counts.visible++
                     $line = Format-WdConversationEvent $row
-                    $displayText = if ($view.Interactive) { $line.ScreenText } else { $line.Text }
-                    Add-WdConversationLine $view $displayText $line.Color
+                    if ($view.Interactive) {
+                        $line.Text = $line.ScreenText
+                        Add-WdConversationEntry $view $line -Objection:$line.AlwaysVisible
+                    }
+                    if (Test-WdConversationEntryVisible $view $line) {
+                        $view.Counts.visible++
+                        if (-not $view.Interactive) { Write-Host $line.Text -ForegroundColor $line.Color }
+                    } else { $view.Counts.filter++ }
                 }
                 if (-not $view.Interactive) {
                     $strip = @(Get-WdConversationForYouLines $view.ForYou)

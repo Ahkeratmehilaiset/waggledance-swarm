@@ -455,6 +455,21 @@ Show-WdConversationFrame $view
     assert [row["color"] for row in plain if "[OBJ]" in row["text"]] == ["Red"] * 3
 
 
+def test_failed_reviewer_decisions_stay_visible_under_both_filters(runtime):
+    rows = [
+        event("first failure", agent="claude-rco-1", type="decision", status="rco_fail"),
+        event("second failure", agent="claude-rco-2", type="decision", status="review_failed"),
+        event("ordinary discussion", agent="claude-rco-1", type="message", status="rco_fail"),
+        event("worker failure", agent="codex-tools-1", type="decision", status="review_failed"),
+        event("near match", agent="claude-rco-1", type="decision", status="rco_failure"),
+    ]
+    write_rows(runtime, rows)
+    output = run_view(runtime, extra="-PlainText -AgentFilter codex-lead-1 -TypeFilter message")
+    shown = [(row["message"], line["color"], "[OBJ]" in line["text"])
+             for line in output for row in rows if row["message"] in line["text"]]
+    assert shown == [("first failure", "Red", True), ("second failure", "Red", True)]
+
+
 def test_ten_recent_objections_survive_ordinary_traffic_within_ring_bound(runtime):
     report = run_view_functions(runtime, r"""
 $view = New-WdConversationView

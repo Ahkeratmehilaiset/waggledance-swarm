@@ -69,7 +69,7 @@ function Format-WdConversationEvent {
     # Reviewer names are exact; bridge event types and statuses are case-insensitive.
     $objection = $agentKey -cin @('claude-rco-1', 'claude-rco-2', 'claude-rco-3') -and
         ($kindKey -eq 'finding' -or ($kindKey -in @('decision', 'rco_review') -and
-            $status -match '\A(changes_requested|rco_reject)\z'))
+            $status -in @('changes_requested', 'rco_reject', 'rco_fail', 'review_failed')))
     $severity = Get-WdConversationField $Event 'severity'
     $color = switch -Regex ($agent) {
         '^codex-lead-' { 'Cyan'; break }

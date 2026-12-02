@@ -8117,6 +8117,12 @@ function Open-WdWorkerLanes {
     if ($global:wdWorkersFail) { throw 'fake worker lane failure' }
     return @('Worker lane fake-1: window requested.')
 }
+function Open-WdMindOwner {
+    param($BundleRoot, $ExpectedManifestHash, $HostPath)
+    $global:wdMindCalls++
+    $global:wdMindArgs = [ordered]@{ BundleRoot = $BundleRoot; Hash = $ExpectedManifestHash; HostPath = $HostPath }
+    return 'Mind owner: window requested.'
+}
 """
 
 
@@ -8239,6 +8245,8 @@ $global:wdBundleRoot = '__BUNDLE__'
 $global:wdBootstrapArgs = $null
 $global:wdWorkerCalls = 0
 $global:wdWorkerArgs = $null
+$global:wdMindCalls = 0
+$global:wdMindArgs = $null
 $global:wdWorkersFail = __WORKERS_FAIL__
 $global:wdWarnings = New-Object 'System.Collections.Generic.List[string]'
 $global:wdChildArguments = @()
@@ -8296,6 +8304,8 @@ $json = [pscustomobject]@{
     bootstrap = $global:wdBootstrapArgs
     workers = $global:wdWorkerCalls
     worker_args = $global:wdWorkerArgs
+    mind = $global:wdMindCalls
+    mind_args = $global:wdMindArgs
     warnings = @($global:wdWarnings)
     targets = @($global:wdTargetModes)
 } | ConvertTo-Json -Compress -Depth 5
@@ -8385,6 +8395,11 @@ $json = [pscustomobject]@{
         assert observed["worker_args"]["BundleRoot"] == str(bundle)
         assert observed["worker_args"]["Hash"] == hashlib.sha256(deployment_bytes).hexdigest().upper()
         assert observed["worker_args"]["HostPath"] == observed["bootstrap"]["HostPath"]
+    # The Mind owner tab opens once, after the worker lanes, in the same cases, also when the
+    # worker lanes failed (no manual steps at boot, the operator's decision of 2026-12-01).
+    assert observed["mind"] == (1 if opens_workers else 0)
+    if opens_workers:
+        assert observed["mind_args"] == observed["worker_args"]
     assert worker_warnings == (
         ["Worker lanes were not opened: fake worker lane failure"]
         if case == "limited_auto_worker_lanes_failed" else []

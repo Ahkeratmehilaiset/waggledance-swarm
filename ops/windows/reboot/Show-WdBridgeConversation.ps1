@@ -66,9 +66,10 @@ function Format-WdConversationEvent {
     # Match the original identifiers, never a lookalike produced by sanitizing text.
     $agentKey = if ($agent.Length -le 128 -and $agent -cnotmatch '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]') { $agent }
     $kindKey = if ($kind.Length -le 128 -and $kind -cnotmatch '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]') { $kind }
+    # Reviewer names are exact; bridge event types and statuses are case-insensitive.
     $objection = $agentKey -cin @('claude-rco-1', 'claude-rco-2', 'claude-rco-3') -and
-        $kindKey -in @('decision', 'rco_review', 'finding') -and
-        $status -match '\A(changes_requested|rco_reject)\z'
+        ($kindKey -eq 'finding' -or ($kindKey -in @('decision', 'rco_review') -and
+            $status -match '\A(changes_requested|rco_reject)\z'))
     $severity = Get-WdConversationField $Event 'severity'
     $color = switch -Regex ($agent) {
         '^codex-lead-' { 'Cyan'; break }
@@ -101,6 +102,10 @@ function Format-WdConversationEvent {
     } elseif ($severity -in @('warning', 'warn') -or $status -in @('warning', 'warn')) {
         $color = 'Yellow'
         $alert = ' [WARN]'
+    }
+    if ($objection) {
+        $color = 'Red'
+        $alert = ' [OBJ]' + $alert
     }
     $timestamp = ConvertTo-WdConversationText (Get-WdConversationField $Event 'ts_utc') 64
     $screenTime = $timestamp -replace '^\d{4}-\d{2}-\d{2}T', ''
@@ -154,6 +159,7 @@ function New-WdConversationView {
         Counts = @{ rows=[long]0; visible=[long]0; hb=[long]0; wake=[long]0; ack=[long]0; filter=[long]0; skipped=[long]0 }
         Lag = $null; Reader = 'unknown'; Reason = ''; Diagnostic = ''; DiagnosticColor = 'Gray'
         Entries = [Collections.Generic.List[object]]::new()
+        RecentObjections = [Collections.Generic.Queue[object]]::new()
         Frame = @(); Geometry = ''; Controls = $interactive
     }
 }
@@ -174,9 +180,18 @@ function Add-WdConversationLine {
 }
 
 function Add-WdConversationEntry {
-    param($View, $Entry)
+    param($View, $Entry, [switch] $Objection)
     $View.Entries.Add($Entry)
-    if ($View.Entries.Count -gt 200) { $View.Entries.RemoveAt(0) }
+    if ($Objection) {
+        $View.RecentObjections.Enqueue($Entry)
+        if ($View.RecentObjections.Count -gt 10) { [void]$View.RecentObjections.Dequeue() }
+    }
+    if ($View.Entries.Count -gt 200) {
+        # Keep the latest ten objections within the same chronological history.
+        $oldest = 0
+        while ($View.RecentObjections.Contains($View.Entries[$oldest])) { $oldest++ }
+        $View.Entries.RemoveAt($oldest)
+    }
 }
 
 function Test-WdConversationEntryVisible {
@@ -293,6 +308,7 @@ function Show-WdConversationFrame {
             if (Test-WdConversationEntryVisible $View $line) { Write-Host $line.Text -ForegroundColor $line.Color }
         }
         $View.Entries.Clear()
+        $View.RecentObjections.Clear()
     }
 }
 
@@ -365,7 +381,7 @@ function Invoke-WdConversationLoop {
                     $line = Format-WdConversationEvent $row
                     if ($view.Interactive) {
                         $line.Text = $line.ScreenText
-                        Add-WdConversationEntry $view $line
+                        Add-WdConversationEntry $view $line -Objection:$line.AlwaysVisible
                     }
                     if (Test-WdConversationEntryVisible $view $line) {
                         $view.Counts.visible++

@@ -396,6 +396,7 @@ def test_interactive_filters_replay_sanitized_rows_and_keep_reviewer_objections(
         event("worker decision", agent="gemini-build-1", type="decision", status="changes_requested"),
         event("ordinary message", agent="claude-rco-2", status="rco_reject"),
         event("lookalike decision", agent="claude-rco-1\x1b[0m", type="decision", status="rco_reject"),
+        event("open reviewer finding", agent="claude-rco-2", type="finding", status="open"),
     ]
     path = write_rows(runtime, rows)
     report = run_view_functions(runtime, r"""
@@ -440,17 +441,35 @@ Show-WdConversationFrame $view
     def shown(frame):
         return [message for line in report[frame] for message in messages if message in line]
 
-    assert shown("filtered") == [messages[i] for i in (0, 2, 3)]
+    assert shown("filtered") == [messages[i] for i in (0, 2, 3, 7)]
     assert shown("clipped") == shown("fallback") == shown("filtered")
     assert all(len(line) == 79 for line in report["clipped"])
-    assert shown("tools") == [messages[i] for i in (1, 2, 3)]
-    assert shown("finding") == messages[2:4]
+    assert shown("tools") == [messages[i] for i in (1, 2, 3, 7)]
+    assert shown("finding") == [messages[i] for i in (2, 3, 7)]
     assert shown("all") == messages
     assert "payload-sentinel" not in report["ring"]
     assert all("\x1b" not in str(value) for row in json.loads(report["ring"]) for value in row.values())
-    assert (report["rows"], report["visible"], report["suppressed"]) == (7, 3, 4)
+    assert (report["rows"], report["visible"], report["suppressed"]) == (8, 4, 4)
     plain = run_view(runtime, extra="-PlainText -AgentFilter codex-lead-1 -TypeFilter message")
     assert [message for row in plain for message in messages if message in row["text"]] == shown("filtered")
+    assert [row["color"] for row in plain if "[OBJ]" in row["text"]] == ["Red"] * 3
+
+
+def test_ten_recent_objections_survive_ordinary_traffic_within_ring_bound(runtime):
+    report = run_view_functions(runtime, r"""
+$view = New-WdConversationView
+$view.Interactive = $true
+foreach ($i in 1..13) {
+    $event = [pscustomobject]@{agent='claude-rco-1'; type='finding'; status='info'; message="objection $i"}
+    $line = Format-WdConversationEvent $event
+    Add-WdConversationEntry $view $line -Objection:$line.AlwaysVisible
+}
+foreach ($i in 1..205) { Add-WdConversationLine $view "ordinary $i" }
+@{count=$view.Entries.Count; entries=@($view.Entries.Text)} | ConvertTo-Json -Compress
+""")
+    assert report["count"] == 200
+    assert [line.split("objection ")[-1] for line in report["entries"][:10]] == [str(i) for i in range(4, 14)]
+    assert report["entries"][10:] == [f"ordinary {i}" for i in range(16, 206)]
 
 
 def test_cell_renderer_obeys_host_cell_width_and_marks_clipping(runtime):

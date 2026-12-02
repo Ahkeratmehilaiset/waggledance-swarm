@@ -667,3 +667,17 @@ Update-WdConversationForYou $missing (& $pass 'claude-rco-1' '2026-12-02T10:31:0
     assert texts.index("ordinary visible discussion") > 5
     assert report["missing"] == [
         "FOR YOU ? | identity registry unavailable, no pass counted | unverified rows 1 | from reviewer decisions only"]
+
+
+def test_every_objection_status_of_the_stream_blocks_in_the_strip_too(runtime):
+    write_rows(runtime, [
+        decision("claude-rco-1", "rco_pass", "2026-12-02T11:00:00Z", dict(pr=2240, head=HEAD_A)),
+        decision("claude-rco-2", "rco_pass", "2026-12-02T11:01:00Z", dict(pr=2240, head=HEAD_A)),
+        decision("claude-rco-2", "RCO_FAIL", "2026-12-02T11:02:00Z", dict(pr=2240, head=HEAD_A)),
+        decision("claude-rco-1", "review_failed", "2026-12-02T11:03:00Z", dict(pr=2241, head=HEAD_B)),
+    ])
+    assert strip(run_view(runtime, extra="-PlainText")) == [
+        "FOR YOU 0 | open objections 2 | from reviewer decisions only",
+        "OBJECTION #2240 RCO2 decision/RCO_FAIL at 2a302332 11:02Z",
+        "OBJECTION #2241 RCO1 decision/review_failed at 38ef1f63 11:03Z",
+    ]

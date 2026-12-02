@@ -192,7 +192,9 @@ function Update-WdConversationForYou {
     $merged = (Get-WdConversationPayloadField $Event @('merge_commit')).ToLowerInvariant()
     $isPass = $reviewer -and $kind -ceq 'decision' -and $status -ceq 'rco_pass'
     $isBuild = $builder -and $kind -ceq 'decision' -and $status -ceq 'build_consensus_pass'
-    $isObjection = $reviewer -and ($kind -ceq 'finding' -or $status -cin @('changes_requested', 'rco_reject'))
+    # Objection types and statuses match case-insensitively, as the stream's objection rows do:
+    # a wider match can only block more, never hide an objection.
+    $isObjection = $reviewer -and ($kind -eq 'finding' -or $status -in @('changes_requested', 'rco_reject', 'rco_fail', 'review_failed'))
     $isMerge = $merged -cmatch '^[0-9a-f]{40}$'
     if (-not ($isPass -or $isBuild -or $isObjection -or $isMerge -or $head)) { return }
     if (($isPass -or $isBuild) -and -not $head) { return }

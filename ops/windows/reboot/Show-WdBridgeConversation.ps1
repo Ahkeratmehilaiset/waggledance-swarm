@@ -559,25 +559,27 @@ function Get-WdConversationActionLines {
 function Get-WdConversationLaneStyle {
     param([string] $Agent)
     switch -Regex ($Agent) {
-        '^codex-lead-'   { @{ Vendor='CX'; Role='LEAD';   Color='Cyan';        Voting=$true }; break }
-        '^codex-tools-'  { @{ Vendor='CX'; Role='TOOLS';  Color='Green';       Voting=$true }; break }
-        '^claude-rco-1$' { @{ Vendor='CL'; Role='RCO1';   Color='Yellow';      Voting=$true }; break }
-        '^claude-rco-2$' { @{ Vendor='CL'; Role='RCO2';   Color='Magenta';     Voting=$true }; break }
-        '^claude-rco-3$' { @{ Vendor='CL'; Role='RCO3';   Color='DarkYellow';  Voting=$true }; break }
-        '^fable-'        { @{ Vendor='CL'; Role='FABLE';  Color='Blue';        Voting=$true }; break }
-        '^grok-build-'   { @{ Vendor='GR'; Role='GROKB';  Color='DarkGreen';   Voting=$false }; break }
-        '^gemini-build-' { @{ Vendor='GE'; Role='GEMINI'; Color='DarkMagenta'; Voting=$false }; break }
-        '^grok-'         { @{ Vendor='GR'; Role='GROK';   Color='DarkCyan';    Voting=$false }; break }
-        default          { @{ Vendor='';   Role='OTHER'; Color='Gray';        Voting=$false } }
+        '^codex-lead-'   { @{ Lane='codex-lead-1';   Vendor='CX'; Role='LEAD';   Color='Cyan';        Voting=$true }; break }
+        '^codex-tools-'  { @{ Lane='codex-tools-1';  Vendor='CX'; Role='TOOLS';  Color='Green';       Voting=$true }; break }
+        '^claude-rco-1$' { @{ Lane='claude-rco-1';   Vendor='CL'; Role='RCO1';   Color='Yellow';      Voting=$true }; break }
+        '^claude-rco-2$' { @{ Lane='claude-rco-2';   Vendor='CL'; Role='RCO2';   Color='Magenta';     Voting=$true }; break }
+        '^claude-rco-3$' { @{ Lane='claude-rco-3';   Vendor='CL'; Role='RCO3';   Color='DarkYellow';  Voting=$true }; break }
+        '^fable-'        { @{ Lane='fable-5';        Vendor='CL'; Role='FABLE';  Color='Blue';        Voting=$true }; break }
+        '^grok-build-'   { @{ Lane='grok-build-1';   Vendor='GR'; Role='GROKB';  Color='DarkGreen';   Voting=$false }; break }
+        '^gemini-build-' { @{ Lane='gemini-build-1'; Vendor='GE'; Role='GEMINI'; Color='DarkMagenta'; Voting=$false }; break }
+        '^grok-'         { @{ Lane='grok-scout-1';   Vendor='GR'; Role='GROK';   Color='DarkCyan';    Voting=$false }; break }
+        default          { @{ Lane='';               Vendor='';   Role='OTHER'; Color='Gray';        Voting=$false } }
     }
 }
 
 function Format-WdConversationLaneName {
-    param([string] $Agent, $Style)
-    if ($Agent -cnotmatch '\A[a-z0-9][a-z0-9_-]*\z') { return 'UNKNOWN' }
-    if ($Style.Vendor -and $Agent -cmatch '-[0-9]+\z') { return "$($Style.Vendor) $($Style.Role)" }
-    if ($Agent.Length -gt 12) { return ($Agent.Substring(0, 11) + '~') }
-    return $Agent
+    param([string] $Agent, $Style, [switch] $Speaker)
+    if ($Agent -cnotmatch '\A[a-z][a-z0-9_-]{1,32}\z') { return '<UNKNOWN>' }
+    if ($Agent -cne $Style.Lane) { return "<$Agent>" }
+    $label = "$($Style.Vendor) $($Style.Role)"
+    if (-not $Speaker) { return $label }
+    if ($Style.Voting) { return "[$label]" }
+    return "<$label>"
 }
 
 function Format-WdConversationEvent {
@@ -596,8 +598,7 @@ function Format-WdConversationEvent {
     $style = Get-WdConversationLaneStyle $agent
     $color = $style.Color
     $role = $style.Role
-    $sender = Format-WdConversationLaneName $agentKey $style
-    $speaker = if ($style.Voting -and $sender -ceq "$($style.Vendor) $role") { "[$sender]" } else { "<$sender>" }
+    $speaker = Format-WdConversationLaneName $agentKey $style -Speaker
     $alert = ''
     if ($severity -in @('error', 'critical', 'fatal') -or $status -in @('error', 'failed', 'failure')) {
         $color = 'Red'

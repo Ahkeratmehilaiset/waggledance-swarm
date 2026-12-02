@@ -495,6 +495,10 @@ function Update-WdConversationActionLog {
         if ($owner -and $Log.Lanes.Contains($owner)) { $Log.Lanes[$owner].Merged++ }
     }
     if ($renewal -or -not ($pr -and $head -and ($isPass -or $isObjection))) { return }
+    # A replayed row (same reviewer, kind, status, PR, head and row time) moves nothing: only a
+    # row seen for the first time changes the pending objections, so a replay of an old
+    # objection or of an old withdrawing pass can never hide a newer objection.
+    if (-not (Add-WdConversationActionKey $Log "quality|$agent|$kind|$status|$pr|$head|$($at.Ticks)")) { return }
     if ($author) { $Log.Heads["author|$pr"] = $author }
     if ($author -and (Add-WdConversationActionKey $Log "round|$pr|$head")) { $Log.Lanes[$author].Rounds++ }
     if ($isObjection) {

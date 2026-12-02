@@ -185,6 +185,12 @@ def test_a_withdrawn_objection_is_no_catch_later_but_a_new_objection_is(shell):
     lanes, _ = log_lines(shell, reopened)
     assert lanes["RCO1"]["text"].endswith("| catches fixed 1, misses 0")
     assert lanes["RCO2"]["text"].endswith("| catches fixed 0, misses 1")
+    # A replay of the old objection or of the old withdrawing pass after the reopen moves
+    # nothing: the reopened objection stays pending and the pass on B still answers it (Lead).
+    for replay in (rows[1], rows[2]):
+        lanes, _ = log_lines(shell, reopened[:4] + [dict(replay), reopened[4]])
+        assert lanes["RCO1"]["text"].endswith("| catches fixed 1, misses 0"), replay["status"]
+        assert lanes["RCO2"]["text"].endswith("| catches fixed 0, misses 1"), replay["status"]
 
 
 

@@ -346,7 +346,7 @@ Invoke-WdConversationLoop -EventsPath 'unused-ordinary-fixture' -Tail 40 -PollMs
     assert report["quit"] is True and report["rows"] == report["visible"] == 2
 
 
-def test_control_cycles_clear_old_display_preserve_counts_and_bound_entries(runtime):
+def test_control_cycles_preserve_bounded_history_and_read_counts(runtime):
     report = run_view_functions(runtime, r"""
 $view = New-WdConversationView
 $view.Interactive = $true
@@ -357,7 +357,6 @@ $bounded = @{count=$view.Entries.Count; first=$view.Entries[0].Text; last=$view.
 Update-WdConversationControl $view 'A'
 $agentFirst = $view.Agent
 $agentsSeen = @($agentFirst)
-$oldDisplayCleared = @($view.Entries | Where-Object { $_.Text -like 'line-*' }).Count -eq 0
 for ($i=0; $i -lt 6; $i++) { Update-WdConversationControl $view 'A'; $agentsSeen += $view.Agent }
 $grokFilter = $view.Agent
 Update-WdConversationControl $view 'A'
@@ -373,7 +372,8 @@ $paused = $view.Paused
 Update-WdConversationControl $view 'Spacebar'
 Update-WdConversationControl $view 'Q'
 @{bounded=$bounded; agent_first=$agentFirst; agents_seen=$agentsSeen; grok_filter=$grokFilter; worker_filters=@($grokBuildFilter, $geminiBuildFilter); type_first=$typeFirst; agent_all=$view.Agent; type_all=$view.Kind;
-    old_display_cleared=$oldDisplayCleared; rows=$view.Counts.rows; visible=$view.Counts.visible;
+    count=$view.Entries.Count; first=$view.Entries[0].Text; last=$view.Entries[199].Text;
+    rows=$view.Counts.rows; visible=$view.Counts.visible;
     paused=$paused; resumed=(-not $view.Paused); quit=$view.Quit} | ConvertTo-Json -Depth 5 -Compress
 """)
     assert report["bounded"] == dict(count=200, first="line-5", last="line-204")
@@ -382,9 +382,75 @@ Update-WdConversationControl $view 'Q'
     assert report['grok_filter'] == 'grok-scout-1'
     assert report['worker_filters'] == ['grok-build-1', 'gemini-build-1']
     assert 'claude-rco-3' in report['agents_seen']
-    assert report["old_display_cleared"] is True
+    assert (report["count"], report["first"], report["last"]) == (200, "line-5", "line-204")
     assert report["rows"] == 12 and report["visible"] == 9
     assert report["paused"] and report["resumed"] and report["quit"]
+
+
+def test_interactive_filters_replay_sanitized_rows_and_keep_reviewer_objections(runtime):
+    rows = [
+        event("lead item"),
+        event("tools\x1b[31m item", agent="codex-tools-1", payload={"unused": "payload-sentinel"}),
+        event("first objection", agent="claude-rco-1", type="decision", status="changes_requested"),
+        event("second objection", agent="claude-rco-3", type="rco_review", status="rco_reject"),
+        event("worker decision", agent="gemini-build-1", type="decision", status="changes_requested"),
+        event("ordinary message", agent="claude-rco-2", status="rco_reject"),
+        event("lookalike decision", agent="claude-rco-1\x1b[0m", type="decision", status="rco_reject"),
+    ]
+    path = write_rows(runtime, rows)
+    report = run_view_functions(runtime, r"""
+$global:printed = [Collections.Generic.List[string]]::new()
+function Write-Host { param($Object, $ForegroundColor) $global:printed.Add([string]$Object) }
+$global:view = New-WdConversationView
+$global:view.Interactive = $true
+$global:view.Agent = 'codex-lead-1'
+$global:view.Kind = 'message'
+function New-WdConversationView { $global:view }
+function Get-WdConversationGeometry { [pscustomobject]@{Width=79; Height=16; Left=0; Top=0} }
+$global:screen = @{}
+function Write-WdConversationScreenLine {
+    param($X, $Y, $Text, $Color, $Width)
+    $global:screen[$Y] = ConvertTo-WdConversationCellText $Text $Width
+}
+""" + ". " + quote(READER) + "\nInvoke-WdConversationLoop " + quote(path) + r""" 40 100 1
+$filtered = @($view.Frame.Text)
+$clipped = @(0..15 | ForEach-Object { $global:screen[$_] })
+$ring = $view.Entries | ConvertTo-Json -Compress -Depth 4
+Update-WdConversationControl $view 'A'
+Show-WdConversationFrame $view
+$tools = @($view.Frame.Text)
+Update-WdConversationControl $view 'T'
+Show-WdConversationFrame $view
+$finding = @($view.Frame.Text)
+while ($view.Agent) { Update-WdConversationControl $view 'A' }
+while ($view.Kind) { Update-WdConversationControl $view 'T' }
+Show-WdConversationFrame $view
+$all = @($view.Frame.Text)
+$view.Agent = 'codex-lead-1'
+$view.Kind = 'message'
+function Get-WdConversationGeometry { throw 'simulate loss of console' }
+$global:printed.Clear()
+Show-WdConversationFrame $view
+@{filtered=$filtered; tools=$tools; finding=$finding; all=$all; ring=$ring;
+    clipped=$clipped; fallback=@($global:printed.ToArray());
+    rows=$view.Counts.rows; visible=$view.Counts.visible; suppressed=$view.Counts.filter} | ConvertTo-Json -Compress
+""")
+    messages = [row["message"].replace("\x1b[31m", "") for row in rows]
+
+    def shown(frame):
+        return [message for line in report[frame] for message in messages if message in line]
+
+    assert shown("filtered") == [messages[i] for i in (0, 2, 3)]
+    assert shown("clipped") == shown("fallback") == shown("filtered")
+    assert all(len(line) == 79 for line in report["clipped"])
+    assert shown("tools") == [messages[i] for i in (1, 2, 3)]
+    assert shown("finding") == messages[2:4]
+    assert shown("all") == messages
+    assert "payload-sentinel" not in report["ring"]
+    assert all("\x1b" not in str(value) for row in json.loads(report["ring"]) for value in row.values())
+    assert (report["rows"], report["visible"], report["suppressed"]) == (7, 3, 4)
+    plain = run_view(runtime, extra="-PlainText -AgentFilter codex-lead-1 -TypeFilter message")
+    assert [message for row in plain for message in messages if message in row["text"]] == shown("filtered")
 
 
 def test_cell_renderer_obeys_host_cell_width_and_marks_clipping(runtime):

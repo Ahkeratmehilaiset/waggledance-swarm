@@ -410,6 +410,34 @@ function Add-WdConversationActionKey {
     return $true
 }
 
+function Test-WdConversationAnswerRow {
+    # True when a bound row is a real answer that ends its sender's part of a wait. The viewer is
+    # self-contained, so this mirrors Test-BridgeAnswerEvent in
+    # .agent-bridge/bin/BridgeEventClassifier.ps1 (the bridge's own closure rule; a parity test
+    # holds the two together): receipts, progress notes and new asks are not answers. One
+    # deliberate difference: a status ack or acked is a receipt here too.
+    param($Event)
+    if (-not (Get-WdConversationField $Event 'task_id')) { return $false }
+    $kind = Get-WdConversationField $Event 'type'
+    $status = Get-WdConversationField $Event 'status'
+    if ($status -in @('received', 'seen', 'acknowledged', 'ack', 'acked')) { return $false }
+    if ($kind -in @('heartbeat', 'liveness', 'consumer_tick', 'status', 'intent', 'wake_request',
+            'triage_disposition')) { return $false }
+    if ($kind -eq 'done' -and $status -match
+        '(^|[^a-z0-9])(not|no|undone|incomplete|unfinished|unresolved|unverified|unmerged|failed|pending|queued|running|processing)([^a-z0-9]|$)') {
+        return $false
+    }
+    if ($kind -ne 'message') { return $true }
+    if ($status -in @('answered', 'answered_plus_reminder', 'answered_after_recovery')) { return $true }
+    if ($status -in @('queued', 'queued_for_processing', 'queue_accepted', 'accepted',
+            'accepted_for_processing', 'pending', 'started', 'in_progress', 'processing', 'running',
+            'request', 'requested', 'open', 'proposal', 'waiting_for_result')) { return $false }
+    # A bound message that opens an addressed request of its own is a new ask, unless it closes one.
+    $to = @((Get-WdConversationField $Event 'to').Split(',') | Where-Object { $_.Trim() })
+    if (-not (Get-WdConversationField $Event 'request_id') -or $to.Count -eq 0) { return $true }
+    return $status -match '^(done|closed|superseded|merged|abandoned|completed|approved|cancelled|canceled|withdrawn)(_|$)'
+}
+
 function Update-WdConversationActionLog {
     param($Log, $Event)
     $agent = Get-WdConversationField $Event 'agent'
@@ -439,17 +467,21 @@ function Update-WdConversationActionLog {
         while ($Log.HeadOrder.Count -gt 2048) { $Log.HeadOrder.RemoveAt(0) }
     }
 
-    # State: a claim lasts until the lane releases it or posts done on that task.
-    if ($kind -ceq 'claim' -and $status -ceq 'active') { $lane.Claim = ConvertTo-WdConversationText $task 60 }
+    # State: a claim lasts until the lane releases it or posts done on that task. The raw task id
+    # is kept for that match and cut to the display width only when drawn.
+    if ($kind -ceq 'claim' -and $status -ceq 'active') { $lane.Claim = $task }
     elseif ($kind -cin @('release', 'done') -and $task -and $lane.Claim -ceq $task) { $lane.Claim = '' }
     $requestId = Get-WdConversationField $Event 'request_id'
     if ($status -ceq 'requested' -and $requestId) {
-        $expected = 0
+        $responders = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         $property = $Event.PSObject.Properties['expected_responders']
-        if ($null -ne $property -and $null -ne $property.Value -and $property.Value -isnot [string]) {
-            $expected = @($property.Value.PSObject.Properties).Count
+        if ($null -ne $property -and $property.Value -is [Management.Automation.PSCustomObject]) {
+            foreach ($name in @($property.Value.PSObject.Properties | ForEach-Object { $_.Name })) {
+                [void]$responders.Add($name)
+            }
         }
-        $lane.Requests[$requestId] = [pscustomobject]@{ At = $at; Expected = $expected
+        $lane.Requests[$requestId] = [pscustomobject]@{ At = $at; Expected = $responders.Count
+            Responders = $responders
             Replies = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal) }
         while ($lane.Requests.Count -gt 16) { $lane.Requests.RemoveAt(0) }
     }
@@ -486,9 +518,12 @@ function Update-WdConversationActionLog {
         # The author's own row naming a new head of its PR: a pushed head.
         $outcome = 'head'; $key = "head|$pr|$head"
     }
-    if ($replyTo) {
+    if ($replyTo -and (Test-WdConversationAnswerRow $Event)) {
+        # Only a real answer from a lane the request named ends that lane's part of the wait.
         foreach ($other in $Log.Lanes.Values) {
-            if ($other.Requests.Contains($replyTo)) { [void]$other.Requests[$replyTo].Replies.Add($agent) }
+            if (-not $other.Requests.Contains($replyTo)) { continue }
+            $request = $other.Requests[$replyTo]
+            if ($request.Responders.Contains($agent)) { [void]$request.Replies.Add($agent) }
         }
     }
     if ($outcome -and (Add-WdConversationActionKey $Log $key)) {
@@ -568,7 +603,7 @@ function Get-WdConversationActionLines {
         $parts = foreach ($name in @($kinds.Keys)) { if ($kinds[$name] -gt 0) { "$($kinds[$name]) $name" } }
         $counts = if ($hour -gt 0) { $parts -join ' ' } else { 'no outcome' }
         $open = @($lane.Requests.Values | Where-Object { $_.Expected -gt 0 -and $_.Replies.Count -lt $_.Expected })
-        $state = if ($lane.Claim) { "on a claim: $($lane.Claim)" }
+        $state = if ($lane.Claim) { "on a claim: $(ConvertTo-WdConversationText $lane.Claim 60)" }
             elseif ($open.Count -gt 0) {
                 $first = $open[0]
                 "waiting on $($first.Expected - $first.Replies.Count) of $($first.Expected) replies since $(Format-WdConversationClock $first.At)"

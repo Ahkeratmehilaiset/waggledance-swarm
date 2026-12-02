@@ -116,6 +116,97 @@ def test_state_names_a_claim_then_open_replies_then_the_last_row(shell):
     assert "no bridge action since 12:31Z" in lanes["FABLE"]["text"]
 
 
+
+def test_a_long_claimed_task_is_cut_only_when_drawn_and_its_release_clears_it(shell):
+    # Codex review thread on PR 2231, reproduced by Lead: the claim keeps the raw task id for the
+    # release match and is cut to 60 characters only when drawn.
+    task = "codex-lead-1/" + "monitor-ring-follow-up-" * 3
+    assert len(task) > 60
+    rows = [row("codex-lead-1", 20, "claim", "active", task)]
+    lanes, _ = log_lines(shell, rows)
+    assert f"| on a claim: {task[:60]} [truncated]" in lanes["LEAD"]["text"]
+    for kind, status in (("release", "released"), ("done", "done")):
+        lanes, _ = log_lines(shell, rows + [row("codex-lead-1", 30, kind, status, task)])
+        assert "on a claim" not in lanes["LEAD"]["text"]
+        assert "| no bridge action since 12:30Z" in lanes["LEAD"]["text"]
+
+
+def test_only_a_real_answer_from_an_expected_responder_ends_its_wait(shell):
+    # Codex review thread on PR 2231, reproduced by Lead: receipts, progress notes, new asks and
+    # rows from lanes the request did not name never end a wait.
+    expected = {"codex-lead-1": {}, "claude-rco-1": {}}
+    task = "fable-5/monitor"
+    rows = [
+        row("fable-5", 20, "message", "requested", task, to="codex-lead-1,claude-rco-1",
+            request_id="req-7", expected_responders=expected),
+        row("codex-lead-1", 21, "ack", "received", task, in_reply_to_request_id="req-7"),
+        row("codex-lead-1", 22, "message", "ack", task, in_reply_to_request_id="req-7"),
+        row("codex-lead-1", 23, "message", "in_progress", task, in_reply_to_request_id="req-7"),
+        row("codex-lead-1", 24, "message", "accepted", task, in_reply_to_request_id="req-7"),
+        row("codex-lead-1", 25, "message", "info", task, to="fable-5", request_id="req-8",
+            in_reply_to_request_id="req-7"),
+        row("codex-lead-1", 26, "status", "working", task, in_reply_to_request_id="req-7"),
+        row("codex-lead-1", 27, "done", "not done", task, in_reply_to_request_id="req-7"),
+        row("codex-tools-1", 28, "message", "answered", task, in_reply_to_request_id="req-7"),
+    ]
+    lanes, _ = log_lines(shell, rows)
+    assert "| waiting on 2 of 2 replies since 12:20Z" in lanes["FABLE"]["text"]
+    answered = rows + [row("codex-lead-1", 30, "message", "answered", task, in_reply_to_request_id="req-7")]
+    lanes, _ = log_lines(shell, answered)
+    assert "| waiting on 1 of 2 replies since 12:20Z" in lanes["FABLE"]["text"]
+    # A bound decision is an answer too.
+    decided = answered + [row("claude-rco-1", 31, "decision", "rco_pass", task, in_reply_to_request_id="req-7")]
+    lanes, _ = log_lines(shell, decided)
+    assert "| no bridge action since 12:20Z" in lanes["FABLE"]["text"]
+
+
+def test_the_answer_rule_matches_the_bridge_classifier_except_ack_receipts(shell):
+    # The viewer is self-contained, so it mirrors Test-BridgeAnswerEvent; this holds the two
+    # together on bound rows. The one deliberate difference: a status ack or acked is a receipt.
+    kinds = ["message", "decision", "done", "finding", "test", "status", "wake_request", "heartbeat", "ack"]
+    statuses = ["answered", "Answered", "answered_plus_reminder", "info", "done", "not done", "completed",
+                "accepted", "queued", "in_progress", "requested", "received", "acknowledged", "superseded",
+                "withdrawn_by_requester", "closed_stale", "rco_pass", "changes_requested", "ack", "acked"]
+    rows = []
+    for kind in kinds:
+        for status in statuses:
+            for own in ("", "req-own"):
+                bound = dict(type=kind, status=status, task_id="fable-5/x", to="fable-5",
+                             in_reply_to_request_id="req-1")
+                if own:
+                    bound["request_id"] = own
+                rows.append(bound)
+    rows.append(dict(type="message", status="answered", task_id="", to="fable-5", in_reply_to_request_id="req-1"))
+    rows.append(dict(type="message", status="info", task_id="fable-5/x", to="", request_id="req-own",
+                     in_reply_to_request_id="req-1"))
+    classifier = ROOT / ".agent-bridge/bin/BridgeEventClassifier.ps1"
+    audit = ROOT / ".codex-audit"
+    audit.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="bridge-answer-rule-", dir=audit) as directory:
+        source = Path(directory) / "rows.json"
+        source.write_text(json.dumps(rows), encoding="utf-8")
+        command = (
+            f". '{SCRIPT}' -RuntimeRoot '{directory}' -PlainText\n"
+            f". '{classifier}'\n"
+            f"$rows = [IO.File]::ReadAllText('{source}') | ConvertFrom-Json\n"
+            "@(foreach ($r in $rows) { '{0}{1}' -f [int][bool](Test-WdConversationAnswerRow $r), "
+            "[int][bool](Test-BridgeAnswerEvent -Event $r) }) -join ','\n"
+        )
+        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command],
+                                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert result.returncode == 0, result.stderr
+    pairs = result.stdout.strip().split(",")
+    assert len(pairs) == len(rows)
+    for bound, pair in zip(rows, pairs):
+        viewer, bridge = pair[0] == "1", pair[1] == "1"
+        if bound["status"] in ("ack", "acked"):
+            assert not viewer, bound
+        else:
+            assert viewer == bridge, bound
+    # The matrix holds both answers and non-answers.
+    assert {"11", "00"} <= set(pairs)
+
+
 def test_a_new_outcome_pulses_white_and_keeps_a_static_new_marker_for_a_minute(shell):
     rows = [row("claude-rco-2", 59, "done", "done", "claude-rco-2/review")]
     lanes, _ = log_lines(shell, rows, now="2026-12-02T12:59:01Z")

@@ -495,19 +495,23 @@ function Update-WdConversationActionLog {
     if ($author) { $Log.Heads["author|$pr"] = $author }
     if ($author -and (Add-WdConversationActionKey $Log "round|$pr|$head")) { $Log.Lanes[$author].Rounds++ }
     if ($isObjection) {
-        $Log.Objections["$agent|$pr|$head"] = $true
+        # The value names this objection instance by its own row time, so a replayed row is the
+        # same objection and a new objection after a withdrawal is a new one.
+        $Log.Objections["$agent|$pr|$head"] = [string]$at.Ticks
     } else {
         $Log.Passes["$agent|$pr|$head"] = $true
         # This reviewer's open objections on the PR end with this pass. One at this very head is
-        # withdrawn: its catch key is spent, so neither this pass nor a later one (nor a replayed
-        # objection row) turns it into a catch or a miss. One at an earlier head is a catch: the
-        # author answered it, and only then does every other reviewer who passed the objected
-        # head get a miss.
+        # withdrawn: that instance's catch key is spent, so neither a later pass nor a replay of
+        # the same row turns it into a catch or a miss; a new objection row at that head afterwards
+        # is a new instance and counts again. One at an earlier head is a catch: the author
+        # answered it, and only then does every other reviewer who passed the objected head get
+        # a miss.
         foreach ($objection in @($Log.Objections.Keys)) {
             $parts = $objection.Split('|')
             if ($parts[0] -cne $agent -or $parts[1] -cne $pr) { continue }
+            $instance = $Log.Objections[$objection]
             $Log.Objections.Remove($objection)
-            $first = Add-WdConversationActionKey $Log "catch|$objection"
+            $first = Add-WdConversationActionKey $Log "catch|$objection|$instance"
             if ($parts[2] -ceq $head -or -not $first) { continue }
             $lane.Catches++
             foreach ($passer in @($Log.Passes.Keys)) {

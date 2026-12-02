@@ -523,7 +523,7 @@ def test_for_you_lists_a_head_only_with_both_verified_reviewer_passes(runtime):
     output = run_view(runtime, extra="-PlainText")
     assert strip(output) == [
         "FOR YOU 1 | from reviewer decisions only",
-        "#2228 @2a302332 | RCO1 pass 10:31Z RCO2 pass 10:32Z | LEAD build 10:31Z TOOLS ?"
+        "#2228 @2a302332 | RCO1 pass 10:31Z RCO2 pass 10:32Z | LEAD build 10:31Z TOOLS no build row"
         " | CI reported 6/6 green by RCO1 10:31Z | RCO passes 2/2",
     ]
     colors = [item["color"] for item in output if item["text"].startswith(("FOR YOU", "#"))]
@@ -553,7 +553,7 @@ def test_class_b_needs_one_pass_and_a_newer_head_from_a_verified_lane_drops_old_
     ])
     assert strip(run_view(runtime, extra="-PlainText")) == [
         "FOR YOU 1 | from reviewer decisions only",
-        "#2224 @38ef1f63 | RCO1 ? RCO2 pass 09:00Z | LEAD ? TOOLS ? | CI ? | RCO passes 1/1 class b",
+        "#2224 @38ef1f63 | RCO1 ? RCO2 pass 09:00Z | LEAD no build row TOOLS no build row | CI ? | RCO passes 1/1 class b",
     ]
     path.write_text(path.read_text(encoding="utf-8") + json.dumps(decision(
         "fable-5", "requested", "2026-12-02T09:10:00Z", dict(pr=2224, head=HEAD_A), kind="message")) + "\n",
@@ -613,7 +613,7 @@ def test_a_complete_pr_with_no_row_for_twelve_bridge_hours_folds_to_maybe_merged
     ])
     assert strip(run_view(runtime, extra="-PlainText")) == [
         "FOR YOU 1 | maybe merged 1 | from reviewer decisions only",
-        "#2227 @38ef1f63 | RCO1 pass 21:00Z RCO2 pass 21:05Z | LEAD ? TOOLS ? | CI ? | RCO passes 2/2",
+        "#2227 @38ef1f63 | RCO1 pass 21:00Z RCO2 pass 21:05Z | LEAD no build row TOOLS no build row | CI ? | RCO passes 2/2",
         "maybe merged: #2226 (passes complete, no row on them for 12h or more)",
     ]
 
@@ -659,7 +659,7 @@ Update-WdConversationForYou $missing (& $pass 'claude-rco-1' '2026-12-02T10:31:0
 """.replace("HEAD", HEAD_A))
     assert report["lines"] == [
         "FOR YOU 1 | oldest 2h15m | from reviewer decisions only",
-        "#2228 @2a302332 | RCO1 pass 10:31Z RCO2 pass 10:32Z | LEAD ? TOOLS ?"
+        "#2228 @2a302332 | RCO1 pass 10:31Z RCO2 pass 10:32Z | LEAD no build row TOOLS no build row"
         " | CI reported 6/6 green by RCO1 10:31Z | RCO passes 2/2",
     ]
     texts = [row["text"] for row in sorted(report["frame"], key=lambda line: line["y"])]

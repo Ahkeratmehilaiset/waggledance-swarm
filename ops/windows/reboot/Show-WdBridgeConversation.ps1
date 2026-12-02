@@ -334,7 +334,7 @@ function Get-WdConversationForYouLines {
             if ($item.Passes.ContainsKey($name)) { "$name pass $(Format-WdConversationClock $item.Passes[$name])" } else { "$name ?" }
         }
         $builds = foreach ($name in @('LEAD', 'TOOLS')) {
-            if ($item.Builds.ContainsKey($name)) { "$name build $(Format-WdConversationClock $item.Builds[$name])" } else { "$name ?" }
+            if ($item.Builds.ContainsKey($name)) { "$name build $(Format-WdConversationClock $item.Builds[$name])" } else { "$name no build row" }
         }
         $ci = if ($item.Ci) { "CI reported $($item.Ci) by $($item.CiBy) $(Format-WdConversationClock $item.CiAt)" } else { 'CI ?' }
         $passes = if ($item.Class -ceq 'b') { 'RCO passes 1/1 class b' } else { 'RCO passes 2/2' }

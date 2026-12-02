@@ -353,6 +353,201 @@ function Get-WdConversationForYouLines {
     return $lines.ToArray()
 }
 
+# The action log: per lane, outcomes the bridge can prove (verified identity, each counted once
+# by a key), a five-minute spark trail for the last hour, a state, and a quality line in words.
+# Bookkeeping (heartbeats, acks, renewals, closeouts, monitor re-arms, plain info rows) never
+# counts, and local work without a bridge row is not seen.
+$script:WdConversationLanes = @(
+    @{ Agent = 'codex-lead-1'; Label = 'LEAD'; Color = 'Cyan' }
+    @{ Agent = 'codex-tools-1'; Label = 'TOOLS'; Color = 'Green' }
+    @{ Agent = 'claude-rco-1'; Label = 'RCO1'; Color = 'Yellow' }
+    @{ Agent = 'claude-rco-2'; Label = 'RCO2'; Color = 'Magenta' }
+    @{ Agent = 'claude-rco-3'; Label = 'RCO3'; Color = 'DarkYellow' }
+    @{ Agent = 'fable-5'; Label = 'FABLE'; Color = 'Blue' }
+    @{ Agent = 'gemini-build-1'; Label = 'GEMINI'; Color = 'DarkMagenta' }
+    @{ Agent = 'grok-build-1'; Label = 'GROKB'; Color = 'DarkGreen' }
+)
+
+function New-WdConversationActionLog {
+    param($Registry = $null)
+    $lanes = [ordered]@{}
+    foreach ($lane in $script:WdConversationLanes) {
+        $lanes[$lane.Agent] = [pscustomobject]@{
+            Agent = $lane.Agent; Label = $lane.Label; Color = $lane.Color
+            Outcomes = [Collections.Generic.List[object]]::new(); LastRow = $null; LastOutcome = $null
+            Claim = ''; Requests = [ordered]@{}; Catches = [long]0; Misses = [long]0
+            Rounds = [long]0; Merged = [long]0
+        }
+    }
+    [pscustomobject]@{
+        Registry = $Registry; Lanes = $lanes
+        Seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        SeenOrder = [Collections.Generic.Queue[string]]::new()
+        Passes = @{}; Objections = @{}; Heads = @{}
+    }
+}
+
+function Add-WdConversationActionKey {
+    # True the first time a key is seen. The key set is bounded; the oldest keys go first.
+    param($Log, [string] $Key)
+    if (-not $Log.Seen.Add($Key)) { return $false }
+    $Log.SeenOrder.Enqueue($Key)
+    while ($Log.SeenOrder.Count -gt 4096) { [void]$Log.Seen.Remove($Log.SeenOrder.Dequeue()) }
+    return $true
+}
+
+function Update-WdConversationActionLog {
+    param($Log, $Event)
+    $agent = Get-WdConversationField $Event 'agent'
+    if (-not $Log.Lanes.Contains($agent)) { return }
+    $lane = $Log.Lanes[$agent]
+    $kind = Get-WdConversationField $Event 'type'
+    $status = Get-WdConversationField $Event 'status'
+    if ($kind -cin @('heartbeat', 'liveness')) { return }
+    if ($null -eq $Log.Registry -or -not $Log.Registry.ContainsKey($agent) -or
+        (Get-WdConversationField $Event 'agent_uuid').ToLowerInvariant() -cne $Log.Registry[$agent]) { return }
+    $at = Get-WdConversationUtc $Event
+    if ($null -eq $at) { return }
+    if ($null -eq $lane.LastRow -or $at -gt $lane.LastRow) { $lane.LastRow = $at }
+    $task = Get-WdConversationField $Event 'task_id'
+    $pr = Get-WdConversationPayloadField $Event @('pr', 'pr_number')
+    if ($pr -cnotmatch '^[1-9][0-9]{0,6}$') { $pr = '' }
+    $head = (Get-WdConversationPayloadField $Event @('head', 'exact_head', 'head_sha')).ToLowerInvariant()
+    if ($head -cnotmatch '^[0-9a-f]{40}$') { $head = '' }
+    $author = ''
+    if ($task -cmatch '^([a-z0-9-]+)/' -and $Log.Lanes.Contains($Matches[1])) { $author = $Matches[1] }
+
+    # State: a claim lasts until the lane releases it or posts done on that task.
+    if ($kind -ceq 'claim' -and $status -ceq 'active') { $lane.Claim = ConvertTo-WdConversationText $task 60 }
+    elseif ($kind -cin @('release', 'done') -and $task -and $lane.Claim -ceq $task) { $lane.Claim = '' }
+    $requestId = Get-WdConversationField $Event 'request_id'
+    if ($status -ceq 'requested' -and $requestId) {
+        $expected = 0
+        $property = $Event.PSObject.Properties['expected_responders']
+        if ($null -ne $property -and $null -ne $property.Value -and $property.Value -isnot [string]) {
+            $expected = @($property.Value.PSObject.Properties).Count
+        }
+        $lane.Requests[$requestId] = [pscustomobject]@{ At = $at; Expected = $expected
+            Replies = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal) }
+        while ($lane.Requests.Count -gt 16) { $lane.Requests.RemoveAt(0) }
+    }
+    $replyTo = Get-WdConversationField $Event 'in_reply_to_request_id'
+    if ($status -ceq 'superseded' -and $replyTo) {
+        # A requester closeout ends the wait on that request.
+        foreach ($other in $Log.Lanes.Values) { if ($other.Requests.Contains($replyTo)) { $other.Requests.Remove($replyTo) } }
+    }
+
+    # Outcomes, each counted once.
+    $outcome = ''
+    $key = ''
+    $isPass = $kind -ceq 'decision' -and $status -ceq 'rco_pass'
+    $isObjection = (Get-WdConversationReviewer $agent) -and
+        ($kind -ceq 'finding' -or $status -cin @('changes_requested', 'rco_reject'))
+    if ($kind -ceq 'decision' -and $pr -and $head -and
+        $status -cin @('rco_pass', 'changes_requested', 'rco_reject', 'build_consensus_pass')) {
+        $outcome = 'verdict'; $key = "verdict|$agent|$status|$pr|$head"
+    } elseif ($isObjection) {
+        $outcome = 'verdict'; $key = "verdict|$agent|objection|$pr|$head|$task"
+    } elseif ($kind -ceq 'test' -and $head) {
+        $outcome = 'test'; $key = "test|$agent|$pr|$head"
+    } elseif ($kind -ceq 'done' -and $task) {
+        $outcome = 'done'; $key = "done|$agent|$task"
+    } elseif ($replyTo -and $status -cin @('answered', 'done', 'accepted', 'rejected')) {
+        $outcome = 'reply'; $key = "reply|$agent|$replyTo"
+        foreach ($other in $Log.Lanes.Values) {
+            if ($other.Requests.Contains($replyTo)) { [void]$other.Requests[$replyTo].Replies.Add($agent) }
+        }
+    }
+    if ($outcome -and (Add-WdConversationActionKey $Log $key)) {
+        $lane.Outcomes.Add([pscustomobject]@{ At = $at; Kind = $outcome })
+        while ($lane.Outcomes.Count -gt 512) { $lane.Outcomes.RemoveAt(0) }
+        if ($null -eq $lane.LastOutcome -or $at -gt $lane.LastOutcome) { $lane.LastOutcome = $at }
+    }
+
+    # Quality, in words, from verdicts tied to a PR and an exact head.
+    $merged = (Get-WdConversationPayloadField $Event @('merge_commit')).ToLowerInvariant()
+    if ($pr -and $merged -cmatch '^[0-9a-f]{40}$' -and (Add-WdConversationActionKey $Log "merged|$pr")) {
+        $owner = $Log.Heads["author|$pr"]
+        if ($owner -and $Log.Lanes.Contains($owner)) { $Log.Lanes[$owner].Merged++ }
+    }
+    if (-not ($pr -and $head -and ($isPass -or $isObjection))) { return }
+    if ($author) { $Log.Heads["author|$pr"] = $author }
+    if ($author -and (Add-WdConversationActionKey $Log "round|$pr|$head")) { $Log.Lanes[$author].Rounds++ }
+    if ($isObjection) {
+        # A miss: another reviewer passed this very head.
+        foreach ($passer in @($Log.Passes.Keys)) {
+            $parts = $passer.Split('|')
+            if ($parts[1] -ceq $pr -and $parts[2] -ceq $head -and $parts[0] -cne $agent -and
+                (Add-WdConversationActionKey $Log "miss|$passer")) { $Log.Lanes[$parts[0]].Misses++ }
+        }
+        $Log.Objections["$agent|$pr|$head"] = $true
+    } else {
+        $Log.Passes["$agent|$pr|$head"] = $true
+        # A catch: this reviewer objected to an earlier head of the PR and now passes a newer one.
+        foreach ($objection in @($Log.Objections.Keys)) {
+            $parts = $objection.Split('|')
+            if ($parts[0] -ceq $agent -and $parts[1] -ceq $pr -and $parts[2] -cne $head -and
+                (Add-WdConversationActionKey $Log "catch|$objection")) { $lane.Catches++ }
+        }
+    }
+    foreach ($table in @($Log.Passes, $Log.Objections)) {
+        if ($table.Count -gt 512) { foreach ($old in @($table.Keys | Select-Object -First 128)) { $table.Remove($old) } }
+    }
+}
+
+function Get-WdConversationActionLines {
+    param($Log, [DateTime] $Now)
+    $lines = [Collections.Generic.List[object]]::new()
+    $lines.Add([pscustomobject]@{ Color = 'DarkGray'
+        Text = 'ACTIONS last hour, 5-minute trail | outcomes from verified bridge rows; local work without a row is not counted' })
+    foreach ($lane in $Log.Lanes.Values) {
+        if ($lane.Label -ceq 'RCO3' -and $null -eq $lane.LastRow) { continue }
+        $buckets = New-Object int[] 12
+        $hour = 0
+        $day = 0
+        $kinds = [ordered]@{ verdict = 0; test = 0; reply = 0; done = 0 }
+        foreach ($outcome in $lane.Outcomes) {
+            $age = ($Now - $outcome.At).TotalMinutes
+            if ($age -lt 0 -or $age -ge 1440) { continue }
+            $day++
+            if ($age -ge 60) { continue }
+            $hour++
+            $kinds[$outcome.Kind]++
+            $buckets[11 - [int][Math]::Floor($age / 5)]++
+        }
+        $trail = -join ($buckets | ForEach-Object { if ($_ -eq 0) { '.' } elseif ($_ -eq 1) { ':' } else { '*' } })
+        $parts = foreach ($name in @($kinds.Keys)) { if ($kinds[$name] -gt 0) { "$($kinds[$name]) $name" } }
+        $counts = if ($hour -gt 0) { $parts -join ' ' } else { 'no outcome' }
+        $open = @($lane.Requests.Values | Where-Object { $_.Expected -gt 0 -and $_.Replies.Count -lt $_.Expected })
+        $state = if ($lane.Claim) { "on a claim: $($lane.Claim)" }
+            elseif ($open.Count -gt 0) {
+                $first = $open[0]
+                "waiting on $($first.Expected - $first.Replies.Count) of $($first.Expected) replies since $(Format-WdConversationClock $first.At)"
+            } elseif ($null -ne $lane.LastRow) { "no bridge action since $(Format-WdConversationClock $lane.LastRow)" }
+            else { 'no row seen' }
+        $quality = @()
+        if ($lane.Catches -gt 0 -or $lane.Misses -gt 0 -or $lane.Label -like 'RCO*') {
+            $quality += "catches fixed $($lane.Catches), misses $($lane.Misses)"
+        }
+        if ($lane.Rounds -gt 0 -or $lane.Merged -gt 0) { $quality += "review rounds $($lane.Rounds), merged $($lane.Merged)" }
+        $quality = if ($quality.Count -gt 0) { ' | ' + ($quality -join '; ') } else { '' }
+        # The pulse: a new outcome lights the row white, then its lane color with +new; the
+        # +new marker stays a minute, so the view says the same without motion.
+        $new = ''
+        $color = $lane.Color
+        if ($null -ne $lane.LastOutcome) {
+            $since = ($Now - $lane.LastOutcome).TotalSeconds
+            if ($since -ge 0 -and $since -lt 1.5) { $color = 'White' }
+            if ($since -ge 0 -and $since -lt 60) { $new = ' +new' }
+        }
+        if ($hour -eq 0 -and -not $lane.Claim) { $color = 'DarkGray' }
+        $label = $lane.Label.PadRight(6)
+        $lines.Add([pscustomobject]@{ Color = $color
+            Text = "$label $trail$new | $counts 1h, $day 24h | $state$quality" })
+    }
+    return $lines.ToArray()
+}
+
 function Format-WdConversationEvent {
     param($Event)
     $kind = Get-WdConversationField $Event 'type'
@@ -434,6 +629,7 @@ function New-WdConversationView {
                 -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected
         } catch { $interactive = $false }
     }
+    $registry = Get-WdConversationIdentityRegistry
     [pscustomobject]@{
         Interactive = $interactive; Paused = $false; Quit = $false
         Agent = $AgentFilter; Kind = $TypeFilter
@@ -442,7 +638,8 @@ function New-WdConversationView {
         Entries = [Collections.Generic.List[object]]::new()
         Frame = @(); Geometry = ''; Controls = $interactive
         # A plain stream prints the strip only once something waits.
-        ForYou = New-WdConversationForYou (Get-WdConversationIdentityRegistry)
+        ForYou = New-WdConversationForYou $registry
+        ActionLog = New-WdConversationActionLog $registry; ShowActions = $true
         ForYouText = 'FOR YOU 0 | from reviewer decisions only'
     }
 }
@@ -474,6 +671,7 @@ function Update-WdConversationControl {
         'P' { $View.Paused = -not $View.Paused }
         'Spacebar' { $View.Paused = -not $View.Paused }
         'Q' { $View.Quit = $true }
+        'L' { $View.ShowActions = -not $View.ShowActions }
         'A' {
             $agents = @('', 'codex-lead-1', 'codex-tools-1', 'claude-rco-1', 'claude-rco-2', 'claude-rco-3', 'fable-5', 'grok-scout-1', 'grok-build-1', 'gemini-build-1')
             $View.Agent = $agents[([array]::IndexOf($agents, $View.Agent) + 1) % $agents.Count]
@@ -546,12 +744,20 @@ function Show-WdConversationFrame {
         $frame = [Collections.Generic.List[object]]::new()
         $frame.Add([pscustomobject]@{ Text=$summary.Substring(0, $split); Color='Cyan' })
         $frame.Add([pscustomobject]@{ Text=$summary.Substring($split + 3); Color='Gray' })
-        $keys = if ($View.Controls) { 'P pause A sender T type Q quit' } else { 'keyboard unavailable' }
+        $keys = if ($View.Controls) { 'P pause A sender T type L log Q quit' } else { 'keyboard unavailable' }
         $frame.Add([pscustomobject]@{ Text="agent=$agent type=$kind | $keys | counts=read observations, not work"; Color='Gray' })
         $reason = ConvertTo-WdConversationText "$($View.Reader)/$($View.Reason) $($View.Diagnostic)" 500
         $frame.Add([pscustomobject]@{ Text=$reason; Color=$View.DiagnosticColor })
         $strip = @(Get-WdConversationForYouLines $View.ForYou ([DateTime]::UtcNow))
         foreach ($line in @($strip | Select-Object -First ($height - 5))) { $frame.Add($line) }
+        if ($View.ShowActions) {
+            # The action log keeps at least three stream rows below it.
+            $room = $height - $frame.Count - 3
+            if ($room -ge 2) {
+                $actions = @(Get-WdConversationActionLines $View.ActionLog ([DateTime]::UtcNow))
+                foreach ($line in @($actions | Select-Object -First $room)) { $frame.Add($line) }
+            }
+        }
         $take = $height - $frame.Count
         $start = [Math]::Max(0, $View.Entries.Count - $take)
         for ($i = $start; $i -lt $View.Entries.Count; $i++) { $frame.Add($View.Entries[$i]) }
@@ -641,6 +847,7 @@ function Invoke-WdConversationLoop {
                     $view.Counts.rows++
                     # Before skip and filters: the strip shows what waits for him under any view.
                     Update-WdConversationForYou $view.ForYou $row
+                    Update-WdConversationActionLog $view.ActionLog $row
                     if ($skipInitial) { $view.Counts.skipped++; continue }
                     $hidden = Get-WdConversationSuppression $row $view.Agent $view.Kind
                     if ($hidden) { $view.Counts[$hidden]++; continue }

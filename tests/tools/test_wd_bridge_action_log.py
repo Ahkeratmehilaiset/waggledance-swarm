@@ -1,0 +1,175 @@
+"""The action log counts only verified outcomes, once each, and says what a lane waits on."""
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "ops/windows/reboot/Show-WdBridgeConversation.ps1"
+SHELLS = sorted({p for p in (shutil.which("powershell.exe"), shutil.which("pwsh")) if p})
+pytestmark = pytest.mark.skipif(not SHELLS, reason="PowerShell required")
+IDENTITIES = json.loads((ROOT / "configs/bridge_identity_registry.json").read_text(encoding="utf-8"))["identities"]
+HEAD_A = "2a30233282a95688a330b5dc192edfb67a58d4ae"
+HEAD_B = "38ef1f63aaaabbbbccccddddeeeeffff00001111"
+NOW = "2026-12-02T13:00:00Z"
+
+
+@pytest.fixture(params=SHELLS or [None])
+def shell(request):
+    return request.param
+
+
+def row(agent, minute, kind="message", status="info", task="", uuid=None, **fields):
+    """One bridge row at 12:MM:00Z (minute may be negative for the day before)."""
+    ts = f"2026-12-02T12:{minute:02d}:00Z" if 0 <= minute < 60 else fields.pop("ts")
+    return dict(ts_utc=ts, agent=agent, type=kind, status=status, task_id=task, message="ordinary",
+                agent_uuid=IDENTITIES.get(agent, "") if uuid is None else uuid, **fields)
+
+
+def log_lines(shell, rows, now=NOW):
+    audit = ROOT / ".codex-audit"
+    audit.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="bridge-action-log-", dir=audit) as directory:
+        source = Path(directory) / "rows.json"
+        source.write_text(json.dumps(rows), encoding="utf-8")
+        command = (
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+            f". '{SCRIPT}' -RuntimeRoot '{directory}' -PlainText\n"
+            "$log = New-WdConversationActionLog (Get-WdConversationIdentityRegistry)\n"
+            # Windows PowerShell 5.1 returns a JSON array as one object; assigning it first unrolls it.
+            f"$rows = [IO.File]::ReadAllText('{source}') | ConvertFrom-Json\n"
+            "foreach ($r in $rows) { Update-WdConversationActionLog $log $r }\n"
+            f"$now = [DateTimeOffset]::Parse('{now}').UtcDateTime\n"
+            "@(Get-WdConversationActionLines $log $now | ForEach-Object { @{text=$_.Text; color=$_.Color} }) | ConvertTo-Json -Compress\n"
+        )
+        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command],
+                                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert result.returncode == 0, result.stderr
+    lines = json.loads(result.stdout)
+    return {line["text"].split(" ", 1)[0]: line for line in lines[1:]}, lines[0]["text"]
+
+
+def test_header_says_what_is_counted_and_every_lane_has_a_row(shell):
+    lanes, header = log_lines(shell, [])
+    assert "outcomes from verified bridge rows" in header and "not counted" in header
+    assert list(lanes) == ["LEAD", "TOOLS", "RCO1", "RCO2", "FABLE", "GEMINI", "GROKB"]
+    assert lanes["LEAD"]["text"] == "LEAD   ............ | no outcome 1h, 0 24h | no row seen"
+    assert lanes["RCO1"]["text"].endswith("| catches fixed 0, misses 0")
+    assert lanes["LEAD"]["color"] == "DarkGray"
+
+
+def test_outcomes_count_once_by_key_and_bookkeeping_never_counts(shell):
+    verdict = dict(payload=dict(pr=2228, head=HEAD_A))
+    rows = [
+        row("claude-rco-1", 10, "decision", "rco_pass", "fable-5/pr", **verdict),
+        row("claude-rco-1", 11, "decision", "rco_pass", "fable-5/pr", **verdict),  # a retry
+        row("claude-rco-1", 12, "heartbeat", "active"),
+        row("claude-rco-1", 13, "message", "info", "fable-5/pr"),
+        row("claude-rco-1", 14, "message", "ack", "fable-5/pr"),
+        row("claude-rco-1", 15, "message", "answered", "fable-5/pr", in_reply_to_request_id="req-1"),
+        row("claude-rco-1", 16, "message", "answered", "fable-5/pr", in_reply_to_request_id="req-1"),
+        row("claude-rco-1", 17, "test", "passed", "fable-5/pr", **verdict),
+        row("claude-rco-1", 18, "done", "done", "claude-rco-1/review"),
+        row("claude-rco-1", 19, "decision", "rco_pass", "fable-5/pr", uuid="00000000-0000-0000-0000-000000000000",
+            payload=dict(pr=2229, head=HEAD_B)),
+    ]
+    lanes, _ = log_lines(shell, rows)
+    text = lanes["RCO1"]["text"]
+    assert text.startswith("RCO1   ") and "| 1 verdict 1 test 1 reply 1 done 1h, 4 24h |" in text
+    assert "no bridge action since 12:18Z" in text
+
+
+def test_trail_buckets_are_five_minutes_with_dot_colon_and_star(shell):
+    rows = [row("codex-tools-1", m, "done", "done", f"codex-tools-1/t{m}") for m in (2, 3, 31, 58)]
+    rows.append(row("codex-tools-1", -1, "done", "done", "codex-tools-1/old", ts="2026-12-02T10:00:00Z"))
+    lanes, _ = log_lines(shell, rows)
+    # 13:00 now: 12:58 is the newest bucket, 12:31 is 29 min old, 12:02 and 12:03 share the oldest.
+    assert lanes["TOOLS"]["text"].startswith("TOOLS  *.....:....: | 4 done 1h, 5 24h |")
+
+
+def test_state_names_a_claim_then_open_replies_then_the_last_row(shell):
+    expected = {"codex-tools-1": {}, "claude-rco-1": {}, "claude-rco-2": {}}
+    rows = [
+        row("codex-lead-1", 20, "claim", "active", "codex-lead-1/monitor-ring"),
+        row("fable-5", 21, "message", "requested", "fable-5/monitor", request_id="req-9",
+            expected_responders=expected),
+        row("claude-rco-1", 22, "message", "answered", "fable-5/monitor", in_reply_to_request_id="req-9"),
+        row("claude-rco-2", 23, "message", "info", "claude-rco-2/x"),
+    ]
+    lanes, _ = log_lines(shell, rows)
+    assert "| on a claim: codex-lead-1/monitor-ring" in lanes["LEAD"]["text"]
+    assert "| waiting on 2 of 3 replies since 12:21Z" in lanes["FABLE"]["text"]
+    assert "| no bridge action since 12:23Z" in lanes["RCO2"]["text"]
+    closed = rows + [
+        row("codex-lead-1", 30, "release", "released", "codex-lead-1/monitor-ring"),
+        row("fable-5", 31, "message", "superseded", "fable-5/monitor", in_reply_to_request_id="req-9"),
+    ]
+    lanes, _ = log_lines(shell, closed)
+    assert "no bridge action since 12:30Z" in lanes["LEAD"]["text"]
+    assert "no bridge action since 12:31Z" in lanes["FABLE"]["text"]
+
+
+def test_a_new_outcome_pulses_white_and_keeps_a_static_new_marker_for_a_minute(shell):
+    rows = [row("claude-rco-2", 59, "done", "done", "claude-rco-2/review")]
+    lanes, _ = log_lines(shell, rows, now="2026-12-02T12:59:01Z")
+    assert lanes["RCO2"]["color"] == "White" and " +new |" in lanes["RCO2"]["text"]
+    lanes, _ = log_lines(shell, rows, now="2026-12-02T12:59:03Z")
+    assert lanes["RCO2"]["color"] == "Magenta" and " +new |" in lanes["RCO2"]["text"]
+    lanes, _ = log_lines(shell, rows, now="2026-12-02T13:00:30Z")
+    assert lanes["RCO2"]["color"] == "Magenta" and "+new" not in lanes["RCO2"]["text"]
+
+
+def test_quality_counts_catches_misses_rounds_and_merges_in_words(shell):
+    rows = [
+        # RCO1 passes head A; RCO2 then objects to that very head: a miss for RCO1.
+        row("claude-rco-1", 10, "decision", "rco_pass", "fable-5/strip", payload=dict(pr=2229, head=HEAD_A)),
+        row("claude-rco-2", 11, "decision", "changes_requested", "fable-5/strip", payload=dict(pr=2229, head=HEAD_A)),
+        # The author pushes head B; RCO2 passes it: a catch fixed for RCO2. A rebase is not a miss.
+        row("claude-rco-2", 20, "decision", "rco_pass", "fable-5/strip", payload=dict(pr=2229, head=HEAD_B)),
+        row("claude-rco-1", 21, "decision", "rco_pass", "fable-5/strip", payload=dict(pr=2229, head=HEAD_B)),
+        row("claude-rco-1", 40, "message", "info", "fable-5/strip", payload=dict(pr=2229, merge_commit=HEAD_B)),
+    ]
+    lanes, _ = log_lines(shell, rows)
+    assert lanes["RCO1"]["text"].endswith("| catches fixed 0, misses 1")
+    assert lanes["RCO2"]["text"].endswith("| catches fixed 1, misses 0")
+    assert lanes["FABLE"]["text"].endswith("| review rounds 2, merged 1")
+    assert "lazy" not in json.dumps(lanes).lower()
+
+
+def test_dashboard_places_the_log_below_for_you_above_the_stream_and_l_toggles_it(shell):
+    audit = ROOT / ".codex-audit"
+    audit.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="bridge-action-frame-", dir=audit) as directory:
+        command = (
+            f". '{SCRIPT}' -RuntimeRoot '{directory}' -PlainText\n"
+            r"""
+$global:writes = [Collections.Generic.List[object]]::new()
+function Get-WdConversationGeometry { [pscustomobject]@{Width=79; Height=20; Left=0; Top=0} }
+function Write-WdConversationScreenLine { param($X, $Y, $Text, $Color, $Width) $global:writes.Add(@{y=$Y; text=$Text}) }
+$view = New-WdConversationView
+$view.Interactive = $true
+$view.Controls = $true
+Add-WdConversationLine $view 'ordinary visible discussion' 'Green'
+Show-WdConversationFrame $view
+$shown = @($global:writes.ToArray() | Sort-Object { $_.y } | ForEach-Object { $_.text })
+Update-WdConversationControl $view 'L'
+$global:writes.Clear()
+$view.Geometry = ''
+Show-WdConversationFrame $view
+$hidden = @($global:writes.ToArray() | Sort-Object { $_.y } | ForEach-Object { $_.text })
+@{shown=$shown; hidden=$hidden} | ConvertTo-Json -Compress
+""")
+        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command],
+                                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    shown = report["shown"]
+    assert "L log" in shown[2]
+    assert shown[4].startswith("FOR YOU 0") and shown[5].startswith("ACTIONS last hour")
+    assert shown[6].startswith("LEAD   ") and shown.index("ordinary visible discussion") > 6
+    assert not any(text.startswith("ACTIONS") for text in report["hidden"])
+    assert report["hidden"][5] == "ordinary visible discussion"

@@ -101,6 +101,13 @@ CASES = {
                                           work=work(1, 25000, 60), want=('request_unanswered', 'warn')),
     'request_under_the_age_limit': dict(lock='held', lease=lease(), boot=30000, work=work(1, 2000, 60),
                                         want=('working', 'info')),
+    # Work left open over a shutdown: the limits count from the boot start, the text shows the real age.
+    'old_request_right_after_boot': dict(lock='held', lease=lease(started=50), boot=60, work=work(1, 5000),
+                                         want=('waking', 'info'), text='1 waiting, oldest 83 min'),
+    'old_request_taken_right_after_boot': dict(lock='held', lease=lease(started=50), boot=60,
+                                               work=work(1, 5000, 20), want=('working', 'info')),
+    'old_request_five_minutes_after_boot': dict(lock='held', lease=lease(started=350), boot=400,
+                                                work=work(1, 5000), want=('waiter_alive_no_turn', 'alert')),
     'count_is_text': dict(lock='held', lease=lease(), work=work('2', 400), want=('listening', 'ok'),
                           text='open work not known'),
     'working': dict(lock='held', lease=lease(), work=work(1, 400, 350), want=('working', 'info')),
@@ -458,7 +465,7 @@ def test_snapshot_marks_changes_and_builds_one_row(host, tmp_path):
     # A roster entry with a name the guard cannot use keeps a row of its own.
     bad = ('Bad Name', 'cannot_tell', False)
     assert states(report['first']) == [('lane-a', 'listening', True), ('lane-b', 'never_came_up', True),
-                                       ('lane-c', 'between_waiters', True), bad]
+                                       ('lane-c', 'between_waiters', True), ('Bad Name', 'cannot_tell', True)]
     assert states(report['second']) == [('lane-a', 'listening', False), ('lane-b', 'never_came_up', False),
                                         ('lane-c', 'between_waiters', False), bad]
     assert states(report['third']) == [('lane-a', 'listening', False), ('lane-b', 'never_came_up', False),

@@ -72,7 +72,9 @@ run ids of their own.
 
 Turn records from before `BootStartedUtc` are ignored: a turn that a shutdown cut has no
 recorded end and must not pass for a running turn after the restart. Open work from before
-the boot still counts.
+the boot still counts, and the row shows its real age, but the time limits for it count from
+the boot start, so the first minutes after a restart do not raise an alarm for work that
+waited over the shutdown.
 
 ## States
 
@@ -121,7 +123,7 @@ point: the stored values stay as they were read.
 `tests/tools/test_wd_wake_guard.py`, on Windows PowerShell 5.1 and PowerShell 7, in strict
 mode, with files only under the test's temporary folder:
 
-- the decision table (59 cases);
+- the decision table (62 cases);
 - the lock with a real holder in a second process: held, free after a clean end, free after
   the holder is ended from outside, a second waiter refused, a waiter starting beside an open
   probe, an empty file, a file the guard may not read;

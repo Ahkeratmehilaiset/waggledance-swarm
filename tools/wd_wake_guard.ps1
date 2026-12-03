@@ -384,13 +384,17 @@ function Get-WdWakeGuardState {
     $progress = 'none'
     $slowText = ''
     $openAge = 0
+    # Work left open over a shutdown is old the moment the fleet starts. The limits below count from the
+    # boot start for such work, so the first seconds of a boot do not raise an alarm; the text shows the real age.
+    $judgedAge = 0
     if ($openCount -gt 0) {
         $openAge = ($NowUtc - $oldestOpen).TotalSeconds
+        $judgedAge = [Math]::Min($openAge, [Math]::Max(0, $sinceBoot))
         $covers = $null -ne $turnBegun -and $turnBegun -ge $oldestOpen
         if ($turnRunning) {
             # Either the turn took the request, or the lane is busy in an older turn and the request waits.
             $progress = 'working'
-            if ([Math]::Min($turnAge, $openAge) -ge $AnswerSeconds) {
+            if ([Math]::Min($turnAge, $judgedAge) -ge $AnswerSeconds) {
                 $progress = 'slow'
                 $slowText = 'turn began {0} ago, no answer yet' -f (Format-WdWakeGuardAge $turnAge)
             }
@@ -412,7 +416,7 @@ function Get-WdWakeGuardState {
     # The age of a request has a limit of its own. A lane that keeps taking other turns can look busy
     # for hours while one request waits; short turns must not keep that row calm.
     $slowState = 'turn_begun_no_answer'
-    if ($progress -ceq 'working' -and $openAge -ge $RequestAgeSeconds) {
+    if ($progress -ceq 'working' -and $judgedAge -ge $RequestAgeSeconds) {
         $progress = 'slow'
         $slowState = 'request_unanswered'
         $slowText = 'a request has waited {0} while turns run' -f (Format-WdWakeGuardAge $openAge)
@@ -439,7 +443,7 @@ function Get-WdWakeGuardState {
         if ($progress -ceq 'slow') { return & $row $slowState 'warn' ($slowText + $waiting) }
         if ($progress -ceq 'working') { return & $row 'working' 'info' ('working' + $waiting) }
         if ($progress -ceq 'not_begun') {
-            if (($NowUtc - $oldestOpen).TotalSeconds -ge $OpenWorkSeconds) {
+            if ($judgedAge -ge $OpenWorkSeconds) {
                 if (-not $turnsKnown) { return & $row 'waiter_alive_no_turn' 'warn' ('waiter runs, no turn seen' + $waiting) }
                 return & $row 'waiter_alive_no_turn' 'alert' ('waiter runs but no turn began' + $waiting)
             }
@@ -507,8 +511,11 @@ function Get-WdWakeGuardSnapshot {
             # A roster entry the guard cannot use still gets a row, so the count never looks complete without it.
             $shown = ConvertTo-WdWakeGuardCell $agent 32
             if (-not $shown) { $shown = '?' }
+            # Marked as changed on first sight, like any other row, so a caller that reports changes shows it once.
+            $key = 'not valid:' + $shown
             $rows.Add([pscustomobject]@{ agent = $shown; state = 'cannot_tell'; grade = 'warn'
-                    text = 'cannot tell, lane name or folder not valid'; changed = $false })
+                    text = 'cannot tell, lane name or folder not valid'; changed = (-not $Tracker.LastState.ContainsKey($key)) })
+            $Tracker.LastState[$key] = 'cannot_tell'
             continue
         }
         $lock = Test-WdWakeWaiterLock -LockPath (Join-Path $folder 'wake-waiter.lock')

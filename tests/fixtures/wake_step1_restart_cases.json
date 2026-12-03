@@ -562,7 +562,7 @@
       "case": 17,
       "name": "boot_backlog_overlap_keeps_debt_without_duplicate_offer",
       "lane": "codex-tools-1",
-      "description": "The boot backlog offers the pending request before turn 1. The first-turn waiter rereads the overlapping row from an empty cursor without duplicating the offer. A receipt and wrong-nonce answer leave debt open. At +15 min, one timed reminder fires via the waiter with a distinct delivery_id; beyond a second 15 min window there is no third offer. A requester closeout clears debt quietly and survives a subsequent empty-cursor restart.",
+      "description": "The boot backlog offers the pending request before turn 1. The first-turn waiter rereads the overlapping row from an empty cursor without duplicating the offer. A receipt and wrong-nonce answer leave debt open. Two separate endings branch from the same boot backlog: (1) primary requester supersession after the single +15 min waiter reminder and no-third-offer boundary, and (2) alternate successful bound-answer completion retaining d1d669fa positive completion coverage, both followed by quiet empty-cursor restarts.",
       "canonical_rows": [
         {
           "id": "backlog_request",
@@ -830,7 +830,86 @@
           "scan_after": null
         }
       ],
-      "expected_final_open_debt": []
+      "expected_final_open_debt": [],
+      "alternate_endings": [
+        {
+          "name": "boot_backlog_bound_answer_completion",
+          "description": "Positive completion ending on the same boot backlog (retaining d1d669fa bound_answer coverage): after receipt and wrong-nonce answer leave debt open, an exact bound_answer clears debt and subsequent empty-cursor restarts stay silent through and beyond the reminder window.",
+          "branch_after_row": "wrong_nonce_answer",
+          "branch_after_checkpoint": "wrong_nonce_visible",
+          "additional_canonical_rows": [
+            {
+              "id": "bound_answer",
+              "event": {
+                "ts_utc": "2026-12-03T08:00:04.800Z",
+                "agent": "codex-tools-1",
+                "agent_uuid": "fixture-tools-uuid",
+                "session_id": "fixture-tools-session",
+                "run_id": "fixture-tools-run",
+                "to": "codex-lead-1",
+                "type": "message",
+                "status": "answered",
+                "task_id": "fixture/wake-step1-17-backlog_request",
+                "in_reply_to_request_id": "fixture-17-backlog_request-r1",
+                "in_reply_to_request_digest": "dd63cb548e8f9cf9b070ff7626cf0230194ecde0a025eaa240698a6e5c154c1f",
+                "in_reply_to_requester": {
+                  "agent": "codex-lead-1",
+                  "agent_uuid": "fixture-lead-uuid",
+                  "session_id": "fixture-lead-session",
+                  "run_id": "fixture-lead-run"
+                },
+                "message": "Synthetic step 1 bound_answer",
+                "payload": {
+                  "nonce": "fixture-17-backlog_request-nonce",
+                  "task_revision": 1
+                }
+              }
+            }
+          ],
+          "checkpoints": [
+            {
+              "action": "bound_answer_visible",
+              "at_ms": 4800,
+              "cursor_persisted": true,
+              "visible_through": "bound_answer",
+              "expected": {
+                "offers": [],
+                "open_debt": [],
+                "quiet_replay": [],
+                "quiet_rows": []
+              },
+              "scan_after": "wrong_nonce_answer"
+            },
+            {
+              "action": "after_answer_restart",
+              "at_ms": 10000,
+              "cursor_persisted": true,
+              "visible_through": "bound_answer",
+              "expected": {
+                "offers": [],
+                "open_debt": [],
+                "quiet_replay": [],
+                "quiet_rows": []
+              },
+              "scan_after": null
+            },
+            {
+              "action": "after_answer_beyond_reminder",
+              "at_ms": 905000,
+              "cursor_persisted": true,
+              "visible_through": "bound_answer",
+              "expected": {
+                "offers": [],
+                "open_debt": [],
+                "quiet_replay": [],
+                "quiet_rows": []
+              },
+              "scan_after": null
+            }
+          ],
+          "expected_final_open_debt": []
+        }
+      ]
     }
   ]
 }

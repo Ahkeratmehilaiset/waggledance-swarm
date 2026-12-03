@@ -302,14 +302,14 @@ $global:view.Interactive = $false
 $global:view.Controls = $true
 $global:poll = 0
 $global:keyPoll = -1
-$global:keys = @('P', '', 'P', 'P', '', 'P', 'QQ')
+$global:keys = @('P', '', 'P', 'P', '', 'PQ', 'Y')
 $global:pending = [Collections.Generic.Queue[string]]::new()
 $global:reads = [Collections.Generic.List[object]]::new()
 $global:frames = [Collections.Generic.List[object]]::new()
 $global:firstCursor = [pscustomobject]@{offset=100; file_identity='ordinary-fixture'; generation=$null}
 function New-WdConversationView { return $global:view }
 function Get-WdConversationKey {
-    # One entry per poll; each of its characters is one key press in that poll (Q closes on the second).
+    # One entry per poll; each of its characters is one key press in that poll (Q asks, Y closes in a later poll).
     if ($global:keyPoll -ne $global:poll) {
         $global:keyPoll = $global:poll
         foreach ($press in ([string]$global:keys[$global:poll]).ToCharArray()) { $global:pending.Enqueue([string]$press) }
@@ -377,7 +377,8 @@ $paused = $view.Paused
 Update-WdConversationControl $view 'Spacebar'
 Update-WdConversationControl $view 'Q'
 $quitAfterOne = $view.Quit
-Update-WdConversationControl $view 'Q'
+$view.Turn++
+Update-WdConversationControl $view 'Y'
 @{quit_after_one=$quitAfterOne; bounded=$bounded; agent_first=$agentFirst; agents_seen=$agentsSeen; grok_filter=$grokFilter; worker_filters=@($grokBuildFilter, $geminiBuildFilter); type_first=$typeFirst; agent_all=$view.Agent; type_all=$view.Kind;
     count=$view.Entries.Count; first=$view.Entries[0].Text; last=$view.Entries[199].Text;
     rows=$view.Counts.rows; visible=$view.Counts.visible;
@@ -976,7 +977,7 @@ def test_every_colour_in_use_is_readable_on_both_measured_backgrounds(shell):
 
 def test_one_stray_q_does_not_close_the_window(runtime):
     # Operator 2026-12-03: the monitor window was gone. The viewer ended on one Q and the window
-    # closes with it, so Q now closes only when pressed again within five seconds.
+    # closes with it, so Q now only asks and Y closes: within five seconds, in a later turn.
     report = run_view_functions(runtime, r"""
 $view = New-WdConversationView
 $view.Controls = $true
@@ -984,25 +985,85 @@ $out = [ordered]@{}
 Update-WdConversationControl $view 'Q'
 $out.one = $view.Quit
 $out.asked = Test-WdConversationQuitAsked $view.QuitAsked
-# Any other key withdraws the first Q, and does its own work.
+# A Q that is kept down repeats: it keeps asking and never closes (RCO1, RCO2).
+for ($i = 0; $i -lt 40; $i++) { $view.Turn++; Update-WdConversationControl $view 'Q' }
+$out.kept_down = $view.Quit
+# Y in the same turn as the Q does not close: the question was not drawn yet (Tools).
+Update-WdConversationControl $view 'Y'
+$out.same_turn = $view.Quit
+$out.withdrawn_by_y = ($null -eq $view.QuitAsked)
+# Any other key withdraws the question and does its own work; Y alone does nothing.
+Update-WdConversationControl $view 'Q'
+$view.Turn++
 Update-WdConversationControl $view 'L'
 $out.withdrawn = ($null -eq $view.QuitAsked)
-Update-WdConversationControl $view 'Q'
-$out.after_other_key = $view.Quit
-# A first Q older than five seconds, or dated ahead, is no longer asked: this Q asks again.
+$view.Turn++
+Update-WdConversationControl $view 'Y'
+$out.y_alone = $view.Quit
+# A question older than five seconds, or dated ahead, is no longer asked.
 $view.QuitAsked = [DateTime]::UtcNow.AddSeconds(-6)
-Update-WdConversationControl $view 'Q'
+$view.Turn++
+Update-WdConversationControl $view 'Y'
 $out.after_six_seconds = $view.Quit
 $view.QuitAsked = [DateTime]::UtcNow.AddSeconds(30)
-Update-WdConversationControl $view 'Q'
+$view.Turn++
+Update-WdConversationControl $view 'Y'
 $out.after_future = $view.Quit
-$out.asked_again = Test-WdConversationQuitAsked $view.QuitAsked
 Update-WdConversationControl $view 'Q'
-$out.two = $view.Quit
+$view.Turn++
+Update-WdConversationControl $view 'Y'
+$out.q_then_y = $view.Quit
 $out | ConvertTo-Json -Compress
 """)
-    assert report == dict(one=False, asked=True, withdrawn=True, after_other_key=False,
-                          after_six_seconds=False, after_future=False, asked_again=True, two=True)
+    assert report == dict(one=False, asked=True, kept_down=False, same_turn=False, withdrawn_by_y=True,
+                          withdrawn=True, y_alone=False, after_six_seconds=False, after_future=False,
+                          q_then_y=True)
     source = SCRIPT.read_text(encoding="utf-8")
-    assert "Q AGAIN within 5 s CLOSES this window" in source
+    assert "Y within 5 s CLOSES this window" in source
     assert source.count("$View.Quit = $true") == 1
+
+
+def test_keys_that_arrive_together_never_close_the_window(runtime):
+    # Tools, round 4: with two Q in one input batch the loop closed before any frame was drawn.
+    # Each entry is one poll; its characters arrive together in that poll.
+    report = run_view_functions(runtime, r"""
+function Write-Host { param($Object, $ForegroundColor) }
+$global:view = New-WdConversationView
+$global:view.Interactive = $false
+$global:view.Controls = $true
+$global:poll = 0
+$global:keyPoll = -1
+$global:keys = @('QQQQ', 'QY', 'QYQY', '', 'Q', 'Y', 'P', 'P', 'P', 'P')
+$global:pending = [Collections.Generic.Queue[string]]::new()
+$global:frames = [Collections.Generic.List[object]]::new()
+function New-WdConversationView { return $global:view }
+function Get-WdConversationKey {
+    if ($global:keyPoll -ne $global:poll) {
+        $global:keyPoll = $global:poll
+        foreach ($press in ([string]$global:keys[$global:poll]).ToCharArray()) { $global:pending.Enqueue([string]$press) }
+    }
+    if ($global:pending.Count -eq 0) { return '' }
+    return $global:pending.Dequeue()
+}
+function Start-Sleep { param($Milliseconds) $global:poll++ }
+function Read-BridgeEventTail {
+    param($Path, $MaxLines, $MaxBytes)
+    return [pscustomobject]@{status='OK'; reason='no_rows'; rows=@();
+        candidate_cursor=[pscustomobject]@{offset=1; file_identity='ordinary-fixture'; generation=$null}; snapshot_length=1}
+}
+function Read-BridgeEventDelta {
+    param($Path, $Cursor, $MaxRows, $MaxBytes)
+    return [pscustomobject]@{status='OK'; reason='no_rows'; rows=@(); candidate_cursor=$Cursor; snapshot_length=1}
+}
+function Show-WdConversationFrame {
+    param($View)
+    $global:frames.Add(@{poll=$global:poll; asked=(Test-WdConversationQuitAsked $View.QuitAsked)})
+}
+Invoke-WdConversationLoop -EventsPath 'unused-ordinary-fixture' -Tail 40 -PollMs 100 -Iterations 10
+@{quit=$global:view.Quit; poll=$global:poll; frames=@($global:frames.ToArray())} | ConvertTo-Json -Depth 5 -Compress
+""")
+    # Polls 0 to 2 hold only keys that arrived together: no close, and a frame is drawn each time.
+    # The Q of poll 4 is drawn as a question, and the Y of poll 5 closes.
+    assert report["quit"] is True and report["poll"] == 5
+    assert [(frame["poll"], frame["asked"]) for frame in report["frames"]] == [
+        (0, True), (1, False), (2, False), (3, False), (4, True)]

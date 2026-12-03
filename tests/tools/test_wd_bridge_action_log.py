@@ -42,11 +42,13 @@ def log_lines(shell, rows, now=NOW, setup="", after=""):
             f". '{SCRIPT}' -RuntimeRoot '{directory}' -PlainText\n"
             f"{setup}\n"
             "$log = New-WdConversationActionLog (Get-WdConversationIdentityRegistry)\n"
+            # A replay renders at its own time, so rows are taken in against that clock too.
+            f"$now = [DateTimeOffset]::Parse('{now}').UtcDateTime\n"
+            "$log.Clock = $now\n"
             # Windows PowerShell 5.1 returns a JSON array as one object; assigning it first unrolls it.
             f"$rows = [IO.File]::ReadAllText('{source}') | ConvertFrom-Json\n"
             "foreach ($r in $rows) { Update-WdConversationActionLog $log $r }\n"
             f"{after}\n"
-            f"$now = [DateTimeOffset]::Parse('{now}').UtcDateTime\n"
             "@(Get-WdConversationActionLines $log $now | ForEach-Object { @{text=$_.Text; color=$_.Color} }) | ConvertTo-Json -Compress\n"
         )
         result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command],
@@ -720,3 +722,24 @@ def test_an_outcome_leaves_the_list_only_when_no_render_can_count_it(shell):
     rows.append(row("codex-tools-1", -1, "done", "done", "codex-tools-1/c", ts="2026-12-02T13:05:30Z"))
     lanes, _ = log_lines(shell, rows, now="2026-12-02T13:06:00Z")
     assert "| 2 done 1h, 2 24h |" in lanes["TOOLS"]["text"]
+
+
+def test_a_replay_takes_rows_in_against_the_clock_it_renders_with(shell):
+    # Lead, round 4: with a render at 2026-12-02T13:00Z, an outcome dated 2026-12-01T13:00:30Z
+    # (inside the day) and a row dated 13:06Z (six minutes after the render) gave 0. Taking
+    # rows in used the wall clock, so in a replay the later row did not count as dated ahead
+    # and removed the first one, a day and five and a half minutes older.
+    rows = [
+        row("codex-tools-1", -1, "done", "done", "codex-tools-1/a", ts="2026-12-01T13:00:30Z"),
+        row("codex-tools-1", -1, "done", "done", "codex-tools-1/b", ts="2026-12-02T13:06:00Z"),
+    ]
+    lanes, _ = log_lines(shell, rows, now="2026-12-02T13:00:00Z")
+    assert "| no outcome 1h, 1 since 13:00Z |" in lanes["TOOLS"]["text"]
+    # Rendered at 13:06Z the later row is not ahead of the clock: it counts, and the first one
+    # is older than a day for every render from then on.
+    lanes, _ = log_lines(shell, rows, now="2026-12-02T13:06:00Z")
+    assert "| 1 done 1h, 1 24h |" in lanes["TOOLS"]["text"]
+    # Without a replay clock the wall clock is used: the live viewer is unchanged.
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert "if ($null -ne $Log.Clock) { [DateTime]$Log.Clock } else { [DateTime]::UtcNow }" in source
+    assert source.count("$Log.Clock") == 2 and "ActionLog.Clock" not in source

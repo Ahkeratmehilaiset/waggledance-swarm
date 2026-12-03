@@ -24,6 +24,15 @@
   stays HOLD and is only reported. A refusal or an owner that ended is printed in red and the
   window exits with a nonzero status, so Windows Terminal keeps the tab. A failure here never
   touches the fleet.
+
+  The operator closes the Mind owner from this window: Q (or Ctrl+C, which this window reads as
+  a key instead of dying on it) asks for a confirmation, and Y within 30 seconds sends the same
+  cooperative Stop-WdMindManualOwner. The window then stays open, prints every state until the
+  owner reports its end, and exits with status 2 after a clean STOPPED, so the tab keeps the
+  result on screen. No process is terminated. A start that was refused and already asked to
+  close is not relabelled by the key: it still ends as a refusal. Closing the tab itself is
+  not this route: the owner's child then loses its control pipe and its status reader at the
+  same moment, and nobody sees how the close ended.
 #>
 [CmdletBinding()]
 param(
@@ -37,7 +46,13 @@ param(
   # For tests only: the policy a new process gets, instead of reading this machine's. It only
   # decides this window's early refusal; the owner's child still runs under the real policy.
   [ValidateSet('', 'Restricted', 'AllSigned', 'RemoteSigned', 'Unrestricted', 'Bypass')]
-  [string] $ChildExecutionPolicyForTest = ''
+  [string] $ChildExecutionPolicyForTest = '',
+  # For tests only: the confirmed close request is this file's existence instead of the keyboard.
+  [string] $CloseRequestPathForTest = '',
+  # For tests only: a test's own single-window name, so a test neither meets nor blocks the real
+  # Mind owner window of this computer. Only a name with the test marker is accepted.
+  [ValidatePattern('\A(|Local\\WaggleDanceMindOwnerTest-[0-9a-f]{32})\z')]
+  [string] $OwnerWindowNameForTest = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -96,6 +111,46 @@ function Get-WdMindOwnerChildExecutionPolicy {
   }
   if ($PSVersionTable.PSEdition -ceq 'Core') { return 'RemoteSigned' }
   return 'Restricted'
+}
+
+function Test-WdMindOwnerCloseRequested {
+  # True only after the operator's own confirmed request: Q or Ctrl+C, then Y within 30 seconds.
+  # Any other answer, or none, keeps the owner running. Never blocks longer than the answer wait.
+  param(
+    [AllowEmptyString()] [string] $TestPath,
+    [bool] $Keyboard
+  )
+
+  if ($TestPath) {
+    return (Test-Path -LiteralPath $TestPath -PathType Leaf)
+  }
+  if (-not $Keyboard) {
+    return $false
+  }
+  $asked = $false
+  while ([Console]::KeyAvailable) {
+    $key = [Console]::ReadKey($true)
+    if ($key.Key -eq [ConsoleKey]::Q -or
+      ($key.Key -eq [ConsoleKey]::C -and ($key.Modifiers -band [ConsoleModifiers]::Control))) {
+      $asked = $true
+    }
+  }
+  if (-not $asked) {
+    return $false
+  }
+  Write-Host 'Close the Mind owner? Press Y within 30 seconds to close it. Any other key keeps it running.' -ForegroundColor Yellow
+  $deadline = [DateTime]::UtcNow.AddSeconds(30)
+  while ([DateTime]::UtcNow -lt $deadline) {
+    if ([Console]::KeyAvailable) {
+      if ([Console]::ReadKey($true).Key -eq [ConsoleKey]::Y) {
+        return $true
+      }
+      break
+    }
+    Start-Sleep -Milliseconds 100
+  }
+  Write-Host 'The Mind owner keeps running.'
+  return $false
 }
 
 $hold = $null
@@ -173,7 +228,11 @@ try {
   }
 
   $created = $false
-  $hold = [Threading.Mutex]::new($false, 'Local\WaggleDanceMindOwner', [ref]$created)
+  $windowName = 'Local\WaggleDanceMindOwner'
+  if ($OwnerWindowNameForTest) {
+    $windowName = $OwnerWindowNameForTest
+  }
+  $hold = [Threading.Mutex]::new($false, $windowName, [ref]$created)
   if (-not $created) {
     throw 'a Mind owner window is already open'
   }
@@ -188,9 +247,29 @@ try {
   Write-Host 'A ready Mind also shows STARTING: the owner never reports ready on its state line.'
   Write-Host 'Keep this window open: the Mind owner lives as long as this window.'
 
+  # The close key needs a real keyboard. Ctrl+C becomes a key, so it asks instead of ending this
+  # window under the owner. A window without a console (a test, a redirected run) has no key.
+  $keyboard = $false
+  if (-not $CloseRequestPathForTest) {
+    try {
+      if (-not [Console]::IsInputRedirected) {
+        [Console]::TreatControlCAsInput = $true
+        $keyboard = $true
+      }
+    }
+    catch {
+      $keyboard = $false
+    }
+  }
+  if ($keyboard) {
+    Write-Host 'To close the Mind owner, press Q here and confirm with Y. Do not close the window itself.'
+  }
+
   $last = ''
   $lastDiagnostic = ''
+  $lastClose = ''
   $closeRequested = $false
+  $operatorClose = $false
   $checks = 0
   while ($true) {
     $state = [string](Get-WdMindManualOwnerStatus -Owner $owner).state
@@ -214,10 +293,22 @@ try {
         }
       }
     }
-    if (@('STOPPED', 'FAILED') -ccontains $state) {
-      $close = Get-WdMindManualOwnerCloseDiagnostic -Owner $owner
+    if ($operatorClose -or @('STOPPED', 'FAILED') -ccontains $state) {
+      # During a requested close the diagnostic is shown as soon as the owner writes it.
+      $close = $null
+      try { $close = Get-WdMindManualOwnerCloseDiagnostic -Owner $owner } catch { $close = $null }
       if ($null -ne $close) {
-        Write-Host ('  close diagnostic: ' + ($close | ConvertTo-Json -Compress -Depth 4))
+        $text = $close | ConvertTo-Json -Compress -Depth 4
+        if ($text -cne $lastClose) {
+          Write-Host ('  close diagnostic: ' + $text)
+          $lastClose = $text
+        }
+      }
+    }
+    if (@('STOPPED', 'FAILED') -ccontains $state) {
+      if ($operatorClose -and $state -ceq 'STOPPED') {
+        Write-Host ('{0:u} Mind owner: closed at your request (STOPPED). This window can be closed now.' -f [DateTime]::UtcNow) -ForegroundColor Green
+        exit 2
       }
       throw "the Mind owner ended ($state)"
     }
@@ -225,7 +316,24 @@ try {
     if ($MaxStatusChecks -gt 0 -and $checks -ge $MaxStatusChecks) {
       return
     }
-    Start-Sleep -Seconds $StatusIntervalSeconds
+    # Wait for the next status check in short steps, so a close request is seen within a second.
+    # After the request the state is read every second until the owner reports its end.
+    $waitSeconds = $StatusIntervalSeconds
+    if ($operatorClose) { $waitSeconds = 1 }
+    $waitUntil = [DateTime]::UtcNow.AddSeconds($waitSeconds)
+    while ([DateTime]::UtcNow -lt $waitUntil) {
+      # Not after this window already asked a refused start to close: that end stays a refusal.
+      if (-not $operatorClose -and -not $closeRequested -and
+        (Test-WdMindOwnerCloseRequested -TestPath $CloseRequestPathForTest -Keyboard $keyboard)) {
+        $operatorClose = $true
+        $closeRequested = $true
+        Write-Host ('{0:u} Mind owner: closing at your request (cooperative; no process is terminated).' -f [DateTime]::UtcNow) -ForegroundColor Yellow
+        Write-Host '  Keep this window open until it reports the end. A build in progress can keep the owner busy for a while.'
+        [void](Stop-WdMindManualOwner -Owner $owner)
+        break
+      }
+      Start-Sleep -Milliseconds 250
+    }
   }
 }
 catch {

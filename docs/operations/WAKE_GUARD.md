@@ -72,7 +72,7 @@ is recorded; a turn with no recorded end is believed for one hour.
 | `working` | info | a turn is running, or a turn that took the request ended less than 5 min ago |
 | `between_waiters` | info | no lock and no turn for less than 2 min |
 | `starting` | info | less than 5 min since the fleet start and no lease of this run yet |
-| `quota_wait` | info / warn | the waiter says it waits for quota (warn when it gives no end time) |
+| `quota_wait` | info / warn | the waiter says it waits for quota (warn when it gives no end time, or the end time passed 2 min ago) |
 | `closed_on_purpose` | info | the caller says the lane is away on purpose |
 | `turn_begun_no_answer` | warn | open work for 15 min while a turn runs, or a turn that took the request ended 5 min ago with the request still open |
 | `cannot_tell` | warn | the lock or the lease cannot be read, they do not add up, or the fleet run is not given |
@@ -100,7 +100,7 @@ point: the stored values stay as they were read.
 `tests/tools/test_wd_wake_guard.py`, on Windows PowerShell 5.1 and PowerShell 7, in strict
 mode, with files only under the test's temporary folder:
 
-- the decision table (43 cases);
+- the decision table (44 cases);
 - the lock with a real holder in a second process: held, free after a clean end, free after
   the holder is ended from outside, a second waiter refused, a waiter starting beside an open
   probe, an empty file, a file the guard may not read;

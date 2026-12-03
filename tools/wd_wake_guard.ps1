@@ -382,6 +382,9 @@ function Get-WdWakeGuardState {
     if ($Lock -ceq 'held') {
         if ($lease.state -ceq 'quota_wait') {
             if ($null -ne $lease.quota_hold_until_utc) {
+                if (($NowUtc - $lease.quota_hold_until_utc).TotalSeconds -ge $MissingWaiterSeconds) {
+                    return & $row 'quota_wait' 'warn' ('quota wait was to end at {0}, the waiter still waits{1}' -f (Format-WdWakeGuardClock $lease.quota_hold_until_utc), $waiting)
+                }
                 return & $row 'quota_wait' 'info' ('waits for quota until {0}{1}' -f (Format-WdWakeGuardClock $lease.quota_hold_until_utc), $waiting)
             }
             return & $row 'quota_wait' 'warn' ('waits for quota, end time not known' + $waiting)
@@ -434,10 +437,10 @@ function New-WdWakeGuardTracker {
 function Get-WdWakeGuardSnapshot {
     <#
     One pass over the lanes: probe, read, decide. Lanes is a list of objects with agent and
-    folder (the folder that holds waiter.lock and lease.json). WorkByAgent maps an agent to
-    its Work object; a missing entry means "not known". The folder holds wake-waiter.lock and
-    wake-waiter-lease.json. Returns every row, each marked with
-    whether its state changed since the previous pass, so a caller can report changes only.
+    folder (the folder that holds wake-waiter.lock and wake-waiter-lease.json). WorkByAgent
+    maps an agent to its Work object; a missing entry means "not known". Returns every row,
+    each marked with whether its state changed since the previous pass, so a caller can
+    report changes only.
     #>
     param(
         [Parameter(Mandatory)]$Tracker,

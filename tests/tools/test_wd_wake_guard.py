@@ -98,6 +98,8 @@ CASES = {
                       text='turn began 16 min ago'),
     'quota_until': dict(lock='held', lease=lease(state='quota_wait', quota=-600), work=work(1, 400),
                         want=('quota_wait', 'info'), text='until 12:10Z'),
+    'quota_time_passed': dict(lock='held', lease=lease(state='quota_wait', quota=600), work=work(),
+                              want=('quota_wait', 'warn'), text='quota wait was to end at 11:50Z'),
     'quota_no_time': dict(lock='held', lease=lease(state='quota_wait'), work=work(), want=('quota_wait', 'warn')),
     'lock_without_lease': dict(lock='held', lease=None, work=work(), want=('cannot_tell', 'warn')),
     'lock_before_first_lease': dict(lock='held', lease=None, boot=100, work=work(), want=('starting', 'info')),

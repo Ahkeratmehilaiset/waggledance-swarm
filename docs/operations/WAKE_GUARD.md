@@ -26,7 +26,7 @@ in the lane's worktree.
 
 | File | Written by | Content |
 | --- | --- | --- |
-| `wake-waiter.lock` | the lane's waiter | A persistent one-byte file. The waiter opens it with read and write sharing, takes a byte range lock on byte 0, writes the byte if the file is empty, and keeps the lock for its whole life. Nobody truncates, replaces or deletes it. Windows frees the lock when the process ends, however it ends. |
+| `wake-waiter.lock` | the lane's waiter | A persistent file of 31 bytes. The waiter opens it with read and write sharing, takes a byte range lock on byte 0, makes sure byte 0 is there, writes its **owner record** into bytes 1 to 30 and keeps the lock for its whole life. Nobody truncates, replaces or deletes it. Windows frees the lock when the process ends, however it ends. |
 | `wake-waiter-lease.json` | the lane's waiter | UTF-8, replaced atomically, schema `wd.wake-waiter-lease.v1`. |
 
 Lease fields the guard uses: `schema`, `agent`, `pid`, `process_start_utc`, `fleet_run_id`,
@@ -47,12 +47,26 @@ starts at the same moment is not disturbed (tested).
 
 `New-WdWakeWaiterLock` in the same file is the reference for the waiter side of the lock.
 
-The probe cannot see **who** has the lock. Beside a taken lock the guard therefore checks
-that the process the lease names (`pid` with `process_start_utc`) is still running
-(`Test-WdWakeLeaseProcess`: a query only, with the system's process list as the fallback
-when an ordinary token may not open an elevated process). A lease that says `ended`, names
-a process that is gone, or cannot be checked is not shown to belong to the lock's owner:
-for 30 s that is `between_waiters`, after that "cannot tell", never `listening`.
+The byte probe cannot see **who** has the lock, and a live process named in a lease proves
+nothing about the lock either: at a hand-over the old waiter can give the lock away and stay
+alive while a new waiter takes it. The link between the two files is the owner record:
+
+```
+byte 0        the locked byte
+bytes 1-30    pid as 10 digits, one blank, process start time as 19 digits of UTC ticks
+```
+
+A waiter writes the record right after it took the lock, and nobody else writes it, so with
+a taken lock it names the process that has the lock. The lease the waiter writes next
+carries the same `pid` and `process_start_utc`. Beside a taken lock the guard reads the
+record (`Read-WdWakeWaiterLockOwner`, beside the locked byte, no lock taken) and compares
+it with the lease (`Test-WdWakeLockOwnerIsLease`, same pid, start time within 2 s). A lease
+that says `ended`, that the record does not name, or a lock file without a readable record
+is not shown to belong to the lock's owner: for 30 s that is `between_waiters`, after that
+"cannot tell", never `listening`. The guard opens no process and asks the system nothing.
+
+What stays unproven: a process that took the lock and stalled before it wrote its record is
+read as the previous owner until it writes.
 
 `never_came_up` needs something to stand on: a lock file that is there and free, with no
 lease of this fleet run. A lane folder with no waiter files at all may be a first start or
@@ -106,7 +120,7 @@ end is recorded; a turn with no recorded end is believed for one hour.
 | `closed_on_purpose` | info | the caller says the lane is away on purpose |
 | `turn_begun_no_answer` | warn | open work for 15 min while a turn runs, or a turn that took the request ended 5 min ago with the request still open |
 | `request_unanswered` | warn | a request has been open for 45 min, whatever the turns do (a lane that keeps taking other turns must not look calm) |
-| `cannot_tell` | warn | the lock or the lease cannot be read, they do not add up (for example a taken lock beside a lease that says `ended` or whose process is gone, for 30 s), the lane folder holds no waiter files, or the fleet run is not given |
+| `cannot_tell` | warn | the lock or the lease cannot be read, they do not add up (for example a taken lock beside a lease that says `ended` or that the owner record does not name, for 30 s), the lane folder holds no waiter files, or the fleet run is not given |
 | `waiter_alive_no_turn` | alert (warn when turn records are not complete) | lock held, open work for 5 min, no turn began |
 | `no_waiter` | alert (warn when turn records are not complete) | no lock and no turn for 2 min; the lane cannot be woken |
 | `turn_failed` | alert | no lock, and the waiter recorded a failed turn that no later turn followed |
@@ -138,11 +152,13 @@ mode, with files only under the test's temporary folder:
 - the decision table (66 cases);
 - the lock with a real holder in a second process: held, free after a clean end, free after
   the holder is ended from outside, a second waiter refused, a waiter starting beside an open
-  probe, an empty file, a missing folder, a file the guard may not read; the lease process
-  check against the live holder, the ended holder and a wrong start time;
+  probe, an empty file, a missing folder, a file the guard may not read; the owner record
+  of this process and of the holder, a one-byte file and a garbled record; and a hand-over
+  where the old waiter gives the lock away and stays alive while a new waiter takes it and
+  writes no lease (two live processes: `between_waiters`, then "cannot tell");
 - the lease reader with 20 files, including oversized, cut-off, wrong lane and wrong types;
 - one pass over several lanes, the change marks and the row text, including a taken lock
-  beside a lease of a process that is gone and a lane with no folder;
+  beside a lease that the owner record does not name, and a lane with no folder;
 - a lock held by an elevated process, probed with an ordinary user token (runs only when the
   test run is elevated).
 

@@ -11,11 +11,13 @@ counts as open work.
 
 The interface it reads (waiter side, reference helper New-WdWakeWaiterLock below):
 
-  wake-waiter.lock        A persistent file. The waiter opens it with read and write
-                          sharing (no delete sharing), takes a byte range lock on byte 0,
-                          then makes sure the file holds one byte, and keeps the lock for
-                          its whole life. Nobody truncates, replaces or deletes a live
-                          lock. The system frees the lock when the process dies.
+  wake-waiter.lock        A persistent file of 31 bytes. The waiter opens it with read and
+                          write sharing (no delete sharing), takes a byte range lock on
+                          byte 0, makes sure byte 0 is there, writes its owner record into
+                          bytes 1 to 30 (pid as 10 digits, a blank, process start time as
+                          19 digits of UTC ticks) and keeps the lock for its whole life.
+                          Nobody truncates, replaces or deletes a live lock. The system
+                          frees the lock when the process dies.
   wake-waiter-lease.json  UTF-8 without a mark, replaced atomically, schema
                           wd.wake-waiter-lease.v1: agent, pid, process_start_utc,
                           fleet_run_id, waiter_started_utc, state (waiting | printing |
@@ -30,8 +32,9 @@ The guard probes the lock by opening the existing file read-only with read and w
 sharing and reading byte 0. It never takes a lock and never opens the file exclusively, so
 it cannot make a starting waiter fail. A lock violation means a live holder; one byte read
 means free at that moment; a missing folder, an empty file, access denied and every other
-error mean "cannot tell". A held lock counts as this boot's waiter only together with a
-lease of the same lane and fleet run whose process is still running. Anything inconsistent is reported as "cannot tell" and sampled
+error mean "cannot tell". The probe cannot see who has the lock, so a held lock counts as
+this boot's waiter only together with a lease of the same lane and fleet run that names the
+process in the lock's owner record (same pid, same start time). Anything inconsistent is reported as "cannot tell" and sampled
 again on the next pass, never as "no waiter" and never as "listening".
 
 A waiter ends when it wakes its lane. A lane may start its next waiter first thing in the
@@ -100,9 +103,10 @@ function ConvertTo-WdWakeGuardCell {
 
 function New-WdWakeWaiterLock {
     <#
-    Reference for the waiter side: take the lane's waiter lock or give up after the wait.
-    Returns the open stream (keep it for the life of the waiter) or $null when another
-    waiter has the lock.
+    Reference for the waiter side: take the lane's waiter lock or give up after the wait,
+    and write the owner record. Returns the open stream (keep it for the life of the waiter)
+    or $null when another waiter has the lock. The lease the waiter writes next must carry
+    the same pid and process start time.
     #>
     param([Parameter(Mandatory)][string]$LockPath, [ValidateRange(0, 60000)][int]$WaitMilliseconds = 2000)
     $stream = New-Object IO.FileStream($LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite, 1)
@@ -116,9 +120,16 @@ function New-WdWakeWaiterLock {
                 Start-Sleep -Milliseconds 50
             }
         }
-        if ($taken -and $stream.Length -lt 1) {
-            # Only the lock owner writes the one byte the probe reads. Never truncate.
-            $stream.WriteByte(87)
+        if ($taken) {
+            # Only the lock owner writes: first the one byte the probe reads, then the owner record in
+            # bytes 1 to 30 (its pid and its process start time in UTC ticks). Never truncate.
+            if ($stream.Length -lt 1) { $stream.WriteByte(87) }
+            $self = [Diagnostics.Process]::GetCurrentProcess()
+            try { $record = '{0:D10} {1:D19}' -f $self.Id, $self.StartTime.ToUniversalTime().Ticks }
+            finally { $self.Dispose() }
+            $bytes = [Text.Encoding]::ASCII.GetBytes($record)
+            $stream.Position = 1
+            $stream.Write($bytes, 0, $bytes.Length)
             $stream.Flush()
         }
     } finally {
@@ -162,42 +173,52 @@ function Test-WdWakeWaiterLock {
     }
 }
 
-function Test-WdWakeLeaseProcess {
+function Read-WdWakeWaiterLockOwner {
     <#
-    Is the process that a lease names still running, with the start time the lease gives?
-    alive | gone | unknown. The probe cannot see who has the byte lock, so this is the evidence
-    that a lease beside a taken lock is current and not left behind by an earlier waiter.
-    Opens the process for a query only; never waits on it, signals it or ends it.
+    The owner record of the lock file: bytes 1 to 30, written by a waiter right after it took the
+    byte lock and by nobody else. It names the process that took the lock last, which is the
+    process that has it now when the lock is taken. Returns status ok | none | unreadable, with
+    pid and process_start_utc. Reads beside the locked byte; takes no lock.
     #>
-    param(
-        [Parameter(Mandatory)][int]$ProcessId,
-        [Parameter(Mandatory)][DateTime]$ProcessStartUtc,
-        [ValidateRange(0, 60)][int]$ToleranceSeconds = 2
-    )
-    $startUtc = $null
-    $process = $null
+    param([Parameter(Mandatory)][string]$LockPath)
+    $none = [pscustomobject]@{ status = 'none'; pid = 0; process_start_utc = $null }
+    $unreadable = [pscustomobject]@{ status = 'unreadable'; pid = 0; process_start_utc = $null }
+    $stream = $null
     try {
-        $process = [Diagnostics.Process]::GetProcessById($ProcessId)
-        $startUtc = $process.StartTime.ToUniversalTime()
+        $stream = New-Object IO.FileStream($LockPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite, 1)
+        if ($stream.Length -lt 31) { return $none }
+        $stream.Position = 1
+        $buffer = New-Object byte[] 30
+        $read = 0
+        while ($read -lt 30) {
+            $step = $stream.Read($buffer, $read, 30 - $read)
+            if ($step -le 0) { break }
+            $read += $step
+        }
+        if ($read -ne 30) { return $unreadable }
+        $text = [Text.Encoding]::ASCII.GetString($buffer)
+        if ($text -cnotmatch '\A([0-9]{10}) ([0-9]{19})\z') { return $unreadable }
+        $ownerPid = [long]$Matches[1]
+        $ticks = [long]$Matches[2]
+        if ($ownerPid -le 0 -or $ownerPid -gt [int]::MaxValue -or $ticks -gt [DateTime]::MaxValue.Ticks) { return $unreadable }
+        return [pscustomobject]@{ status = 'ok'; pid = [int]$ownerPid; process_start_utc = (New-Object DateTime($ticks, [DateTimeKind]::Utc)) }
     } catch {
-        $e = $_.Exception
-        while ($null -ne $e.InnerException) { $e = $e.InnerException }
-        if ($null -eq $process -and $e -is [ArgumentException]) { return 'gone' }
-        $startUtc = $null
+        return $unreadable
     } finally {
-        if ($null -ne $process) { $process.Dispose() }
+        if ($null -ne $stream) { $stream.Dispose() }
     }
-    if ($null -eq $startUtc) {
-        # An ordinary token may not open an elevated process. The system's process list still gives its start time.
-        try {
-            $found = @(Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = {0}' -f $ProcessId) -Property ProcessId, CreationDate -ErrorAction Stop)
-            if ($found.Count -eq 0) { return 'gone' }
-            if ($null -eq $found[0].CreationDate) { return 'unknown' }
-            $startUtc = ([DateTime]$found[0].CreationDate).ToUniversalTime()
-        } catch { return 'unknown' }
-    }
-    if ([Math]::Abs(($startUtc - $ProcessStartUtc.ToUniversalTime()).TotalSeconds) -le $ToleranceSeconds) { return 'alive' }
-    return 'gone'
+}
+
+function Test-WdWakeLockOwnerIsLease {
+    <#
+    match | mismatch | unknown: is the process in the lock's owner record the one the lease names?
+    The byte probe alone cannot see who has the lock; this is the link between the two files.
+    #>
+    param([Parameter(Mandatory)]$Owner, [Parameter(Mandatory)]$Lease, [ValidateRange(0, 60)][int]$ToleranceSeconds = 2)
+    if ($null -eq $Owner -or $Owner.status -cne 'ok' -or $null -eq $Lease) { return 'unknown' }
+    if ($Owner.pid -ne $Lease.pid) { return 'mismatch' }
+    if ([Math]::Abs(($Owner.process_start_utc - $Lease.process_start_utc).TotalSeconds) -gt $ToleranceSeconds) { return 'mismatch' }
+    return 'match'
 }
 
 function Read-WdWakeWaiterLease {
@@ -324,11 +345,12 @@ function Get-WdWakeGuardState {
                     missing turn time means no turn; anything else keeps the open count
                     but turns a missing waiter or a missing turn into a warning).
     WaiterMissingSinceUtc  when the caller first saw this lane without a held lock.
-    LeaseProcess    alive | gone | unknown, from Test-WdWakeLeaseProcess: whether the process the
-                    lease names still runs. Used only beside a taken lock.
+    LockOwner       match | mismatch | unknown, from Test-WdWakeLockOwnerIsLease: whether the
+                    lock's owner record names the process of the lease. Used only beside a
+                    taken lock.
     HeldWithStaleLeaseSinceUtc  when the caller first saw a held lock beside a lease that is not
-                    shown to be current: it says "ended", its process is gone, or its process
-                    cannot be checked (a new waiter whose lease write failed, or an old lease).
+                    shown to be the owner's: it says "ended", the owner record names another
+                    process, or there is no readable owner record.
     #>
     param(
         [Parameter(Mandatory)][string]$Agent,
@@ -339,7 +361,7 @@ function Get-WdWakeGuardState {
         [Parameter(Mandatory)]$LeaseResult,
         $Work = $null,
         $WaiterMissingSinceUtc = $null,
-        [ValidateSet('alive', 'gone', 'unknown')][string]$LeaseProcess = 'unknown',
+        [ValidateSet('match', 'mismatch', 'unknown')][string]$LockOwner = 'unknown',
         $HeldWithStaleLeaseSinceUtc = $null,
         [switch]$ClosedOnPurpose,
         [ValidateRange(30, 3600)][int]$BootGraceSeconds = 300,
@@ -467,13 +489,13 @@ function Get-WdWakeGuardState {
     }
 
     if ($Lock -ceq 'held') {
-        # The probe cannot see who has the lock. A lease that says "ended", or names a process that is gone or
-        # cannot be checked, is not shown to belong to the lock's owner: once the hand-over moment has passed
-        # that is "cannot tell", never "listening".
+        # The byte probe cannot see who has the lock; the owner record links the lock to a lease. A lease
+        # that says "ended", or that the owner record does not name, is not shown to belong to the lock's
+        # owner: once the hand-over moment has passed that is "cannot tell", never "listening".
         $stale = ''
         if ($lease.state -ceq 'ended') { $stale = 'the lease says ended' }
-        elseif ($LeaseProcess -ceq 'gone') { $stale = 'the lease names a process that is gone' }
-        elseif ($LeaseProcess -cne 'alive') { $stale = 'the lease process cannot be checked' }
+        elseif ($LockOwner -ceq 'mismatch') { $stale = 'its owner is another process than the lease names' }
+        elseif ($LockOwner -cne 'match') { $stale = 'the lock file names no owner' }
         if ($stale) {
             $oddSince = ConvertTo-WdWakeGuardUtc $HeldWithStaleLeaseSinceUtc
             if ($null -ne $oddSince -and ($NowUtc - $oddSince).TotalSeconds -ge $EndedLeaseGraceSeconds) {
@@ -575,11 +597,12 @@ function Get-WdWakeGuardSnapshot {
         $leaseResult = Read-WdWakeWaiterLease -LeasePath (Join-Path $folder 'wake-waiter-lease.json') -Agent $agent
         if ($lock -ceq 'held') { $Tracker.MissingSince.Remove($agent) }
         elseif ($lock -cne 'unknown' -and -not $Tracker.MissingSince.ContainsKey($agent)) { $Tracker.MissingSince[$agent] = $NowUtc }
-        $leaseProcess = 'unknown'
+        $lockOwner = 'unknown'
         $heldStale = $false
         if ($lock -ceq 'held' -and $leaseResult.status -ceq 'ok') {
-            $leaseProcess = Test-WdWakeLeaseProcess -ProcessId $leaseResult.lease.pid -ProcessStartUtc $leaseResult.lease.process_start_utc
-            $heldStale = $leaseResult.lease.state -ceq 'ended' -or $leaseProcess -cne 'alive'
+            $owner = Read-WdWakeWaiterLockOwner -LockPath (Join-Path $folder 'wake-waiter.lock')
+            $lockOwner = Test-WdWakeLockOwnerIsLease -Owner $owner -Lease $leaseResult.lease
+            $heldStale = $leaseResult.lease.state -ceq 'ended' -or $lockOwner -cne 'match'
         }
         if (-not $heldStale) { $Tracker.HeldStaleSince.Remove($agent) }
         elseif (-not $Tracker.HeldStaleSince.ContainsKey($agent)) { $Tracker.HeldStaleSince[$agent] = $NowUtc }
@@ -587,7 +610,7 @@ function Get-WdWakeGuardSnapshot {
         if ($WorkByAgent.ContainsKey($agent)) { $work = $WorkByAgent[$agent] }
         $row = Get-WdWakeGuardState -Agent $agent -NowUtc $NowUtc -FleetRunId $FleetRunId -BootStartedUtc $BootStartedUtc `
             -Lock $lock -LeaseResult $leaseResult -Work $work -WaiterMissingSinceUtc $Tracker.MissingSince[$agent] `
-            -LeaseProcess $leaseProcess -HeldWithStaleLeaseSinceUtc $Tracker.HeldStaleSince[$agent] `
+            -LockOwner $lockOwner -HeldWithStaleLeaseSinceUtc $Tracker.HeldStaleSince[$agent] `
             -ClosedOnPurpose:($ClosedOnPurpose -ccontains $agent)
         # A row has changed when its state or its grade has: a quota wait that turns from info to warn must
         # reach a caller that reports changes only. The text is left out, because the ages in it move on.

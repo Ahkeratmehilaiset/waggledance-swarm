@@ -8,10 +8,10 @@ EOF frozen by its first page and fails the whole snapshot closed on a page refus
 EOF, a page without progress or an unfinished final append.
 
 Every case runs on Windows PowerShell 5.1 and PowerShell 7; a host is skipped only when it is not installed.
-Logs, derived caches and PowerShell temp files live under pytest's temporary directories only. Only two cases
-per host read real large logs (exactly 100000 rows without cache; 100001 rows with cache, then an append); every
-other control, including the named mutant, runs on small logs with a forced small page size in one PowerShell
-session per host.
+Logs, derived caches and PowerShell temp files live under pytest's temporary directories only. Two cases
+per host exercise the 100000-row page boundary. A separate cache-size case uses fewer rows with larger bodies
+to exercise the serialized byte limit. The paged controls and named mutant use small logs and a forced small
+page size.
 """
 from __future__ import annotations
 
@@ -166,7 +166,7 @@ $FixtureReport | ConvertTo-Json -Depth 64 -Compress
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Real large logs: exactly one reader page of rows, and one row more. Nothing else reads a large log.
+# Real logs at the row-count boundary: exactly one page, and one row more.
 # ---------------------------------------------------------------------------------------------------------------
 
 LARGE_SUMMARY = r"""
@@ -912,3 +912,110 @@ def test_paged_reader_refusal_contract(small, case):
     else:
         assert (pages['status'], pages['reason']) == ('BLOCKED', 'invalid_json')
         assert value['index']['threw'] and value['index']['error'].endswith('invalid_json')
+
+
+def test_large_serialized_cache_reuses_bound_reply_snapshot(ps, tmp_path):
+    root = tmp_path / 'bridge'
+    shared = root / 'shared'
+    shared.mkdir(parents=True)
+    log = shared / 'events.jsonl'
+    request_id = 'large-cache'
+    # Real retained rows with escaped text make the serialized cache larger
+    # than the observed 88,327,914-byte workload.
+    padding = '"' * 100_000
+    log.write_bytes(_jsonl(itertools.chain(
+        [_request(request_id)],
+        ({'request_id': f'other-{i}', 'message': padding} for i in range(222)),
+    )))
+    snapshot = INDEX.with_name('Get-BridgeReplySnapshot.ps1')
+    script = _render(PRELUDE, INDEX=INDEX) + _render(r"""
+function Read-FixtureReply {
+    param([switch]$NoCache)
+    $raw=& %%SNAPSHOT%% -RequestId %%REQUEST%% -NoCache:$NoCache
+    $result=ConvertFrom-BridgeReplyCacheJson ($raw -join [Environment]::NewLine)
+    [ordered]@{
+        cache_status=$result.cache_status
+        parsed_rows=$result.parsed_rows
+        cache_path=$result.cache_path
+        request=$result.request
+        results=$result.results
+        seconds=([DateTimeOffset]::Parse($result.read_completed_utc) - [DateTimeOffset]::Parse($result.read_started_utc)).TotalSeconds
+    }
+}
+$FixtureReport.cold=Read-FixtureReply
+$FixtureReport.cache_bytes=(Get-Item -LiteralPath $FixtureReport.cold.cache_path).Length
+$FixtureReport.warm=Read-FixtureReply
+[IO.File]::AppendAllText(%%LOG%%,%%APPEND%%,$FixtureUtf8)
+$FixtureReport.append=Read-FixtureReply
+$FixtureReport.uncached=Read-FixtureReply -NoCache
+""", SNAPSHOT=snapshot, REQUEST=request_id, LOG=log, APPEND=_jsonl([_reply(request_id)]).decode('ascii')) + REPORT
+    env = _environment(tmp_path)
+    env['AGENT_BRIDGE_RUNTIME_ROOT'] = str(root)
+    done = subprocess.run(_command(ps, tmp_path, 'large-cache', script), cwd=tmp_path,
+                          env=env, capture_output=True, text=True, timeout=LARGE_TIMEOUT)
+    assert done.returncode == 0, done.stderr[-4000:]
+    report = json.loads(done.stdout)
+    print(json.dumps({key: report[key] for key in ('cache_bytes', 'peak_mb')} | {
+        key: {field: report[key][field] for field in ('cache_status', 'parsed_rows', 'seconds')}
+        for key in ('cold', 'warm', 'append', 'uncached')
+    }))
+    assert 88_327_914 <= report['cache_bytes'] <= 128 * 1024**2
+    cold, warm, appended, uncached = (report[key] for key in ('cold', 'warm', 'append', 'uncached'))
+    assert (cold['cache_status'], cold['parsed_rows']) == ('rebuilt', 223)
+    assert (warm['cache_status'], warm['parsed_rows']) == ('incremental', 0)
+    assert (appended['cache_status'], appended['parsed_rows']) == ('incremental', 1)
+    assert (uncached['cache_status'], uncached['parsed_rows']) == ('disabled', 224)
+    assert warm['request'] == cold['request'] == appended['request'] == uncached['request']
+    assert warm['results'] == cold['results']
+    assert warm['results'][0]['state'] == 'pending_at_snapshot'
+    assert appended['results'] == uncached['results']
+    assert appended['results'][0]['state'] == 'answered'
+    assert appended['results'][0]['answers'] == [_reply(request_id)]
+
+
+def test_cache_reader_and_writer_share_the_utf8_envelope_limit(ps, tmp_path):
+    log = tmp_path / 'events.jsonl'
+    request = dict(_request('byte-boundary'), message='\u96ea"\\' * 128)
+    log.write_bytes(_jsonl([request]))
+    script = _render(PRELUDE, INDEX=INDEX) + _render(r"""
+$FixtureReport.default_limit=Get-BridgeReplyCacheMaxBytes
+$seed=Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%SEED%%
+$bytes=(Get-Item -LiteralPath $seed.cache_path).Length
+$FixtureReport.bytes=$bytes
+$FixtureReport.characters=[IO.File]::ReadAllText($seed.cache_path).Length
+# Lower only the byte limit to exercise both exact edges with small rows.
+function Get-BridgeReplyCacheMaxBytes { return $script:FixtureLimit }
+$script:FixtureLimit=$bytes
+$equal=Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%EQUAL%%
+$FixtureReport.equal_write=ConvertTo-FixtureSummary $equal
+$FixtureReport.equal_read=ConvertTo-FixtureSummary (Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%EQUAL%%)
+$script:FixtureLimit=$bytes-1
+$oversize=Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%OVERSIZE%%
+$FixtureReport.oversize_write=ConvertTo-FixtureSummary $oversize
+$FixtureReport.oversize_exists=Test-Path -LiteralPath $oversize.cache_path
+$FixtureReport.oversize_read=ConvertTo-FixtureSummary (Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%SEED%%)
+$script:FixtureLimit=$bytes
+[IO.File]::WriteAllText($seed.cache_path,'{invalid cache',$FixtureUtf8)
+$FixtureReport.corrupt=ConvertTo-FixtureSummary (Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%SEED%%)
+$FixtureReport.uncached=ConvertTo-FixtureSummary (Read-BridgeReplyIndex -Path %%LOG%% -NoCache)
+""", LOG=log, SEED=tmp_path / 'seed.json', EQUAL=tmp_path / 'equal.json',
+                     OVERSIZE=tmp_path / 'oversize.json') + REPORT
+    done = subprocess.run(_command(ps, tmp_path, 'cache-byte-limit', script), cwd=tmp_path,
+                          env=_environment(tmp_path), capture_output=True, text=True, timeout=SMALL_TIMEOUT)
+    assert done.returncode == 0, done.stderr[-4000:]
+    report = json.loads(done.stdout)
+    assert report['default_limit'] == 128 * 1024**2
+    assert report['bytes'] > report['characters']
+    assert not report['oversize_exists']
+    expected = {
+        'equal_write': ('rebuilt', 1),
+        'equal_read': ('incremental', 0),
+        'oversize_write': ('not_cacheable_envelope_exceeds_bounds_snapshot_valid', 1),
+        'oversize_read': ('not_cacheable_envelope_exceeds_bounds_snapshot_valid', 1),
+        'corrupt': ('rebuilt', 1),
+    }
+    for label, (status, parsed_rows) in expected.items():
+        result = report[label]
+        assert (result['cache_status'], result['parsed_rows']) == (status, parsed_rows)
+        assert _keys(result) == _keys(report['uncached'])
+        assert result['prefix_sha256'] == report['uncached']['prefix_sha256']

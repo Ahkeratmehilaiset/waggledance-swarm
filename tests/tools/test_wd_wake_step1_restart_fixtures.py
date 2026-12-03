@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: BUSL-1.1
-"""Check offline restart oracles. These tests never start a waiter or a lane."""
+"""Check offline step 1 restart contract oracles.
+
+These tests verify synthetic fixture consistency and canonical debt parity only.
+They never start a waiter, persist a real cursor/lease, or exercise live pilot
+delivery; actual waiter and restart behavior remains explicitly unmeasured.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from tools.bridge_next_action import _open_requests_for_agent
 from waggledance.core.bridge_request_contract import (
     reply_matches_request,
     request_content,
@@ -20,6 +26,11 @@ from waggledance.core.bridge_request_contract import (
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "wake_step1_restart_cases.json"
 ORACLE = json.loads(FIXTURE.read_text(encoding="utf-8"))
 SCENARIOS = {scenario["case"]: scenario for scenario in ORACLE["scenarios"]}
+ALLOWED_DELIVERY_REASONS = {
+    "initial_offer",
+    "pre_cursor_crash_redelivery",
+    "timed_reminder_15m",
+}
 
 
 def _rows(scenario):
@@ -38,36 +49,66 @@ def _bound_answer(request, reply):
     )
 
 
-def _open_debt(prefix, lane):
-    entries = list(prefix.items())
-    return [
-        row_id
-        for index, (row_id, row) in enumerate(entries)
+def _canonical_open_debt(prefix, lane):
+    id_by_request_id = {
+        row["request_id"]: row_id
+        for row_id, row in prefix.items()
         if row.get("request_id")
-        and row["status"] == "requested"
-        and row["to"] == lane
-        and not any(_bound_answer(row, reply) for _, reply in entries[index + 1 :])
-    ]
+    }
+    open_events = _open_requests_for_agent(agent=lane, events=list(prefix.values()))
+    return [id_by_request_id[event["request_id"]] for event in open_events]
 
 
-def _is_answer_edge(row_id, prefix, lane):
-    keys = list(prefix)
-    return any(
-        _bound_answer(request, prefix[row_id])
-        for request_id in keys[: keys.index(row_id)]
-        if (request := prefix[request_id]).get("request_id") and request["agent"] == lane
-    )
+def _is_edge_row(row_id, prefix, lane):
+    row = prefix[row_id]
+    if row.get("type") != "message" or row.get("to") != lane:
+        return False
+    # 1) Bound answer to a request originally authored by this lane.
+    requester = row.get("in_reply_to_requester") or {}
+    if row.get("status") == "answered" and requester.get("agent") == lane:
+        keys = list(prefix)
+        return any(
+            _bound_answer(prefix[req_id], row)
+            for req_id in keys[: keys.index(row_id)]
+            if prefix[req_id].get("request_id") and prefix[req_id]["agent"] == lane
+        )
+    # 2) Non-request operator remark expecting no bound reply (v4 case 16).
+    if (
+        not row.get("request_id")
+        and row.get("agent") == "operator"
+        and row.get("status") == "info"
+    ):
+        return True
+    return False
 
 
-def test_oracle_describes_exactly_the_three_offline_cases():
+def _is_quiet_row(row):
+    payload = row.get("payload") or {}
+    if row.get("type") == "message" and row.get("status") == "notice":
+        return payload.get("notification") == "informational"
+    if row.get("type") == "message" and row.get("status") == "superseded":
+        return bool(row.get("in_reply_to_request_id"))
+    return False
+
+
+def test_oracle_describes_exactly_the_three_offline_cases_and_clean_encoding():
+    raw_bytes = FIXTURE.read_bytes()
+    assert not raw_bytes.startswith(b"\xef\xbb\xbf")
     assert ORACLE["schema"] == "wd.test-fixture.wake-step1-restart.v1"
     assert ORACLE["authority_effect"] == "none"
+    assert ORACLE["plan"]["section"] == "v4 step 1 test data cases 15-17"
+    assert ORACLE["plan"]["section"].isascii()
+    assert ORACLE["level_retry_after_ms"] == 900_000
+    assert ORACLE["max_level_offers_per_request"] == 2
     assert [scenario["case"] for scenario in ORACLE["scenarios"]] == [15, 16, 17]
-    assert ORACLE["unmeasured"]
+    unmeasured_text = " ".join(ORACLE["unmeasured"]).lower()
+    assert "actual waiter" in unmeasured_text
+    assert "restart" in unmeasured_text
+    assert "live pilot" in unmeasured_text
 
 
 @pytest.mark.parametrize("scenario", ORACLE["scenarios"], ids=lambda case: str(case["case"]))
-def test_expected_offers_and_debt_fit_the_canonical_prefix(scenario):
+def test_expected_offers_delivery_ids_and_canonical_debt_fit_prefix(scenario):
     rows = _rows(scenario)
     assert len(rows) == len(scenario["canonical_rows"])
     keys = list(rows)
@@ -88,87 +129,237 @@ def test_expected_offers_and_debt_fit_the_canonical_prefix(scenario):
     assert len(names) == len(set(names))
     assert clocks == sorted(set(clocks))
     assert fences == sorted(fences)
-    offered = Counter()
-    quiet = Counter()
+
+    initial_delivery_id: dict[str, str] = {}
+    initial_offer_ms: dict[str, int] = {}
+    distinct_deliveries: dict[str, list[str]] = {}
+    quiet_replays = Counter()
+    quiet_rows_seen = Counter()
 
     for step, fence in zip(scenario["checkpoints"], fences, strict=True):
+        assert isinstance(step["cursor_persisted"], bool)
         assert (event_times[fence] - start).total_seconds() * 1000 <= step["at_ms"] + 1e-6
         if step.get("scan_after") is not None:
             assert positions[step["scan_after"]] <= fence
+
         prefix = {key: rows[key] for key in keys[: fence + 1]}
         expected = step["expected"]
-        assert expected["open_debt"] == _open_debt(prefix, scenario["lane"])
+        assert expected["open_debt"] == _canonical_open_debt(prefix, scenario["lane"])
 
         offers = expected["offers"]
-        assert len({offer["row"] for offer in offers}) == len(offers)
+        offer_rows = [offer["row"] for offer in offers]
+        assert len(set(offer_rows)) == len(offer_rows)
+
         for offer in offers:
             row_id = offer["row"]
+            delivery_id = offer["delivery_id"]
+            reason = offer["delivery_reason"]
             assert row_id in prefix
-            offered[row_id] += 1
-            assert offer["attempt"] == offered[row_id]
+            assert isinstance(delivery_id, str) and delivery_id
+            assert reason in ALLOWED_DELIVERY_REASONS
+
+            seen_ids = distinct_deliveries.setdefault(row_id, [])
+            if reason == "initial_offer":
+                assert row_id not in initial_delivery_id
+                assert offer["attempt"] == 1
+                initial_delivery_id[row_id] = delivery_id
+                initial_offer_ms[row_id] = step["at_ms"]
+                seen_ids.append(delivery_id)
+            elif reason == "pre_cursor_crash_redelivery":
+                assert step["cursor_persisted"] is False
+                assert offer["attempt"] == 1
+                assert delivery_id == initial_delivery_id[row_id]
+            elif reason == "timed_reminder_15m":
+                assert offer["kind"] == "level"
+                assert offer["attempt"] == 2
+                assert delivery_id != initial_delivery_id[row_id]
+                assert delivery_id not in seen_ids
+                assert step["at_ms"] - initial_offer_ms[row_id] == ORACLE["level_retry_after_ms"]
+                seen_ids.append(delivery_id)
+
             if offer["kind"] == "level":
                 assert row_id in expected["open_debt"]
+                assert len(seen_ids) <= ORACLE["max_level_offers_per_request"]
             else:
                 assert offer["kind"] == "edge"
-                assert offered[row_id] == 1
-                assert _is_answer_edge(row_id, prefix, scenario["lane"])
+                assert len(seen_ids) == 1
+                assert _is_edge_row(row_id, prefix, scenario["lane"])
+
             if offer["via"] == "boot_backlog":
                 assert row_id in step["boot_backlog_rows"]
             else:
                 assert offer["via"] == "waiter"
 
         for row_id in expected["quiet_replay"]:
-            quiet[row_id] += 1
-            assert quiet[row_id] == 1 and offered[row_id] == 1
-            assert _is_answer_edge(row_id, prefix, scenario["lane"])
-            assert row_id not in {offer["row"] for offer in offers}
+            quiet_replays[row_id] += 1
+            assert quiet_replays[row_id] == 1
+            assert row_id in initial_delivery_id
+            assert _is_edge_row(row_id, prefix, scenario["lane"])
+            assert row_id not in offer_rows
+
+        for row_id in expected["quiet_rows"]:
+            quiet_rows_seen[row_id] += 1
+            assert quiet_rows_seen[row_id] == 1
+            assert row_id in prefix
+            assert row_id not in offer_rows
+            assert _is_quiet_row(prefix[row_id])
 
     assert scenario["checkpoints"][-1]["expected"]["open_debt"] == scenario["expected_final_open_debt"]
-    assert scenario["expected_final_open_debt"] == _open_debt(rows, scenario["lane"])
+    assert scenario["expected_final_open_debt"] == _canonical_open_debt(rows, scenario["lane"])
 
 
-def test_interrupted_turn_retries_only_open_bound_work_at_the_retry_boundary():
+def test_case15_restart_before_and_after_cursor_reminder_and_no_third_offer():
     steps = _checkpoints(15)
     first = steps["first_poll"]
+    pre_cursor = steps["restart_before_cursor_save"]
+    post_cursor = steps["restart_after_cursor_save"]
+    before_retry = steps["before_retry_boundary"]
     retry = steps["retry_while_still_due"]
+    no_third = steps["beyond_second_retry_window_no_third_offer"]
+
+    # Initial offer before cursor save.
+    assert first["cursor_persisted"] is False
     assert [offer["row"] for offer in first["expected"]["offers"]] == [
-        "pending_request", "self_answer_edge",
+        "pending_request",
+        "self_answer_edge",
     ]
+    first_by_row = {offer["row"]: offer for offer in first["expected"]["offers"]}
+
+    # Restart before cursor persistence reuses exact delivery IDs and attempt 1.
+    assert pre_cursor["cursor_persisted"] is False
+    assert pre_cursor["scan_after"] is None
+    pre_by_row = {offer["row"]: offer for offer in pre_cursor["expected"]["offers"]}
+    for row_id in ("pending_request", "self_answer_edge"):
+        assert pre_by_row[row_id]["delivery_id"] == first_by_row[row_id]["delivery_id"]
+        assert pre_by_row[row_id]["attempt"] == 1
+        assert pre_by_row[row_id]["delivery_reason"] == "pre_cursor_crash_redelivery"
+
+    # Restart after cursor persistence emits zero offers while keeping open debt.
     assert steps["interrupted_before_answer"]["expected"]["open_debt"] == ["pending_request"]
-    assert steps["waiter_restarted"]["expected"]["offers"] == []
+    assert post_cursor["cursor_persisted"] is True
+    assert post_cursor["expected"]["offers"] == []
+    assert post_cursor["expected"]["open_debt"] == ["pending_request"]
+
+    # Exact 15-minute timed reminder gets a distinct delivery_id + single quiet edge replay.
+    assert before_retry["at_ms"] - first["at_ms"] == ORACLE["level_retry_after_ms"] - 1
+    assert before_retry["expected"]["offers"] == []
     assert retry["at_ms"] - first["at_ms"] == ORACLE["level_retry_after_ms"]
-    assert steps["before_retry_boundary"]["expected"]["offers"] == []
-    assert retry["scan_after"] == retry["visible_through"] == "received_ack"
     assert retry["expected"]["offers"] == [
-        {"row": "pending_request", "kind": "level", "via": "waiter", "attempt": 2}
+        {
+            "row": "pending_request",
+            "kind": "level",
+            "via": "waiter",
+            "attempt": 2,
+            "delivery_id": "deliv-15-pending-reminder-15m",
+            "delivery_reason": "timed_reminder_15m",
+        }
     ]
+    assert retry["expected"]["offers"][0]["delivery_id"] != first_by_row["pending_request"]["delivery_id"]
     assert retry["expected"]["quiet_replay"] == ["self_answer_edge"]
-    assert steps["after_answer_restart"]["expected"]["offers"] == []
+
+    # Beyond a second 15-minute window: continued open debt, NO third offer, NO second quiet replay.
+    assert no_third["at_ms"] - retry["at_ms"] == ORACLE["level_retry_after_ms"]
+    assert no_third["expected"] == {
+        "offers": [],
+        "open_debt": ["pending_request"],
+        "quiet_replay": [],
+        "quiet_rows": [],
+    }
+
+    # Bound answer clears debt and post-answer restart stays quiet.
+    assert steps["bound_answer_visible"]["expected"]["open_debt"] == []
+    assert steps["after_answer_restart"]["expected"] == {
+        "offers": [],
+        "open_debt": [],
+        "quiet_replay": [],
+        "quiet_rows": [],
+    }
 
 
-def test_nonrequest_edge_is_not_reoffered_when_restart_rereads_it():
+def test_case16_nonrequest_edges_stay_silent_beyond_rate_and_reminder_windows():
     steps = _checkpoints(16)
-    assert steps["first_poll"]["expected"]["offers"] == [
-        {"row": "self_answer_edge", "kind": "edge", "via": "waiter", "attempt": 1}
+    first = steps["first_poll"]
+    assert [offer["row"] for offer in first["expected"]["offers"]] == [
+        "self_answer_edge",
+        "operator_remark_edge",
     ]
+    assert first["expected"]["quiet_rows"] == ["quiet_notice"]
+
     retry_scans = [step for action, step in steps.items() if action != "first_poll"]
-    assert retry_scans[-1]["at_ms"] - steps["first_poll"]["at_ms"] > 60_000
+    assert steps["after_nonrequest_rate_window"]["at_ms"] - first["at_ms"] > 60_000
+    assert steps["beyond_reminder_window"]["at_ms"] - first["at_ms"] > ORACLE["level_retry_after_ms"]
     assert all(step["scan_after"] == "own_request" for step in retry_scans)
     assert all(step["visible_through"] == "quiet_notice" for step in retry_scans)
     assert all(
-        step["expected"] == {"offers": [], "open_debt": [], "quiet_replay": []}
+        step["expected"] == {"offers": [], "open_debt": [], "quiet_replay": [], "quiet_rows": []}
         for step in retry_scans
     )
 
 
-def test_boot_offer_survives_cursor_overlap_and_only_bound_answer_clears_debt():
+def test_case17_boot_backlog_overlap_single_reminder_no_third_offer_and_closeout_restart():
     steps = _checkpoints(17)
-    assert steps["boot_backlog_written"]["expected"]["offers"] == [
-        {"row": "backlog_request", "kind": "level", "via": "boot_backlog", "attempt": 1}
-    ]
+    boot = steps["boot_backlog_written"]
     overlap = steps["first_turn_overlap"]
+    before_rem = steps["before_boot_reminder_boundary"]
+    reminder = steps["unanswered_boot_backlog_reminder"]
+    no_third = steps["beyond_boot_reminder_no_third_offer"]
+    closeout = steps["closeout_visible"]
+    restart = steps["after_closeout_restart"]
+
+    assert boot["expected"]["offers"] == [
+        {
+            "row": "backlog_request",
+            "kind": "level",
+            "via": "boot_backlog",
+            "attempt": 1,
+            "delivery_id": "deliv-17-boot-initial",
+            "delivery_reason": "initial_offer",
+        }
+    ]
     assert overlap["scan_after"] is None and overlap["visible_through"] == "backlog_request"
-    for action in ("first_turn_overlap", "receipt_visible", "wrong_nonce_visible"):
+    for action in (
+        "first_turn_overlap",
+        "receipt_visible",
+        "wrong_nonce_visible",
+        "before_boot_reminder_boundary",
+    ):
         assert steps[action]["expected"]["offers"] == []
         assert steps[action]["expected"]["open_debt"] == ["backlog_request"]
-    assert steps["bound_answer_visible"]["expected"]["open_debt"] == []
+
+    assert before_rem["at_ms"] - boot["at_ms"] == ORACLE["level_retry_after_ms"] - 1
+    assert reminder["at_ms"] - boot["at_ms"] == ORACLE["level_retry_after_ms"]
+    assert reminder["expected"]["offers"] == [
+        {
+            "row": "backlog_request",
+            "kind": "level",
+            "via": "waiter",
+            "attempt": 2,
+            "delivery_id": "deliv-17-boot-reminder-15m",
+            "delivery_reason": "timed_reminder_15m",
+        }
+    ]
+    assert reminder["expected"]["offers"][0]["delivery_id"] != boot["expected"]["offers"][0]["delivery_id"]
+
+    # Still unanswered after another 15 minutes: debt stays open without a third offer.
+    assert no_third["at_ms"] - reminder["at_ms"] == ORACLE["level_retry_after_ms"]
+    assert no_third["expected"] == {
+        "offers": [],
+        "open_debt": ["backlog_request"],
+        "quiet_replay": [],
+        "quiet_rows": [],
+    }
+
+    # Requester closeout clears debt quietly and survives an empty-cursor restart.
+    assert closeout["expected"] == {
+        "offers": [],
+        "open_debt": [],
+        "quiet_replay": [],
+        "quiet_rows": ["requester_closeout"],
+    }
+    assert restart["scan_after"] is None
+    assert restart["expected"] == {
+        "offers": [],
+        "open_debt": [],
+        "quiet_replay": [],
+        "quiet_rows": [],
+    }

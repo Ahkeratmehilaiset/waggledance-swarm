@@ -3,22 +3,23 @@
   "clock_start_utc": "2026-12-03T08:00:00.000Z",
   "authority_effect": "none",
   "plan": {
-    "section": "v4 step 1 test data cases 15â€“17",
+    "section": "v4 step 1 test data cases 15-17",
     "sha256": "5edac1f41adff4e77d4e3f19e8974de5faee925f1617777d22ff67ded297df5a"
   },
   "level_retry_after_ms": 900000,
+  "max_level_offers_per_request": 2,
   "unmeasured": [
-    "Actual waiter restart, persistence and offer delivery across a killed model turn.",
-    "Actual edge deduplication and quiet replay across waiter process restart.",
-    "Actual boot backlog writer, first-turn cursor and canonical reconciliation integration.",
-    "Live pilot and runtime timing or authority."
+    "Actual waiter restart, cursor persistence, lock/lease handling, and offer delivery across a killed model turn.",
+    "Actual delivery_id deduplication and quiet edge replay across a real waiter process restart.",
+    "Actual boot-backlog-envelope.json writer, first-turn cursor handoff, and canonical reconciliation integration.",
+    "Live pilot timing, coalescing windows, rate limits, and runtime authority."
   ],
   "scenarios": [
     {
       "case": 15,
       "name": "interrupted_turn_preserves_bound_debt_for_one_retry",
       "lane": "codex-tools-1",
-      "description": "One wake carries a self-request answer edge and a bound inbound request. A receipt and a crashed turn leave the request due. At the level retry boundary, one retry carries the edge quietly. The bound answer is the sole terminal result.",
+      "description": "One wake carries a bound inbound request and a self-request answer edge. Restart before cursor persistence redelivers with the same delivery_id; restart after cursor persistence emits no duplicate offer. A receipt and a crashed turn leave debt open. At +15 min, one timed reminder uses a distinct delivery_id and carries the edge quietly once. Beyond a second 15 min window without an answer, open debt persists with no third offer and no second quiet replay until the bound answer clears debt.",
       "canonical_rows": [
         {
           "id": "own_request",
@@ -108,7 +109,7 @@
         {
           "id": "received_ack",
           "event": {
-            "ts_utc": "2026-12-03T08:00:04.000Z",
+            "ts_utc": "2026-12-03T08:00:05.000Z",
             "agent": "codex-tools-1",
             "agent_uuid": "fixture-tools-uuid",
             "session_id": "fixture-tools-session",
@@ -135,7 +136,7 @@
         {
           "id": "bound_answer",
           "event": {
-            "ts_utc": "2026-12-03T08:15:05.000Z",
+            "ts_utc": "2026-12-03T08:30:05.000Z",
             "agent": "codex-tools-1",
             "agent_uuid": "fixture-tools-uuid",
             "session_id": "fixture-tools-session",
@@ -164,6 +165,7 @@
         {
           "action": "first_poll",
           "at_ms": 3000,
+          "cursor_persisted": false,
           "visible_through": "self_answer_edge",
           "expected": {
             "offers": [
@@ -171,74 +173,123 @@
                 "row": "pending_request",
                 "kind": "level",
                 "via": "waiter",
-                "attempt": 1
+                "attempt": 1,
+                "delivery_id": "deliv-15-pending-initial",
+                "delivery_reason": "initial_offer"
               },
               {
                 "row": "self_answer_edge",
                 "kind": "edge",
                 "via": "waiter",
-                "attempt": 1
+                "attempt": 1,
+                "delivery_id": "deliv-15-edge-initial",
+                "delivery_reason": "initial_offer"
               }
             ],
             "open_debt": [
               "pending_request"
             ],
-            "quiet_replay": []
+            "quiet_replay": [],
+            "quiet_rows": []
+          },
+          "scan_after": null
+        },
+        {
+          "action": "restart_before_cursor_save",
+          "at_ms": 4000,
+          "cursor_persisted": false,
+          "visible_through": "self_answer_edge",
+          "expected": {
+            "offers": [
+              {
+                "row": "pending_request",
+                "kind": "level",
+                "via": "waiter",
+                "attempt": 1,
+                "delivery_id": "deliv-15-pending-initial",
+                "delivery_reason": "pre_cursor_crash_redelivery"
+              },
+              {
+                "row": "self_answer_edge",
+                "kind": "edge",
+                "via": "waiter",
+                "attempt": 1,
+                "delivery_id": "deliv-15-edge-initial",
+                "delivery_reason": "pre_cursor_crash_redelivery"
+              }
+            ],
+            "open_debt": [
+              "pending_request"
+            ],
+            "quiet_replay": [],
+            "quiet_rows": []
           },
           "scan_after": null
         },
         {
           "action": "first_turn_started",
-          "at_ms": 3500,
+          "at_ms": 4500,
+          "cursor_persisted": true,
           "visible_through": "self_answer_edge",
           "expected": {
             "offers": [],
             "open_debt": [
               "pending_request"
             ],
-            "quiet_replay": []
-          }
+            "quiet_replay": [],
+            "quiet_rows": []
+          },
+          "scan_after": "self_answer_edge"
         },
         {
           "action": "interrupted_before_answer",
-          "at_ms": 5000,
+          "at_ms": 6000,
+          "cursor_persisted": true,
           "visible_through": "received_ack",
           "expected": {
             "offers": [],
             "open_debt": [
               "pending_request"
             ],
-            "quiet_replay": []
-          }
+            "quiet_replay": [],
+            "quiet_rows": []
+          },
+          "scan_after": "self_answer_edge"
         },
         {
-          "action": "waiter_restarted",
+          "action": "restart_after_cursor_save",
           "at_ms": 8000,
+          "cursor_persisted": true,
           "visible_through": "received_ack",
           "expected": {
             "offers": [],
             "open_debt": [
               "pending_request"
             ],
-            "quiet_replay": []
+            "quiet_replay": [],
+            "quiet_rows": []
           },
           "scan_after": "self_answer_edge"
         },
         {
           "action": "before_retry_boundary",
           "at_ms": 902999,
+          "cursor_persisted": true,
           "visible_through": "received_ack",
           "expected": {
             "offers": [],
             "open_debt": [
               "pending_request"
             ],
-            "quiet_replay": []
-          }
+            "quiet_replay": [],
+            "quiet_rows": []
+          },
+          "scan_after": "received_ack"
         },
         {
           "action": "retry_while_still_due",
           "at_ms": 903000,
+          "cursor_persisted": true,
           "visible_through": "received_ack",
           "expected": {
             "offers": [
@@ -246,7 +297,9 @@
                 "row": "pending_request",
                 "kind": "level",
                 "via": "waiter",
-                "attempt": 2
+                "attempt": 2,
+                "delivery_id": "deliv-15-pending-reminder-15m",
+                "delivery_reason": "timed_reminder_15m"
               }
             ],
             "open_debt": [
@@ -254,41 +307,64 @@
             ],
             "quiet_replay": [
               "self_answer_edge"
-            ]
+            ],
+            "quiet_rows": []
           },
           "scan_after": "received_ack"
         },
         {
           "action": "retry_turn_started",
           "at_ms": 903500,
+          "cursor_persisted": true,
           "visible_through": "received_ack",
           "expected": {
             "offers": [],
             "open_debt": [
               "pending_request"
             ],
-            "quiet_replay": []
-          }
+            "quiet_replay": [],
+            "quiet_rows": []
+          },
+          "scan_after": "received_ack"
+        },
+        {
+          "action": "beyond_second_retry_window_no_third_offer",
+          "at_ms": 1803000,
+          "cursor_persisted": true,
+          "visible_through": "received_ack",
+          "expected": {
+            "offers": [],
+            "open_debt": [
+              "pending_request"
+            ],
+            "quiet_replay": [],
+            "quiet_rows": []
+          },
+          "scan_after": "received_ack"
         },
         {
           "action": "bound_answer_visible",
-          "at_ms": 905000,
+          "at_ms": 1805000,
+          "cursor_persisted": true,
           "visible_through": "bound_answer",
           "expected": {
             "offers": [],
             "open_debt": [],
-            "quiet_replay": []
+            "quiet_replay": [],
+            "quiet_rows": []
           },
           "scan_after": "received_ack"
         },
         {
           "action": "after_answer_restart",
-          "at_ms": 910000,
+          "at_ms": 1810000,
+          "cursor_persisted": true,
           "visible_through": "bound_answer",
           "expected": {
             "offers": [],
             "open_debt": [],
-            "quiet_replay": []
+            "quiet_replay": [],
+            "quiet_rows": []
           },
           "scan_after": "received_ack"
         }
@@ -299,7 +375,7 @@
       "case": 16,
       "name": "self_request_answer_is_one_edge_across_restart",
       "lane": "codex-tools-1",
-      "description": "A peer's bound answer to the lane's own request wakes the lane once. A quiet notice does not create an offer. Restart rereads the same answer beyond the earlier cursor without creating answer debt or relaunching the edge.",
+      "description": "A peer's bound answer to the lane's own request and a non-request operator remark each wake the lane once. A quiet notice rides in quiet_rows without creating an offer. Restarts beyond both the 60s non-request rate window and the 15-minute reminder window stay silent without creating answer debt or reoffering edges.",
       "canonical_rows": [
         {
           "id": "own_request",
@@ -358,6 +434,24 @@
           }
         },
         {
+          "id": "operator_remark_edge",
+          "event": {
+            "ts_utc": "2026-12-03T08:00:01.200Z",
+            "agent": "operator",
+            "agent_uuid": "fixture-operator-uuid",
+            "session_id": "fixture-operator-session",
+            "run_id": "fixture-operator-run",
+            "to": "codex-tools-1",
+            "type": "message",
+            "status": "info",
+            "task_id": "fixture/wake-step1-16-remark",
+            "message": "Synthetic non-request operator remark expecting no bound reply",
+            "payload": {
+              "operator_note": true
+            }
+          }
+        },
+        {
           "id": "quiet_notice",
           "event": {
             "ts_utc": "2026-12-03T08:00:01.500Z",
@@ -380,6 +474,7 @@
         {
           "action": "first_poll",
           "at_ms": 3500,
+          "cursor_persisted": true,
           "visible_through": "quiet_notice",
           "expected": {
             "offers": [
@@ -387,44 +482,76 @@
                 "row": "self_answer_edge",
                 "kind": "edge",
                 "via": "waiter",
-                "attempt": 1
+                "attempt": 1,
+                "delivery_id": "deliv-16-edge-answer-initial",
+                "delivery_reason": "initial_offer"
+              },
+              {
+                "row": "operator_remark_edge",
+                "kind": "edge",
+                "via": "waiter",
+                "attempt": 1,
+                "delivery_id": "deliv-16-edge-remark-initial",
+                "delivery_reason": "initial_offer"
               }
             ],
             "open_debt": [],
-            "quiet_replay": []
+            "quiet_replay": [],
+            "quiet_rows": [
+              "quiet_notice"
+            ]
           },
           "scan_after": null
         },
         {
           "action": "waiter_restarted",
           "at_ms": 7000,
+          "cursor_persisted": true,
           "visible_through": "quiet_notice",
           "expected": {
             "offers": [],
             "open_debt": [],
-            "quiet_replay": []
+            "quiet_replay": [],
+            "quiet_rows": []
           },
           "scan_after": "own_request"
         },
         {
           "action": "later_poll",
           "at_ms": 13000,
+          "cursor_persisted": true,
           "visible_through": "quiet_notice",
           "expected": {
             "offers": [],
             "open_debt": [],
-            "quiet_replay": []
+            "quiet_replay": [],
+            "quiet_rows": []
           },
           "scan_after": "own_request"
         },
         {
           "action": "after_nonrequest_rate_window",
           "at_ms": 70000,
+          "cursor_persisted": true,
           "visible_through": "quiet_notice",
           "expected": {
             "offers": [],
             "open_debt": [],
-            "quiet_replay": []
+            "quiet_replay": [],
+            "quiet_rows": []
+          },
+          "scan_after": "own_request"
+        },
+        {
+          "action": "beyond_reminder_window",
+          "at_ms": 905000,
+          "cursor_persisted": true,
+          "visible_through": "quiet_notice",
+          "expected": {
+            "offers": [],
+            "open_debt": [],
+            "quiet_replay": [],
+            "quiet_rows": []
           },
           "scan_after": "own_request"
         }
@@ -435,7 +562,7 @@
       "case": 17,
       "name": "boot_backlog_overlap_keeps_debt_without_duplicate_offer",
       "lane": "codex-tools-1",
-      "description": "The boot backlog offers the pending request before the first turn. The first-turn waiter rereads the overlapping row from an empty cursor. A receipt and an answered row with the wrong nonce leave debt. An exact durable answer clears it.",
+      "description": "The boot backlog offers the pending request before turn 1. The first-turn waiter rereads the overlapping row from an empty cursor without duplicating the offer. A receipt and wrong-nonce answer leave debt open. At +15 min, one timed reminder fires via the waiter with a distinct delivery_id; beyond a second 15 min window there is no third offer. A requester closeout clears debt quietly and survives a subsequent empty-cursor restart.",
       "canonical_rows": [
         {
           "id": "backlog_request",
@@ -521,16 +648,16 @@
           }
         },
         {
-          "id": "bound_answer",
+          "id": "requester_closeout",
           "event": {
-            "ts_utc": "2026-12-03T08:00:04.800Z",
-            "agent": "codex-tools-1",
-            "agent_uuid": "fixture-tools-uuid",
-            "session_id": "fixture-tools-session",
-            "run_id": "fixture-tools-run",
-            "to": "codex-lead-1",
+            "ts_utc": "2026-12-03T08:30:05.000Z",
+            "agent": "codex-lead-1",
+            "agent_uuid": "fixture-lead-uuid",
+            "session_id": "fixture-lead-session",
+            "run_id": "fixture-lead-run",
+            "to": "codex-tools-1",
             "type": "message",
-            "status": "answered",
+            "status": "superseded",
             "task_id": "fixture/wake-step1-17-backlog_request",
             "in_reply_to_request_id": "fixture-17-backlog_request-r1",
             "in_reply_to_request_digest": "dd63cb548e8f9cf9b070ff7626cf0230194ecde0a025eaa240698a6e5c154c1f",
@@ -540,7 +667,7 @@
               "session_id": "fixture-lead-session",
               "run_id": "fixture-lead-run"
             },
-            "message": "Synthetic step 1 bound_answer",
+            "message": "Synthetic step 1 requester_closeout",
             "payload": {
               "nonce": "fixture-17-backlog_request-nonce",
               "task_revision": 1
@@ -552,6 +679,7 @@
         {
           "action": "boot_backlog_written",
           "at_ms": 3000,
+          "cursor_persisted": true,
           "visible_through": "backlog_request",
           "expected": {
             "offers": [
@@ -559,13 +687,16 @@
                 "row": "backlog_request",
                 "kind": "level",
                 "via": "boot_backlog",
-                "attempt": 1
+                "attempt": 1,
+                "delivery_id": "deliv-17-boot-initial",
+                "delivery_reason": "initial_offer"
               }
             ],
             "open_debt": [
               "backlog_request"
             ],
-            "quiet_replay": []
+            "quiet_replay": [],
+            "quiet_rows": []
           },
           "boot_backlog_rows": [
             "backlog_request"
@@ -574,52 +705,129 @@
         {
           "action": "first_turn_overlap",
           "at_ms": 3500,
+          "cursor_persisted": true,
           "visible_through": "backlog_request",
           "expected": {
             "offers": [],
             "open_debt": [
               "backlog_request"
             ],
-            "quiet_replay": []
+            "quiet_replay": [],
+            "quiet_rows": []
           },
           "scan_after": null
         },
         {
           "action": "receipt_visible",
           "at_ms": 4000,
+          "cursor_persisted": true,
           "visible_through": "received_ack",
           "expected": {
             "offers": [],
             "open_debt": [
               "backlog_request"
             ],
-            "quiet_replay": []
+            "quiet_replay": [],
+            "quiet_rows": []
           },
           "scan_after": "backlog_request"
         },
         {
           "action": "wrong_nonce_visible",
           "at_ms": 4500,
+          "cursor_persisted": true,
           "visible_through": "wrong_nonce_answer",
           "expected": {
             "offers": [],
             "open_debt": [
               "backlog_request"
             ],
-            "quiet_replay": []
+            "quiet_replay": [],
+            "quiet_rows": []
           },
           "scan_after": "received_ack"
         },
         {
-          "action": "bound_answer_visible",
-          "at_ms": 4800,
-          "visible_through": "bound_answer",
+          "action": "before_boot_reminder_boundary",
+          "at_ms": 902999,
+          "cursor_persisted": true,
+          "visible_through": "wrong_nonce_answer",
+          "expected": {
+            "offers": [],
+            "open_debt": [
+              "backlog_request"
+            ],
+            "quiet_replay": [],
+            "quiet_rows": []
+          },
+          "scan_after": "wrong_nonce_answer"
+        },
+        {
+          "action": "unanswered_boot_backlog_reminder",
+          "at_ms": 903000,
+          "cursor_persisted": true,
+          "visible_through": "wrong_nonce_answer",
+          "expected": {
+            "offers": [
+              {
+                "row": "backlog_request",
+                "kind": "level",
+                "via": "waiter",
+                "attempt": 2,
+                "delivery_id": "deliv-17-boot-reminder-15m",
+                "delivery_reason": "timed_reminder_15m"
+              }
+            ],
+            "open_debt": [
+              "backlog_request"
+            ],
+            "quiet_replay": [],
+            "quiet_rows": []
+          },
+          "scan_after": "wrong_nonce_answer"
+        },
+        {
+          "action": "beyond_boot_reminder_no_third_offer",
+          "at_ms": 1803000,
+          "cursor_persisted": true,
+          "visible_through": "wrong_nonce_answer",
+          "expected": {
+            "offers": [],
+            "open_debt": [
+              "backlog_request"
+            ],
+            "quiet_replay": [],
+            "quiet_rows": []
+          },
+          "scan_after": "wrong_nonce_answer"
+        },
+        {
+          "action": "closeout_visible",
+          "at_ms": 1805000,
+          "cursor_persisted": true,
+          "visible_through": "requester_closeout",
           "expected": {
             "offers": [],
             "open_debt": [],
-            "quiet_replay": []
+            "quiet_replay": [],
+            "quiet_rows": [
+              "requester_closeout"
+            ]
           },
           "scan_after": "wrong_nonce_answer"
+        },
+        {
+          "action": "after_closeout_restart",
+          "at_ms": 1810000,
+          "cursor_persisted": true,
+          "visible_through": "requester_closeout",
+          "expected": {
+            "offers": [],
+            "open_debt": [],
+            "quiet_replay": [],
+            "quiet_rows": []
+          },
+          "scan_after": null
         }
       ],
       "expected_final_open_debt": []

@@ -44,6 +44,13 @@ WAKE_TO_WORK_BUDGET_MS = 10_000.0
 REPLY_PUBLICATION_BUDGET_MS = 5_000.0
 EXPECTED_LANE_COUNT = 6
 
+DATABASE_START_MODES: tuple[str, ...] = (
+    "closed_database_cold_start",
+    "open_readonly_shm_connection",
+    "open_uncommitted_writer_transaction",
+)
+DEFAULT_DATABASE_START_MODE = "closed_database_cold_start"
+
 DEFAULT_LANES: tuple[str, ...] = (
     "codex-lead-1",
     "codex-tools-1",
@@ -144,6 +151,7 @@ class LaneObservation:
     reference_mismatches: tuple[str, ...]
     stage_timings_ms: Mapping[str, float | None]
     stage_status: Mapping[str, str]
+    outcome_class: str
     error: str | None
 
 
@@ -157,6 +165,76 @@ class ScenarioCheck:
     recovery_ms: float | None
     details: Mapping[str, Any]
     error: str | None = None
+
+
+def classify_reader_error(error: str | None) -> str:
+    """Deterministically classify a reader worker error string."""
+    if error is None:
+        return "ok"
+    lowered = error.lower()
+    if "database is locked" in lowered or "database table is locked" in lowered:
+        return "sqlite_busy_locked"
+    if (
+        "timeouterror" in lowered
+        or "timed out" in lowered
+        or "barrier release not observed" in lowered
+    ):
+        return "barrier_timeout"
+    if "coverageunknown" in lowered:
+        return "coverage_unknown_other"
+    return "unexpected_error"
+
+
+def classify_lane_outcome(
+    *,
+    error: str | None,
+    reference_match: bool,
+    release_to_first_task_op_ms: float | None,
+    budget_ms: float = WAKE_TO_WORK_BUDGET_MS,
+) -> str:
+    """Classify one lane's outcome into a single deterministic category."""
+    if error is not None:
+        return classify_reader_error(error)
+    if not reference_match:
+        return "reference_mismatch"
+    if (
+        release_to_first_task_op_ms is not None
+        and release_to_first_task_op_ms > budget_ms
+    ):
+        return "budget_exceeded"
+    return "ok"
+
+
+def summarize_reader_outcomes(
+    observations: Sequence[LaneObservation],
+    *,
+    expected_lanes: Sequence[str],
+) -> dict[str, Any]:
+    """Count all reader outcomes across the expected roster, including errors and missing rows."""
+    obs_by_lane = {obs.lane: obs for obs in observations}
+    counts: dict[str, int] = {}
+    failed_lanes: list[str] = []
+    succeeded = 0
+    for lane in expected_lanes:
+        obs = obs_by_lane.get(lane)
+        outcome = "missing_observation" if obs is None else obs.outcome_class
+        counts[outcome] = counts.get(outcome, 0) + 1
+        if outcome == "ok":
+            succeeded += 1
+        else:
+            failed_lanes.append(lane)
+    total = len(expected_lanes)
+    return {
+        "total_readers": total,
+        "observed_readers": len(observations),
+        "succeeded": succeeded,
+        "failed": total - succeeded,
+        "by_outcome_class": dict(sorted(counts.items())),
+        "failed_lanes": failed_lanes,
+        "all_six_accounted_for": (
+            total == EXPECTED_LANE_COUNT and sum(counts.values()) == EXPECTED_LANE_COUNT
+        ),
+    }
 
 
 def compute_deterministic_answer(
@@ -524,6 +602,11 @@ def _compare_observation_against_reference(
                 "result_ready": "failed",
                 "durable_write": "unknown_offline_fixture",
             },
+            outcome_class=classify_lane_outcome(
+                error=str(error),
+                reference_match=False,
+                release_to_first_task_op_ms=None,
+            ),
             error=str(error),
         )
 
@@ -605,6 +688,11 @@ def _compare_observation_against_reference(
             "result_ready": "measured_offline_synthetic_only",
             "durable_write": "unknown_offline_fixture",
         },
+        outcome_class=classify_lane_outcome(
+            error=None,
+            reference_match=len(mismatches) == 0,
+            release_to_first_task_op_ms=round(release_to_first_task_op_ms, 3),
+        ),
         error=None,
     )
 
@@ -617,6 +705,7 @@ def run_six_reader_benchmark(
     filler_rows: int = 2_000,
     concurrent_append: bool = True,
     barrier_timeout_s: float = 30.0,
+    database_start_mode: str = DEFAULT_DATABASE_START_MODE,
     on_before_release: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run the offline six-reader barrier benchmark on an isolated fixture."""
@@ -624,6 +713,10 @@ def run_six_reader_benchmark(
         raise ValueError("lanes must be distinct")
     if filler_rows < 0:
         raise ValueError("filler_rows must be non-negative")
+    if database_start_mode not in DATABASE_START_MODES:
+        raise ValueError(
+            f"unsupported database_start_mode {database_start_mode!r}; expected one of {DATABASE_START_MODES}"
+        )
     declared_unavailable = tuple(dict.fromkeys(unavailable_lanes))
     eligible_lanes = tuple(lane for lane in lanes if lane not in declared_unavailable)
     partial_roster = (
@@ -862,14 +955,20 @@ def run_six_reader_benchmark(
     roster_status = (
         "unmeasured_partial_roster" if partial_roster else "complete_six_lanes_offline_only"
     )
+    reader_outcome_summary = summarize_reader_outcomes(
+        observations, expected_lanes=eligible_lanes
+    )
     fixture_lookup_passed = (not partial_roster) and len(failures) == 0
 
     return {
         "schema": SCHEMA,
         "measurement_scope": "offline_fixture_lookup_only",
+        "database_start_mode": database_start_mode,
+        "ordinary_closed_start": database_start_mode == DEFAULT_DATABASE_START_MODE,
         "live_six_lane_acceptance": "unknown_offline_fixture_only",
         "six_lane_acceptance_status": roster_status,
         "fixture_lookup_passed": fixture_lookup_passed,
+        "reader_outcome_summary": reader_outcome_summary,
         "budgets_ms": {
             "wake_to_work_max_ms": WAKE_TO_WORK_BUDGET_MS,
             "reply_publication_max_ms": REPLY_PUBLICATION_BUDGET_MS,
@@ -1181,6 +1280,74 @@ def run_control_and_failure_suite(work_dir: Path) -> dict[str, Any]:
     }
 
 
+def run_closed_start_series(
+    work_dir: Path,
+    *,
+    trials: int = 5,
+    lanes: Sequence[str] = DEFAULT_LANES,
+    unavailable_lanes: Sequence[str] = (),
+    filler_rows: int = 2_000,
+    concurrent_append: bool = False,
+    barrier_timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Run N ordinary closed-database cold-start barrier trials and aggregate all reader outcomes."""
+    if trials < 1:
+        raise ValueError("trials must be >= 1")
+    per_trial: list[dict[str, Any]] = []
+    agg_counts: dict[str, int] = {}
+    trials_passed = 0
+    total_attempts = 0
+    total_succeeded = 0
+
+    for idx in range(trials):
+        trial_report = run_six_reader_benchmark(
+            work_dir / f"closed_trial_{idx}",
+            lanes=lanes,
+            unavailable_lanes=unavailable_lanes,
+            filler_rows=filler_rows,
+            concurrent_append=concurrent_append,
+            barrier_timeout_s=barrier_timeout_s,
+            database_start_mode=DEFAULT_DATABASE_START_MODE,
+        )
+        summary = trial_report["reader_outcome_summary"]
+        passed = bool(trial_report["fixture_lookup_passed"])
+        if passed:
+            trials_passed += 1
+        total_attempts += int(summary["total_readers"])
+        total_succeeded += int(summary["succeeded"])
+        for cls, count in summary["by_outcome_class"].items():
+            agg_counts[cls] = agg_counts.get(cls, 0) + int(count)
+        per_trial.append(
+            {
+                "trial_index": idx,
+                "passed": passed,
+                "reader_outcome_summary": summary,
+                "slowest_lane": trial_report["slowest_lane"],
+                "failures": trial_report["failures"],
+            }
+        )
+
+    return {
+        "schema": SCHEMA,
+        "measurement_scope": "offline_fixture_lookup_only",
+        "database_start_mode": DEFAULT_DATABASE_START_MODE,
+        "ordinary_closed_start": True,
+        "live_six_lane_acceptance": "unknown_offline_fixture_only",
+        "filler_rows": filler_rows,
+        "concurrent_append": concurrent_append,
+        "trials_run": trials,
+        "trials_passed": trials_passed,
+        "trials_failed": trials - trials_passed,
+        "all_trials_passed": trials_passed == trials,
+        "total_reader_attempts": total_attempts,
+        "total_reader_succeeded": total_succeeded,
+        "total_reader_failed": total_attempts - total_succeeded,
+        "by_outcome_class": dict(sorted(agg_counts.items())),
+        "per_trial": per_trial,
+        "explicit_unknowns": list(EXPLICIT_UNKNOWNS),
+    }
+
+
 def run_acceptance_fixture(
     work_dir: Path | None = None,
     *,
@@ -1190,6 +1357,7 @@ def run_acceptance_fixture(
     concurrent_append: bool = True,
     include_controls: bool = True,
     barrier_timeout_s: float = 30.0,
+    database_start_mode: str = DEFAULT_DATABASE_START_MODE,
 ) -> dict[str, Any]:
     """Run the full offline six-reader benchmark and optional control suite."""
     if work_dir is not None:
@@ -1201,6 +1369,7 @@ def run_acceptance_fixture(
             concurrent_append=concurrent_append,
             include_controls=include_controls,
             barrier_timeout_s=barrier_timeout_s,
+            database_start_mode=database_start_mode,
         )
     with tempfile.TemporaryDirectory(prefix="wd_wake_six_reader_") as tmp:
         return _run_in_dir(
@@ -1211,6 +1380,7 @@ def run_acceptance_fixture(
             concurrent_append=concurrent_append,
             include_controls=include_controls,
             barrier_timeout_s=barrier_timeout_s,
+            database_start_mode=database_start_mode,
         )
 
 
@@ -1223,6 +1393,7 @@ def _run_in_dir(
     concurrent_append: bool,
     include_controls: bool,
     barrier_timeout_s: float,
+    database_start_mode: str,
 ) -> dict[str, Any]:
     report = run_six_reader_benchmark(
         root / "six_reader",
@@ -1231,6 +1402,7 @@ def _run_in_dir(
         filler_rows=filler_rows,
         concurrent_append=concurrent_append,
         barrier_timeout_s=barrier_timeout_s,
+        database_start_mode=database_start_mode,
     )
     if include_controls:
         controls = run_control_and_failure_suite(root / "controls")
@@ -1254,6 +1426,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=int,
         default=2_000,
         help="Number of non-matching liveness rows in the synthetic log (default: 2000).",
+    )
+    parser.add_argument(
+        "--closed-start-trials",
+        type=int,
+        default=None,
+        help="Run N ordinary closed-database cold-start barrier trials and aggregate all reader outcomes.",
     )
     parser.add_argument(
         "--no-concurrent-append",
@@ -1282,18 +1460,35 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
-    report = run_acceptance_fixture(
-        filler_rows=args.filler_rows,
-        concurrent_append=not args.no_concurrent_append,
-        include_controls=not args.skip_controls,
-        unavailable_lanes=args.unavailable_lane,
-    )
+    if args.closed_start_trials is not None:
+        with tempfile.TemporaryDirectory(prefix="wd_wake_six_reader_series_") as tmp:
+            root = Path(tmp)
+            report = run_closed_start_series(
+                root / "series",
+                trials=args.closed_start_trials,
+                unavailable_lanes=args.unavailable_lane,
+                filler_rows=args.filler_rows,
+                concurrent_append=not args.no_concurrent_append,
+            )
+            ok = bool(report["all_trials_passed"])
+            if not args.skip_controls:
+                controls = run_control_and_failure_suite(root / "controls")
+                report["control_and_failure_suite"] = controls
+                ok = ok and bool(controls["all_passed"])
+    else:
+        report = run_acceptance_fixture(
+            filler_rows=args.filler_rows,
+            concurrent_append=not args.no_concurrent_append,
+            include_controls=not args.skip_controls,
+            unavailable_lanes=args.unavailable_lane,
+        )
+        ok = bool(report["fixture_lookup_passed"])
     encoded = json.dumps(report, indent=2, ensure_ascii=False)
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(encoded + "\n", encoding="utf-8")
     print(encoded)
-    return 0 if report["fixture_lookup_passed"] else 1
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

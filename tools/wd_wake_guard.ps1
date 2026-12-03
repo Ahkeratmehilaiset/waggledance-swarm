@@ -490,7 +490,7 @@ function Get-WdWakeGuardSnapshot {
     One pass over the lanes: probe, read, decide. Lanes is a list of objects with agent and
     folder (the folder that holds wake-waiter.lock and wake-waiter-lease.json). WorkByAgent
     maps an agent to its Work object; a missing entry means "not known". Returns every row,
-    each marked with whether its state changed since the previous pass, so a caller can
+    each marked with whether its state or grade changed since the previous pass, so a caller can
     report changes only.
     #>
     param(
@@ -531,8 +531,11 @@ function Get-WdWakeGuardSnapshot {
             -Lock $lock -LeaseResult $leaseResult -Work $work -WaiterMissingSinceUtc $Tracker.MissingSince[$agent] `
             -HeldWithEndedLeaseSinceUtc $Tracker.HeldEndedSince[$agent] `
             -ClosedOnPurpose:($ClosedOnPurpose -ccontains $agent)
-        $changed = (-not $Tracker.LastState.ContainsKey($agent)) -or ($Tracker.LastState[$agent] -cne $row.state)
-        $Tracker.LastState[$agent] = $row.state
+        # A row has changed when its state or its grade has: a quota wait that turns from info to warn must
+        # reach a caller that reports changes only. The text is left out, because the ages in it move on.
+        $mark = $row.state + '/' + $row.grade
+        $changed = (-not $Tracker.LastState.ContainsKey($agent)) -or ($Tracker.LastState[$agent] -cne $mark)
+        $Tracker.LastState[$agent] = $mark
         $row | Add-Member -NotePropertyName changed -NotePropertyValue $changed
         $rows.Add($row)
     }

@@ -445,13 +445,21 @@ $Report.first = $first; $Report.second = $second; $Report.third = $third; $Repor
 $Report.line = Get-WdWakeGuardLine -Rows $third -Width 300
 $Report.narrow = Get-WdWakeGuardLine -Rows $third -Width 60
 $Report.nothing = Get-WdWakeGuardLine -Rows @()
+# Same state, new grade: a quota wait that outlives its end time goes from info to warn and must be marked.
+$quotaLock = New-WdWakeWaiterLock -LockPath (Join-Path $root 'lane-q\wake-waiter.lock')
+$quotaArgs = @{ Tracker = (New-WdWakeGuardTracker); Lanes = @([pscustomobject]@{ agent = 'lane-q'; folder = (Join-Path $root 'lane-q') })
+                FleetRunId = '%(run)s'; BootStartedUtc = $now.AddSeconds(-3600) }
+$Report.quota = @(0, 180, 240 | ForEach-Object { (Get-WdWakeGuardSnapshot @quotaArgs -NowUtc $now.AddSeconds($_))[0] })
+$quotaLock.Dispose()
 $Report.no_identity = @(Get-WdWakeGuardSnapshot -Tracker (New-WdWakeGuardTracker) -Lanes $lanes -NowUtc $now | ForEach-Object { $_.state })
 """
 
 
 def test_snapshot_marks_changes_and_builds_one_row(host, tmp_path):
-    for lane in ('lane-a', 'lane-b', 'lane-c'):
+    for lane in ('lane-a', 'lane-b', 'lane-c', 'lane-q'):
         (tmp_path / lane).mkdir()
+    (tmp_path / 'lane-q' / 'wake-waiter-lease.json').write_text(json.dumps(changed(
+        agent='lane-q', state='quota_wait', quota_hold_until_utc='2026-12-03T12:00:05Z')), encoding='utf-8')
     (tmp_path / 'lane-a' / 'wake-waiter-lease.json').write_text(json.dumps(GOOD_LEASE), encoding='utf-8')
     # lane-c ran a waiter in this fleet run and lost it; lane-b never wrote anything.
     (tmp_path / 'lane-c' / 'wake-waiter.lock').write_bytes(b'W')
@@ -471,6 +479,8 @@ def test_snapshot_marks_changes_and_builds_one_row(host, tmp_path):
     assert states(report['third']) == [('lane-a', 'listening', False), ('lane-b', 'never_came_up', False),
                                        ('lane-c', 'no_waiter', True), bad]
     assert states(report['fourth'])[0] == ('lane-a', 'between_waiters', True)
+    assert [(row['state'], row['grade'], row['changed']) for row in report['quota']] == [
+        ('quota_wait', 'info', True), ('quota_wait', 'warn', True), ('quota_wait', 'warn', False)]
     line = report['line']
     assert line.startswith('WAKE 1/4 listening, 3 need attention | ')
     assert 'lane-b: never came up since the fleet start 65 min ago' in line

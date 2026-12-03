@@ -104,8 +104,9 @@ end is recorded; a turn with no recorded end is believed for one hour.
 All limits are parameters of `Get-WdWakeGuardState`. The defaults are the working values for
 the shadow run and can be changed there.
 
-`Get-WdWakeGuardSnapshot` does one pass over the lanes and marks each row with `changed`, so a
-caller can report changes only. `Get-WdWakeGuardLine` builds the one row, for example:
+`Get-WdWakeGuardSnapshot` does one pass over the lanes and marks each row with `changed` when
+its state or its grade differs from the previous pass, so a caller can report changes only
+and still sees a row that goes from info to warn within one state. `Get-WdWakeGuardLine` builds the one row, for example:
 
 ```
 WAKE 4/6 listening, 1 need attention | lane-c: NO WAITER for 5 min, 2 waiting, oldest 9 min | lane-b: waits for quota until 15:16Z

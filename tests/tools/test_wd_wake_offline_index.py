@@ -1,0 +1,332 @@
+# SPDX-License-Identifier: BUSL-1.1
+"""Synthetic evidence comparison for the unwired offline wake index."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import datetime, timezone
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import sqlite3
+import sys
+from threading import Event
+from time import perf_counter_ns
+
+import pytest
+
+from tools import wd_wake_offline_index as index
+from tools.bridge_next_action import _open_requests_for_agent
+from waggledance.core.bridge_log_reader import BridgeReadStatus, read_bridge_log
+
+
+LANES = ("codex-lead-1", "codex-tools-1", "fable-5",
+         "claude-rco-1", "claude-rco-2", "gemini-build-1")
+
+
+def _paths(tmp_path):
+    log = tmp_path / "events.jsonl"
+    generation = tmp_path / "generation.json"
+    generation.write_text('{"generation":"fixture-g1"}', encoding="utf-8")
+    return tmp_path / "index.sqlite", log, generation
+
+
+def _wire(rows):
+    return b"".join(json.dumps(row, ensure_ascii=False).encode("utf-8") + b"\n" for row in rows)
+
+
+def _identity(lane):
+    return dict(agent_uuid=f"{lane}-uuid", session_id=f"{lane}-session", run_id=f"{lane}-run")
+
+
+def _request(lane, suffix="r1"):
+    request_id = f"{lane}-{suffix}"
+    return dict(
+        agent="operator", **_identity("operator"), to=lane, type="message", status="requested",
+        task_id=f"fixture/{lane}", ts_utc="2026-12-03T11:00:00Z", request_id=request_id,
+        request_digest=f"digest-{request_id}", expected_responders={lane: _identity(lane)},
+        payload={"task_revision": 1, "nonce": f"nonce-{request_id}"},
+    )
+
+
+def _reply(request, *, nonce=None):
+    lane = request["to"]
+    return dict(
+        agent=lane, **_identity(lane), to=request["agent"], type="message", status="answered",
+        task_id=request["task_id"], ts_utc="2026-12-03T11:01:00Z",
+        in_reply_to_request_id=request["request_id"],
+        in_reply_to_request_digest=request["request_digest"],
+        in_reply_to_requester={"agent": request["agent"], **_identity("operator")},
+        payload={"task_revision": request["payload"]["task_revision"],
+                 "nonce": request["payload"]["nonce"] if nonce is None else nonce},
+    )
+
+
+def _lookup(paths, boundary, request):
+    return index.lookup(*paths, boundary, request_id=request["request_id"],
+                        revision=request["payload"]["task_revision"], responder=request["to"])
+
+
+def _canonical(log, generation):
+    result = read_bridge_log(log, generation_path=generation,
+                             max_bytes=32 * 1024**2, max_rows=50_000)
+    assert result.status == BridgeReadStatus.OK, result.reason
+    return result.rows, result.bytes_read
+
+
+def _is_closed(rows, request):
+    return not any(row.get("request_id") == request["request_id"]
+                   for row in _open_requests_for_agent(agent=request["to"], events=rows))
+
+
+def test_scoped_evidence_matches_canonical_binding_and_queue(tmp_path):
+    paths = _paths(tmp_path)
+    db, log, generation = paths
+    request = _request(LANES[1])
+    task = request["task_id"]
+    hold = dict(agent="operator", type="decision", status="hold", task_id=task,
+                ts_utc="2026-12-03T10:59:50Z")
+    objection = dict(agent="claude-rco-1", type="finding", status="changes_requested",
+                     task_id=task, ts_utc="2026-12-03T11:00:10Z")
+    replacement = _request(LANES[1], "r2")
+    replacement.update(task_id="fixture/replacement", ts_utc="2026-12-03T11:00:20Z")
+    replacement["payload"]["replaces"] = request["request_id"]
+    cancel = dict(agent="operator", type="decision", status="cancelled", task_id=task,
+                  in_reply_to_request_id=request["request_id"], ts_utc="2026-12-03T11:00:30Z")
+    wrong_reply = _reply(request, nonce="wrong nonce")
+    retry = dict(request, ts_utc="2026-12-03T11:00:01Z")
+    long_notice = {"type": "message", "message": 'Finnish: kiintiö "palautuu" ' * 500}
+    log.write_bytes(_wire((hold, request, retry, long_notice, objection, replacement, cancel, wrong_reply)))
+    cold = index.publish(*paths)
+    assert cold.indexed_rows == 8
+    assert _lookup(paths, cold.boundary, request).accepted_pending is None
+
+    entry = index.AcceptedEntry(request["request_id"], 1, request["to"], "a" * 64)
+    capture = index.AcceptedCapture(cold.boundary.log, (entry, entry))
+    with_queue = index.publish(*paths, accepted=capture)
+    assert with_queue.indexed_rows == 0
+    initial = _lookup(paths, with_queue.boundary, request)
+    assert initial.request.event == request
+    assert [row.event for row in initial.controls] == [hold, objection, replacement, cancel]
+    assert [row.event for row in initial.reply_candidates] == [cancel, wrong_reply]
+    assert initial.accepted_pending == ("a" * 64,)
+    rows, _ = _canonical(log, generation)
+    assert initial.closed == _is_closed(rows, request) is False
+    assert _lookup(paths, with_queue.boundary, replacement).accepted_pending == ()
+
+    reply = _reply(request)
+    with log.open("ab") as stream:
+        stream.write(_wire((reply,)))
+    later = index.publish(*paths)
+    assert later.indexed_rows == 1
+    current = _lookup(paths, later.boundary, request)
+    rows, _ = _canonical(log, generation)
+    assert current.closed == _is_closed(rows, request) is True
+    assert current.reply_candidates[-1].event == reply
+    assert _lookup(paths, with_queue.boundary, request) == initial
+
+    with sqlite3.connect(db) as connection:
+        plan = connection.execute(
+            "EXPLAIN QUERY PLAN SELECT offset FROM targets WHERE request_id=? AND revision=? "
+            "AND responder=? AND offset < ? ORDER BY offset LIMIT 1025",
+            (request["request_id"], "1", request["to"], with_queue.boundary.log.offset),
+        ).fetchall()
+    assert "SEARCH targets USING PRIMARY KEY" in str(plan)
+
+
+@pytest.mark.parametrize("change", ["partial", "replace", "rewrite", "generation"])
+def test_changed_capture_fails_closed(tmp_path, change):
+    paths = _paths(tmp_path)
+    _, log, generation = paths
+    request = _request(LANES[1])
+    log.write_bytes(_wire((request,)))
+    current = index.publish(*paths)
+    if change == "partial":
+        with log.open("ab") as stream:
+            stream.write(b'{"unfinished":')
+        with pytest.raises(index.CoverageUnknown, match="partial"):
+            index.publish(*paths)
+        assert _lookup(paths, current.boundary, request).request.event == request
+        return
+    if change == "replace":
+        swapped = tmp_path / "swapped"
+        swapped.write_bytes(log.read_bytes())
+        os.replace(swapped, log)
+    elif change == "rewrite":
+        old = log.read_bytes()
+        new = old.replace(b'"requested"', b'"requestedX"', 1).replace(b'"message"', b'"messag"', 1)
+        assert len(new) == len(old)
+        log.write_bytes(new)
+    else:
+        generation.write_text('{"generation":"fixture-g2"}', encoding="utf-8")
+    with pytest.raises(index.CoverageUnknown):
+        index.publish(*paths)
+    with pytest.raises(index.CoverageUnknown):
+        _lookup(paths, current.boundary, request)
+
+
+def test_wrong_boundary_revision_conflict_and_overflow_have_no_fallback(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _, log, _ = paths
+    request = _request(LANES[1])
+    log.write_bytes(_wire((request,)))
+    original = index.publish(*paths)
+    with pytest.raises(index.CoverageUnknown, match="exact request"):
+        index.lookup(*paths, original.boundary, request_id=request["request_id"],
+                     revision=True, responder=request["to"])
+    with pytest.raises(index.CoverageUnknown, match="boundary"):
+        _lookup(paths, replace(original.boundary, snapshot_id=987), request)
+    with pytest.raises(index.CoverageUnknown, match="accepted queue capture"):
+        index.publish(*paths, accepted=index.AcceptedCapture(
+            replace(original.boundary.log, offset=0), (),
+        ))
+    with log.open("ab") as stream:
+        stream.write(_wire((dict(request, message="conflicting same ID"),)))
+    conflict = index.publish(*paths)
+    with pytest.raises(index.CoverageUnknown, match="ambiguous"):
+        _lookup(paths, conflict.boundary, request)
+    monkeypatch.setattr(index, "MAX_EVIDENCE_ROWS", 1)
+    with pytest.raises(index.CoverageUnknown, match="row bound"):
+        _lookup(paths, conflict.boundary, request)
+    assert _lookup(paths, original.boundary, request).request.event == request
+
+
+def _peak_rss():
+    if sys.platform != "win32":
+        import resource
+
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return rss if sys.platform == "darwin" else rss * 1024
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [
+            ("size", wintypes.DWORD), ("faults", wintypes.DWORD),
+            ("peak", ctypes.c_size_t), ("working", ctypes.c_size_t),
+            ("quota_peak_paged", ctypes.c_size_t), ("quota_paged", ctypes.c_size_t),
+            ("quota_peak_nonpaged", ctypes.c_size_t), ("quota_nonpaged", ctypes.c_size_t),
+            ("pagefile", ctypes.c_size_t), ("peak_pagefile", ctypes.c_size_t),
+        ]
+
+    current_process = ctypes.WinDLL("kernel32").GetCurrentProcess
+    current_process.restype = wintypes.HANDLE
+    memory_info = ctypes.WinDLL("psapi").GetProcessMemoryInfo
+    memory_info.argtypes = (wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD)
+    counters = Counters()
+    counters.size = ctypes.sizeof(counters)
+    if not memory_info(current_process(), ctypes.byref(counters), counters.size):
+        raise OSError("GetProcessMemoryInfo failed")
+    return counters.peak
+
+
+def _read_worker(paths, boundary, request, ready, release, output):
+    ready.put(request["to"])
+    if not release.wait(25):
+        raise TimeoutError("reader release not observed")
+    try:
+        start = perf_counter_ns()
+        result = _lookup(paths, boundary, request)
+        middle = perf_counter_ns()
+        warm = _lookup(paths, boundary, request)
+        end = perf_counter_ns()
+        assert result == warm
+        output.put(dict(lane=request["to"], pid=os.getpid(), request_id=result.request.event["request_id"],
+                        closed=result.closed, pending=result.accepted_pending,
+                        canonical_bytes=result.canonical_bytes_read,
+                        cold_ms=(middle - start) / 1e6, warm_ms=(end - middle) / 1e6,
+                        cold_finished_ns=middle,
+                        peak_rss_bytes=_peak_rss()))
+    except Exception as exc:
+        output.put({"lane": request["to"], "error": repr(exc)})
+
+
+def test_six_processes_read_same_boundary_during_append(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _, log, generation = paths
+    requests = [_request(lane) for lane in LANES]
+    filler = ({"type": "liveness", "task_id": "unrelated", "message": "a" * 400, "seq": i}
+              for i in range(20_000))
+    with log.open("wb") as stream:
+        stream.write(_wire(requests))
+        for row in filler:
+            stream.write(_wire((row,)))
+    start = perf_counter_ns()
+    cold = index.publish(*paths)
+    build_ms = (perf_counter_ns() - start) / 1e6
+    expected_queue = {
+        request["to"]: (f"{i:064x}",) if i % 2 == 0 else ()
+        for i, request in enumerate(requests)
+    }
+    queue_capture = index.AcceptedCapture(cold.boundary.log, tuple(
+        index.AcceptedEntry(request["request_id"], 1, request["to"], digest)
+        for request in requests for digest in expected_queue[request["to"]]
+    ))
+    publication = index.publish(*paths, accepted=queue_capture)
+    assert publication.indexed_rows == 0
+    canonical, full_bytes = _canonical(log, generation)
+    started, commit = Event(), Event()
+    original = index._publish_accepted
+
+    def pause_publication(db, boundary, accepted):
+        assert db.in_transaction
+        started.set()
+        if not commit.wait(30):
+            raise TimeoutError("publication test did not release writer")
+        original(db, boundary, accepted)
+
+    monkeypatch.setattr(index, "_publish_accepted", pause_publication)
+    with log.open("ab") as stream:
+        stream.write(_wire(_reply(request) for request in requests))
+
+    ctx = multiprocessing.get_context("spawn")
+    ready, output, release = ctx.Queue(), ctx.Queue(), ctx.Event()
+    readers = [ctx.Process(target=_read_worker, args=(paths, publication.boundary, request,
+                                                    ready, release, output))
+               for request in requests]
+    initial_release = ""
+    try:
+        for reader in readers:
+            reader.start()
+        assert {ready.get(timeout=25) for _ in readers} == set(LANES)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(index.publish, *paths)
+            try:
+                assert started.wait(25), "writer did not reach uncommitted transaction"
+                initial_release = datetime.now(timezone.utc).isoformat()
+                release_ns = perf_counter_ns()
+                release.set()
+                observations = [output.get(timeout=25) for _ in readers]
+            finally:
+                commit.set()
+            appended = pending.result(timeout=30)
+    finally:
+        release.set()
+        commit.set()
+        for reader in readers:
+            if reader.pid is not None:
+                reader.join(timeout=3)
+                if reader.is_alive():
+                    reader.terminate()
+                    reader.join(timeout=3)
+    assert all(reader.exitcode == 0 for reader in readers)
+    assert appended.indexed_rows == 6
+    found = {row["lane"]: row for row in observations}
+    assert set(found) == set(LANES)
+    for request in requests:
+        result = found[request["to"]]
+        assert "error" not in result, result
+        assert result["request_id"] == request["request_id"]
+        assert result["closed"] == _is_closed(canonical, request) is False
+        assert result["pending"] == expected_queue[request["to"]]
+        result["release_to_read_ms"] = (result.pop("cold_finished_ns") - release_ns) / 1e6
+        assert result["release_to_read_ms"] >= result["cold_ms"]
+        assert 0 < result["canonical_bytes"] < 4096 and result["peak_rss_bytes"] > 0
+        assert _lookup(paths, appended.boundary, request).closed is True
+    assert len({row["pid"] for row in observations}) == 6
+    print(json.dumps(dict(released_utc=initial_release, writer_initial_ms=build_ms,
+                          writer_initial_bytes=cold.canonical_bytes_read,
+                          writer_append_bytes=appended.canonical_bytes_read,
+                          canonical_full_read_bytes=full_bytes, indexed_full_reads=0,
+                          readers=sorted(observations, key=lambda row: row["lane"]))))

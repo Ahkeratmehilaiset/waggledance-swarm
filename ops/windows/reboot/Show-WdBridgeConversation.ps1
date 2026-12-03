@@ -132,6 +132,25 @@ function Get-WdConversationPayloadField {
     return ''
 }
 
+function Get-WdConversationResultField {
+    # A field of payload.result, the place where a bound reply written with a result object
+    # carries its pr and head. Read for the reply verdict of the action log only: formal
+    # decisions, the quality line and the FOR YOU strip keep the top-level payload rule.
+    param($Event, [string[]] $Names)
+    if ($null -eq $Event -or $null -eq $Event.PSObject.Properties['payload']) { return '' }
+    $payload = $Event.PSObject.Properties['payload'].Value
+    if ($null -eq $payload -or $payload -is [string] -or $payload -is [ValueType]) { return '' }
+    $result = $payload.PSObject.Properties['result']
+    if ($null -eq $result -or $result.Value -isnot [Management.Automation.PSCustomObject]) { return '' }
+    foreach ($name in $Names) {
+        $property = $result.Value.PSObject.Properties[$name]
+        if ($null -eq $property -or $null -eq $property.Value) { continue }
+        $value = $property.Value
+        if ($value -is [string] -or $value -is [int] -or $value -is [long]) { return [string]$value }
+    }
+    return ''
+}
+
 function Get-WdConversationUtc {
     param($Event)
     $property = if ($null -ne $Event) { $Event.PSObject.Properties['ts_utc'] } else { $null }
@@ -367,9 +386,16 @@ function Get-WdConversationForYouLines {
 # The action log: per lane, outcomes the bridge can prove (verified identity, each counted once
 # by a key), a five-minute spark trail for the last hour, a state, and a quality line in words.
 # Bookkeeping (heartbeats, acks, renewals, closeouts, monitor re-arms, plain info rows) never
-# counts, and local work without a bridge row is not seen.
+# counts, and local work without a bridge row is not seen. An answer is a real bound answer
+# that names no PR head (once per request and lane) or an unbound row with status answered
+# (once per row); a bound reply that names a PR and a head, at the top level of its payload or
+# in its result object, is a verdict. The second count covers only the rows this window has
+# read, so it is labelled with the time of the first one until the window has a full day.
 # Every recognized reviewer has a fixed row, the backup RCO3 included, so the block never shifts
 # when a lane posts its first row.
+# The most outcomes kept per lane. Outcomes older than a day go first; if a lane still has more,
+# the oldest go and both counts of that lane say "or more" while a dropped one is in their span.
+$script:WdConversationOutcomeLimit = 2048
 $script:WdConversationLanes = @(
     @{ Agent = 'codex-lead-1'; Label = 'LEAD'; Color = 'Cyan' }
     @{ Agent = 'codex-tools-1'; Label = 'TOOLS'; Color = 'Green' }
@@ -389,7 +415,7 @@ function New-WdConversationActionLog {
             Agent = $lane.Agent; Label = $lane.Label; Color = $lane.Color
             Outcomes = [Collections.Generic.List[object]]::new(); LastRow = $null; LastOutcome = $null
             Claim = ''; Requests = [ordered]@{}; Catches = [long]0; Misses = [long]0
-            Rounds = [long]0; Merged = [long]0
+            Rounds = [long]0; Merged = [long]0; Dropped = $null
         }
     }
     [pscustomobject]@{
@@ -397,7 +423,7 @@ function New-WdConversationActionLog {
         Seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         SeenOrder = [Collections.Generic.Queue[string]]::new()
         Passes = [ordered]@{}; Objections = [ordered]@{}; Heads = @{}
-        HeadOrder = [ordered]@{}; HeadSeq = [long]0
+        HeadOrder = [ordered]@{}; HeadSeq = [long]0; FirstRow = $null
     }
 }
 
@@ -451,6 +477,7 @@ function Update-WdConversationActionLog {
     $at = Get-WdConversationUtc $Event
     if ($null -eq $at) { return }
     if ($null -eq $lane.LastRow -or $at -gt $lane.LastRow) { $lane.LastRow = $at }
+    if ($null -eq $Log.FirstRow -or $at -lt $Log.FirstRow) { $Log.FirstRow = $at }
     $task = Get-WdConversationField $Event 'task_id'
     $pr = Get-WdConversationPayloadField $Event @('pr', 'pr_number')
     if ($pr -cnotmatch '^[1-9][0-9]{0,6}$') { $pr = '' }
@@ -486,6 +513,20 @@ function Update-WdConversationActionLog {
         while ($lane.Requests.Count -gt 16) { $lane.Requests.RemoveAt(0) }
     }
     $replyTo = Get-WdConversationField $Event 'in_reply_to_request_id'
+    # A bound reply may carry its pr and head in the result object; the top level wins per field.
+    $replyPr = $pr
+    $replyHead = $head
+    if ($replyTo -and -not ($pr -and $head)) {
+        $nested = Get-WdConversationResultField $Event @('pr', 'pr_number')
+        if (-not $replyPr -and $nested -cmatch '^[1-9][0-9]{0,6}$') { $replyPr = $nested }
+        $nested = (Get-WdConversationResultField $Event @('head', 'exact_head', 'head_sha')).ToLowerInvariant()
+        if (-not $replyHead -and $nested -cmatch '^[0-9a-f]{40}$') { $replyHead = $nested }
+    }
+    # A renewal named in the result object re-binds an earlier reply verdict the same way.
+    $replyRenewal = $replyTo -and [bool](Get-WdConversationResultField $Event @('renewal_of'))
+    # Whether this row opens or closes a request of its own lane, read before the request table
+    # below changes: a lane's row on its own request is never its answer.
+    $ownRequest = $replyTo -and $lane.Requests.Contains($replyTo)
     if ($status -ceq 'superseded' -and $replyTo) {
         # A requester closeout ends the wait on that request.
         foreach ($other in $Log.Lanes.Values) { if ($other.Requests.Contains($replyTo)) { $other.Requests.Remove($replyTo) } }
@@ -499,7 +540,7 @@ function Update-WdConversationActionLog {
     $renewal = [bool](Get-WdConversationPayloadField $Event @('renewal_of'))
     $isObjection = (Get-WdConversationObjector $agent) -and
         ($kind -eq 'finding' -or $status -in @('changes_requested', 'rco_reject', 'rco_fail', 'review_failed'))
-    if ($renewal) {
+    if ($renewal -or $replyRenewal) {
         $outcome = ''
     } elseif ($kind -ceq 'decision' -and $pr -and $head -and
         $status -cin @('rco_pass', 'changes_requested', 'rco_reject', 'rco_fail', 'review_failed', 'build_consensus_pass')) {
@@ -510,13 +551,22 @@ function Update-WdConversationActionLog {
         $outcome = 'test'; $key = "test|$agent|$pr|$head"
     } elseif ($kind -ceq 'done' -and $task) {
         $outcome = 'done'; $key = "done|$agent|$task"
-    } elseif ($replyTo -and $pr -and $head -and $status -cin @('answered', 'done', 'accepted', 'rejected')) {
-        # A bound reply is work only when it gives a verdict at a PR head; acknowledgements and
-        # discussion replies are not counted.
-        $outcome = 'verdict'; $key = "verdict|$agent|reply|$pr|$head"
+    } elseif ($replyTo -and $replyPr -and $replyHead -and $author -cne $agent -and
+        $status -cin @('answered', 'done', 'accepted', 'rejected')) {
+        # A bound reply that names a PR head is a verdict on it. The author's own reply on its
+        # own task is not a verdict on its own work.
+        $outcome = 'verdict'; $key = "verdict|$agent|reply|$replyPr|$replyHead"
     } elseif ($author -ceq $agent -and $pr -and $head) {
         # The author's own row naming a new head of its PR: a pushed head.
         $outcome = 'head'; $key = "head|$pr|$head"
+    } elseif ($replyTo -and -not $ownRequest -and $kind -cin @('message', 'decision') -and
+        $status -cne 'superseded' -and (Test-WdConversationAnswerRow $Event)) {
+        # A real bound answer that names no PR head: receipts, progress notes and new asks are
+        # not answers, and each request counts once per lane.
+        $outcome = 'answer'; $key = "answer|$agent|$replyTo"
+    } elseif (-not $replyTo -and $kind -ceq 'message' -and $status -ceq 'answered' -and $task) {
+        # A result posted without a request to bind to; the row time makes a replay the same row.
+        $outcome = 'answer'; $key = "answer|$agent|$task|$($at.Ticks)"
     }
     if ($replyTo -and (Test-WdConversationAnswerRow $Event)) {
         # Only a real answer from a lane the request named ends that lane's part of the wait.
@@ -528,7 +578,14 @@ function Update-WdConversationActionLog {
     }
     if ($outcome -and (Add-WdConversationActionKey $Log $key)) {
         $lane.Outcomes.Add([pscustomobject]@{ At = $at; Kind = $outcome })
-        while ($lane.Outcomes.Count -gt 512) { $lane.Outcomes.RemoveAt(0) }
+        while ($lane.Outcomes.Count -gt 1 -and ($at - $lane.Outcomes[0].At).TotalMinutes -ge 1440) {
+            $lane.Outcomes.RemoveAt(0)
+        }
+        while ($lane.Outcomes.Count -gt $script:WdConversationOutcomeLimit) {
+            $gone = $lane.Outcomes[0].At
+            if ($null -eq $lane.Dropped -or $gone -gt $lane.Dropped) { $lane.Dropped = $gone }
+            $lane.Outcomes.RemoveAt(0)
+        }
         if ($null -eq $lane.LastOutcome -or $at -gt $lane.LastOutcome) { $lane.LastOutcome = $at }
     }
 
@@ -584,12 +641,17 @@ function Get-WdConversationActionLines {
     param($Log, [DateTime] $Now)
     $lines = [Collections.Generic.List[object]]::new()
     $lines.Add([pscustomobject]@{ Color = 'DarkGray'
-        Text = 'ACTIONS last hour, 5-minute trail | outcomes from verified bridge rows; local work without a row is not counted' })
+        Text = 'ACTIONS last hour, 5-minute trail | outcomes from verified bridge rows this window has read; local work without a row is not counted' })
+    # The second count is not a full day until the window has read one.
+    $span = 'since start'
+    if ($null -ne $Log.FirstRow) {
+        $span = if (($Now - $Log.FirstRow).TotalMinutes -ge 1440) { '24h' } else { "since $(Format-WdConversationClock $Log.FirstRow)" }
+    }
     foreach ($lane in $Log.Lanes.Values) {
         $buckets = New-Object int[] 12
         $hour = 0
         $day = 0
-        $kinds = [ordered]@{ head = 0; verdict = 0; test = 0; done = 0 }
+        $kinds = [ordered]@{ head = 0; verdict = 0; test = 0; done = 0; answer = 0 }
         foreach ($outcome in $lane.Outcomes) {
             $age = ($Now - $outcome.At).TotalMinutes
             if ($age -lt 0 -or $age -ge 1440) { continue }
@@ -602,6 +664,10 @@ function Get-WdConversationActionLines {
         $trail = -join ($buckets | ForEach-Object { if ($_ -eq 0) { '.' } elseif ($_ -eq 1) { ':' } else { '*' } })
         $parts = foreach ($name in @($kinds.Keys)) { if ($kinds[$name] -gt 0) { "$($kinds[$name]) $name" } }
         $counts = if ($hour -gt 0) { $parts -join ' ' } else { 'no outcome' }
+        # A dropped outcome inside a span makes that count a lower bound, and it says so.
+        $droppedAge = if ($null -ne $lane.Dropped) { ($Now - $lane.Dropped).TotalMinutes } else { -1 }
+        $hourMore = if ($droppedAge -ge 0 -and $droppedAge -lt 60) { ' or more' } else { '' }
+        $dayMore = if ($droppedAge -ge 0 -and $droppedAge -lt 1440) { ' or more' } else { '' }
         $open = @($lane.Requests.Values | Where-Object { $_.Expected -gt 0 -and $_.Replies.Count -lt $_.Expected })
         $state = if ($lane.Claim) { "on a claim: $(ConvertTo-WdConversationText $lane.Claim 60)" }
             elseif ($open.Count -gt 0) {
@@ -627,7 +693,7 @@ function Get-WdConversationActionLines {
         if ($hour -eq 0 -and -not $lane.Claim) { $color = 'DarkGray' }
         $label = $lane.Label.PadRight(6)
         $lines.Add([pscustomobject]@{ Color = $color
-            Text = "$label $trail$new | $counts 1h, $day 24h | $state$quality" })
+            Text = "$label $trail$new | $counts$hourMore 1h, $day$dayMore $span | $state$quality" })
     }
     return $lines.ToArray()
 }
@@ -646,6 +712,58 @@ function Get-WdConversationLaneStyle {
         '^grok-'         { @{ Lane='grok-scout-1';   Vendor='GR'; Role='GROK';   Color='DarkCyan';    Voting=$false }; break }
         default          { @{ Lane='';               Vendor='';   Role='OTHER'; Color='Gray';        Voting=$false } }
     }
+}
+
+# Colour names stay the sixteen console names everywhere in this file. Two of them are too close
+# to common backgrounds (measured 2026-12-03: in the classic Windows PowerShell console
+# DarkMagenta is the background itself and Magenta has a contrast of 2.5 to 1; in Windows
+# Terminal they have 2.4 and 3.2), so a console that takes 24-bit colour sequences draws them in
+# a lighter shade. Everywhere, a colour equal to the console background is replaced, so no row
+# is drawn in the background colour in any sixteen-colour scheme.
+$script:WdConversationShades = @{ DarkMagenta = @(165, 170, 255); Magenta = @(245, 130, 235) }
+$script:WdConversationShadeHost = $null
+
+function Test-WdConversationShadeHost {
+    # True when this host is a console that processes 24-bit colour sequences. Decided once.
+    if ($null -ne $script:WdConversationShadeHost) { return $script:WdConversationShadeHost }
+    $supported = $false
+    try {
+        $property = $Host.UI.PSObject.Properties['SupportsVirtualTerminal']
+        $supported = $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsOutputRedirected -and
+            $null -ne $property -and $property.Value -eq $true
+    } catch { $supported = $false }
+    $script:WdConversationShadeHost = $supported
+    return $supported
+}
+
+function Resolve-WdConversationColor {
+    # The named colour to draw with, and the 24-bit shade when one applies. Background and
+    # ShadeHost are parameters for the tests; the defaults ask the console.
+    param([string] $Color, [string] $Background = '', $ShadeHost = $null)
+    if (-not $Background) {
+        # Only a real console has a background to avoid; captured output keeps the names.
+        try { if (-not [Console]::IsOutputRedirected) { $Background = [string][Console]::BackgroundColor } }
+        catch { $Background = '' }
+    }
+    if ($null -eq $ShadeHost) { $ShadeHost = Test-WdConversationShadeHost }
+    $shade = $null
+    if ($ShadeHost -and $script:WdConversationShades.ContainsKey($Color)) { $shade = $script:WdConversationShades[$Color] }
+    $name = $Color
+    if ($name -eq $Background) {
+        $name = if ($Background -in @('Gray', 'White', 'Yellow', 'Cyan')) { 'Black' } else { 'Gray' }
+    }
+    [pscustomobject]@{ Name = $name; Shade = $shade }
+}
+
+function Write-WdConversationHostLine {
+    # One stream line in its colour; every coloured stream line of the viewer is written here.
+    param([AllowEmptyString()] [string] $Text, [string] $Color = 'Gray')
+    $resolved = Resolve-WdConversationColor $Color
+    if ($null -ne $resolved.Shade) {
+        $escape = [char]27
+        $Text = "$escape[38;2;$($resolved.Shade -join ';')m$Text$escape[39m"
+    }
+    Write-Host $Text -ForegroundColor $resolved.Name
 }
 
 function Format-WdConversationLaneName {
@@ -741,7 +859,7 @@ function Write-WdConversationEvent {
     param($Event)
     if (Get-WdConversationSuppression $Event) { return }
     $line = Format-WdConversationEvent $Event
-    Write-Host $line.Text -ForegroundColor $line.Color
+    Write-WdConversationHostLine $line.Text $line.Color
 }
 
 function New-WdConversationView {
@@ -780,7 +898,7 @@ function Add-WdConversationLine {
     param($View, [string] $Text, [string] $Color = 'Gray')
     if ($View.Interactive) {
         Add-WdConversationEntry $View ([pscustomobject]@{ Text=$Text; Color=$Color; AlwaysVisible=$true })
-    } else { Write-Host $Text -ForegroundColor $Color }
+    } else { Write-WdConversationHostLine $Text $Color }
 }
 
 function Add-WdConversationEntry {
@@ -851,10 +969,17 @@ function ConvertTo-WdConversationCellText {
 function Write-WdConversationScreenLine {
     param([int] $Y, [string] $Text, [string] $Color, [int] $Width, [int] $X = 0)
     $savedColor = [Console]::ForegroundColor
+    $resolved = Resolve-WdConversationColor $Color
     try {
         [Console]::SetCursorPosition($X, $Y)
-        [Console]::ForegroundColor = [ConsoleColor]$Color
-        [Console]::Write((ConvertTo-WdConversationCellText $Text $Width))
+        [Console]::ForegroundColor = [ConsoleColor]$resolved.Name
+        $cells = ConvertTo-WdConversationCellText $Text $Width
+        if ($null -ne $resolved.Shade) {
+            # The sequences take no cells, so the line keeps its width.
+            $escape = [char]27
+            $cells = "$escape[38;2;$($resolved.Shade -join ';')m$cells$escape[39m"
+        }
+        [Console]::Write($cells)
     } finally { [Console]::ForegroundColor = $savedColor }
 }
 
@@ -923,9 +1048,9 @@ function Show-WdConversationFrame {
         $View.Interactive = $false
         $View.Controls = $false
         $View.Paused = $false
-        Write-Host '[viewer] Interactive display unavailable; continuing plain stream without keyboard controls.' -ForegroundColor Yellow
+        Write-WdConversationHostLine '[viewer] Interactive display unavailable; continuing plain stream without keyboard controls.' 'Yellow'
         foreach ($line in $View.Entries) {
-            if (Test-WdConversationEntryVisible $View $line) { Write-Host $line.Text -ForegroundColor $line.Color }
+            if (Test-WdConversationEntryVisible $View $line) { Write-WdConversationHostLine $line.Text $line.Color }
         }
         $View.Entries.Clear()
         $View.RecentObjections.Clear()
@@ -1008,14 +1133,14 @@ function Invoke-WdConversationLoop {
                     }
                     if (Test-WdConversationEntryVisible $view $line) {
                         $view.Counts.visible++
-                        if (-not $view.Interactive) { Write-Host $line.Text -ForegroundColor $line.Color }
+                        if (-not $view.Interactive) { Write-WdConversationHostLine $line.Text $line.Color }
                     } else { $view.Counts.filter++ }
                 }
                 if (-not $view.Interactive) {
                     $strip = @(Get-WdConversationForYouLines $view.ForYou)
                     $stripText = ($strip | ForEach-Object { $_.Text }) -join "`n"
                     if ($stripText -cne $view.ForYouText) {
-                        foreach ($line in $strip) { Write-Host $line.Text -ForegroundColor $line.Color }
+                        foreach ($line in $strip) { Write-WdConversationHostLine $line.Text $line.Color }
                         $view.ForYouText = $stripText
                     }
                 }
@@ -1072,7 +1197,7 @@ function Invoke-WdConversationLoop {
         }
     }
     if ($view.Interactive) { [Console]::WriteLine() }
-    Write-Host (Get-WdConversationSummary $view) -ForegroundColor Gray
+    Write-WdConversationHostLine (Get-WdConversationSummary $view) 'Gray'
 }
 
 function Start-WdBridgeConversation {
@@ -1088,11 +1213,11 @@ function Start-WdBridgeConversation {
         try { $acquired = $mutex.WaitOne(0) }
         catch [Threading.AbandonedMutexException] { $acquired = $true }
         if (-not $acquired) {
-            Write-Host '[viewer] A bridge conversation viewer is already open for this runtime.' -ForegroundColor Gray
+            Write-WdConversationHostLine '[viewer] A bridge conversation viewer is already open for this runtime.' 'Gray'
             return
         }
         try { $Host.UI.RawUI.WindowTitle = 'WD Bridge Conversation' }
-        catch { Write-Host '[viewer] Window title unavailable in this host.' -ForegroundColor Gray }
+        catch { Write-WdConversationHostLine '[viewer] Window title unavailable in this host.' 'Gray' }
         $resolvedReader = Resolve-WdConversationReader $ReaderPath
         . $resolvedReader
         Invoke-WdConversationLoop -EventsPath (Join-Path $normalizedRoot 'shared/events.jsonl') `

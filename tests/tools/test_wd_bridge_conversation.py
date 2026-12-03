@@ -862,3 +862,103 @@ def test_a_backup_reviewer_objection_blocks_ready_and_its_pass_only_retires_it(r
         decision("claude-rco-3", "rco_pass", "2026-12-02T11:01:00Z", dict(pr=2243, head=HEAD_B)),
     ])
     assert strip(run_view(runtime, extra="-PlainText")) == []
+
+
+def colour_cases(shell, script):
+    command = (f". {quote(SCRIPT)} -RuntimeRoot {quote(ROOT)} -PlainText\n" + script)
+    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command],
+                            cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("shell", SHELLS or [None])
+def test_no_colour_is_ever_drawn_on_itself_and_weak_colours_get_a_shade(shell):
+    # Operator screen 2026-12-03: the classic Windows PowerShell console has DarkMagenta as its
+    # background, and Gemini rows were drawn in DarkMagenta: present, and unreadable.
+    used = sorted(set(re.findall(r"Color\s*=\s*'([A-Za-z]+)'", SCRIPT.read_text(encoding="utf-8"))))
+    assert {"DarkMagenta", "Magenta", "DarkGray", "Gray", "White", "Red"} <= set(used)
+    rows = colour_cases(shell, r"""
+$out = foreach ($background in [Enum]::GetNames([ConsoleColor])) {
+    foreach ($color in 'USED'.Split(',')) {
+        foreach ($shadeHost in $true, $false) {
+            $r = Resolve-WdConversationColor -Color $color -Background $background -ShadeHost $shadeHost
+            @{ background=$background; color=$color; host=$shadeHost; name=$r.Name; shade=@($r.Shade) -join ',' }
+        }
+    }
+}
+ConvertTo-Json @($out) -Compress
+""".replace("USED", ",".join(used)))
+    assert len(rows) == 16 * len(used) * 2
+    names = {"Black", "DarkBlue", "DarkGreen", "DarkCyan", "DarkRed", "DarkMagenta", "DarkYellow", "Gray",
+             "DarkGray", "Blue", "Green", "Cyan", "Red", "Magenta", "Yellow", "White"}
+    shades = {"DarkMagenta": "165,170,255", "Magenta": "245,130,235"}
+    for case in rows:
+        assert case["name"] in names and case["name"] != case["background"], case
+        # A colour that is not the background keeps its name.
+        if case["color"] != case["background"]:
+            assert case["name"] == case["color"], case
+        assert case["shade"] == (shades.get(case["color"], "") if case["host"] else ""), case
+    classic = {(c["color"], c["host"]): c for c in rows if c["background"] == "DarkMagenta"}
+    assert classic[("DarkMagenta", False)]["name"] == "Gray"
+    assert classic[("DarkMagenta", True)]["shade"] == "165,170,255"
+    assert [c["name"] for c in rows if c["color"] == c["background"] == "Gray"] == ["Black", "Black"]
+
+
+@pytest.mark.parametrize("shell", SHELLS or [None])
+def test_captured_output_keeps_plain_text_and_the_colour_names(shell):
+    # A stream that is not a console gets no colour sequence and no replaced name, whatever
+    # console the test was started from.
+    out = colour_cases(shell, r"""
+function Write-Host { param($Object, $ForegroundColor) $script:seen += @(@{ text=[string]$Object; color=[string]$ForegroundColor }) }
+$script:seen = @()
+Write-WdConversationHostLine 'gemini row' 'DarkMagenta'
+Write-WdConversationHostLine 'rco2 row' 'Magenta'
+Write-WdConversationHostLine '' 'Gray'
+ConvertTo-Json @{ seen=$script:seen; host=(Test-WdConversationShadeHost) } -Compress -Depth 4
+""")
+    assert out["host"] is False
+    assert out["seen"] == [dict(text="gemini row", color="DarkMagenta"), dict(text="rco2 row", color="Magenta"),
+                           dict(text="", color="Gray")]
+
+
+def test_every_coloured_line_goes_through_the_one_writer():
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert source.count("Write-Host ") == 1 and "Write-Host $Text -ForegroundColor $resolved.Name" in source
+    assert source.count("[Console]::ForegroundColor = [ConsoleColor]$resolved.Name") == 1
+    assert "[ConsoleColor]$Color" not in source
+
+
+# The two palettes a row is drawn on. CLASSIC is the colour table read from the operator's live
+# monitor window on 2026-12-03 (Windows PowerShell 5.1 console: background is colour 5, the
+# default text is colour 6); TERMINAL is the Windows Terminal default scheme on its black.
+PALETTE_NAMES = ["Black", "DarkBlue", "DarkGreen", "DarkCyan", "DarkRed", "DarkMagenta", "DarkYellow", "Gray",
+                 "DarkGray", "Blue", "Green", "Cyan", "Red", "Magenta", "Yellow", "White"]
+CLASSIC = [(12, 12, 12), (0, 55, 218), (19, 161, 14), (58, 150, 221), (197, 15, 31), (1, 36, 86), (238, 237, 240),
+           (204, 204, 204), (118, 118, 118), (59, 120, 255), (22, 198, 12), (97, 214, 214), (231, 72, 86),
+           (180, 0, 158), (249, 241, 165), (242, 242, 242)]
+TERMINAL = CLASSIC[:5] + [(136, 23, 152), (193, 156, 0)] + CLASSIC[7:]
+
+
+def contrast(first, second):
+    def luminance(rgb):
+        parts = [c / 255 for c in rgb]
+        parts = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in parts]
+        return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+    high, low = sorted((luminance(first), luminance(second)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+@pytest.mark.parametrize("shell", SHELLS or [None])
+def test_every_colour_in_use_is_readable_on_both_measured_backgrounds(shell):
+    used = sorted(set(re.findall(r"Color\s*=\s*'([A-Za-z]+)'", SCRIPT.read_text(encoding="utf-8"))))
+    shades = colour_cases(shell, "ConvertTo-Json $script:WdConversationShades -Compress")
+    assert sorted(shades) == ["DarkMagenta", "Magenta"]
+    for palette, background in ((CLASSIC, CLASSIC[5]), (TERMINAL, TERMINAL[0])):
+        table = dict(zip(PALETTE_NAMES, palette))
+        # Without a shade the two weak colours fail, which is why they have one.
+        assert contrast(table["DarkMagenta"], background) < 3 and contrast(table["Magenta"], background) < 3.3
+        for name in used:
+            drawn = tuple(shades.get(name, table[name]))
+            assert contrast(drawn, background) >= 3, (name, drawn, background)
+    assert contrast(tuple(shades["DarkMagenta"]), CLASSIC[5]) > 7

@@ -979,6 +979,29 @@ function Get-WdConversationKey {
     return ''
 }
 
+function Test-WdConversationKeyWaiting {
+    return [Console]::KeyAvailable
+}
+
+function Wait-WdConversationPoll {
+    param($View, [int] $Milliseconds)
+    # While the quit question is on the screen the keyboard is looked at every 100 ms, so an
+    # answer is taken within its five seconds under any poll interval. A waiting key ends the
+    # wait early, and the time not waited is returned: the loop takes the key in a turn that
+    # reads no log and waits the rest, so the log is read at the configured interval as before.
+    # With no question on the screen the wait is one sleep.
+    $left = $Milliseconds
+    while ($left -gt 100 -and $View.Controls -and (Test-WdConversationQuitAsked $View.QuitAsked)) {
+        Start-Sleep -Milliseconds 100 | Out-Null
+        $left -= 100
+        $waiting = $false
+        try { $waiting = [bool](Test-WdConversationKeyWaiting) } catch { $waiting = $false }
+        if ($waiting) { return $left }
+    }
+    if ($left -gt 0) { Start-Sleep -Milliseconds $left | Out-Null }
+    return 0
+}
+
 function Test-WdConversationQuitAsked {
     param($Asked)
     if ($null -eq $Asked) { return $false }
@@ -1151,6 +1174,7 @@ function Invoke-WdConversationLoop {
     $replayRows = [Math]::Max(1, $Tail)
     $lastDiagnostic = ''
     $iteration = 0
+    $owed = 0
     $view = New-WdConversationView
     Add-WdConversationLine $view "[viewer] Bounded context: last $Tail physical rows; then new discussion. Heartbeat/liveness, wake and message receipts/ACK hidden. No task authority. Counts are sampled read observations, including replay; not unique events or productive work."
     while ($Iterations -eq 0 -or $iteration -lt $Iterations) {
@@ -1176,9 +1200,13 @@ function Invoke-WdConversationLoop {
             }
         }
         if ($view.Quit) { break }
-        if ($view.Paused) {
+        # A turn that only takes keys: the viewer is paused, or a key ended the last wait early
+        # and the rest of the poll interval is still owed before the log is read again.
+        if ($view.Paused -or $owed -gt 0) {
             Show-WdConversationFrame $view
-            if ($Iterations -eq 0 -or $iteration -lt $Iterations) { Start-Sleep -Milliseconds $PollMs }
+            $wait = if ($owed -gt 0) { $owed } else { $PollMs }
+            $owed = 0
+            if ($Iterations -eq 0 -or $iteration -lt $Iterations) { $owed = Wait-WdConversationPoll $view $wait }
             continue
         }
         try {
@@ -1270,8 +1298,9 @@ function Invoke-WdConversationLoop {
             $lastDiagnostic = 'reader_error'
         }
         Show-WdConversationFrame $view
+        $owed = 0
         if ($Iterations -eq 0 -or $iteration -lt $Iterations) {
-            Start-Sleep -Milliseconds $PollMs
+            $owed = Wait-WdConversationPoll $view $PollMs
         }
     }
     if ($view.Interactive) { [Console]::WriteLine() }

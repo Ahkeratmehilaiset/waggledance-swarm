@@ -1117,3 +1117,114 @@ Invoke-WdConversationLoop -EventsPath 'unused-ordinary-fixture' -Tail 40 -PollMs
     assert [(frame["poll"], frame["asked"], frame["left"]) for frame in report["frames"]] == [
         (0, False, 1), (1, False, 0), (2, False, 1), (3, False, 0), (4, False, 17), (5, False, 1),
         (6, False, 0), (7, False, 0), (8, True, 0)]
+
+
+QUIT_CLOCK_FIXTURE = r"""
+function Write-Host { param($Object, $ForegroundColor) }
+$global:view = New-WdConversationView
+$global:view.Interactive = $false
+$global:view.Controls = $true
+$global:clock = 0
+$global:sleeps = [Collections.Generic.List[int]]::new()
+$global:reads = [Collections.Generic.List[int]]::new()
+$global:frames = [Collections.Generic.List[object]]::new()
+$global:pending = [Collections.Generic.Queue[object]]::new()
+foreach ($press in @(KEYS)) { $global:pending.Enqueue($press) }
+function New-WdConversationView { return $global:view }
+function Test-WdConversationKeyWaiting { return $global:pending.Count -gt 0 -and $global:pending.Peek().at -le $global:clock }
+function Get-WdConversationKey {
+    if (-not (Test-WdConversationKeyWaiting)) { return '' }
+    return [string]$global:pending.Dequeue().key
+}
+# The fixture clock: a sleep moves it on, and the quit question gets older by the same time.
+function Start-Sleep {
+    param($Milliseconds)
+    $global:clock += $Milliseconds
+    $global:sleeps.Add([int]$Milliseconds)
+    if ($null -ne $global:view.QuitAsked) { $global:view.QuitAsked = $global:view.QuitAsked.AddMilliseconds(-$Milliseconds) }
+}
+function Read-BridgeEventTail {
+    param($Path, $MaxLines, $MaxBytes)
+    $global:reads.Add($global:clock)
+    return [pscustomobject]@{status='OK'; reason='no_rows'; rows=@();
+        candidate_cursor=[pscustomobject]@{offset=1; file_identity='ordinary-fixture'; generation=$null}; snapshot_length=1}
+}
+function Read-BridgeEventDelta {
+    param($Path, $Cursor, $MaxRows, $MaxBytes)
+    $global:reads.Add($global:clock)
+    return [pscustomobject]@{status='OK'; reason='no_rows'; rows=@(); candidate_cursor=$Cursor; snapshot_length=1}
+}
+function Show-WdConversationFrame {
+    param($View)
+    $global:frames.Add(@{at=$global:clock; asked=(Test-WdConversationQuitAsked $View.QuitAsked)})
+}
+Invoke-WdConversationLoop -EventsPath 'unused-ordinary-fixture' -Tail 40 -PollMs POLL -Iterations TURNS
+@{quit=$global:view.Quit; clock=$global:clock; reads=@($global:reads.ToArray()); sleeps=@($global:sleeps.ToArray());
+    frames=@($global:frames.ToArray()); left=$global:pending.Count} | ConvertTo-Json -Depth 5 -Compress
+"""
+
+
+def run_quit_clock(runtime, keys, poll, turns):
+    presses = ", ".join(f"@{{at={at}; key='{key}'}}" for at, key in keys)
+    return run_view_functions(runtime, QUIT_CLOCK_FIXTURE.replace("KEYS", presses).replace("POLL", str(poll))
+                              .replace("TURNS", str(turns)))
+
+
+def test_the_quit_answer_is_taken_in_time_under_a_long_poll_interval(runtime):
+    # GitHub review thread and Lead, 2026-12-03: with a poll interval of five seconds or more the
+    # next key read came after the five seconds of the question, so Y never closed the window.
+    # Q is read at 0 ms and the question drawn; Y is pressed 1.2 s later, under a 6 s interval.
+    report = run_quit_clock(runtime, [(0, "Q"), (1200, "Y")], poll=6000, turns=5)
+    assert report["quit"] is True and report["clock"] == 1200 and report["left"] == 0
+    assert report["sleeps"] == [100] * 12
+    # The log was read once, at the start: the turn that took the Y read nothing.
+    assert report["reads"] == [0]
+    assert [(frame["at"], frame["asked"]) for frame in report["frames"]] == [(0, True)]
+
+
+def test_a_key_during_the_quit_question_does_not_move_the_log_reads(runtime):
+    # L at 700 ms withdraws the question in a turn that reads no log; the rest of the interval
+    # is waited in one sleep, and the log is read again at 6000 ms and at 12000 ms.
+    report = run_quit_clock(runtime, [(0, "Q"), (700, "L")], poll=6000, turns=4)
+    assert report["quit"] is False and report["left"] == 0
+    assert report["sleeps"] == [100] * 7 + [5300, 6000]
+    assert report["reads"] == [0, 6000, 12000]
+    assert [(frame["at"], frame["asked"]) for frame in report["frames"]] == [
+        (0, True), (700, False), (6000, False), (12000, False)]
+
+
+def test_an_unanswered_quit_question_runs_out_and_the_interval_is_kept(runtime):
+    # No answer: the keyboard is looked at for the five seconds of the question, then the rest of
+    # the interval is one sleep. A Y after that closes nothing.
+    report = run_quit_clock(runtime, [(0, "Q"), (5600, "Y")], poll=6000, turns=2)
+    assert report["quit"] is False and report["left"] == 0
+    # The question's own five seconds run on the real clock too, so the last piece or two may
+    # already fall into the closing sleep; the sum and the read times are exact.
+    pieces, rest = report["sleeps"][:-1], report["sleeps"][-1]
+    assert set(pieces) == {100} and 40 <= len(pieces) <= 50 and rest == 6000 - 100 * len(pieces)
+    assert report["reads"] == [0, 6000] and report["clock"] == 6000
+    # Q kept down while the question is asked: every piece of the wait ends early, the question
+    # is asked again each time, nothing closes, and the log is still read at 6000 ms.
+    held = [(0, "Q")] + [(100 * n, "Q") for n in range(1, 60)]
+    report = run_quit_clock(runtime, held, poll=6000, turns=61)
+    assert report["quit"] is False
+    assert report["reads"][:2] == [0, 6000] and report["sleeps"][:59] == [100] * 59
+    # Keys that arrive together while the question is on the screen never close: Q and Y at once.
+    report = run_quit_clock(runtime, [(0, "Q"), (800, "Q"), (800, "Y")], poll=6000, turns=3)
+    assert report["quit"] is False and report["left"] == 0
+    # Without a question the wait is one sleep of the whole interval, as before.
+    report = run_quit_clock(runtime, [(0, "L"), (300, "Y")], poll=6000, turns=2)
+    assert report["quit"] is False and report["sleeps"] == [6000] and report["reads"] == [0, 6000]
+
+
+def test_the_quit_answer_is_taken_in_time_while_paused(runtime):
+    # Tools: the paused turn sleeps the same interval. P and Q at 0 ms, Y 1.2 s later, 6 s interval.
+    report = run_quit_clock(runtime, [(0, "P"), (0, "Q"), (1200, "Y")], poll=6000, turns=5)
+    assert report["quit"] is True and report["clock"] == 1200 and report["sleeps"] == [100] * 12
+    assert report["reads"] == [] and [(frame["at"], frame["asked"]) for frame in report["frames"]] == [(0, True)]
+    # Another key while paused withdraws the question; the paused turns keep the interval.
+    report = run_quit_clock(runtime, [(0, "P"), (0, "Q"), (700, "L")], poll=6000, turns=4)
+    assert report["quit"] is False and report["reads"] == [] and report["left"] == 0
+    assert report["sleeps"] == [100] * 7 + [5300, 6000]
+    assert [(frame["at"], frame["asked"]) for frame in report["frames"]] == [
+        (0, True), (700, False), (6000, False), (12000, False)]

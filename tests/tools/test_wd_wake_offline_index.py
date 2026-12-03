@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
@@ -78,6 +80,43 @@ def _canonical(log, generation):
 def _is_closed(rows, request):
     return not any(row.get("request_id") == request["request_id"]
                    for row in _open_requests_for_agent(agent=request["to"], events=rows))
+
+
+def test_lookup_waits_for_short_wal_startup_lock(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    request = _request(LANES[0])
+    paths[1].write_bytes(_wire((request,)))
+    boundary = index.publish(*paths).boundary
+    ready = Event()
+    check_schema = index._check_schema
+
+    def signal_schema_read(db):
+        ready.set()
+        check_schema(db)
+
+    monkeypatch.setattr(index, "_check_schema", signal_schema_read)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with closing(sqlite3.connect(paths[0], isolation_level=None)) as locker:
+            locker.execute("PRAGMA locking_mode=EXCLUSIVE")
+            locker.execute("BEGIN EXCLUSIVE")
+            pending = pool.submit(_lookup, paths, boundary, request)
+            assert ready.wait(5)
+            with pytest.raises(FutureTimeoutError):
+                pending.result(timeout=0.05)
+        assert pending.result(timeout=5) == _lookup(paths, boundary, request)
+
+
+def test_lookup_refuses_coverage_if_wal_startup_stays_locked(tmp_path):
+    paths = _paths(tmp_path)
+    request = _request(LANES[0])
+    paths[1].write_bytes(_wire((request,)))
+    boundary = index.publish(*paths).boundary
+
+    with closing(sqlite3.connect(paths[0], isolation_level=None)) as locker:
+        locker.execute("PRAGMA locking_mode=EXCLUSIVE")
+        locker.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(index.CoverageUnknown, match="offline index unavailable: database is locked"):
+            _lookup(paths, boundary, request)
 
 
 def test_scoped_evidence_matches_canonical_binding_and_queue(tmp_path):

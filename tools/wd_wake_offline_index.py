@@ -47,6 +47,7 @@ MAX_ACCEPTED_ROWS = 4096
 RETAINED_BOUNDARIES = 4
 SCHEMA_VERSION = 2
 APPLICATION_ID = 0x57445749
+SQLITE_STARTUP_TIMEOUT_SECONDS = 0.25
 CONTROL_STATUSES = frozenset({
     "hold", "held", "hold_released", "unhold", "cancelled", "canceled",
     "replaced", "superseded", "withdrawn", "closed", "rco_fail",
@@ -218,7 +219,10 @@ def _digest_prefix(stream: BinaryIO, size: int) -> Any:
 def _connect(path: Path, *, writer: bool) -> Iterator[sqlite3.Connection]:
     try:
         uri = path.resolve().as_uri() + ("?mode=rwc" if writer else "?mode=ro")
-        with closing(sqlite3.connect(uri, uri=True, timeout=0, isolation_level=None)) as db:
+        # A cold WAL index gives its first connection a short exclusive recovery lock.
+        with closing(sqlite3.connect(
+            uri, uri=True, timeout=SQLITE_STARTUP_TIMEOUT_SECONDS, isolation_level=None,
+        )) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA foreign_keys=ON")
@@ -246,6 +250,7 @@ def _begin_publication(db: sqlite3.Connection) -> None:
     if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
         raise CoverageUnknown("WAL is unavailable for independent reader snapshots")
     db.execute("BEGIN IMMEDIATE")
+    db.execute("PRAGMA busy_timeout=0")
     if db.execute("PRAGMA application_id").fetchone()[0] == 0:
         for statement in SCHEMA:
             db.execute(statement)
@@ -442,8 +447,9 @@ def lookup(
     request_id, responder, revision_key = _key(request_id), _key(responder), _revision(revision)
     log_boundary = boundary.log
     with _connect(index, writer=False) as db:
-        _check_schema(db)
         db.execute("BEGIN")
+        _check_schema(db)
+        db.execute("PRAGMA busy_timeout=0")
         published = db.execute(
             "SELECT * FROM boundaries WHERE snapshot_id=?", (boundary.snapshot_id,),
         ).fetchone()

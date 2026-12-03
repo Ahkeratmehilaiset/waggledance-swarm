@@ -1067,3 +1067,53 @@ Invoke-WdConversationLoop -EventsPath 'unused-ordinary-fixture' -Tail 40 -PollMs
     assert report["quit"] is True and report["poll"] == 5
     assert [(frame["poll"], frame["asked"]) for frame in report["frames"]] == [
         (0, True), (1, False), (2, False), (3, False), (4, True)]
+
+
+def test_input_queued_behind_the_quit_question_cannot_answer_it(runtime):
+    # Lead, round 5: one batch of 16 Q and a Y, then no input. The turn reads 16 keys, so the Y
+    # fell into the next turn and closed the window, although it was queued before the question
+    # was drawn. A turn that ends with its key budget used up withdraws the question.
+    report = run_view_functions(runtime, r"""
+function Write-Host { param($Object, $ForegroundColor) }
+$global:view = New-WdConversationView
+$global:view.Interactive = $false
+$global:view.Controls = $true
+$global:poll = 0
+$global:keyPoll = -1
+$global:keys = @(('Q' * 16 + 'Y'), '', ('P' * 15 + 'QY'), '', ('P' * 16 + 'Q' * 16 + 'Y'), '', '', '', 'Q', 'Y')
+$global:pending = [Collections.Generic.Queue[string]]::new()
+$global:frames = [Collections.Generic.List[object]]::new()
+function New-WdConversationView { return $global:view }
+function Get-WdConversationKey {
+    if ($global:keyPoll -ne $global:poll) {
+        $global:keyPoll = $global:poll
+        foreach ($press in ([string]$global:keys[$global:poll]).ToCharArray()) { $global:pending.Enqueue([string]$press) }
+    }
+    if ($global:pending.Count -eq 0) { return '' }
+    return $global:pending.Dequeue()
+}
+function Start-Sleep { param($Milliseconds) $global:poll++ }
+function Read-BridgeEventTail {
+    param($Path, $MaxLines, $MaxBytes)
+    return [pscustomobject]@{status='OK'; reason='no_rows'; rows=@();
+        candidate_cursor=[pscustomobject]@{offset=1; file_identity='ordinary-fixture'; generation=$null}; snapshot_length=1}
+}
+function Read-BridgeEventDelta {
+    param($Path, $Cursor, $MaxRows, $MaxBytes)
+    return [pscustomobject]@{status='OK'; reason='no_rows'; rows=@(); candidate_cursor=$Cursor; snapshot_length=1}
+}
+function Show-WdConversationFrame {
+    param($View)
+    $global:frames.Add(@{poll=$global:poll; asked=(Test-WdConversationQuitAsked $View.QuitAsked); left=$global:pending.Count})
+}
+Invoke-WdConversationLoop -EventsPath 'unused-ordinary-fixture' -Tail 40 -PollMs 100 -Iterations 10
+@{quit=$global:view.Quit; poll=$global:poll; frames=@($global:frames.ToArray())} | ConvertTo-Json -Depth 5 -Compress
+""")
+    # Poll 0: 16 Q read, the Y left behind, no question shown. Poll 1: that Y answers nothing.
+    # Poll 2: Q as the 16th key with Y behind it. Poll 4: 33 keys over three turns, Q last in
+    # the second turn. Only the Q of poll 8, with nothing behind it, is asked, and the Y of
+    # poll 9 closes.
+    assert report["quit"] is True and report["poll"] == 9
+    assert [(frame["poll"], frame["asked"], frame["left"]) for frame in report["frames"]] == [
+        (0, False, 1), (1, False, 0), (2, False, 1), (3, False, 0), (4, False, 17), (5, False, 1),
+        (6, False, 0), (7, False, 0), (8, True, 0)]

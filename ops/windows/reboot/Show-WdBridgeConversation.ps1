@@ -991,7 +991,8 @@ function Update-WdConversationControl {
     # The window closes when the viewer ends, so one stray key must not end it: Q only asks,
     # and Y closes, within five seconds and only in a later turn of the loop than the Q, so the
     # question has been drawn before any answer counts. Any other key withdraws the question.
-    # Keys that arrive together (a Q kept down, pasted text, a full input buffer) never close.
+    # Keys that arrive together (a Q kept down, pasted text, a full input buffer) never close:
+    # the loop withdraws the question when a turn ends with input still unread.
     $asked = $View.QuitAsked
     $View.QuitAsked = $null
     switch ($Key) {
@@ -1158,11 +1159,16 @@ function Invoke-WdConversationLoop {
         $view.Turn = $iteration
         if ($view.Controls) {
             try {
+                $drained = $false
                 for ($keyCount = 0; $keyCount -lt 16; $keyCount++) {
                     $key = Get-WdConversationKey
-                    if (-not $key) { break }
+                    if (-not $key) { $drained = $true; break }
                     Update-WdConversationControl $view $key
                 }
+                # The quit question stands only when the input was empty behind it. With the
+                # key budget of this turn used up, keys queued before the question was drawn
+                # may follow in the next turn, and none of them may answer it.
+                if (-not $drained) { $view.QuitAsked = $null }
             } catch {
                 $view.Controls = $false
                 $view.Paused = $false

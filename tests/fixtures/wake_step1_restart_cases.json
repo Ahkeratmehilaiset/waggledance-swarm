@@ -1,0 +1,628 @@
+{
+  "schema": "wd.test-fixture.wake-step1-restart.v1",
+  "clock_start_utc": "2026-12-03T08:00:00.000Z",
+  "authority_effect": "none",
+  "plan": {
+    "section": "v4 step 1 test data cases 15â€“17",
+    "sha256": "5edac1f41adff4e77d4e3f19e8974de5faee925f1617777d22ff67ded297df5a"
+  },
+  "level_retry_after_ms": 900000,
+  "unmeasured": [
+    "Actual waiter restart, persistence and offer delivery across a killed model turn.",
+    "Actual edge deduplication and quiet replay across waiter process restart.",
+    "Actual boot backlog writer, first-turn cursor and canonical reconciliation integration.",
+    "Live pilot and runtime timing or authority."
+  ],
+  "scenarios": [
+    {
+      "case": 15,
+      "name": "interrupted_turn_preserves_bound_debt_for_one_retry",
+      "lane": "codex-tools-1",
+      "description": "One wake carries a self-request answer edge and a bound inbound request. A receipt and a crashed turn leave the request due. At the level retry boundary, one retry carries the edge quietly. The bound answer is the sole terminal result.",
+      "canonical_rows": [
+        {
+          "id": "own_request",
+          "event": {
+            "ts_utc": "2026-12-03T08:00:00.000Z",
+            "agent": "codex-tools-1",
+            "agent_uuid": "fixture-tools-uuid",
+            "session_id": "fixture-tools-session",
+            "run_id": "fixture-tools-run",
+            "to": "fable-5",
+            "type": "message",
+            "status": "requested",
+            "task_id": "fixture/wake-step1-15-own_request",
+            "request_id": "fixture-15-own_request-r1",
+            "request_digest": "56294febe8344e6a52cdbbfd9d7a6037e483fb6d227464886cb459aa5a534667",
+            "message": "Synthetic step 1 own_request request",
+            "expected_responders": {
+              "fable-5": {
+                "agent_uuid": "fixture-fable-uuid",
+                "session_id": "fixture-fable-session",
+                "run_id": "fixture-fable-run"
+              }
+            },
+            "payload": {
+              "nonce": "fixture-15-own_request-nonce",
+              "task_revision": 1,
+              "request_lifecycle": "wd.request-lifecycle.p1"
+            }
+          }
+        },
+        {
+          "id": "pending_request",
+          "event": {
+            "ts_utc": "2026-12-03T08:00:00.500Z",
+            "agent": "codex-lead-1",
+            "agent_uuid": "fixture-lead-uuid",
+            "session_id": "fixture-lead-session",
+            "run_id": "fixture-lead-run",
+            "to": "codex-tools-1",
+            "type": "message",
+            "status": "requested",
+            "task_id": "fixture/wake-step1-15-pending_request",
+            "request_id": "fixture-15-pending_request-r1",
+            "request_digest": "bf620f9362a8ffa5ac484e60b38950d13203e442453a7c64fb0ae22f63c52186",
+            "message": "Synthetic step 1 pending_request request",
+            "expected_responders": {
+              "codex-tools-1": {
+                "agent_uuid": "fixture-tools-uuid",
+                "session_id": "fixture-tools-session",
+                "run_id": "fixture-tools-run"
+              }
+            },
+            "payload": {
+              "nonce": "fixture-15-pending_request-nonce",
+              "task_revision": 1,
+              "request_lifecycle": "wd.request-lifecycle.p1"
+            }
+          }
+        },
+        {
+          "id": "self_answer_edge",
+          "event": {
+            "ts_utc": "2026-12-03T08:00:01.000Z",
+            "agent": "fable-5",
+            "agent_uuid": "fixture-fable-uuid",
+            "session_id": "fixture-fable-session",
+            "run_id": "fixture-fable-run",
+            "to": "codex-tools-1",
+            "type": "message",
+            "status": "answered",
+            "task_id": "fixture/wake-step1-15-own_request",
+            "in_reply_to_request_id": "fixture-15-own_request-r1",
+            "in_reply_to_request_digest": "56294febe8344e6a52cdbbfd9d7a6037e483fb6d227464886cb459aa5a534667",
+            "in_reply_to_requester": {
+              "agent": "codex-tools-1",
+              "agent_uuid": "fixture-tools-uuid",
+              "session_id": "fixture-tools-session",
+              "run_id": "fixture-tools-run"
+            },
+            "message": "Synthetic step 1 self_answer_edge",
+            "payload": {
+              "nonce": "fixture-15-own_request-nonce",
+              "task_revision": 1
+            }
+          }
+        },
+        {
+          "id": "received_ack",
+          "event": {
+            "ts_utc": "2026-12-03T08:00:04.000Z",
+            "agent": "codex-tools-1",
+            "agent_uuid": "fixture-tools-uuid",
+            "session_id": "fixture-tools-session",
+            "run_id": "fixture-tools-run",
+            "to": "codex-lead-1",
+            "type": "message",
+            "status": "received",
+            "task_id": "fixture/wake-step1-15-pending_request",
+            "in_reply_to_request_id": "fixture-15-pending_request-r1",
+            "in_reply_to_request_digest": "bf620f9362a8ffa5ac484e60b38950d13203e442453a7c64fb0ae22f63c52186",
+            "in_reply_to_requester": {
+              "agent": "codex-lead-1",
+              "agent_uuid": "fixture-lead-uuid",
+              "session_id": "fixture-lead-session",
+              "run_id": "fixture-lead-run"
+            },
+            "message": "Synthetic step 1 received_ack",
+            "payload": {
+              "nonce": "fixture-15-pending_request-nonce",
+              "task_revision": 1
+            }
+          }
+        },
+        {
+          "id": "bound_answer",
+          "event": {
+            "ts_utc": "2026-12-03T08:15:05.000Z",
+            "agent": "codex-tools-1",
+            "agent_uuid": "fixture-tools-uuid",
+            "session_id": "fixture-tools-session",
+            "run_id": "fixture-tools-run",
+            "to": "codex-lead-1",
+            "type": "message",
+            "status": "answered",
+            "task_id": "fixture/wake-step1-15-pending_request",
+            "in_reply_to_request_id": "fixture-15-pending_request-r1",
+            "in_reply_to_request_digest": "bf620f9362a8ffa5ac484e60b38950d13203e442453a7c64fb0ae22f63c52186",
+            "in_reply_to_requester": {
+              "agent": "codex-lead-1",
+              "agent_uuid": "fixture-lead-uuid",
+              "session_id": "fixture-lead-session",
+              "run_id": "fixture-lead-run"
+            },
+            "message": "Synthetic step 1 bound_answer",
+            "payload": {
+              "nonce": "fixture-15-pending_request-nonce",
+              "task_revision": 1
+            }
+          }
+        }
+      ],
+      "checkpoints": [
+        {
+          "action": "first_poll",
+          "at_ms": 3000,
+          "visible_through": "self_answer_edge",
+          "expected": {
+            "offers": [
+              {
+                "row": "pending_request",
+                "kind": "level",
+                "via": "waiter",
+                "attempt": 1
+              },
+              {
+                "row": "self_answer_edge",
+                "kind": "edge",
+                "via": "waiter",
+                "attempt": 1
+              }
+            ],
+            "open_debt": [
+              "pending_request"
+            ],
+            "quiet_replay": []
+          },
+          "scan_after": null
+        },
+        {
+          "action": "first_turn_started",
+          "at_ms": 3500,
+          "visible_through": "self_answer_edge",
+          "expected": {
+            "offers": [],
+            "open_debt": [
+              "pending_request"
+            ],
+            "quiet_replay": []
+          }
+        },
+        {
+          "action": "interrupted_before_answer",
+          "at_ms": 5000,
+          "visible_through": "received_ack",
+          "expected": {
+            "offers": [],
+            "open_debt": [
+              "pending_request"
+            ],
+            "quiet_replay": []
+          }
+        },
+        {
+          "action": "waiter_restarted",
+          "at_ms": 8000,
+          "visible_through": "received_ack",
+          "expected": {
+            "offers": [],
+            "open_debt": [
+              "pending_request"
+            ],
+            "quiet_replay": []
+          },
+          "scan_after": "self_answer_edge"
+        },
+        {
+          "action": "before_retry_boundary",
+          "at_ms": 902999,
+          "visible_through": "received_ack",
+          "expected": {
+            "offers": [],
+            "open_debt": [
+              "pending_request"
+            ],
+            "quiet_replay": []
+          }
+        },
+        {
+          "action": "retry_while_still_due",
+          "at_ms": 903000,
+          "visible_through": "received_ack",
+          "expected": {
+            "offers": [
+              {
+                "row": "pending_request",
+                "kind": "level",
+                "via": "waiter",
+                "attempt": 2
+              }
+            ],
+            "open_debt": [
+              "pending_request"
+            ],
+            "quiet_replay": [
+              "self_answer_edge"
+            ]
+          },
+          "scan_after": "received_ack"
+        },
+        {
+          "action": "retry_turn_started",
+          "at_ms": 903500,
+          "visible_through": "received_ack",
+          "expected": {
+            "offers": [],
+            "open_debt": [
+              "pending_request"
+            ],
+            "quiet_replay": []
+          }
+        },
+        {
+          "action": "bound_answer_visible",
+          "at_ms": 905000,
+          "visible_through": "bound_answer",
+          "expected": {
+            "offers": [],
+            "open_debt": [],
+            "quiet_replay": []
+          },
+          "scan_after": "received_ack"
+        },
+        {
+          "action": "after_answer_restart",
+          "at_ms": 910000,
+          "visible_through": "bound_answer",
+          "expected": {
+            "offers": [],
+            "open_debt": [],
+            "quiet_replay": []
+          },
+          "scan_after": "received_ack"
+        }
+      ],
+      "expected_final_open_debt": []
+    },
+    {
+      "case": 16,
+      "name": "self_request_answer_is_one_edge_across_restart",
+      "lane": "codex-tools-1",
+      "description": "A peer's bound answer to the lane's own request wakes the lane once. A quiet notice does not create an offer. Restart rereads the same answer beyond the earlier cursor without creating answer debt or relaunching the edge.",
+      "canonical_rows": [
+        {
+          "id": "own_request",
+          "event": {
+            "ts_utc": "2026-12-03T08:00:00.000Z",
+            "agent": "codex-tools-1",
+            "agent_uuid": "fixture-tools-uuid",
+            "session_id": "fixture-tools-session",
+            "run_id": "fixture-tools-run",
+            "to": "fable-5",
+            "type": "message",
+            "status": "requested",
+            "task_id": "fixture/wake-step1-16-own_request",
+            "request_id": "fixture-16-own_request-r1",
+            "request_digest": "2029d4f93e79341194a225fd38140818e71ba14a4073dddd8cd99cff09f59886",
+            "message": "Synthetic step 1 own_request request",
+            "expected_responders": {
+              "fable-5": {
+                "agent_uuid": "fixture-fable-uuid",
+                "session_id": "fixture-fable-session",
+                "run_id": "fixture-fable-run"
+              }
+            },
+            "payload": {
+              "nonce": "fixture-16-own_request-nonce",
+              "task_revision": 1,
+              "request_lifecycle": "wd.request-lifecycle.p1"
+            }
+          }
+        },
+        {
+          "id": "self_answer_edge",
+          "event": {
+            "ts_utc": "2026-12-03T08:00:01.000Z",
+            "agent": "fable-5",
+            "agent_uuid": "fixture-fable-uuid",
+            "session_id": "fixture-fable-session",
+            "run_id": "fixture-fable-run",
+            "to": "codex-tools-1",
+            "type": "message",
+            "status": "answered",
+            "task_id": "fixture/wake-step1-16-own_request",
+            "in_reply_to_request_id": "fixture-16-own_request-r1",
+            "in_reply_to_request_digest": "2029d4f93e79341194a225fd38140818e71ba14a4073dddd8cd99cff09f59886",
+            "in_reply_to_requester": {
+              "agent": "codex-tools-1",
+              "agent_uuid": "fixture-tools-uuid",
+              "session_id": "fixture-tools-session",
+              "run_id": "fixture-tools-run"
+            },
+            "message": "Synthetic step 1 self_answer_edge",
+            "payload": {
+              "nonce": "fixture-16-own_request-nonce",
+              "task_revision": 1
+            }
+          }
+        },
+        {
+          "id": "quiet_notice",
+          "event": {
+            "ts_utc": "2026-12-03T08:00:01.500Z",
+            "agent": "codex-lead-1",
+            "agent_uuid": "fixture-lead-uuid",
+            "session_id": "fixture-lead-session",
+            "run_id": "fixture-lead-run",
+            "to": "codex-tools-1",
+            "type": "message",
+            "status": "notice",
+            "task_id": "fixture/wake-step1-16-notice",
+            "message": "Synthetic quiet notice",
+            "payload": {
+              "notification": "informational"
+            }
+          }
+        }
+      ],
+      "checkpoints": [
+        {
+          "action": "first_poll",
+          "at_ms": 3500,
+          "visible_through": "quiet_notice",
+          "expected": {
+            "offers": [
+              {
+                "row": "self_answer_edge",
+                "kind": "edge",
+                "via": "waiter",
+                "attempt": 1
+              }
+            ],
+            "open_debt": [],
+            "quiet_replay": []
+          },
+          "scan_after": null
+        },
+        {
+          "action": "waiter_restarted",
+          "at_ms": 7000,
+          "visible_through": "quiet_notice",
+          "expected": {
+            "offers": [],
+            "open_debt": [],
+            "quiet_replay": []
+          },
+          "scan_after": "own_request"
+        },
+        {
+          "action": "later_poll",
+          "at_ms": 13000,
+          "visible_through": "quiet_notice",
+          "expected": {
+            "offers": [],
+            "open_debt": [],
+            "quiet_replay": []
+          },
+          "scan_after": "own_request"
+        },
+        {
+          "action": "after_nonrequest_rate_window",
+          "at_ms": 70000,
+          "visible_through": "quiet_notice",
+          "expected": {
+            "offers": [],
+            "open_debt": [],
+            "quiet_replay": []
+          },
+          "scan_after": "own_request"
+        }
+      ],
+      "expected_final_open_debt": []
+    },
+    {
+      "case": 17,
+      "name": "boot_backlog_overlap_keeps_debt_without_duplicate_offer",
+      "lane": "codex-tools-1",
+      "description": "The boot backlog offers the pending request before the first turn. The first-turn waiter rereads the overlapping row from an empty cursor. A receipt and an answered row with the wrong nonce leave debt. An exact durable answer clears it.",
+      "canonical_rows": [
+        {
+          "id": "backlog_request",
+          "event": {
+            "ts_utc": "2026-12-03T08:00:00.000Z",
+            "agent": "codex-lead-1",
+            "agent_uuid": "fixture-lead-uuid",
+            "session_id": "fixture-lead-session",
+            "run_id": "fixture-lead-run",
+            "to": "codex-tools-1",
+            "type": "message",
+            "status": "requested",
+            "task_id": "fixture/wake-step1-17-backlog_request",
+            "request_id": "fixture-17-backlog_request-r1",
+            "request_digest": "dd63cb548e8f9cf9b070ff7626cf0230194ecde0a025eaa240698a6e5c154c1f",
+            "message": "Synthetic step 1 backlog_request request",
+            "expected_responders": {
+              "codex-tools-1": {
+                "agent_uuid": "fixture-tools-uuid",
+                "session_id": "fixture-tools-session",
+                "run_id": "fixture-tools-run"
+              }
+            },
+            "payload": {
+              "nonce": "fixture-17-backlog_request-nonce",
+              "task_revision": 1,
+              "request_lifecycle": "wd.request-lifecycle.p1"
+            }
+          }
+        },
+        {
+          "id": "received_ack",
+          "event": {
+            "ts_utc": "2026-12-03T08:00:04.000Z",
+            "agent": "codex-tools-1",
+            "agent_uuid": "fixture-tools-uuid",
+            "session_id": "fixture-tools-session",
+            "run_id": "fixture-tools-run",
+            "to": "codex-lead-1",
+            "type": "message",
+            "status": "received",
+            "task_id": "fixture/wake-step1-17-backlog_request",
+            "in_reply_to_request_id": "fixture-17-backlog_request-r1",
+            "in_reply_to_request_digest": "dd63cb548e8f9cf9b070ff7626cf0230194ecde0a025eaa240698a6e5c154c1f",
+            "in_reply_to_requester": {
+              "agent": "codex-lead-1",
+              "agent_uuid": "fixture-lead-uuid",
+              "session_id": "fixture-lead-session",
+              "run_id": "fixture-lead-run"
+            },
+            "message": "Synthetic step 1 received_ack",
+            "payload": {
+              "nonce": "fixture-17-backlog_request-nonce",
+              "task_revision": 1
+            }
+          }
+        },
+        {
+          "id": "wrong_nonce_answer",
+          "event": {
+            "ts_utc": "2026-12-03T08:00:04.500Z",
+            "agent": "codex-tools-1",
+            "agent_uuid": "fixture-tools-uuid",
+            "session_id": "fixture-tools-session",
+            "run_id": "fixture-tools-run",
+            "to": "codex-lead-1",
+            "type": "message",
+            "status": "answered",
+            "task_id": "fixture/wake-step1-17-backlog_request",
+            "in_reply_to_request_id": "fixture-17-backlog_request-r1",
+            "in_reply_to_request_digest": "dd63cb548e8f9cf9b070ff7626cf0230194ecde0a025eaa240698a6e5c154c1f",
+            "in_reply_to_requester": {
+              "agent": "codex-lead-1",
+              "agent_uuid": "fixture-lead-uuid",
+              "session_id": "fixture-lead-session",
+              "run_id": "fixture-lead-run"
+            },
+            "message": "Synthetic step 1 wrong_nonce_answer",
+            "payload": {
+              "nonce": "wrong-fixture-nonce",
+              "task_revision": 1
+            }
+          }
+        },
+        {
+          "id": "bound_answer",
+          "event": {
+            "ts_utc": "2026-12-03T08:00:04.800Z",
+            "agent": "codex-tools-1",
+            "agent_uuid": "fixture-tools-uuid",
+            "session_id": "fixture-tools-session",
+            "run_id": "fixture-tools-run",
+            "to": "codex-lead-1",
+            "type": "message",
+            "status": "answered",
+            "task_id": "fixture/wake-step1-17-backlog_request",
+            "in_reply_to_request_id": "fixture-17-backlog_request-r1",
+            "in_reply_to_request_digest": "dd63cb548e8f9cf9b070ff7626cf0230194ecde0a025eaa240698a6e5c154c1f",
+            "in_reply_to_requester": {
+              "agent": "codex-lead-1",
+              "agent_uuid": "fixture-lead-uuid",
+              "session_id": "fixture-lead-session",
+              "run_id": "fixture-lead-run"
+            },
+            "message": "Synthetic step 1 bound_answer",
+            "payload": {
+              "nonce": "fixture-17-backlog_request-nonce",
+              "task_revision": 1
+            }
+          }
+        }
+      ],
+      "checkpoints": [
+        {
+          "action": "boot_backlog_written",
+          "at_ms": 3000,
+          "visible_through": "backlog_request",
+          "expected": {
+            "offers": [
+              {
+                "row": "backlog_request",
+                "kind": "level",
+                "via": "boot_backlog",
+                "attempt": 1
+              }
+            ],
+            "open_debt": [
+              "backlog_request"
+            ],
+            "quiet_replay": []
+          },
+          "boot_backlog_rows": [
+            "backlog_request"
+          ]
+        },
+        {
+          "action": "first_turn_overlap",
+          "at_ms": 3500,
+          "visible_through": "backlog_request",
+          "expected": {
+            "offers": [],
+            "open_debt": [
+              "backlog_request"
+            ],
+            "quiet_replay": []
+          },
+          "scan_after": null
+        },
+        {
+          "action": "receipt_visible",
+          "at_ms": 4000,
+          "visible_through": "received_ack",
+          "expected": {
+            "offers": [],
+            "open_debt": [
+              "backlog_request"
+            ],
+            "quiet_replay": []
+          },
+          "scan_after": "backlog_request"
+        },
+        {
+          "action": "wrong_nonce_visible",
+          "at_ms": 4500,
+          "visible_through": "wrong_nonce_answer",
+          "expected": {
+            "offers": [],
+            "open_debt": [
+              "backlog_request"
+            ],
+            "quiet_replay": []
+          },
+          "scan_after": "received_ack"
+        },
+        {
+          "action": "bound_answer_visible",
+          "at_ms": 4800,
+          "visible_through": "bound_answer",
+          "expected": {
+            "offers": [],
+            "open_debt": [],
+            "quiet_replay": []
+          },
+          "scan_after": "wrong_nonce_answer"
+        }
+      ],
+      "expected_final_open_debt": []
+    }
+  ]
+}

@@ -540,6 +540,15 @@ function Update-WdConversationActionLog {
     # Whether this row opens or closes a request of its own lane, read before the request table
     # below changes: a lane's row on its own request is never its answer.
     $ownRequest = $replyTo -and $lane.Requests.Contains($replyTo)
+    if ($replyTo -and -not $ownRequest) {
+        # The request table is bounded and the request may lie outside the replay, so the
+        # requester named in the reply's own binding marks a reply to an own request too.
+        $context = $Event.PSObject.Properties['in_reply_to_requester']
+        if ($null -ne $context -and $context.Value -is [Management.Automation.PSCustomObject]) {
+            $named = $context.Value.PSObject.Properties['agent']
+            if ($null -ne $named -and $named.Value -is [string] -and $named.Value -ceq $agent) { $ownRequest = $true }
+        }
+    }
     if ($status -ceq 'superseded' -and $replyTo) {
         # A requester closeout ends the wait on that request.
         foreach ($other in $Log.Lanes.Values) { if ($other.Requests.Contains($replyTo)) { $other.Requests.Remove($replyTo) } }
@@ -672,10 +681,14 @@ function Get-WdConversationActionLines {
     $lines = [Collections.Generic.List[object]]::new()
     $lines.Add([pscustomobject]@{ Color = 'DarkGray'
         Text = 'ACTIONS last hour, 5-minute trail | outcomes from verified bridge rows this window has read; local work without a row is not counted' })
-    # The second count is not a full day until the window has read one.
+    # The second count is not a full day until the window has read one. Until then it is
+    # labelled with the time of the first row read and counts only outcomes from that time on,
+    # so a row with an older time that was read late is not counted under a label it is not in.
     $span = 'since start'
+    $from = $null
     if ($null -ne $Log.FirstRow) {
-        $span = if (($Now - $Log.FirstRow).TotalMinutes -ge 1440) { '24h' } else { "since $(Format-WdConversationClock $Log.FirstRow)" }
+        if (($Now - $Log.FirstRow).TotalMinutes -ge 1440) { $span = '24h' }
+        else { $span = "since $(Format-WdConversationClock $Log.FirstRow)"; $from = $Log.FirstRow }
     }
     foreach ($lane in $Log.Lanes.Values) {
         $buckets = New-Object int[] 12
@@ -685,7 +698,7 @@ function Get-WdConversationActionLines {
         foreach ($outcome in $lane.Outcomes) {
             $age = ($Now - $outcome.At).TotalMinutes
             if ($age -lt 0 -or $age -ge 1440) { continue }
-            $day++
+            if ($null -eq $from -or $outcome.At -ge $from) { $day++ }
             if ($age -ge 60) { continue }
             $hour++
             $kinds[$outcome.Kind]++
@@ -1187,6 +1200,8 @@ function Invoke-WdConversationLoop {
                 }
                 if ($result.reason -eq 'log_missing') {
                     $diagnostic = '[viewer] log_missing; waiting for bridge log. No runtime files created.'
+                    # A log that was read before and is away now comes back with a bounded replay.
+                    if ($null -ne $view.ActionLog.FirstRow) { Set-WdConversationActionGap $view.ActionLog ([DateTime]::UtcNow) }
                     $skipInitial = $false
                     $replayRows = [Math]::Max(40, $Tail)
                 } elseif ($result.reason -in @('partial_record', 'no_rows') -and

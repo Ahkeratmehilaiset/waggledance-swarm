@@ -93,9 +93,9 @@ def test_trail_buckets_are_five_minutes_with_dot_colon_and_star(shell):
     rows.append(row("codex-tools-1", -1, "done", "done", "codex-tools-1/old", ts="2026-12-02T10:00:00Z"))
     lanes, _ = log_lines(shell, rows)
     # 13:00 now: 12:58 is the newest bucket, 12:31 is 29 min old, 12:02 and 12:03 share the oldest.
-    # The 10:00Z row is read last here, like a row delivered late: it counts, and it does not
-    # move the start of the window back.
-    assert lanes["TOOLS"]["text"].startswith("TOOLS  *.....:....: | 4 done 1h, 5 since 12:02Z |")
+    # The 10:00Z row is read last here, like a row delivered late: it does not move the start
+    # of the window back, and it is not counted under a label it is not in.
+    assert lanes["TOOLS"]["text"].startswith("TOOLS  *.....:....: | 4 done 1h, 4 since 12:02Z |")
 
 
 def test_state_names_a_claim_then_open_replies_then_the_last_row(shell):
@@ -605,6 +605,9 @@ def test_a_reader_restart_makes_every_count_a_lower_bound(shell):
     source = SCRIPT.read_text(encoding="utf-8")
     restart = source.index("history gap possible. Restarting with bounded context")
     assert "Set-WdConversationActionGap $view.ActionLog" in source[restart:restart + 400]
+    # RCO1, round 2: a log that was away and came back leaves the same kind of unread span.
+    missing = source.index("log_missing; waiting for bridge log")
+    assert "Set-WdConversationActionGap $view.ActionLog" in source[missing:missing + 400]
 
 
 def test_a_row_dated_in_the_future_does_not_empty_the_list(shell):
@@ -643,3 +646,60 @@ def test_a_receipt_with_a_pr_head_and_a_reply_to_an_own_request_are_no_verdict(s
         row("claude-rco-1", 9, "message", "answered", "operator/build", in_reply_to_request_id="q-1", payload=nested)])
     assert "| 1 verdict 1h, 1 since 12:05Z |" in lanes["RCO1"]["text"]
     assert "waiting on 1 of 2 replies since 12:05Z" in lanes["LEAD"]["text"]
+
+
+def test_the_second_count_holds_only_outcomes_from_the_time_its_label_names(shell):
+    # Lead, round 2: a first outcome at 12:24Z, then a late one dated 11:14Z, read at 12:44Z gave
+    # "2 since 12:24Z" although one happened since 12:24Z.
+    rows = [
+        row("codex-tools-1", 24, "done", "done", "codex-tools-1/a"),
+        row("codex-tools-1", -1, "done", "done", "codex-tools-1/late", ts="2026-12-02T11:14:00Z"),
+    ]
+    lanes, _ = log_lines(shell, rows, now="2026-12-02T12:44:00Z")
+    assert "| 1 done 1h, 1 since 12:24Z |" in lanes["TOOLS"]["text"]
+    # The hour is its own span: a late row inside it is in the trail and in the hour count.
+    rows[1] = row("codex-tools-1", 10, "done", "done", "codex-tools-1/late")
+    lanes, _ = log_lines(shell, rows, now="2026-12-02T12:44:00Z")
+    assert lanes["TOOLS"]["text"].startswith("TOOLS  .....:.:.... | 2 done 1h, 1 since 12:24Z |")
+    # Just before the window has a day the label still names the first row; with a day it is
+    # 24h, and by then the first row and everything older have left the day anyway.
+    later = rows + [row("codex-tools-1", 50, "done", "done", "codex-tools-1/b")]
+    lanes, _ = log_lines(shell, later, now="2026-12-03T12:05:00Z")
+    assert "| no outcome 1h, 2 since 12:24Z |" in lanes["TOOLS"]["text"]
+    lanes, _ = log_lines(shell, later, now="2026-12-03T12:30:00Z")
+    assert "| no outcome 1h, 1 24h |" in lanes["TOOLS"]["text"]
+    # A reader restart inside the span still makes it a lower bound.
+    gap = "Set-WdConversationActionGap $log ([DateTimeOffset]::Parse('2026-12-02T12:40:00Z').UtcDateTime)"
+    lanes, _ = log_lines(shell, rows, now="2026-12-02T12:44:00Z", after=gap)
+    assert "| 2 done or more 1h, 1 or more since 12:24Z |" in lanes["TOOLS"]["text"]
+
+
+def test_a_reply_to_an_own_request_is_known_from_its_binding_after_the_table_forgot_it(shell):
+    # Tools, round 2: the table keeps 16 requests per lane. A reply to the evicted first of 17
+    # own requests on an operator task, with a PR pair, still counted as a verdict. The binding
+    # of the reply names the requester, and that is used too.
+    nested = dict(result=dict(pr=2235, head=HEAD_A))
+    lead = dict(agent="codex-lead-1", agent_uuid=IDENTITIES["codex-lead-1"], session_id="s", run_id="r")
+    rows = [row("codex-lead-1", minute, "message", "requested", "operator/build", request_id=f"q-{minute}",
+                to="claude-rco-1", expected_responders={"claude-rco-1": {}}) for minute in range(1, 18)]
+    own = row("codex-lead-1", 20, "message", "answered", "operator/build", in_reply_to_request_id="q-1",
+              in_reply_to_requester=lead, payload=nested)
+    lanes, _ = log_lines(shell, rows + [own])
+    assert "| no outcome 1h, 0 since 12:01Z |" in lanes["LEAD"]["text"]
+    # The same reply without a PR pair is no answer either, and neither is one whose request
+    # lies outside the replay.
+    plain = dict(own, payload={})
+    lanes, _ = log_lines(shell, rows + [plain])
+    assert "| no outcome 1h, 0 since 12:01Z |" in lanes["LEAD"]["text"]
+    lanes, _ = log_lines(shell, [own])
+    assert "| no outcome 1h, 0 since 12:20Z |" in lanes["LEAD"]["text"]
+    # The ordinary responder, bound to the same requester: a verdict.
+    lanes, _ = log_lines(shell, rows + [own, row(
+        "claude-rco-1", 21, "message", "answered", "operator/build", in_reply_to_request_id="q-1",
+        in_reply_to_requester=lead, payload=nested)])
+    assert "| 1 verdict 1h, 1 since 12:01Z |" in lanes["RCO1"]["text"]
+    assert "| no outcome 1h, 0 since 12:01Z |" in lanes["LEAD"]["text"]
+    # A requester field that is no object, or names nobody, changes nothing.
+    for odd in ("codex-lead-1", {"agent": 7}, {}):
+        lanes, _ = log_lines(shell, [dict(own, in_reply_to_requester=odd)])
+        assert "| 1 verdict 1h, 1 since 12:20Z |" in lanes["LEAD"]["text"], odd

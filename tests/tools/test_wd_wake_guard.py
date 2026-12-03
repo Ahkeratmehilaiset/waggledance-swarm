@@ -326,6 +326,10 @@ $Report.held_by_this_process = Test-WdWakeWaiterLock -LockPath $lockPath
 $ownRecord = Read-WdWakeWaiterLockOwner -LockPath $lockPath
 $self = Get-Process -Id $PID
 $Report.own_record = $ownRecord.status -ceq 'ok' -and $ownRecord.pid -eq $PID -and [Math]::Abs(($ownRecord.process_start_utc - $self.StartTime.ToUniversalTime()).TotalSeconds) -lt 1
+$sameStart = [pscustomobject]@{ pid = $PID; process_start_utc = $self.StartTime.ToUniversalTime() }
+$otherStart = [pscustomobject]@{ pid = $PID; process_start_utc = $self.StartTime.ToUniversalTime().AddHours(-1) }
+$otherPid = [pscustomobject]@{ pid = $PID + 4; process_start_utc = $self.StartTime.ToUniversalTime() }
+$Report.owner_links = @($sameStart, $otherStart, $otherPid | ForEach-Object { Test-WdWakeLockOwnerIsLease -Owner $ownRecord -Lease $_ })
 $own.Dispose()
 $Report.free_after_dispose = Test-WdWakeWaiterLock -LockPath $lockPath
 
@@ -392,6 +396,7 @@ def test_lock_probe_with_a_real_holder(host, tmp_path):
         'waiter_starts_beside_a_probe': True,
         'length_after_first_lock': 31,
         'own_record': True,
+        'owner_links': ['match', 'mismatch', 'mismatch'],  # same process, a reused pid, another pid
         'held_by_this_process': 'held',
         'free_after_dispose': 'free',
         'held_by_other_process': 'held',

@@ -111,6 +111,7 @@ function New-WdWakeWaiterLock {
     param([Parameter(Mandatory)][string]$LockPath, [ValidateRange(0, 60000)][int]$WaitMilliseconds = 2000)
     $stream = New-Object IO.FileStream($LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite, 1)
     $taken = $false
+    $ready = $false
     try {
         $deadline = [DateTime]::UtcNow.AddMilliseconds($WaitMilliseconds)
         while ($true) {
@@ -131,11 +132,14 @@ function New-WdWakeWaiterLock {
             $stream.Position = 1
             $stream.Write($bytes, 0, $bytes.Length)
             $stream.Flush()
+            $ready = $true
         }
     } finally {
-        if (-not $taken) { $stream.Dispose() }
+        # Also after an error behind the lock (a full disk, a start time that cannot be read): closing the
+        # stream gives the byte lock back, so a waiter that tries again does not meet its own lock.
+        if (-not $ready) { $stream.Dispose() }
     }
-    if ($taken) { return $stream }
+    if ($ready) { return $stream }
     return $null
 }
 

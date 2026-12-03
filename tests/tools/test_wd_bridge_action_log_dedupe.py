@@ -32,8 +32,8 @@ def test_retries_do_not_replace_first_observation_or_merge_distinct_keys(shell):
     lanes, _ = log_lines(shell, rows)
     # The three retries at 12:32-34 leave their five-minute bucket empty.
     assert lanes["RCO1"]["text"].split("|")[0].split() == ["RCO1", "*.......*:.."]
-    assert "| 2 verdict 3 test 2 done 1h, 7 24h |" in lanes["RCO1"]["text"]
-    assert "| 1 test 1 done 1h, 2 24h |" in lanes["RCO2"]["text"]
+    assert "| 2 verdict 3 test 2 done 1h, 7 since 12:02Z |" in lanes["RCO1"]["text"]
+    assert "| 1 test 1 done 1h, 2 since 12:02Z |" in lanes["RCO2"]["text"]
 
 
 def test_unverified_merge_cannot_consume_key_and_multiple_reporters_count_once(shell):
@@ -72,4 +72,6 @@ def test_hour_and_day_cutoffs_exclude_boundary_and_future_outcomes(shell):
 
     lanes, _ = log_lines(shell, rows, now="2026-12-02T13:00:00Z")
     assert lanes["TOOLS"]["text"].split("|")[0].split() == ["TOOLS", ":.........::"]
+    # The row dated one second after the render must not remove the outcome of the day before
+    # at 13:00:01Z, which the render still counts (RCO1 on PR 2237).
     assert "| 3 done 1h, 5 24h |" in lanes["TOOLS"]["text"]

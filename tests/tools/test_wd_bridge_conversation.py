@@ -302,15 +302,20 @@ $global:view.Interactive = $false
 $global:view.Controls = $true
 $global:poll = 0
 $global:keyPoll = -1
-$global:keys = @('P', '', 'P', 'P', '', 'P', 'Q')
+$global:keys = @('P', '', 'P', 'P', '', 'PQ', 'Y')
+$global:pending = [Collections.Generic.Queue[string]]::new()
 $global:reads = [Collections.Generic.List[object]]::new()
 $global:frames = [Collections.Generic.List[object]]::new()
 $global:firstCursor = [pscustomobject]@{offset=100; file_identity='ordinary-fixture'; generation=$null}
 function New-WdConversationView { return $global:view }
 function Get-WdConversationKey {
-    if ($global:keyPoll -eq $global:poll) { return '' }
-    $global:keyPoll = $global:poll
-    return $global:keys[$global:poll]
+    # One entry per poll; each of its characters is one key press in that poll (Q asks, Y closes in a later poll).
+    if ($global:keyPoll -ne $global:poll) {
+        $global:keyPoll = $global:poll
+        foreach ($press in ([string]$global:keys[$global:poll]).ToCharArray()) { $global:pending.Enqueue([string]$press) }
+    }
+    if ($global:pending.Count -eq 0) { return '' }
+    return $global:pending.Dequeue()
 }
 function Start-Sleep { param($Milliseconds) $global:poll++ }
 function Read-BridgeEventTail {
@@ -371,7 +376,10 @@ Update-WdConversationControl $view 'P'
 $paused = $view.Paused
 Update-WdConversationControl $view 'Spacebar'
 Update-WdConversationControl $view 'Q'
-@{bounded=$bounded; agent_first=$agentFirst; agents_seen=$agentsSeen; grok_filter=$grokFilter; worker_filters=@($grokBuildFilter, $geminiBuildFilter); type_first=$typeFirst; agent_all=$view.Agent; type_all=$view.Kind;
+$quitAfterOne = $view.Quit
+$view.Turn++
+Update-WdConversationControl $view 'Y'
+@{quit_after_one=$quitAfterOne; bounded=$bounded; agent_first=$agentFirst; agents_seen=$agentsSeen; grok_filter=$grokFilter; worker_filters=@($grokBuildFilter, $geminiBuildFilter); type_first=$typeFirst; agent_all=$view.Agent; type_all=$view.Kind;
     count=$view.Entries.Count; first=$view.Entries[0].Text; last=$view.Entries[199].Text;
     rows=$view.Counts.rows; visible=$view.Counts.visible;
     paused=$paused; resumed=(-not $view.Paused); quit=$view.Quit} | ConvertTo-Json -Depth 5 -Compress
@@ -385,6 +393,7 @@ Update-WdConversationControl $view 'Q'
     assert (report["count"], report["first"], report["last"]) == (200, "line-5", "line-204")
     assert report["rows"] == 12 and report["visible"] == 9
     assert report["paused"] and report["resumed"] and report["quit"]
+    assert report["quit_after_one"] is False
 
 
 def test_interactive_filters_replay_sanitized_rows_and_keep_reviewer_objections(runtime):
@@ -862,3 +871,360 @@ def test_a_backup_reviewer_objection_blocks_ready_and_its_pass_only_retires_it(r
         decision("claude-rco-3", "rco_pass", "2026-12-02T11:01:00Z", dict(pr=2243, head=HEAD_B)),
     ])
     assert strip(run_view(runtime, extra="-PlainText")) == []
+
+
+def colour_cases(shell, script):
+    command = (f". {quote(SCRIPT)} -RuntimeRoot {quote(ROOT)} -PlainText\n" + script)
+    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command],
+                            cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("shell", SHELLS or [None])
+def test_no_colour_is_ever_drawn_on_itself_and_weak_colours_get_a_shade(shell):
+    # Operator screen 2026-12-03: the classic Windows PowerShell console has DarkMagenta as its
+    # background, and Gemini rows were drawn in DarkMagenta: present, and unreadable.
+    used = sorted(set(re.findall(r"Color\s*=\s*'([A-Za-z]+)'", SCRIPT.read_text(encoding="utf-8"))))
+    assert {"DarkMagenta", "Magenta", "DarkGray", "Gray", "White", "Red"} <= set(used)
+    rows = colour_cases(shell, r"""
+$out = foreach ($background in [Enum]::GetNames([ConsoleColor])) {
+    foreach ($color in 'USED'.Split(',')) {
+        foreach ($shadeHost in $true, $false) {
+            $r = Resolve-WdConversationColor -Color $color -Background $background -ShadeHost $shadeHost
+            @{ background=$background; color=$color; host=$shadeHost; name=$r.Name; shade=@($r.Shade) -join ',' }
+        }
+    }
+}
+ConvertTo-Json @($out) -Compress
+""".replace("USED", ",".join(used)))
+    assert len(rows) == 16 * len(used) * 2
+    names = {"Black", "DarkBlue", "DarkGreen", "DarkCyan", "DarkRed", "DarkMagenta", "DarkYellow", "Gray",
+             "DarkGray", "Blue", "Green", "Cyan", "Red", "Magenta", "Yellow", "White"}
+    shades = {"DarkMagenta": "165,170,255", "Magenta": "245,130,235"}
+    for case in rows:
+        assert case["name"] in names and case["name"] != case["background"], case
+        # A colour that is not the background keeps its name.
+        if case["color"] != case["background"]:
+            assert case["name"] == case["color"], case
+        # RCO2 on this fix: the shades are light, so a light background keeps the names.
+        dark = case["background"] not in ("Gray", "White", "Yellow", "Cyan")
+        assert case["shade"] == (shades.get(case["color"], "") if case["host"] and dark else ""), case
+    classic = {(c["color"], c["host"]): c for c in rows if c["background"] == "DarkMagenta"}
+    assert classic[("DarkMagenta", False)]["name"] == "Gray"
+    assert classic[("DarkMagenta", True)]["shade"] == "165,170,255"
+    assert [c["name"] for c in rows if c["color"] == c["background"] == "Gray"] == ["Black", "Black"]
+
+
+@pytest.mark.parametrize("shell", SHELLS or [None])
+def test_captured_output_keeps_plain_text_and_the_colour_names(shell):
+    # A stream that is not a console gets no colour sequence and no replaced name, whatever
+    # console the test was started from.
+    out = colour_cases(shell, r"""
+function Write-Host { param($Object, $ForegroundColor) $script:seen += @(@{ text=[string]$Object; color=[string]$ForegroundColor }) }
+$script:seen = @()
+Write-WdConversationHostLine 'gemini row' 'DarkMagenta'
+Write-WdConversationHostLine 'rco2 row' 'Magenta'
+Write-WdConversationHostLine '' 'Gray'
+ConvertTo-Json @{ seen=$script:seen; host=(Test-WdConversationShadeHost) } -Compress -Depth 4
+""")
+    assert out["host"] is False
+    assert out["seen"] == [dict(text="gemini row", color="DarkMagenta"), dict(text="rco2 row", color="Magenta"),
+                           dict(text="", color="Gray")]
+
+
+def test_every_coloured_line_goes_through_the_one_writer():
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert source.count("Write-Host ") == 1 and "Write-Host $Text -ForegroundColor $resolved.Name" in source
+    assert source.count("[Console]::ForegroundColor = [ConsoleColor]$resolved.Name") == 1
+    assert "[ConsoleColor]$Color" not in source
+
+
+# The two palettes a row is drawn on. CLASSIC is the colour table read from the operator's live
+# monitor window on 2026-12-03 (Windows PowerShell 5.1 console: background is colour 5, the
+# default text is colour 6); TERMINAL is the Windows Terminal default scheme on its black.
+PALETTE_NAMES = ["Black", "DarkBlue", "DarkGreen", "DarkCyan", "DarkRed", "DarkMagenta", "DarkYellow", "Gray",
+                 "DarkGray", "Blue", "Green", "Cyan", "Red", "Magenta", "Yellow", "White"]
+CLASSIC = [(12, 12, 12), (0, 55, 218), (19, 161, 14), (58, 150, 221), (197, 15, 31), (1, 36, 86), (238, 237, 240),
+           (204, 204, 204), (118, 118, 118), (59, 120, 255), (22, 198, 12), (97, 214, 214), (231, 72, 86),
+           (180, 0, 158), (249, 241, 165), (242, 242, 242)]
+TERMINAL = CLASSIC[:5] + [(136, 23, 152), (193, 156, 0)] + CLASSIC[7:]
+
+
+def contrast(first, second):
+    def luminance(rgb):
+        parts = [c / 255 for c in rgb]
+        parts = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in parts]
+        return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+    high, low = sorted((luminance(first), luminance(second)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+@pytest.mark.parametrize("shell", SHELLS or [None])
+def test_every_colour_in_use_is_readable_on_both_measured_backgrounds(shell):
+    used = sorted(set(re.findall(r"Color\s*=\s*'([A-Za-z]+)'", SCRIPT.read_text(encoding="utf-8"))))
+    shades = colour_cases(shell, "ConvertTo-Json $script:WdConversationShades -Compress")
+    assert sorted(shades) == ["DarkMagenta", "Magenta"]
+    for palette, background in ((CLASSIC, CLASSIC[5]), (TERMINAL, TERMINAL[0])):
+        table = dict(zip(PALETTE_NAMES, palette))
+        # Without a shade the two weak colours fail, which is why they have one.
+        assert contrast(table["DarkMagenta"], background) < 3 and contrast(table["Magenta"], background) < 3.3
+        for name in used:
+            drawn = tuple(shades.get(name, table[name]))
+            assert contrast(drawn, background) >= 3, (name, drawn, background)
+    assert contrast(tuple(shades["DarkMagenta"]), CLASSIC[5]) > 7
+
+
+def test_one_stray_q_does_not_close_the_window(runtime):
+    # Operator 2026-12-03: the monitor window was gone. The viewer ended on one Q and the window
+    # closes with it, so Q now only asks and Y closes: within five seconds, in a later turn.
+    report = run_view_functions(runtime, r"""
+$view = New-WdConversationView
+$view.Controls = $true
+$out = [ordered]@{}
+Update-WdConversationControl $view 'Q'
+$out.one = $view.Quit
+$out.asked = Test-WdConversationQuitAsked $view.QuitAsked
+# A Q that is kept down repeats: it keeps asking and never closes (RCO1, RCO2).
+for ($i = 0; $i -lt 40; $i++) { $view.Turn++; Update-WdConversationControl $view 'Q' }
+$out.kept_down = $view.Quit
+# Y in the same turn as the Q does not close: the question was not drawn yet (Tools).
+Update-WdConversationControl $view 'Y'
+$out.same_turn = $view.Quit
+$out.withdrawn_by_y = ($null -eq $view.QuitAsked)
+# Any other key withdraws the question and does its own work; Y alone does nothing.
+Update-WdConversationControl $view 'Q'
+$view.Turn++
+Update-WdConversationControl $view 'L'
+$out.withdrawn = ($null -eq $view.QuitAsked)
+$view.Turn++
+Update-WdConversationControl $view 'Y'
+$out.y_alone = $view.Quit
+# A question older than five seconds, or dated ahead, is no longer asked.
+$view.QuitAsked = [DateTime]::UtcNow.AddSeconds(-6)
+$view.Turn++
+Update-WdConversationControl $view 'Y'
+$out.after_six_seconds = $view.Quit
+$view.QuitAsked = [DateTime]::UtcNow.AddSeconds(30)
+$view.Turn++
+Update-WdConversationControl $view 'Y'
+$out.after_future = $view.Quit
+Update-WdConversationControl $view 'Q'
+$view.Turn++
+Update-WdConversationControl $view 'Y'
+$out.q_then_y = $view.Quit
+$out | ConvertTo-Json -Compress
+""")
+    assert report == dict(one=False, asked=True, kept_down=False, same_turn=False, withdrawn_by_y=True,
+                          withdrawn=True, y_alone=False, after_six_seconds=False, after_future=False,
+                          q_then_y=True)
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert "Y within 5 s CLOSES this window" in source
+    assert source.count("$View.Quit = $true") == 1
+
+
+def test_keys_that_arrive_together_never_close_the_window(runtime):
+    # Tools, round 4: with two Q in one input batch the loop closed before any frame was drawn.
+    # Each entry is one poll; its characters arrive together in that poll.
+    report = run_view_functions(runtime, r"""
+function Write-Host { param($Object, $ForegroundColor) }
+$global:view = New-WdConversationView
+$global:view.Interactive = $false
+$global:view.Controls = $true
+$global:poll = 0
+$global:keyPoll = -1
+$global:keys = @('QQQQ', 'QY', 'QYQY', '', 'Q', 'Y', 'P', 'P', 'P', 'P')
+$global:pending = [Collections.Generic.Queue[string]]::new()
+$global:frames = [Collections.Generic.List[object]]::new()
+function New-WdConversationView { return $global:view }
+function Get-WdConversationKey {
+    if ($global:keyPoll -ne $global:poll) {
+        $global:keyPoll = $global:poll
+        foreach ($press in ([string]$global:keys[$global:poll]).ToCharArray()) { $global:pending.Enqueue([string]$press) }
+    }
+    if ($global:pending.Count -eq 0) { return '' }
+    return $global:pending.Dequeue()
+}
+function Start-Sleep { param($Milliseconds) $global:poll++ }
+function Read-BridgeEventTail {
+    param($Path, $MaxLines, $MaxBytes)
+    return [pscustomobject]@{status='OK'; reason='no_rows'; rows=@();
+        candidate_cursor=[pscustomobject]@{offset=1; file_identity='ordinary-fixture'; generation=$null}; snapshot_length=1}
+}
+function Read-BridgeEventDelta {
+    param($Path, $Cursor, $MaxRows, $MaxBytes)
+    return [pscustomobject]@{status='OK'; reason='no_rows'; rows=@(); candidate_cursor=$Cursor; snapshot_length=1}
+}
+function Show-WdConversationFrame {
+    param($View)
+    $global:frames.Add(@{poll=$global:poll; asked=(Test-WdConversationQuitAsked $View.QuitAsked)})
+}
+Invoke-WdConversationLoop -EventsPath 'unused-ordinary-fixture' -Tail 40 -PollMs 100 -Iterations 10
+@{quit=$global:view.Quit; poll=$global:poll; frames=@($global:frames.ToArray())} | ConvertTo-Json -Depth 5 -Compress
+""")
+    # Polls 0 to 2 hold only keys that arrived together: no close, and a frame is drawn each time.
+    # The Q of poll 4 is drawn as a question, and the Y of poll 5 closes.
+    assert report["quit"] is True and report["poll"] == 5
+    assert [(frame["poll"], frame["asked"]) for frame in report["frames"]] == [
+        (0, True), (1, False), (2, False), (3, False), (4, True)]
+
+
+def test_input_queued_behind_the_quit_question_cannot_answer_it(runtime):
+    # Lead, round 5: one batch of 16 Q and a Y, then no input. The turn reads 16 keys, so the Y
+    # fell into the next turn and closed the window, although it was queued before the question
+    # was drawn. A turn that ends with its key budget used up withdraws the question.
+    report = run_view_functions(runtime, r"""
+function Write-Host { param($Object, $ForegroundColor) }
+$global:view = New-WdConversationView
+$global:view.Interactive = $false
+$global:view.Controls = $true
+$global:poll = 0
+$global:keyPoll = -1
+$global:keys = @(('Q' * 16 + 'Y'), '', ('P' * 15 + 'QY'), '', ('P' * 16 + 'Q' * 16 + 'Y'), '', '', '', 'Q', 'Y')
+$global:pending = [Collections.Generic.Queue[string]]::new()
+$global:frames = [Collections.Generic.List[object]]::new()
+function New-WdConversationView { return $global:view }
+function Get-WdConversationKey {
+    if ($global:keyPoll -ne $global:poll) {
+        $global:keyPoll = $global:poll
+        foreach ($press in ([string]$global:keys[$global:poll]).ToCharArray()) { $global:pending.Enqueue([string]$press) }
+    }
+    if ($global:pending.Count -eq 0) { return '' }
+    return $global:pending.Dequeue()
+}
+function Start-Sleep { param($Milliseconds) $global:poll++ }
+function Read-BridgeEventTail {
+    param($Path, $MaxLines, $MaxBytes)
+    return [pscustomobject]@{status='OK'; reason='no_rows'; rows=@();
+        candidate_cursor=[pscustomobject]@{offset=1; file_identity='ordinary-fixture'; generation=$null}; snapshot_length=1}
+}
+function Read-BridgeEventDelta {
+    param($Path, $Cursor, $MaxRows, $MaxBytes)
+    return [pscustomobject]@{status='OK'; reason='no_rows'; rows=@(); candidate_cursor=$Cursor; snapshot_length=1}
+}
+function Show-WdConversationFrame {
+    param($View)
+    $global:frames.Add(@{poll=$global:poll; asked=(Test-WdConversationQuitAsked $View.QuitAsked); left=$global:pending.Count})
+}
+Invoke-WdConversationLoop -EventsPath 'unused-ordinary-fixture' -Tail 40 -PollMs 100 -Iterations 10
+@{quit=$global:view.Quit; poll=$global:poll; frames=@($global:frames.ToArray())} | ConvertTo-Json -Depth 5 -Compress
+""")
+    # Poll 0: 16 Q read, the Y left behind, no question shown. Poll 1: that Y answers nothing.
+    # Poll 2: Q as the 16th key with Y behind it. Poll 4: 33 keys over three turns, Q last in
+    # the second turn. Only the Q of poll 8, with nothing behind it, is asked, and the Y of
+    # poll 9 closes.
+    assert report["quit"] is True and report["poll"] == 9
+    assert [(frame["poll"], frame["asked"], frame["left"]) for frame in report["frames"]] == [
+        (0, False, 1), (1, False, 0), (2, False, 1), (3, False, 0), (4, False, 17), (5, False, 1),
+        (6, False, 0), (7, False, 0), (8, True, 0)]
+
+
+QUIT_CLOCK_FIXTURE = r"""
+function Write-Host { param($Object, $ForegroundColor) }
+$global:view = New-WdConversationView
+$global:view.Interactive = $false
+$global:view.Controls = $true
+$global:clock = 0
+$global:sleeps = [Collections.Generic.List[int]]::new()
+$global:reads = [Collections.Generic.List[int]]::new()
+$global:frames = [Collections.Generic.List[object]]::new()
+$global:pending = [Collections.Generic.Queue[object]]::new()
+foreach ($press in @(KEYS)) { $global:pending.Enqueue($press) }
+function New-WdConversationView { return $global:view }
+function Test-WdConversationKeyWaiting { return $global:pending.Count -gt 0 -and $global:pending.Peek().at -le $global:clock }
+function Get-WdConversationKey {
+    if (-not (Test-WdConversationKeyWaiting)) { return '' }
+    return [string]$global:pending.Dequeue().key
+}
+# The fixture clock: a sleep moves it on, and the quit question gets older by the same time.
+function Start-Sleep {
+    param($Milliseconds)
+    $global:clock += $Milliseconds
+    $global:sleeps.Add([int]$Milliseconds)
+    if ($null -ne $global:view.QuitAsked) { $global:view.QuitAsked = $global:view.QuitAsked.AddMilliseconds(-$Milliseconds) }
+}
+function Read-BridgeEventTail {
+    param($Path, $MaxLines, $MaxBytes)
+    $global:reads.Add($global:clock)
+    return [pscustomobject]@{status='OK'; reason='no_rows'; rows=@();
+        candidate_cursor=[pscustomobject]@{offset=1; file_identity='ordinary-fixture'; generation=$null}; snapshot_length=1}
+}
+function Read-BridgeEventDelta {
+    param($Path, $Cursor, $MaxRows, $MaxBytes)
+    $global:reads.Add($global:clock)
+    return [pscustomobject]@{status='OK'; reason='no_rows'; rows=@(); candidate_cursor=$Cursor; snapshot_length=1}
+}
+function Show-WdConversationFrame {
+    param($View)
+    $global:frames.Add(@{at=$global:clock; asked=(Test-WdConversationQuitAsked $View.QuitAsked)})
+}
+Invoke-WdConversationLoop -EventsPath 'unused-ordinary-fixture' -Tail 40 -PollMs POLL -Iterations TURNS
+@{quit=$global:view.Quit; clock=$global:clock; reads=@($global:reads.ToArray()); sleeps=@($global:sleeps.ToArray());
+    frames=@($global:frames.ToArray()); left=$global:pending.Count} | ConvertTo-Json -Depth 5 -Compress
+"""
+
+
+def run_quit_clock(runtime, keys, poll, turns):
+    presses = ", ".join(f"@{{at={at}; key='{key}'}}" for at, key in keys)
+    return run_view_functions(runtime, QUIT_CLOCK_FIXTURE.replace("KEYS", presses).replace("POLL", str(poll))
+                              .replace("TURNS", str(turns)))
+
+
+def test_the_quit_answer_is_taken_in_time_under_a_long_poll_interval(runtime):
+    # GitHub review thread and Lead, 2026-12-03: with a poll interval of five seconds or more the
+    # next key read came after the five seconds of the question, so Y never closed the window.
+    # Q is read at 0 ms and the question drawn; Y is pressed 1.2 s later, under a 6 s interval.
+    report = run_quit_clock(runtime, [(0, "Q"), (1200, "Y")], poll=6000, turns=5)
+    assert report["quit"] is True and report["clock"] == 1200 and report["left"] == 0
+    assert report["sleeps"] == [100] * 12
+    # The log was read once, at the start: the turn that took the Y read nothing.
+    assert report["reads"] == [0]
+    assert [(frame["at"], frame["asked"]) for frame in report["frames"]] == [(0, True)]
+
+
+def test_a_key_during_the_quit_question_does_not_move_the_log_reads(runtime):
+    # L at 700 ms withdraws the question in a turn that reads no log; the rest of the interval
+    # is waited in one sleep, and the log is read again at 6000 ms and at 12000 ms.
+    report = run_quit_clock(runtime, [(0, "Q"), (700, "L")], poll=6000, turns=4)
+    assert report["quit"] is False and report["left"] == 0
+    assert report["sleeps"] == [100] * 7 + [5300, 6000]
+    assert report["reads"] == [0, 6000, 12000]
+    assert [(frame["at"], frame["asked"]) for frame in report["frames"]] == [
+        (0, True), (700, False), (6000, False), (12000, False)]
+
+
+def test_an_unanswered_quit_question_runs_out_and_the_interval_is_kept(runtime):
+    # No answer: the keyboard is looked at for the five seconds of the question, then the rest of
+    # the interval is one sleep. A Y after that closes nothing.
+    report = run_quit_clock(runtime, [(0, "Q"), (5600, "Y")], poll=6000, turns=2)
+    assert report["quit"] is False and report["left"] == 0
+    # The question's own five seconds run on the real clock too, so the last piece or two may
+    # already fall into the closing sleep; the sum and the read times are exact.
+    pieces, rest = report["sleeps"][:-1], report["sleeps"][-1]
+    assert set(pieces) == {100} and 40 <= len(pieces) <= 50 and rest == 6000 - 100 * len(pieces)
+    assert report["reads"] == [0, 6000] and report["clock"] == 6000
+    # Q kept down while the question is asked: every piece of the wait ends early, the question
+    # is asked again each time, nothing closes, and the log is still read at 6000 ms.
+    held = [(0, "Q")] + [(100 * n, "Q") for n in range(1, 60)]
+    report = run_quit_clock(runtime, held, poll=6000, turns=61)
+    assert report["quit"] is False
+    assert report["reads"][:2] == [0, 6000] and report["sleeps"][:59] == [100] * 59
+    # Keys that arrive together while the question is on the screen never close: Q and Y at once.
+    report = run_quit_clock(runtime, [(0, "Q"), (800, "Q"), (800, "Y")], poll=6000, turns=3)
+    assert report["quit"] is False and report["left"] == 0
+    # Without a question the wait is one sleep of the whole interval, as before.
+    report = run_quit_clock(runtime, [(0, "L"), (300, "Y")], poll=6000, turns=2)
+    assert report["quit"] is False and report["sleeps"] == [6000] and report["reads"] == [0, 6000]
+
+
+def test_the_quit_answer_is_taken_in_time_while_paused(runtime):
+    # Tools: the paused turn sleeps the same interval. P and Q at 0 ms, Y 1.2 s later, 6 s interval.
+    report = run_quit_clock(runtime, [(0, "P"), (0, "Q"), (1200, "Y")], poll=6000, turns=5)
+    assert report["quit"] is True and report["clock"] == 1200 and report["sleeps"] == [100] * 12
+    assert report["reads"] == [] and [(frame["at"], frame["asked"]) for frame in report["frames"]] == [(0, True)]
+    # Another key while paused withdraws the question; the paused turns keep the interval.
+    report = run_quit_clock(runtime, [(0, "P"), (0, "Q"), (700, "L")], poll=6000, turns=4)
+    assert report["quit"] is False and report["reads"] == [] and report["left"] == 0
+    assert report["sleeps"] == [100] * 7 + [5300, 6000]
+    assert [(frame["at"], frame["asked"]) for frame in report["frames"]] == [
+        (0, True), (700, False), (6000, False), (12000, False)]

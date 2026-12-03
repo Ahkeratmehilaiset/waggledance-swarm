@@ -135,6 +135,77 @@ def test_scoped_evidence_matches_canonical_binding_and_queue(tmp_path):
     assert "SEARCH targets USING PRIMARY KEY" in str(plan)
 
 
+@pytest.mark.parametrize("event_type,status", [
+    ("status", "blocked"),
+    ("message", "review_requested"),
+])
+def test_historical_id_conflict_is_counted_and_scoped(tmp_path, event_type, status):
+    paths = _paths(tmp_path)
+    _, log, _ = paths
+    requested = _request(LANES[1])
+    unrelated = _request(LANES[2])
+    conflict = dict(
+        agent="operator", to=requested["to"], type=event_type, status=status,
+        task_id=requested["task_id"], ts_utc="2026-12-03T10:59:50Z",
+        request_id="old-outer-id", payload={"request_id": "old-inner-id"},
+    )
+    log.write_bytes(_wire((conflict, requested, unrelated)))
+    publication = index.publish(*paths)
+    assert publication.indexed_rows == 3
+    assert publication.conflicting_rows == 1
+    for candidate in ("old-outer-id", "old-inner-id"):
+        with pytest.raises(index.CoverageUnknown, match="conflicting canonical key"):
+            index.lookup(*paths, publication.boundary, request_id=candidate, revision=None,
+                         responder=requested["to"])
+    with pytest.raises(index.CoverageUnknown, match="conflicting canonical key in scoped evidence"):
+        _lookup(paths, publication.boundary, requested)
+    assert _lookup(paths, publication.boundary, unrelated).request.event == unrelated
+    assert index.publish(*paths).conflicting_rows == 0
+
+    with log.open("ab") as stream:
+        stream.write(_wire((dict(conflict, request_id={"invalid": "shape"}, payload={}),)))
+    with pytest.raises(index.CoverageUnknown, match="invalid canonical request_id"):
+        index.publish(*paths)
+    assert _lookup(paths, publication.boundary, unrelated).request.event == unrelated
+
+
+def test_long_task_skips_only_rows_irrelevant_to_its_decision(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _, log, generation = paths
+    request = _request(LANES[1])
+    task = request["task_id"]
+    hold = dict(agent="operator", type="decision", status="hold", task_id=task,
+                ts_utc="2026-12-03T10:59:50Z")
+    notices = [
+        dict(agent="operator", type="message", status="notice", task_id=task, sequence=seq)
+        for seq in range(1307)
+    ]
+    objection = dict(agent="claude-rco-1", type="finding", status="changes_requested",
+                     task_id=task, ts_utc="2026-12-03T11:00:10Z")
+    wrong_reply = _reply(request, nonce="wrong nonce")
+    log.write_bytes(_wire((hold, *notices, request, objection, wrong_reply)))
+    initial = index.publish(*paths)
+    open_lookup = _lookup(paths, initial.boundary, request)
+    assert [row.event for row in open_lookup.controls] == [hold, objection]
+    assert [row.event for row in open_lookup.reply_candidates] == [wrong_reply]
+    rows, full_bytes = _canonical(log, generation)
+    assert open_lookup.closed == _is_closed(rows, request) is False
+    assert open_lookup.canonical_bytes_read < full_bytes // 10
+
+    reply = _reply(request)
+    with log.open("ab") as stream:
+        stream.write(_wire((reply,)))
+    appended = index.publish(*paths)
+    rows, _ = _canonical(log, generation)
+    closed_lookup = _lookup(paths, appended.boundary, request)
+    assert closed_lookup.closed == _is_closed(rows, request) is True
+    assert closed_lookup.reply_candidates[-1].event == reply
+    assert _lookup(paths, initial.boundary, request) == open_lookup
+    monkeypatch.setattr(index, "MAX_EVIDENCE_ROWS", 2)
+    with pytest.raises(index.CoverageUnknown, match="row bound"):
+        _lookup(paths, appended.boundary, request)
+
+
 @pytest.mark.parametrize("change", ["partial", "replace", "rewrite", "generation"])
 def test_changed_capture_fails_closed(tmp_path, change):
     paths = _paths(tmp_path)

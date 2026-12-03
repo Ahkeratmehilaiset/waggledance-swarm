@@ -21,7 +21,9 @@ from tools.bridge_next_action import (
     _addressed_to,
     _build_request_closure_index,
     _event_recipients,
+    _is_answer_like,
     _is_control_signal,
+    _is_correlated_bound_message,
     _is_request_like,
     _pr_closure_key_for_event,
     _request_closed_by_index,
@@ -34,7 +36,7 @@ from waggledance.core.bridge_log_reader import (
     _parse_rows,
     _read_generation,
 )
-from waggledance.core.bridge_request_contract import field, request_content
+from waggledance.core.bridge_request_contract import _CONFLICT, field, request_content
 
 
 MAX_LOG_BYTES = 256 * 1024**2
@@ -43,7 +45,7 @@ MAX_EVIDENCE_ROWS = 1024
 MAX_EVIDENCE_BYTES = 8 * 1024**2
 MAX_ACCEPTED_ROWS = 4096
 RETAINED_BOUNDARIES = 4
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 APPLICATION_ID = 0x57445749
 CONTROL_STATUSES = frozenset({
     "hold", "held", "hold_released", "unhold", "cancelled", "canceled",
@@ -61,14 +63,19 @@ SCHEMA = (
     """CREATE TABLE events (
         offset INTEGER PRIMARY KEY, length INTEGER NOT NULL, sha256 TEXT NOT NULL,
         request_id TEXT, reply_id TEXT, replaces_id TEXT, task_id TEXT NOT NULL, pr_key TEXT,
-        global_control INTEGER NOT NULL
+        global_control INTEGER NOT NULL, decision_evidence INTEGER NOT NULL,
+        key_conflict INTEGER NOT NULL
     )""",
     "CREATE INDEX events_request ON events(request_id, offset)",
     "CREATE INDEX events_reply ON events(reply_id, offset)",
     "CREATE INDEX events_replaces ON events(replaces_id, offset)",
-    "CREATE INDEX events_task ON events(task_id, offset)",
-    "CREATE INDEX events_pr ON events(pr_key, offset)",
+    "CREATE INDEX events_task ON events(task_id, offset) WHERE decision_evidence = 1",
+    "CREATE INDEX events_pr ON events(pr_key, offset) WHERE decision_evidence = 1",
     "CREATE INDEX events_global ON events(global_control, offset)",
+    """CREATE TABLE conflict_keys (
+        key TEXT NOT NULL, offset INTEGER NOT NULL REFERENCES events(offset),
+        PRIMARY KEY (key, offset)
+    ) WITHOUT ROWID""",
     """CREATE TABLE targets (
         request_id TEXT NOT NULL, revision TEXT NOT NULL, responder TEXT NOT NULL,
         offset INTEGER NOT NULL, PRIMARY KEY (request_id, revision, responder, offset)
@@ -120,6 +127,7 @@ class Publication:
     boundary: Boundary
     indexed_rows: int
     canonical_bytes_read: int
+    conflicting_rows: int = 0
 
 
 @dataclass(frozen=True)
@@ -157,8 +165,20 @@ def _key(value: Any) -> str:
     return value
 
 
-def _optional_key(value: Any) -> str | None:
-    return None if value is None else _key(value)
+def _index_key(event: Mapping[str, Any], name: str, conflicts: set[str]) -> str | None:
+    value = field(event, name)
+    if value is None:
+        return None
+    try:
+        if value is _CONFLICT:
+            # Keep both spellings as evidence of ambiguity, without making either a target.
+            payload = event["payload"]
+            candidates = (_key(event[name]), _key(payload[name]))
+            conflicts.update(candidates)
+            return None
+        return _key(value)
+    except CoverageUnknown as exc:
+        raise CoverageUnknown(f"invalid canonical {name}: {exc}") from exc
 
 
 def _is_control(event: Mapping[str, Any]) -> bool:
@@ -234,26 +254,38 @@ def _begin_publication(db: sqlite3.Connection) -> None:
     _check_schema(db)
 
 
-def _index_row(db: sqlite3.Connection, offset: int, raw: bytes) -> None:
+def _index_row(db: sqlite3.Connection, offset: int, raw: bytes) -> bool:
     event = _parse_row(raw, offset)
-    request_id = _optional_key(field(event, "request_id"))
-    reply_id = _optional_key(field(event, "in_reply_to_request_id"))
-    replaces_id = _optional_key(field(event, "replaces"))
+    conflicts: set[str] = set()
+    request_id = _index_key(event, "request_id", conflicts)
+    reply_id = _index_key(event, "in_reply_to_request_id", conflicts)
+    replaces_id = _index_key(event, "replaces", conflicts)
     task = _task_id(event)
     pr = _pr_closure_key_for_event(event)
-    global_control = int(not task and not pr and _is_control(event))
-    db.execute(
-        "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (offset, len(raw), hashlib.sha256(raw).hexdigest(),
-         request_id, reply_id, replaces_id, task, pr, global_control),
+    control = _is_control(event)
+    request_like = _is_request_like(event)
+    # Keep every kind of row consumed by the canonical closure classifier, at every offset.
+    decision_evidence = bool(
+        conflicts or control or request_like or _is_answer_like(event) or _is_correlated_bound_message(event)
     )
-    if request_id is not None and _is_request_like(event):
+    global_control = int(not task and not pr and bool(control or conflicts))
+    db.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (offset, len(raw), hashlib.sha256(raw).hexdigest(),
+         request_id, reply_id, replaces_id, task, pr, global_control,
+         int(decision_evidence), int(bool(conflicts))),
+    )
+    if conflicts:
+        db.executemany("INSERT INTO conflict_keys VALUES (?, ?)",
+                       ((key, offset) for key in sorted(conflicts)))
+    elif request_id is not None and request_like:
         revision = _revision(field(event, "task_revision"))
         db.executemany(
             "INSERT INTO targets VALUES (?, ?, ?, ?)",
             ((request_id, revision, _key(lane), offset)
              for lane in set(_event_recipients(event))),
         )
+    return bool(conflicts)
 
 
 def _log_boundary(row: sqlite3.Row) -> LogBoundary:
@@ -296,7 +328,8 @@ def publish(
 
     The writer hashes the prior prefix without parsing it and rechecks the
     frozen prefix before commit. Appends after the frozen EOF are for the next
-    publication. A rotated log needs a new, empty index.
+    publication. A rotated log or an older index schema needs a new, empty index.
+    Conflicting text keys are recorded separately and counted among newly indexed rows.
     """
     resolved = index.resolve()
     for operand in (log, generation_path):
@@ -326,9 +359,10 @@ def publish(
             if previous is not None and digest.hexdigest() != old.prefix_sha256:
                 raise CoverageUnknown("previously verified prefix was rewritten")
             rows = 0
+            conflicting_rows = 0
             while offset < end:
                 raw = stream.readline(min(MAX_ROW_BYTES + 1, end - offset))
-                _index_row(db, offset, raw)
+                conflicting_rows += _index_row(db, offset, raw)
                 digest.update(raw)
                 offset += len(raw)
                 rows += 1
@@ -345,7 +379,7 @@ def publish(
         db.execute("DELETE FROM boundaries WHERE snapshot_id <= ?",
                    (boundary.snapshot_id - RETAINED_BOUNDARIES,))
         db.commit()
-        return Publication(boundary, rows, end * 2)
+        return Publication(boundary, rows, end * 2, conflicting_rows)
 
 
 def _limited(db: sqlite3.Connection, query: str, values: tuple[Any, ...]) -> list[sqlite3.Row]:
@@ -361,8 +395,9 @@ def _rows_for(db: sqlite3.Connection, end: int, **terms: Any) -> list[sqlite3.Ro
         if column not in ("request_id", "reply_id", "replaces_id", "task_id", "pr_key", "global_control"):
             raise ValueError("unindexed evidence column")
         if value is not None:
+            scope = " AND decision_evidence = 1" if column in ("task_id", "pr_key") else ""
             for record in _limited(
-                db, f"SELECT * FROM events WHERE {column} = ? AND offset < ? ORDER BY offset",
+                db, f"SELECT * FROM events WHERE {column} = ?{scope} AND offset < ? ORDER BY offset",
                 (value, end),
             ):
                 matches[record["offset"]] = record
@@ -387,6 +422,8 @@ def _read_rows(
         raw = stream.read(length)
         if len(raw) != length or hashlib.sha256(raw).hexdigest() != record["sha256"]:
             raise CoverageUnknown("referenced canonical row changed")
+        if record["key_conflict"]:
+            raise CoverageUnknown(f"conflicting canonical key in scoped evidence at byte {offset}")
         cache[offset] = Row(offset, length, record["sha256"], _parse_row(raw, offset))
     return [cache[record["offset"]] for record in records]
 
@@ -412,6 +449,11 @@ def lookup(
         ).fetchone()
         if published is None or _log_boundary(published) != log_boundary:
             raise CoverageUnknown("pinned index boundary is unavailable")
+        if db.execute(
+            "SELECT 1 FROM conflict_keys WHERE key = ? AND offset < ? LIMIT 1",
+            (request_id, boundary.log.offset),
+        ).fetchone():
+            raise CoverageUnknown("conflicting canonical key for the requested ID")
         targets = _limited(
             db, "SELECT offset FROM targets WHERE request_id=? AND revision=? "
             "AND responder=? AND offset < ? ORDER BY offset",

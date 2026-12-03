@@ -42,10 +42,21 @@ starts at the same moment is not disturbed (tested).
 | --- | --- |
 | lock violation (Win32 error 33) | `held`: a live process has the lock |
 | one byte read | `free`: nobody had the lock at that moment |
-| no file | `absent` |
-| empty file, access denied, any other error | `unknown` |
+| the folder is there, no lock file in it | `absent` |
+| no such folder, empty file, access denied, any other error | `unknown` |
 
 `New-WdWakeWaiterLock` in the same file is the reference for the waiter side of the lock.
+
+The probe cannot see **who** has the lock. Beside a taken lock the guard therefore checks
+that the process the lease names (`pid` with `process_start_utc`) is still running
+(`Test-WdWakeLeaseProcess`: a query only, with the system's process list as the fallback
+when an ordinary token may not open an elevated process). A lease that says `ended`, names
+a process that is gone, or cannot be checked is not shown to belong to the lock's owner:
+for 30 s that is `between_waiters`, after that "cannot tell", never `listening`.
+
+`never_came_up` needs something to stand on: a lock file that is there and free, with no
+lease of this fleet run. A lane folder with no waiter files at all may be a first start or
+a wrong folder, so after the first 5 min it is "cannot tell", not an alert.
 
 ## Inputs from the caller
 
@@ -95,11 +106,11 @@ end is recorded; a turn with no recorded end is believed for one hour.
 | `closed_on_purpose` | info | the caller says the lane is away on purpose |
 | `turn_begun_no_answer` | warn | open work for 15 min while a turn runs, or a turn that took the request ended 5 min ago with the request still open |
 | `request_unanswered` | warn | a request has been open for 45 min, whatever the turns do (a lane that keeps taking other turns must not look calm) |
-| `cannot_tell` | warn | the lock or the lease cannot be read, they do not add up (for example a taken lock beside a lease that says `ended` for 30 s), or the fleet run is not given |
+| `cannot_tell` | warn | the lock or the lease cannot be read, they do not add up (for example a taken lock beside a lease that says `ended` or whose process is gone, for 30 s), the lane folder holds no waiter files, or the fleet run is not given |
 | `waiter_alive_no_turn` | alert (warn when turn records are not complete) | lock held, open work for 5 min, no turn began |
 | `no_waiter` | alert (warn when turn records are not complete) | no lock and no turn for 2 min; the lane cannot be woken |
 | `turn_failed` | alert | no lock, and the waiter recorded a failed turn that no later turn followed |
-| `never_came_up` | alert | 5 min after the fleet start there is still no lease of this run |
+| `never_came_up` | alert | 5 min after the fleet start the lock file is there and free, and there is still no lease of this run |
 
 All limits are parameters of `Get-WdWakeGuardState`. The defaults are the working values for
 the shadow run and can be changed there.
@@ -124,12 +135,14 @@ point: the stored values stay as they were read.
 `tests/tools/test_wd_wake_guard.py`, on Windows PowerShell 5.1 and PowerShell 7, in strict
 mode, with files only under the test's temporary folder:
 
-- the decision table (62 cases);
+- the decision table (66 cases);
 - the lock with a real holder in a second process: held, free after a clean end, free after
   the holder is ended from outside, a second waiter refused, a waiter starting beside an open
-  probe, an empty file, a file the guard may not read;
+  probe, an empty file, a missing folder, a file the guard may not read; the lease process
+  check against the live holder, the ended holder and a wrong start time;
 - the lease reader with 20 files, including oversized, cut-off, wrong lane and wrong types;
-- one pass over several lanes, the change marks and the row text;
+- one pass over several lanes, the change marks and the row text, including a taken lock
+  beside a lease of a process that is gone and a lane with no folder;
 - a lock held by an elevated process, probed with an ordinary user token (runs only when the
   test run is elevated).
 

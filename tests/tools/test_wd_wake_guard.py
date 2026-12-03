@@ -135,8 +135,19 @@ CASES = {
                              text='lease file is not valid JSON'),
     'lease_but_no_lock_file': dict(lock='absent', lease=lease(), work=work(), want=('cannot_tell', 'warn')),
     'starting': dict(lock='absent', lease=None, boot=100, work=work(), want=('starting', 'info')),
-    'never_came_up': dict(lock='absent', lease=None, boot=400, work=work(), want=('never_came_up', 'alert'),
+    'never_came_up': dict(lock='free', lease=None, boot=400, work=work(), want=('never_came_up', 'alert'),
                           text='never came up since the fleet start 6 min ago'),
+    # No waiter files at all is a first start or a wrong folder: never an alert.
+    'no_waiter_files_after_the_grace': dict(lock='absent', lease=None, boot=400, work=work(1, 300),
+                                            want=('cannot_tell', 'warn'),
+                                            text='no waiter files in the lane folder, 1 waiting'),
+    # The probe cannot see who has the lock: a lease whose process is gone is not the lock owner's.
+    'lock_with_lease_of_a_gone_process': dict(lock='held', lease=lease(), proc='gone', odd=40, work=work(),
+                                              want=('cannot_tell', 'warn'), text='names a process that is gone'),
+    'lock_with_lease_of_a_gone_process_first_look': dict(lock='held', lease=lease(), proc='gone', work=work(),
+                                                         want=('between_waiters', 'info')),
+    'lock_with_unchecked_lease_process': dict(lock='held', lease=lease(), proc='unknown', odd=40, work=work(),
+                                              want=('cannot_tell', 'warn'), text='lease process cannot be checked'),
     'old_run_lease_is_no_lease': dict(lock='free', lease=lease(run='run-0'), boot=400, work=work(1, 60),
                                       want=('never_came_up', 'alert'), text='1 waiting'),
     'between_waiters': dict(lock='free', lease=lease(), missing=30, work=work(), want=('between_waiters', 'info')),
@@ -214,7 +225,7 @@ foreach ($p in $cases.PSObject.Properties) {
     # Two cases pass the time as local time: the guard must not shift the ages by the time zone.
     $nowGiven = $now
     if ($p.Name -ceq 'never_came_up' -or $p.Name -ceq 'no_waiter') { $nowGiven = $now.ToLocalTime() }
-    $row = Get-WdWakeGuardState -Agent 'lane-a' -NowUtc $nowGiven -HeldWithEndedLeaseSinceUtc (Ago $c.odd) -FleetRunId $c.run -BootStartedUtc (Ago $c.boot) -Lock $c.lock `
+    $row = Get-WdWakeGuardState -Agent 'lane-a' -NowUtc $nowGiven -LeaseProcess $c.proc -HeldWithStaleLeaseSinceUtc (Ago $c.odd) -FleetRunId $c.run -BootStartedUtc (Ago $c.boot) -Lock $c.lock `
         -LeaseResult $leaseResult -Work $work -WaiterMissingSinceUtc (Ago $c.missing) -ClosedOnPurpose:([bool]$c.closed)
     $Report[$p.Name] = $row
 }
@@ -226,7 +237,8 @@ def test_decision_table(host, tmp_path):
     for name, case in CASES.items():
         cases[name] = {'lock': case['lock'], 'lease': case['lease'], 'work': case['work'],
                        'boot': case.get('boot', 3600), 'missing': case.get('missing'),
-                       'closed': case.get('closed', False), 'run': case.get('run', RUN), 'odd': case.get('odd')}
+                       'closed': case.get('closed', False), 'run': case.get('run', RUN), 'odd': case.get('odd'),
+                       'proc': case.get('proc', 'alive')}
     path = tmp_path / 'cases.json'
     path.write_text(json.dumps(cases), encoding='utf-8')
     report = run_script(host, tmp_path, TABLE % {'now': NOW, 'cases': path})
@@ -251,6 +263,10 @@ $ErrorActionPreference = 'Stop'
 . '%(module)s'
 $lock = New-WdWakeWaiterLock -LockPath '%(lock)s' -WaitMilliseconds 2000
 if ($null -eq $lock) { [IO.File]::WriteAllText('%(folder)s\holder-refused.txt', 'x'); exit 3 }
+$lease = [ordered]@{ schema = 'wd.wake-waiter-lease.v1'; agent = 'lane-a'; pid = $PID
+    process_start_utc = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o'); fleet_run_id = 'run-1'
+    waiter_started_utc = '2026-12-03T11:10:00Z'; state = 'waiting'; quota_hold_until_utc = $null; last_turn_error = $null }
+[IO.File]::WriteAllText((Join-Path (Split-Path -Parent '%(lock)s') 'wake-waiter-lease.json'), ($lease | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText('%(folder)s\holder-ready.txt', [string]$PID)
 $deadline = [DateTime]::UtcNow.AddSeconds(90)
 while (-not (Test-Path -LiteralPath '%(folder)s\holder-end.txt') -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
@@ -268,7 +284,16 @@ function Start-Holder {
     Wait-ForFile (Join-Path $folder 'holder-ready.txt')
     $p
 }
+function Get-LeaseProcess {
+    $read = Read-WdWakeWaiterLease -LeasePath (Join-Path $folder 'wake-waiter-lease.json') -Agent 'lane-a'
+    if ($read.status -cne 'ok') { return $read.status }
+    Test-WdWakeLeaseProcess -ProcessId $read.lease.pid -ProcessStartUtc $read.lease.process_start_utc
+}
 $Report.no_file = Test-WdWakeWaiterLock -LockPath $lockPath
+$Report.no_folder = Test-WdWakeWaiterLock -LockPath (Join-Path $folder 'no-such-folder\wake-waiter.lock')
+$me = Get-Process -Id $PID
+$Report.own_process = Test-WdWakeLeaseProcess -ProcessId $PID -ProcessStartUtc $me.StartTime.ToUniversalTime()
+$Report.own_pid_other_start = Test-WdWakeLeaseProcess -ProcessId $PID -ProcessStartUtc $me.StartTime.ToUniversalTime().AddHours(-1)
 [IO.File]::WriteAllBytes($lockPath, (New-Object byte[] 0))
 $Report.empty_file = Test-WdWakeWaiterLock -LockPath $lockPath
 
@@ -284,6 +309,7 @@ $Report.free_after_dispose = Test-WdWakeWaiterLock -LockPath $lockPath
 
 $holder = Start-Holder
 $Report.held_by_other_process = Test-WdWakeWaiterLock -LockPath $lockPath
+$Report.lease_process_while_held = Get-LeaseProcess
 $second = New-WdWakeWaiterLock -LockPath $lockPath -WaitMilliseconds 300
 $Report.second_waiter_refused = $null -eq $second
 if ($null -ne $second) { $second.Dispose() }
@@ -298,6 +324,7 @@ $Report.held_before_outside_end = Test-WdWakeWaiterLock -LockPath $lockPath
 $holder.Kill()
 [void]$holder.WaitForExit(60000)
 $Report.free_after_outside_end = Test-WdWakeWaiterLock -LockPath $lockPath
+$Report.lease_process_after_outside_end = Get-LeaseProcess
 $Report.length_at_end = (Get-Item -LiteralPath $lockPath).Length
 
 # The guard may not read the lock: that is "cannot tell", not "no waiter". Only reading the
@@ -318,18 +345,23 @@ def test_lock_probe_with_a_real_holder(host, tmp_path):
     report = run_script(host, tmp_path, LOCKS % values, timeout=300)
     assert report == {
         'no_file': 'absent',
+        'no_folder': 'unknown',
+        'own_process': 'alive',
+        'own_pid_other_start': 'gone',
         'empty_file': 'unknown',
         'waiter_starts_beside_a_probe': True,
         'length_after_first_lock': 1,
         'held_by_this_process': 'held',
         'free_after_dispose': 'free',
         'held_by_other_process': 'held',
+        'lease_process_while_held': 'alive',
         'second_waiter_refused': True,
         'length_while_held': 1,
         'holder_ended_cleanly': True,
         'free_after_clean_end': 'free',
         'held_before_outside_end': 'held',
         'free_after_outside_end': 'free',
+        'lease_process_after_outside_end': 'gone',
         'length_at_end': 1,
         'access_denied': 'unknown',
         'readable_again': 'free',
@@ -430,8 +462,16 @@ def test_lease_reader(host, tmp_path):
 SNAPSHOT = r"""
 $now = [DateTime]::Parse('%(now)s', [Globalization.CultureInfo]::InvariantCulture).ToUniversalTime()
 $root = '%(folder)s'
-$lanes = @('lane-a', 'lane-b', 'lane-c', 'Bad Name') | ForEach-Object { [pscustomobject]@{ agent = $_; folder = (Join-Path $root $_) } }
+$lanes = @('lane-a', 'lane-b', 'lane-c', 'lane-x', 'Bad Name') | ForEach-Object { [pscustomobject]@{ agent = $_; folder = (Join-Path $root $_) } }
+function Write-OwnLease($agent, $state, $quota) {
+    # The lease of a lock this process has: its own pid and start time, as a real waiter writes it.
+    $lease = [ordered]@{ schema = 'wd.wake-waiter-lease.v1'; agent = $agent; pid = $PID
+        process_start_utc = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o'); fleet_run_id = '%(run)s'
+        waiter_started_utc = '2026-12-03T11:10:00Z'; state = $state; quota_hold_until_utc = $quota; last_turn_error = $null }
+    [IO.File]::WriteAllText((Join-Path $root "$agent\wake-waiter-lease.json"), ($lease | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
+}
 $held = New-WdWakeWaiterLock -LockPath (Join-Path $root 'lane-a\wake-waiter.lock')
+Write-OwnLease 'lane-a' 'waiting' $null
 $tracker = New-WdWakeGuardTracker
 $work = @{ 'lane-a' = [pscustomobject]@{ open_count = 0; oldest_open_utc = $null; turn_begun_utc = $null; turn_records_complete = $true }
            'lane-c' = [pscustomobject]@{ open_count = 2; oldest_open_utc = $now.AddSeconds(-250); turn_begun_utc = $null; turn_records_complete = $true } }
@@ -447,6 +487,13 @@ $Report.narrow = Get-WdWakeGuardLine -Rows $third -Width 60
 $Report.nothing = Get-WdWakeGuardLine -Rows @()
 # Same state, new grade: a quota wait that outlives its end time goes from info to warn and must be marked.
 $quotaLock = New-WdWakeWaiterLock -LockPath (Join-Path $root 'lane-q\wake-waiter.lock')
+Write-OwnLease 'lane-q' 'quota_wait' '2026-12-03T12:00:05Z'
+# A lock that is taken while its lease names a process that is gone: never "listening".
+$staleLock = New-WdWakeWaiterLock -LockPath (Join-Path $root 'lane-s\wake-waiter.lock')
+$staleArgs = @{ Tracker = (New-WdWakeGuardTracker); Lanes = @([pscustomobject]@{ agent = 'lane-s'; folder = (Join-Path $root 'lane-s') })
+                FleetRunId = '%(run)s'; BootStartedUtc = $now.AddSeconds(-3600) }
+$Report.stale = @(0, 40 | ForEach-Object { (Get-WdWakeGuardSnapshot @staleArgs -NowUtc $now.AddSeconds($_))[0] })
+$staleLock.Dispose()
 $quotaArgs = @{ Tracker = (New-WdWakeGuardTracker); Lanes = @([pscustomobject]@{ agent = 'lane-q'; folder = (Join-Path $root 'lane-q') })
                 FleetRunId = '%(run)s'; BootStartedUtc = $now.AddSeconds(-3600) }
 $Report.quota = @(0, 180, 240 | ForEach-Object { (Get-WdWakeGuardSnapshot @quotaArgs -NowUtc $now.AddSeconds($_))[0] })
@@ -456,12 +503,13 @@ $Report.no_identity = @(Get-WdWakeGuardSnapshot -Tracker (New-WdWakeGuardTracker
 
 
 def test_snapshot_marks_changes_and_builds_one_row(host, tmp_path):
-    for lane in ('lane-a', 'lane-b', 'lane-c', 'lane-q'):
+    for lane in ('lane-a', 'lane-b', 'lane-c', 'lane-q', 'lane-s'):
         (tmp_path / lane).mkdir()
-    (tmp_path / 'lane-q' / 'wake-waiter-lease.json').write_text(json.dumps(changed(
-        agent='lane-q', state='quota_wait', quota_hold_until_utc='2026-12-03T12:00:05Z')), encoding='utf-8')
-    (tmp_path / 'lane-a' / 'wake-waiter-lease.json').write_text(json.dumps(GOOD_LEASE), encoding='utf-8')
-    # lane-c ran a waiter in this fleet run and lost it; lane-b never wrote anything.
+    # lane-s: a same-run lease whose process (pid 4242, started at 11:00) is not the one with the lock.
+    (tmp_path / 'lane-s' / 'wake-waiter-lease.json').write_text(json.dumps(changed(agent='lane-s')), encoding='utf-8')
+    # lane-b has a lock file from an earlier run and nothing of this run; lane-x has no folder at all;
+    # lane-c ran a waiter in this fleet run and lost it.
+    (tmp_path / 'lane-b' / 'wake-waiter.lock').write_bytes(b'W')
     (tmp_path / 'lane-c' / 'wake-waiter.lock').write_bytes(b'W')
     (tmp_path / 'lane-c' / 'wake-waiter-lease.json').write_text(
         json.dumps(changed(agent='lane-c', state='ended')), encoding='utf-8')
@@ -470,27 +518,33 @@ def test_snapshot_marks_changes_and_builds_one_row(host, tmp_path):
     def states(rows):
         return [(row['agent'], row['state'], row['changed']) for row in rows]
 
-    # A roster entry with a name the guard cannot use keeps a row of its own.
-    bad = ('Bad Name', 'cannot_tell', False)
+    # A roster entry with a name the guard cannot use keeps a row of its own; so does a lane with no folder.
+    def rest(first_pass):
+        return [('lane-x', 'cannot_tell', first_pass), ('Bad Name', 'cannot_tell', first_pass)]
+
     assert states(report['first']) == [('lane-a', 'listening', True), ('lane-b', 'never_came_up', True),
-                                       ('lane-c', 'between_waiters', True), ('Bad Name', 'cannot_tell', True)]
+                                       ('lane-c', 'between_waiters', True)] + rest(True)
     assert states(report['second']) == [('lane-a', 'listening', False), ('lane-b', 'never_came_up', False),
-                                        ('lane-c', 'between_waiters', False), bad]
+                                        ('lane-c', 'between_waiters', False)] + rest(False)
     assert states(report['third']) == [('lane-a', 'listening', False), ('lane-b', 'never_came_up', False),
-                                       ('lane-c', 'no_waiter', True), bad]
+                                       ('lane-c', 'no_waiter', True)] + rest(False)
     assert states(report['fourth'])[0] == ('lane-a', 'between_waiters', True)
     assert [(row['state'], row['grade'], row['changed']) for row in report['quota']] == [
         ('quota_wait', 'info', True), ('quota_wait', 'warn', True), ('quota_wait', 'warn', False)]
     line = report['line']
-    assert line.startswith('WAKE 1/4 listening, 3 need attention | ')
+    assert line.startswith('WAKE 1/5 listening, 4 need attention | ')
+    assert 'lane-x: cannot tell if a waiter runs' in line
     assert 'lane-b: never came up since the fleet start 65 min ago' in line
     assert 'lane-c: NO WAITER for 5 min, 2 waiting, oldest 9 min' in line
     assert 'lane-a' not in line and line.isascii() and line.isprintable() and len(line) <= 300
     assert 'Bad Name: cannot tell, lane name or folder not valid' in line
     assert len(report['narrow']) == 60 and report['narrow'].endswith('...')
-    assert report['narrow'].startswith('WAKE 1/4 listening, 3 need attention | ')
+    assert report['narrow'].startswith('WAKE 1/5 listening, 4 need attention | ')
     assert report['nothing'] == 'WAKE cannot tell, no lanes given'
-    assert report['no_identity'] == ['cannot_tell'] * 4
+    assert report['no_identity'] == ['cannot_tell'] * 5
+    assert [(row['state'], row['grade']) for row in report['stale']] == [
+        ('between_waiters', 'info'), ('cannot_tell', 'warn')]
+    assert 'names a process that is gone' in report['stale'][1]['text']
 
 
 # -----------------------------------------------------------------------------------------------
@@ -505,7 +559,9 @@ try {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $report.administrator = (New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     $report.lock = Test-WdWakeWaiterLock -LockPath '%(folder)s\lane-a\wake-waiter.lock'
-    $report.lease = (Read-WdWakeWaiterLease -LeasePath '%(folder)s\lane-a\wake-waiter-lease.json' -Agent 'lane-a').status
+    $lease = Read-WdWakeWaiterLease -LeasePath '%(folder)s\lane-a\wake-waiter-lease.json' -Agent 'lane-a'
+    $report.lease = $lease.status
+    $report.process = Test-WdWakeLeaseProcess -ProcessId $lease.lease.pid -ProcessStartUtc $lease.lease.process_start_utc
     $now = [DateTime]::Parse('%(now)s', [Globalization.CultureInfo]::InvariantCulture).ToUniversalTime()
     $lanes = @([pscustomobject]@{ agent = 'lane-a'; folder = '%(folder)s\lane-a' })
     $rows = Get-WdWakeGuardSnapshot -Tracker (New-WdWakeGuardTracker) -Lanes $lanes -NowUtc $now -FleetRunId '%(run)s' -BootStartedUtc $now.AddSeconds(-3600)
@@ -544,7 +600,7 @@ def test_ordinary_guard_sees_an_elevated_waiter(host, tmp_path):
     assert grant.returncode == 0, grant.stdout + grant.stderr
     lane = tmp_path / 'lane-a'
     lane.mkdir()
-    (lane / 'wake-waiter-lease.json').write_text(json.dumps(GOOD_LEASE), encoding='utf-8')
+    # The elevated lock owner writes its own lease (its real pid and start time) beside the lock.
     values = {'module': MODULE, 'folder': tmp_path, 'lock': lane / 'wake-waiter.lock', 'now': NOW, 'run': RUN}
     (tmp_path / 'holder.ps1').write_text(HOLDER % values, encoding='utf-8-sig')
     (tmp_path / 'ordinary.ps1').write_text(ORDINARY_GUARD % values, encoding='utf-8-sig')
@@ -561,5 +617,7 @@ def test_ordinary_guard_sees_an_elevated_waiter(host, tmp_path):
         (tmp_path / 'holder-end.txt').write_text('x', encoding='ascii')
         holder.wait(timeout=60)
     after = run_with_ordinary_token(host, tmp_path, 'after')
-    assert while_held == {'administrator': False, 'lock': 'held', 'lease': 'ok', 'state': 'listening'}
-    assert after == {'administrator': False, 'lock': 'free', 'lease': 'ok', 'state': 'between_waiters'}
+    assert while_held == {'administrator': False, 'lock': 'held', 'lease': 'ok', 'process': 'alive',
+                          'state': 'listening'}
+    assert after == {'administrator': False, 'lock': 'free', 'lease': 'ok', 'process': 'gone',
+                     'state': 'between_waiters'}

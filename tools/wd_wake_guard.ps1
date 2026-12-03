@@ -29,9 +29,9 @@ are passed in by the caller from the coordinating launcher; the guard never gues
 The guard probes the lock by opening the existing file read-only with read and write
 sharing and reading byte 0. It never takes a lock and never opens the file exclusively, so
 it cannot make a starting waiter fail. A lock violation means a live holder; one byte read
-means free at that moment; an empty file, access denied and every other error mean
-"cannot tell". A held lock counts as this boot's waiter only together with a lease of the
-same lane and fleet run. Anything inconsistent is reported as "cannot tell" and sampled
+means free at that moment; a missing folder, an empty file, access denied and every other
+error mean "cannot tell". A held lock counts as this boot's waiter only together with a
+lease of the same lane and fleet run whose process is still running. Anything inconsistent is reported as "cannot tell" and sampled
 again on the next pass, never as "no waiter" and never as "listening".
 
 A waiter ends when it wakes its lane. A lane may start its next waiter first thing in the
@@ -132,8 +132,8 @@ function Test-WdWakeWaiterLock {
     <#
     held    a live process has the byte lock (Win32 error 33 on reading byte 0)
     free    one byte was read, so nobody had the lock at that moment
-    absent  no lock file in this folder
-    unknown the guard cannot tell: an empty file, access denied, any other error
+    absent  the folder is there and holds no lock file
+    unknown the guard cannot tell: no such folder, an empty file, access denied, any other error
     #>
     param([Parameter(Mandatory)][string]$LockPath)
     $share = [IO.FileShare]::ReadWrite
@@ -143,7 +143,9 @@ function Test-WdWakeWaiterLock {
             $stream = New-Object IO.FileStream($LockPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share, 1)
         } catch {
             $e = Get-WdWakeGuardBaseError $_
-            if ($e -is [IO.FileNotFoundException] -or $e -is [IO.DirectoryNotFoundException]) { return 'absent' }
+            # No file in a folder that is there is a fact. A folder that is not there is a wrong path or a
+            # roster problem, and says nothing about the lane.
+            if ($e -is [IO.FileNotFoundException]) { return 'absent' }
             return 'unknown'
         }
         try {
@@ -158,6 +160,44 @@ function Test-WdWakeWaiterLock {
     } finally {
         if ($null -ne $stream) { $stream.Dispose() }
     }
+}
+
+function Test-WdWakeLeaseProcess {
+    <#
+    Is the process that a lease names still running, with the start time the lease gives?
+    alive | gone | unknown. The probe cannot see who has the byte lock, so this is the evidence
+    that a lease beside a taken lock is current and not left behind by an earlier waiter.
+    Opens the process for a query only; never waits on it, signals it or ends it.
+    #>
+    param(
+        [Parameter(Mandatory)][int]$ProcessId,
+        [Parameter(Mandatory)][DateTime]$ProcessStartUtc,
+        [ValidateRange(0, 60)][int]$ToleranceSeconds = 2
+    )
+    $startUtc = $null
+    $process = $null
+    try {
+        $process = [Diagnostics.Process]::GetProcessById($ProcessId)
+        $startUtc = $process.StartTime.ToUniversalTime()
+    } catch {
+        $e = $_.Exception
+        while ($null -ne $e.InnerException) { $e = $e.InnerException }
+        if ($null -eq $process -and $e -is [ArgumentException]) { return 'gone' }
+        $startUtc = $null
+    } finally {
+        if ($null -ne $process) { $process.Dispose() }
+    }
+    if ($null -eq $startUtc) {
+        # An ordinary token may not open an elevated process. The system's process list still gives its start time.
+        try {
+            $found = @(Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = {0}' -f $ProcessId) -Property ProcessId, CreationDate -ErrorAction Stop)
+            if ($found.Count -eq 0) { return 'gone' }
+            if ($null -eq $found[0].CreationDate) { return 'unknown' }
+            $startUtc = ([DateTime]$found[0].CreationDate).ToUniversalTime()
+        } catch { return 'unknown' }
+    }
+    if ([Math]::Abs(($startUtc - $ProcessStartUtc.ToUniversalTime()).TotalSeconds) -le $ToleranceSeconds) { return 'alive' }
+    return 'gone'
 }
 
 function Read-WdWakeWaiterLease {
@@ -284,8 +324,11 @@ function Get-WdWakeGuardState {
                     missing turn time means no turn; anything else keeps the open count
                     but turns a missing waiter or a missing turn into a warning).
     WaiterMissingSinceUtc  when the caller first saw this lane without a held lock.
-    HeldWithEndedLeaseSinceUtc  when the caller first saw a held lock beside a lease that says
-                    "ended" (a new waiter whose lease write failed, or an old lease left behind).
+    LeaseProcess    alive | gone | unknown, from Test-WdWakeLeaseProcess: whether the process the
+                    lease names still runs. Used only beside a taken lock.
+    HeldWithStaleLeaseSinceUtc  when the caller first saw a held lock beside a lease that is not
+                    shown to be current: it says "ended", its process is gone, or its process
+                    cannot be checked (a new waiter whose lease write failed, or an old lease).
     #>
     param(
         [Parameter(Mandatory)][string]$Agent,
@@ -296,7 +339,8 @@ function Get-WdWakeGuardState {
         [Parameter(Mandatory)]$LeaseResult,
         $Work = $null,
         $WaiterMissingSinceUtc = $null,
-        $HeldWithEndedLeaseSinceUtc = $null,
+        [ValidateSet('alive', 'gone', 'unknown')][string]$LeaseProcess = 'unknown',
+        $HeldWithStaleLeaseSinceUtc = $null,
         [switch]$ClosedOnPurpose,
         [ValidateRange(30, 3600)][int]$BootGraceSeconds = 300,
         [ValidateRange(10, 3600)][int]$MissingWaiterSeconds = 120,
@@ -423,11 +467,17 @@ function Get-WdWakeGuardState {
     }
 
     if ($Lock -ceq 'held') {
-        # A taken lock beside a lease that says "ended" does not add up once the hand-over moment has passed.
-        if ($lease.state -ceq 'ended') {
-            $oddSince = ConvertTo-WdWakeGuardUtc $HeldWithEndedLeaseSinceUtc
+        # The probe cannot see who has the lock. A lease that says "ended", or names a process that is gone or
+        # cannot be checked, is not shown to belong to the lock's owner: once the hand-over moment has passed
+        # that is "cannot tell", never "listening".
+        $stale = ''
+        if ($lease.state -ceq 'ended') { $stale = 'the lease says ended' }
+        elseif ($LeaseProcess -ceq 'gone') { $stale = 'the lease names a process that is gone' }
+        elseif ($LeaseProcess -cne 'alive') { $stale = 'the lease process cannot be checked' }
+        if ($stale) {
+            $oddSince = ConvertTo-WdWakeGuardUtc $HeldWithStaleLeaseSinceUtc
             if ($null -ne $oddSince -and ($NowUtc - $oddSince).TotalSeconds -ge $EndedLeaseGraceSeconds) {
-                return & $row 'cannot_tell' 'warn' ('cannot tell, a lock is taken but the lease says ended' + $waiting)
+                return & $row 'cannot_tell' 'warn' ('cannot tell, a lock is taken but {0}{1}' -f $stale, $waiting)
             }
             return & $row 'between_waiters' 'info' ('between waiters' + $waiting)
         }
@@ -455,6 +505,9 @@ function Get-WdWakeGuardState {
     # No held lock from here on: free or absent.
     if ($null -eq $lease) {
         if ($sinceBoot -lt $BootGraceSeconds) { return & $row 'starting' 'info' ('starting' + $waiting) }
+        # "Never came up" needs something to stand on: a lock file that is there and free. A folder with no
+        # waiter files at all may be a first start or a wrong folder, so it is "cannot tell".
+        if ($Lock -ceq 'absent') { return & $row 'cannot_tell' 'warn' ('cannot tell, no waiter files in the lane folder' + $waiting) }
         return & $row 'never_came_up' 'alert' ('never came up since the fleet start {0} ago{1}' -f (Format-WdWakeGuardAge $sinceBoot), $waiting)
     }
     $errorUtc = $lease.last_turn_error_utc
@@ -482,7 +535,7 @@ function Get-WdWakeGuardState {
 }
 
 function New-WdWakeGuardTracker {
-    return [pscustomobject]@{ MissingSince = @{}; HeldEndedSince = @{}; LastState = @{} }
+    return [pscustomobject]@{ MissingSince = @{}; HeldStaleSince = @{}; LastState = @{} }
 }
 
 function Get-WdWakeGuardSnapshot {
@@ -522,14 +575,19 @@ function Get-WdWakeGuardSnapshot {
         $leaseResult = Read-WdWakeWaiterLease -LeasePath (Join-Path $folder 'wake-waiter-lease.json') -Agent $agent
         if ($lock -ceq 'held') { $Tracker.MissingSince.Remove($agent) }
         elseif ($lock -cne 'unknown' -and -not $Tracker.MissingSince.ContainsKey($agent)) { $Tracker.MissingSince[$agent] = $NowUtc }
-        $heldEnded = $lock -ceq 'held' -and $leaseResult.status -ceq 'ok' -and $leaseResult.lease.state -ceq 'ended'
-        if (-not $heldEnded) { $Tracker.HeldEndedSince.Remove($agent) }
-        elseif (-not $Tracker.HeldEndedSince.ContainsKey($agent)) { $Tracker.HeldEndedSince[$agent] = $NowUtc }
+        $leaseProcess = 'unknown'
+        $heldStale = $false
+        if ($lock -ceq 'held' -and $leaseResult.status -ceq 'ok') {
+            $leaseProcess = Test-WdWakeLeaseProcess -ProcessId $leaseResult.lease.pid -ProcessStartUtc $leaseResult.lease.process_start_utc
+            $heldStale = $leaseResult.lease.state -ceq 'ended' -or $leaseProcess -cne 'alive'
+        }
+        if (-not $heldStale) { $Tracker.HeldStaleSince.Remove($agent) }
+        elseif (-not $Tracker.HeldStaleSince.ContainsKey($agent)) { $Tracker.HeldStaleSince[$agent] = $NowUtc }
         $work = $null
         if ($WorkByAgent.ContainsKey($agent)) { $work = $WorkByAgent[$agent] }
         $row = Get-WdWakeGuardState -Agent $agent -NowUtc $NowUtc -FleetRunId $FleetRunId -BootStartedUtc $BootStartedUtc `
             -Lock $lock -LeaseResult $leaseResult -Work $work -WaiterMissingSinceUtc $Tracker.MissingSince[$agent] `
-            -HeldWithEndedLeaseSinceUtc $Tracker.HeldEndedSince[$agent] `
+            -LeaseProcess $leaseProcess -HeldWithStaleLeaseSinceUtc $Tracker.HeldStaleSince[$agent] `
             -ClosedOnPurpose:($ClosedOnPurpose -ccontains $agent)
         # A row has changed when its state or its grade has: a quota wait that turns from info to warn must
         # reach a caller that reports changes only. The text is left out, because the ages in it move on.

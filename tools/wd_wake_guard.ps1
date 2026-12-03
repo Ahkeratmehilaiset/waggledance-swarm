@@ -1,0 +1,492 @@
+# SPDX-License-Identifier: Apache-2.0
+<#
+Wake guard for the operator's monitor window: one row that says, per lane, whether the
+lane can be woken right now. Step 4 of the "heratysvahti" plan (final v4, 2026-12-03).
+
+This file is a library and is not wired into any installed program yet. It runs no model,
+makes no network call, writes no bridge event and never opens or closes a window. It reads
+two small files per lane that the lane's own waiter writes, and it takes the lane's open
+work as an input from the shared wake state machine. It keeps no second rule for what
+counts as open work.
+
+The interface it reads (waiter side, reference helper New-WdWakeWaiterLock below):
+
+  wake-waiter.lock        A persistent file. The waiter opens it with read and write
+                          sharing (no delete sharing), takes a byte range lock on byte 0,
+                          then makes sure the file holds one byte, and keeps the lock for
+                          its whole life. Nobody truncates, replaces or deletes a live
+                          lock. The system frees the lock when the process dies.
+  wake-waiter-lease.json  UTF-8 without a mark, replaced atomically, schema
+                          wd.wake-waiter-lease.v1: agent, pid, process_start_utc,
+                          fleet_run_id, waiter_started_utc, state (waiting | printing |
+                          quota_wait | ended), quota_hold_until_utc, last_turn_error
+                          (null or {utc, reason}); cursor and printed are opaque here.
+
+Both live in one folder per lane that the caller passes in (for the pilot: .codex-audit in
+the lane's worktree). The fleet run id, the boot start time and the list of expected lanes
+are passed in by the caller from the coordinating launcher; the guard never guesses them.
+
+The guard probes the lock by opening the existing file read-only with read and write
+sharing and reading byte 0. It never takes a lock and never opens the file exclusively, so
+it cannot make a starting waiter fail. A lock violation means a live holder; one byte read
+means free at that moment; an empty file, access denied and every other error mean
+"cannot tell". A held lock counts as this boot's waiter only together with a lease of the
+same lane and fleet run. Anything inconsistent is reported as "cannot tell" and sampled
+again on the next pass, never as "no waiter" and never as "listening".
+
+Works on Windows PowerShell 5.1 and PowerShell 7.
+#>
+
+$script:WdWakeGuardLeaseSchema = 'wd.wake-waiter-lease.v1'
+$script:WdWakeGuardLeaseStates = @('waiting', 'printing', 'quota_wait', 'ended')
+
+function Get-WdWakeGuardBaseError {
+    # A .NET call from PowerShell arrives wrapped; return the innermost useful exception.
+    param($ErrorRecord)
+    $e = $ErrorRecord.Exception
+    while ($null -ne $e.InnerException -and
+        -not ($e -is [IO.IOException]) -and -not ($e -is [UnauthorizedAccessException])) {
+        $e = $e.InnerException
+    }
+    return $e
+}
+
+function Get-WdWakeGuardField {
+    # One field of an input object or table; $null when it is not there. Safe under strict mode.
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+        return $null
+    }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+function ConvertTo-WdWakeGuardUtc {
+    # Lease times arrive as text on 5.1 and as DateTime on 7. Anything else is no time.
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [DateTime]) {
+        if ($Value.Kind -eq [DateTimeKind]::Unspecified) { return [DateTime]::SpecifyKind($Value, [DateTimeKind]::Utc) }
+        return $Value.ToUniversalTime()
+    }
+    if ($Value -is [DateTimeOffset]) { return $Value.UtcDateTime }
+    if ($Value -isnot [string] -or $Value.Length -gt 64) { return $null }
+    $parsed = [DateTimeOffset]::MinValue
+    $style = [Globalization.DateTimeStyles]::AssumeUniversal
+    if ([DateTimeOffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture, $style, [ref]$parsed)) {
+        return $parsed.UtcDateTime
+    }
+    return $null
+}
+
+function ConvertTo-WdWakeGuardCell {
+    # Text from a lease is outside text. Render it as printable ASCII with a length cap.
+    param($Text, [int]$MaxLength = 60)
+    if ($null -eq $Text) { return '' }
+    # White space of any kind first becomes one blank; then whatever is not printable ASCII shows as '?'.
+    $clean = (([string]$Text) -replace '\s+', ' ').Trim()
+    $clean = $clean -replace '[^\x20-\x7E]', '?'
+    if ($clean.Length -gt $MaxLength) { $clean = $clean.Substring(0, [Math]::Max(0, $MaxLength - 3)) + '...' }
+    return $clean
+}
+
+function New-WdWakeWaiterLock {
+    <#
+    Reference for the waiter side: take the lane's waiter lock or give up after the wait.
+    Returns the open stream (keep it for the life of the waiter) or $null when another
+    waiter has the lock.
+    #>
+    param([Parameter(Mandatory)][string]$LockPath, [ValidateRange(0, 60000)][int]$WaitMilliseconds = 2000)
+    $stream = New-Object IO.FileStream($LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite, 1)
+    $taken = $false
+    try {
+        $deadline = [DateTime]::UtcNow.AddMilliseconds($WaitMilliseconds)
+        while ($true) {
+            try { $stream.Lock(0, 1); $taken = $true; break }
+            catch {
+                if ([DateTime]::UtcNow -ge $deadline) { break }
+                Start-Sleep -Milliseconds 50
+            }
+        }
+        if ($taken -and $stream.Length -lt 1) {
+            # Only the lock owner writes the one byte the probe reads. Never truncate.
+            $stream.WriteByte(87)
+            $stream.Flush()
+        }
+    } finally {
+        if (-not $taken) { $stream.Dispose() }
+    }
+    if ($taken) { return $stream }
+    return $null
+}
+
+function Test-WdWakeWaiterLock {
+    <#
+    held    a live process has the byte lock (Win32 error 33 on reading byte 0)
+    free    one byte was read, so nobody had the lock at that moment
+    absent  no lock file in this folder
+    unknown the guard cannot tell: an empty file, access denied, any other error
+    #>
+    param([Parameter(Mandatory)][string]$LockPath)
+    $share = [IO.FileShare]::ReadWrite
+    $stream = $null
+    try {
+        try {
+            $stream = New-Object IO.FileStream($LockPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share, 1)
+        } catch {
+            $e = Get-WdWakeGuardBaseError $_
+            if ($e -is [IO.FileNotFoundException] -or $e -is [IO.DirectoryNotFoundException]) { return 'absent' }
+            return 'unknown'
+        }
+        try {
+            $buffer = New-Object byte[] 1
+            if ($stream.Read($buffer, 0, 1) -eq 1) { return 'free' }
+            return 'unknown'
+        } catch {
+            $e = Get-WdWakeGuardBaseError $_
+            if ($e -is [IO.IOException] -and (($e.HResult -band 0xFFFF) -eq 33)) { return 'held' }
+            return 'unknown'
+        }
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
+}
+
+function Read-WdWakeWaiterLease {
+    <#
+    Returns status ok | absent | unreadable, with the checked lease or the reason.
+    A lease that fails any check is unreadable as a whole; no field of it is used.
+    #>
+    param([Parameter(Mandatory)][string]$LeasePath, [string]$Agent = '', [ValidateRange(256, 1048576)][int]$MaxBytes = 65536)
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $bytes = $null
+    $stream = $null
+    try {
+        try {
+            $stream = New-Object IO.FileStream($LeasePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share, 4096)
+        } catch {
+            $e = Get-WdWakeGuardBaseError $_
+            if ($e -is [IO.FileNotFoundException] -or $e -is [IO.DirectoryNotFoundException]) {
+                return [pscustomobject]@{ status = 'absent'; reason = 'no lease file'; lease = $null }
+            }
+            return [pscustomobject]@{ status = 'unreadable'; reason = 'cannot open the lease file'; lease = $null }
+        }
+        if ($stream.Length -gt $MaxBytes) {
+            return [pscustomobject]@{ status = 'unreadable'; reason = 'lease file is too large'; lease = $null }
+        }
+        $bytes = New-Object byte[] ([int]$stream.Length)
+        $read = 0
+        while ($read -lt $bytes.Length) {
+            $step = $stream.Read($bytes, $read, $bytes.Length - $read)
+            if ($step -le 0) { break }
+            $read += $step
+        }
+        if ($read -ne $bytes.Length) {
+            return [pscustomobject]@{ status = 'unreadable'; reason = 'lease file changed while it was read'; lease = $null }
+        }
+    } catch {
+        return [pscustomobject]@{ status = 'unreadable'; reason = 'cannot read the lease file'; lease = $null }
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
+    $start = 0
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3 }
+    $raw = $null
+    try {
+        $text = (New-Object Text.UTF8Encoding($false, $true)).GetString($bytes, $start, $bytes.Length - $start)
+        # PowerShell 7 unrolls a one-element list, so the shape is checked on the text itself.
+        if (-not $text.TrimStart().StartsWith('{')) {
+            return [pscustomobject]@{ status = 'unreadable'; reason = 'lease file is not one JSON object'; lease = $null }
+        }
+        $raw = $text | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return [pscustomobject]@{ status = 'unreadable'; reason = 'lease file is not valid JSON'; lease = $null }
+    }
+    if ($null -eq $raw -or $raw -is [array] -or $raw -isnot [pscustomobject]) {
+        return [pscustomobject]@{ status = 'unreadable'; reason = 'lease file is not one JSON object'; lease = $null }
+    }
+    $field = { param($name) $p = $raw.PSObject.Properties[$name]; if ($null -eq $p) { $null } else { $p.Value } }
+    $bad = { param($why) [pscustomobject]@{ status = 'unreadable'; reason = $why; lease = $null } }
+    if ((& $field 'schema') -isnot [string] -or (& $field 'schema') -cne $script:WdWakeGuardLeaseSchema) { return & $bad 'lease schema is not wd.wake-waiter-lease.v1' }
+    $leaseAgent = & $field 'agent'
+    if ($leaseAgent -isnot [string] -or $leaseAgent -cnotmatch '\A[a-z][a-z0-9_-]{1,32}\z') { return & $bad 'lease agent name is not valid' }
+    if ($Agent -and $leaseAgent -cne $Agent) { return & $bad 'lease belongs to another lane' }
+    $leasePid = & $field 'pid'
+    if (($leasePid -isnot [int] -and $leasePid -isnot [long]) -or $leasePid -le 0 -or $leasePid -gt [int]::MaxValue) { return & $bad 'lease pid is not valid' }
+    $processStart = ConvertTo-WdWakeGuardUtc (& $field 'process_start_utc')
+    if ($null -eq $processStart) { return & $bad 'lease process start time is not valid' }
+    $waiterStart = ConvertTo-WdWakeGuardUtc (& $field 'waiter_started_utc')
+    if ($null -eq $waiterStart) { return & $bad 'lease waiter start time is not valid' }
+    $fleetStartId = & $field 'fleet_run_id'
+    if ($fleetStartId -isnot [string] -or $fleetStartId.Length -lt 1 -or $fleetStartId.Length -gt 128) { return & $bad 'lease fleet run id is not valid' }
+    $state = & $field 'state'
+    if ($state -isnot [string] -or $script:WdWakeGuardLeaseStates -cnotcontains $state) { return & $bad 'lease state is not known' }
+    $quotaRaw = & $field 'quota_hold_until_utc'
+    $quotaUntil = ConvertTo-WdWakeGuardUtc $quotaRaw
+    if ($null -ne $quotaRaw -and $null -eq $quotaUntil) { return & $bad 'lease quota wait time is not valid' }
+    $errorUtc = $null
+    $errorReason = ''
+    $errorRaw = & $field 'last_turn_error'
+    if ($null -ne $errorRaw) {
+        if ($errorRaw -isnot [pscustomobject]) { return & $bad 'lease turn error is not valid' }
+        $errorUtc = ConvertTo-WdWakeGuardUtc (Get-WdWakeGuardField $errorRaw 'utc')
+        if ($null -eq $errorUtc) { return & $bad 'lease turn error time is not valid' }
+        $reasonProperty = $errorRaw.PSObject.Properties['reason']
+        if ($null -ne $reasonProperty) { $errorReason = [string]$reasonProperty.Value }
+    }
+    return [pscustomobject]@{
+        status = 'ok'; reason = ''
+        lease = [pscustomobject]@{
+            agent = $leaseAgent; pid = [int]$leasePid; process_start_utc = $processStart
+            fleet_run_id = $fleetStartId; waiter_started_utc = $waiterStart; state = $state
+            quota_hold_until_utc = $quotaUntil; last_turn_error_utc = $errorUtc; last_turn_error_reason = $errorReason
+        }
+    }
+}
+
+function Format-WdWakeGuardClock {
+    # The operator's locale must not change the row: always HH:mm with a colon, in UTC.
+    param([DateTime]$Utc)
+    return $Utc.ToString('HH:mm', [Globalization.CultureInfo]::InvariantCulture) + 'Z'
+}
+
+function Format-WdWakeGuardAge {
+    param([double]$Seconds)
+    if ($Seconds -lt 0) { $Seconds = 0 }
+    if ($Seconds -lt 90) { return ('{0} s' -f [int][Math]::Floor($Seconds)) }
+    if ($Seconds -lt 5400) { return ('{0} min' -f [int][Math]::Floor($Seconds / 60)) }
+    return ('{0} h' -f [int][Math]::Floor($Seconds / 3600))
+}
+
+function Get-WdWakeGuardState {
+    <#
+    The decision, with no file or process access: the same inputs always give the same row.
+
+    Lock            held | free | absent | unknown, from Test-WdWakeWaiterLock.
+    LeaseResult     from Read-WdWakeWaiterLease.
+    FleetRunId, BootStartedUtc  from the coordinating launcher; without them the row is
+                    "cannot tell", because no lease can be tied to this boot.
+    Work            the lane's outstanding work and turn records from the shared wake state
+                    machine and telemetry, or $null when they are not known: open_count,
+                    oldest_open_utc, turn_begun_utc, turn_completed_utc (the lane's latest).
+    WaiterMissingSinceUtc  when the caller first saw this lane without a held lock.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Agent,
+        [Parameter(Mandatory)][DateTime]$NowUtc,
+        [string]$FleetRunId = '',
+        $BootStartedUtc = $null,
+        [Parameter(Mandatory)][ValidateSet('held', 'free', 'absent', 'unknown')][string]$Lock,
+        [Parameter(Mandatory)]$LeaseResult,
+        $Work = $null,
+        $WaiterMissingSinceUtc = $null,
+        [switch]$ClosedOnPurpose,
+        [ValidateRange(30, 3600)][int]$BootGraceSeconds = 300,
+        [ValidateRange(10, 3600)][int]$MissingWaiterSeconds = 120,
+        [ValidateRange(30, 3600)][int]$OpenWorkSeconds = 300,
+        [ValidateRange(60, 86400)][int]$AnswerSeconds = 900,
+        [ValidateRange(60, 86400)][int]$TurnTrustSeconds = 3600
+    )
+    $row = { param($state, $grade, $text)
+        [pscustomobject]@{ agent = $Agent; state = $state; grade = $grade; text = (ConvertTo-WdWakeGuardCell $text 110) } }
+
+    $lease = $null
+    if ($null -ne $LeaseResult -and $LeaseResult.status -ceq 'ok' -and $LeaseResult.lease.fleet_run_id -ceq $FleetRunId) {
+        $lease = $LeaseResult.lease
+    }
+    $openCount = 0
+    $oldestOpen = $null
+    $turnBegun = $null
+    $turnCompleted = $null
+    $workKnown = $null -ne $Work
+    if ($workKnown) {
+        $rawCount = Get-WdWakeGuardField $Work 'open_count'
+        if (($rawCount -is [int] -or $rawCount -is [long]) -and $rawCount -ge 0 -and $rawCount -le 100000) { $openCount = [int]$rawCount }
+        else { $workKnown = $false }
+        $oldestOpen = ConvertTo-WdWakeGuardUtc (Get-WdWakeGuardField $Work 'oldest_open_utc')
+        $turnBegun = ConvertTo-WdWakeGuardUtc (Get-WdWakeGuardField $Work 'turn_begun_utc')
+        $turnCompleted = ConvertTo-WdWakeGuardUtc (Get-WdWakeGuardField $Work 'turn_completed_utc')
+        if ($openCount -gt 0 -and $null -eq $oldestOpen) { $workKnown = $false }
+        if (-not $workKnown) { $openCount = 0; $oldestOpen = $null; $turnBegun = $null; $turnCompleted = $null }
+    }
+    $waiting = ''
+    if (-not $workKnown) { $waiting = ', open work not known' }
+    elseif ($openCount -gt 0) {
+        $waiting = ', {0} waiting, oldest {1}' -f $openCount, (Format-WdWakeGuardAge ($NowUtc - $oldestOpen).TotalSeconds)
+    }
+
+    if ($ClosedOnPurpose) { return & $row 'closed_on_purpose' 'info' ('closed on purpose' + $waiting) }
+
+    $bootStarted = ConvertTo-WdWakeGuardUtc $BootStartedUtc
+    if (-not $FleetRunId -or $null -eq $bootStarted) {
+        return & $row 'cannot_tell' 'warn' ('cannot tell, fleet run or boot time not given' + $waiting)
+    }
+    if ($Lock -ceq 'unknown') {
+        return & $row 'cannot_tell' 'warn' ('cannot tell if a waiter runs' + $waiting)
+    }
+    if ($null -ne $LeaseResult -and $LeaseResult.status -ceq 'unreadable') {
+        return & $row 'cannot_tell' 'warn' ('cannot tell, {0}{1}' -f $LeaseResult.reason, $waiting)
+    }
+    $sinceBoot = ($NowUtc - $bootStarted).TotalSeconds
+    # A lock without this fleet run's lease, or this run's lease without a lock file, does not add up.
+    # Right after the fleet start it is the first waiter between taking the lock and writing its lease.
+    if ($Lock -ceq 'held' -and $null -eq $lease) {
+        if ($sinceBoot -lt $BootGraceSeconds) { return & $row 'starting' 'info' ('starting' + $waiting) }
+        return & $row 'cannot_tell' 'warn' ('cannot tell, a lock is taken but no lease of this fleet run' + $waiting)
+    }
+    if ($Lock -ceq 'absent' -and $null -ne $lease) {
+        return & $row 'cannot_tell' 'warn' ('cannot tell, a lease of this fleet run but no lock file' + $waiting)
+    }
+
+    # A waiter ends when it wakes its lane, so a lane in a turn normally has no waiter. A turn runs when
+    # one began and no later end is recorded; a turn with no recorded end is believed for a limited time.
+    $turnAge = $null
+    $turnRunning = $false
+    $turnEnded = $false
+    if ($null -ne $turnBegun) {
+        $turnAge = ($NowUtc - $turnBegun).TotalSeconds
+        $turnEnded = $null -ne $turnCompleted -and $turnCompleted -ge $turnBegun
+        $turnRunning = (-not $turnEnded) -and $turnAge -ge 0 -and $turnAge -lt $TurnTrustSeconds
+    }
+    # What the lane does about its open work: none | working | slow | not_begun (with the row text for slow).
+    $progress = 'none'
+    $slowText = ''
+    if ($openCount -gt 0) {
+        $openAge = ($NowUtc - $oldestOpen).TotalSeconds
+        $covers = $null -ne $turnBegun -and $turnBegun -ge $oldestOpen
+        if ($turnRunning) {
+            # Either the turn took the request, or the lane is busy in an older turn and the request waits.
+            $progress = 'working'
+            if ([Math]::Min($turnAge, $openAge) -ge $AnswerSeconds) {
+                $progress = 'slow'
+                $slowText = 'turn began {0} ago, no answer yet' -f (Format-WdWakeGuardAge $turnAge)
+            }
+        } elseif ($covers -and $turnEnded) {
+            $progress = 'working'
+            $sinceEnd = ($NowUtc - $turnCompleted).TotalSeconds
+            if ($sinceEnd -ge $OpenWorkSeconds) {
+                $progress = 'slow'
+                $slowText = 'turn ended {0} ago, no answer yet' -f (Format-WdWakeGuardAge $sinceEnd)
+            }
+        } elseif ($covers) {
+            $progress = 'slow'
+            $slowText = 'turn began {0} ago, no end recorded, no answer yet' -f (Format-WdWakeGuardAge $turnAge)
+        } else {
+            $progress = 'not_begun'
+        }
+    }
+
+    if ($Lock -ceq 'held') {
+        if ($lease.state -ceq 'quota_wait') {
+            if ($null -ne $lease.quota_hold_until_utc) {
+                return & $row 'quota_wait' 'info' ('waits for quota until {0}{1}' -f (Format-WdWakeGuardClock $lease.quota_hold_until_utc), $waiting)
+            }
+            return & $row 'quota_wait' 'warn' ('waits for quota, end time not known' + $waiting)
+        }
+        if ($progress -ceq 'slow') { return & $row 'turn_begun_no_answer' 'warn' ($slowText + $waiting) }
+        if ($progress -ceq 'working') { return & $row 'working' 'info' ('working' + $waiting) }
+        if ($progress -ceq 'not_begun') {
+            if (($NowUtc - $oldestOpen).TotalSeconds -ge $OpenWorkSeconds) {
+                return & $row 'waiter_alive_no_turn' 'alert' ('waiter runs but no turn began' + $waiting)
+            }
+            return & $row 'waking' 'info' ('waking' + $waiting)
+        }
+        if (-not $workKnown) { return & $row 'listening' 'ok' 'listening, open work not known' }
+        return & $row 'listening' 'ok' 'listening'
+    }
+
+    # No held lock from here on: free or absent.
+    if ($null -eq $lease) {
+        if ($sinceBoot -lt $BootGraceSeconds) { return & $row 'starting' 'info' ('starting' + $waiting) }
+        return & $row 'never_came_up' 'alert' ('never came up since the fleet start {0} ago{1}' -f (Format-WdWakeGuardAge $sinceBoot), $waiting)
+    }
+    $errorUtc = $lease.last_turn_error_utc
+    if ($null -ne $errorUtc -and $errorUtc -ge $lease.waiter_started_utc -and ($null -eq $turnBegun -or $turnBegun -lt $errorUtc)) {
+        $why = ConvertTo-WdWakeGuardCell $lease.last_turn_error_reason 40
+        if (-not $why) { $why = 'no reason recorded' }
+        return & $row 'turn_failed' 'alert' ('turn failed at {0} ({1}), no waiter{2}' -f (Format-WdWakeGuardClock $errorUtc), $why, $waiting)
+    }
+    if ($turnRunning) {
+        if ($progress -ceq 'slow') { return & $row 'turn_begun_no_answer' 'warn' ($slowText + $waiting) }
+        return & $row 'working' 'info' ('working' + $waiting)
+    }
+    # No waiter and no turn. Count from when the guard first saw that, or from the end of the last turn.
+    $missingSince = ConvertTo-WdWakeGuardUtc $WaiterMissingSinceUtc
+    if ($null -eq $missingSince) { $missingSince = $NowUtc }
+    if ($turnEnded -and $turnCompleted -gt $missingSince -and $turnCompleted -le $NowUtc) { $missingSince = $turnCompleted }
+    $missingFor = ($NowUtc - $missingSince).TotalSeconds
+    if ($missingFor -lt $MissingWaiterSeconds) { return & $row 'between_waiters' 'info' ('between waiters' + $waiting) }
+    $after = ''
+    if ($lease.state -ceq 'printing') { $after = ' after a wake print' }
+    # Without the lane's turn records a running turn cannot be ruled out, so that is a warning only.
+    $grade = 'alert'
+    if (-not $workKnown) { $grade = 'warn' }
+    return & $row 'no_waiter' $grade ('NO WAITER for {0}{1}{2}' -f (Format-WdWakeGuardAge $missingFor), $after, $waiting)
+}
+
+function New-WdWakeGuardTracker {
+    return [pscustomobject]@{ MissingSince = @{}; LastState = @{} }
+}
+
+function Get-WdWakeGuardSnapshot {
+    <#
+    One pass over the lanes: probe, read, decide. Lanes is a list of objects with agent and
+    folder (the folder that holds waiter.lock and lease.json). WorkByAgent maps an agent to
+    its Work object; a missing entry means "not known". The folder holds wake-waiter.lock and
+    wake-waiter-lease.json. Returns every row, each marked with
+    whether its state changed since the previous pass, so a caller can report changes only.
+    #>
+    param(
+        [Parameter(Mandatory)]$Tracker,
+        [Parameter(Mandatory)][object[]]$Lanes,
+        [Parameter(Mandatory)][DateTime]$NowUtc,
+        [string]$FleetRunId = '',
+        $BootStartedUtc = $null,
+        [hashtable]$WorkByAgent = @{},
+        [string[]]$ClosedOnPurpose = @()
+    )
+    $rows = New-Object Collections.Generic.List[object]
+    foreach ($lane in $Lanes) {
+        $agent = [string]$lane.agent
+        if ($agent -cnotmatch '\A[a-z][a-z0-9_-]{1,32}\z') { continue }
+        $lock = Test-WdWakeWaiterLock -LockPath (Join-Path ([string]$lane.folder) 'wake-waiter.lock')
+        $leaseResult = Read-WdWakeWaiterLease -LeasePath (Join-Path ([string]$lane.folder) 'wake-waiter-lease.json') -Agent $agent
+        if ($lock -ceq 'held') { $Tracker.MissingSince.Remove($agent) }
+        elseif ($lock -cne 'unknown' -and -not $Tracker.MissingSince.ContainsKey($agent)) { $Tracker.MissingSince[$agent] = $NowUtc }
+        $work = $null
+        if ($WorkByAgent.ContainsKey($agent)) { $work = $WorkByAgent[$agent] }
+        $row = Get-WdWakeGuardState -Agent $agent -NowUtc $NowUtc -FleetRunId $FleetRunId -BootStartedUtc $BootStartedUtc `
+            -Lock $lock -LeaseResult $leaseResult -Work $work -WaiterMissingSinceUtc $Tracker.MissingSince[$agent] `
+            -ClosedOnPurpose:($ClosedOnPurpose -ccontains $agent)
+        $changed = (-not $Tracker.LastState.ContainsKey($agent)) -or ($Tracker.LastState[$agent] -cne $row.state)
+        $Tracker.LastState[$agent] = $row.state
+        $row | Add-Member -NotePropertyName changed -NotePropertyValue $changed
+        $rows.Add($row)
+    }
+    return , $rows.ToArray()
+}
+
+function Get-WdWakeGuardLine {
+    <#
+    The one row for the monitor window: lanes that need the operator first, in full words;
+    lanes that are fine only counted. Printable ASCII, capped to the given width.
+    #>
+    param([object[]]$Rows = @(), [ValidateRange(40, 400)][int]$Width = 160)
+    $order = @{ alert = 0; warn = 1; info = 2; ok = 3 }
+    $sorted = @($Rows | Sort-Object @{ Expression = { $order[[string]$_.grade] } }, @{ Expression = { [string]$_.agent } })
+    $fine = @($sorted | Where-Object { $_.grade -ceq 'ok' }).Count
+    $parts = New-Object Collections.Generic.List[string]
+    foreach ($row in $sorted) {
+        if ($row.grade -ceq 'ok') { continue }
+        $parts.Add(('{0}: {1}' -f $row.agent, $row.text))
+    }
+    $head = 'WAKE {0}/{1} listening' -f $fine, $sorted.Count
+    $line = $head
+    if ($parts.Count -gt 0) { $line = $head + ' | ' + ($parts -join ' | ') }
+    $line = $line -replace '[^\x20-\x7E]', '?'
+    if ($line.Length -gt $Width) { $line = $line.Substring(0, $Width - 3) + '...' }
+    return $line
+}

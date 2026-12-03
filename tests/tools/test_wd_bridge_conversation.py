@@ -898,7 +898,9 @@ ConvertTo-Json @($out) -Compress
         # A colour that is not the background keeps its name.
         if case["color"] != case["background"]:
             assert case["name"] == case["color"], case
-        assert case["shade"] == (shades.get(case["color"], "") if case["host"] else ""), case
+        # RCO2 on this fix: the shades are light, so a light background keeps the names.
+        dark = case["background"] not in ("Gray", "White", "Yellow", "Cyan")
+        assert case["shade"] == (shades.get(case["color"], "") if case["host"] and dark else ""), case
     classic = {(c["color"], c["host"]): c for c in rows if c["background"] == "DarkMagenta"}
     assert classic[("DarkMagenta", False)]["name"] == "Gray"
     assert classic[("DarkMagenta", True)]["shade"] == "165,170,255"

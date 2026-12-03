@@ -386,11 +386,14 @@ function Get-WdConversationForYouLines {
 # The action log: per lane, outcomes the bridge can prove (verified identity, each counted once
 # by a key), a five-minute spark trail for the last hour, a state, and a quality line in words.
 # Bookkeeping (heartbeats, acks, renewals, closeouts, monitor re-arms, plain info rows) never
-# counts, and local work without a bridge row is not seen. An answer is a real bound answer
-# that names no PR head (once per request and lane) or an unbound row with status answered
-# (once per row); a bound reply that names a PR and a head, at the top level of its payload or
-# in its result object, is a verdict. The second count covers only the rows this window has
-# read, so it is labelled with the time of the first one until the window has a full day.
+# counts, and local work without a bridge row is not seen. What counts is the log's own rule,
+# separate from the rule that ends a wait: a bound reply counts only as a message with an
+# answered status or as a decision with status accepted or rejected. With a PR and a head (both
+# at the top level of its payload, or both in its result object) it is a verdict; without them
+# it is an answer, once per request and lane. An unbound message with status answered is a
+# report: the lane's own word, with no request behind it, once per row. The second count covers
+# only the rows this window has read, so it is labelled with the time of the first one until
+# the window has a full day, and it says "or more" after a reader restart left rows unread.
 # Every recognized reviewer has a fixed row, the backup RCO3 included, so the block never shifts
 # when a lane posts its first row.
 # The most outcomes kept per lane. Outcomes older than a day go first; if a lane still has more,
@@ -477,7 +480,9 @@ function Update-WdConversationActionLog {
     $at = Get-WdConversationUtc $Event
     if ($null -eq $at) { return }
     if ($null -eq $lane.LastRow -or $at -gt $lane.LastRow) { $lane.LastRow = $at }
-    if ($null -eq $Log.FirstRow -or $at -lt $Log.FirstRow) { $Log.FirstRow = $at }
+    # The first verified row read names the start of the window; a later row with an older
+    # time (one delivered late) never moves it back.
+    if ($null -eq $Log.FirstRow) { $Log.FirstRow = $at }
     $task = Get-WdConversationField $Event 'task_id'
     $pr = Get-WdConversationPayloadField $Event @('pr', 'pr_number')
     if ($pr -cnotmatch '^[1-9][0-9]{0,6}$') { $pr = '' }
@@ -513,15 +518,23 @@ function Update-WdConversationActionLog {
         while ($lane.Requests.Count -gt 16) { $lane.Requests.RemoveAt(0) }
     }
     $replyTo = Get-WdConversationField $Event 'in_reply_to_request_id'
-    # A bound reply may carry its pr and head in the result object; the top level wins per field.
+    # A bound reply may carry its pr and head in the result object. The pair comes from one
+    # level: the top level when it has both, else the result object when that has both.
     $replyPr = $pr
     $replyHead = $head
     if ($replyTo -and -not ($pr -and $head)) {
-        $nested = Get-WdConversationResultField $Event @('pr', 'pr_number')
-        if (-not $replyPr -and $nested -cmatch '^[1-9][0-9]{0,6}$') { $replyPr = $nested }
-        $nested = (Get-WdConversationResultField $Event @('head', 'exact_head', 'head_sha')).ToLowerInvariant()
-        if (-not $replyHead -and $nested -cmatch '^[0-9a-f]{40}$') { $replyHead = $nested }
+        $replyPr = Get-WdConversationResultField $Event @('pr', 'pr_number')
+        $replyHead = (Get-WdConversationResultField $Event @('head', 'exact_head', 'head_sha')).ToLowerInvariant()
+        if ($replyPr -cnotmatch '^[1-9][0-9]{0,6}$' -or $replyHead -cnotmatch '^[0-9a-f]{40}$') {
+            $replyPr = ''
+            $replyHead = ''
+        }
     }
+    # The only bound rows that are work: an answered message, or a decision that accepts or
+    # rejects. Receipts (accepted as a message is a queue receipt), progress notes, updates,
+    # closed and cancelled rows and closeouts are bookkeeping, with or without a PR head.
+    $answered = $kind -ceq 'message' -and $status -cin @('answered', 'answered_plus_reminder', 'answered_after_recovery')
+    $ruling = $kind -ceq 'decision' -and $status -cin @('accepted', 'rejected')
     # A renewal named in the result object re-binds an earlier reply verdict the same way.
     $replyRenewal = $replyTo -and [bool](Get-WdConversationResultField $Event @('renewal_of'))
     # Whether this row opens or closes a request of its own lane, read before the request table
@@ -551,22 +564,26 @@ function Update-WdConversationActionLog {
         $outcome = 'test'; $key = "test|$agent|$pr|$head"
     } elseif ($kind -ceq 'done' -and $task) {
         $outcome = 'done'; $key = "done|$agent|$task"
-    } elseif ($replyTo -and $replyPr -and $replyHead -and $author -cne $agent -and
-        $status -cin @('answered', 'done', 'accepted', 'rejected')) {
-        # A bound reply that names a PR head is a verdict on it. The author's own reply on its
-        # own task is not a verdict on its own work.
+    } elseif ($replyTo -and -not ($answered -or $ruling)) {
+        # A bound row that is not a reply is bookkeeping whatever it names: it is no verdict,
+        # no pushed head and no answer.
+        $outcome = ''
+    } elseif ($replyTo -and $replyPr -and $replyHead -and -not $ownRequest -and
+        $author -cne $agent -and $Log.Heads["author|$replyPr"] -cne $agent) {
+        # A bound reply that names a PR head is a verdict on it. A lane's reply to its own
+        # request, and the author's own reply (by the task id, or by the author the log already
+        # knows for the PR), is no verdict.
         $outcome = 'verdict'; $key = "verdict|$agent|reply|$replyPr|$replyHead"
     } elseif ($author -ceq $agent -and $pr -and $head) {
         # The author's own row naming a new head of its PR: a pushed head.
         $outcome = 'head'; $key = "head|$pr|$head"
-    } elseif ($replyTo -and -not $ownRequest -and $kind -cin @('message', 'decision') -and
-        $status -cne 'superseded' -and (Test-WdConversationAnswerRow $Event)) {
-        # A real bound answer that names no PR head: receipts, progress notes and new asks are
-        # not answers, and each request counts once per lane.
+    } elseif ($replyTo -and -not $ownRequest) {
+        # A bound answer that names no PR head; each request counts once per lane.
         $outcome = 'answer'; $key = "answer|$agent|$replyTo"
-    } elseif (-not $replyTo -and $kind -ceq 'message' -and $status -ceq 'answered' -and $task) {
-        # A result posted without a request to bind to; the row time makes a replay the same row.
-        $outcome = 'answer'; $key = "answer|$agent|$task|$($at.Ticks)"
+    } elseif (-not $replyTo -and $answered -and $task) {
+        # The lane's own word that it delivered something, with no request behind it. The row
+        # time makes a replay the same row.
+        $outcome = 'report'; $key = "report|$agent|$task|$($at.Ticks)"
     }
     if ($replyTo -and (Test-WdConversationAnswerRow $Event)) {
         # Only a real answer from a lane the request named ends that lane's part of the wait.
@@ -578,8 +595,12 @@ function Update-WdConversationActionLog {
     }
     if ($outcome -and (Add-WdConversationActionKey $Log $key)) {
         $lane.Outcomes.Add([pscustomobject]@{ At = $at; Kind = $outcome })
-        while ($lane.Outcomes.Count -gt 1 -and ($at - $lane.Outcomes[0].At).TotalMinutes -ge 1440) {
-            $lane.Outcomes.RemoveAt(0)
+        # Age is measured from the row just read. A row dated ahead of the clock removes
+        # nothing, so one such row cannot empty the list.
+        if ($at -le [DateTime]::UtcNow.AddMinutes(5)) {
+            while ($lane.Outcomes.Count -gt 1 -and ($at - $lane.Outcomes[0].At).TotalMinutes -ge 1440) {
+                $lane.Outcomes.RemoveAt(0)
+            }
         }
         while ($lane.Outcomes.Count -gt $script:WdConversationOutcomeLimit) {
             $gone = $lane.Outcomes[0].At
@@ -637,6 +658,15 @@ function Update-WdConversationActionLog {
     foreach ($table in @($Log.Passes, $Log.Objections)) { while ($table.Count -gt 512) { $table.RemoveAt(0) } }
 }
 
+function Set-WdConversationActionGap {
+    # The reader restarted with a bounded replay, so rows in between were never read: every
+    # lane's counts are lower bounds for the spans that hold this moment, and say so.
+    param($Log, [DateTime] $At)
+    foreach ($lane in $Log.Lanes.Values) {
+        if ($null -eq $lane.Dropped -or $At -gt $lane.Dropped) { $lane.Dropped = $At }
+    }
+}
+
 function Get-WdConversationActionLines {
     param($Log, [DateTime] $Now)
     $lines = [Collections.Generic.List[object]]::new()
@@ -651,7 +681,7 @@ function Get-WdConversationActionLines {
         $buckets = New-Object int[] 12
         $hour = 0
         $day = 0
-        $kinds = [ordered]@{ head = 0; verdict = 0; test = 0; done = 0; answer = 0 }
+        $kinds = [ordered]@{ head = 0; verdict = 0; test = 0; done = 0; answer = 0; report = 0 }
         foreach ($outcome in $lane.Outcomes) {
             $age = ($Now - $outcome.At).TotalMinutes
             if ($age -lt 0 -or $age -ge 1440) { continue }
@@ -664,9 +694,10 @@ function Get-WdConversationActionLines {
         $trail = -join ($buckets | ForEach-Object { if ($_ -eq 0) { '.' } elseif ($_ -eq 1) { ':' } else { '*' } })
         $parts = foreach ($name in @($kinds.Keys)) { if ($kinds[$name] -gt 0) { "$($kinds[$name]) $name" } }
         $counts = if ($hour -gt 0) { $parts -join ' ' } else { 'no outcome' }
-        # A dropped outcome inside a span makes that count a lower bound, and it says so.
+        # A dropped outcome or a reader restart inside a span makes that count a lower bound.
         $droppedAge = if ($null -ne $lane.Dropped) { ($Now - $lane.Dropped).TotalMinutes } else { -1 }
         $hourMore = if ($droppedAge -ge 0 -and $droppedAge -lt 60) { ' or more' } else { '' }
+        if ($hourMore -and $hour -eq 0) { $counts = 'not all rows read'; $hourMore = '' }
         $dayMore = if ($droppedAge -ge 0 -and $droppedAge -lt 1440) { ' or more' } else { '' }
         $open = @($lane.Requests.Values | Where-Object { $_.Expected -gt 0 -and $_.Replies.Count -lt $_.Expected })
         $state = if ($lane.Claim) { "on a claim: $(ConvertTo-WdConversationText $lane.Claim 60)" }
@@ -747,11 +778,13 @@ function Resolve-WdConversationColor {
     }
     if ($null -eq $ShadeHost) { $ShadeHost = Test-WdConversationShadeHost }
     $shade = $null
-    if ($ShadeHost -and $script:WdConversationShades.ContainsKey($Color)) { $shade = $script:WdConversationShades[$Color] }
-    $name = $Color
-    if ($name -eq $Background) {
-        $name = if ($Background -in @('Gray', 'White', 'Yellow', 'Cyan')) { 'Black' } else { 'Gray' }
+    # The shades are light, made for a dark background; on a light one the names are used.
+    $light = $Background -in @('Gray', 'White', 'Yellow', 'Cyan')
+    if ($ShadeHost -and -not $light -and $script:WdConversationShades.ContainsKey($Color)) {
+        $shade = $script:WdConversationShades[$Color]
     }
+    $name = $Color
+    if ($name -eq $Background) { $name = if ($light) { 'Black' } else { 'Gray' } }
     [pscustomobject]@{ Name = $name; Shade = $shade }
 }
 
@@ -1166,6 +1199,7 @@ function Invoke-WdConversationLoop {
             } elseif ($result.reason -in @('file_identity_changed', 'log_truncated',
                                            'generation_changed', 'generation_configuration_changed')) {
                 $diagnostic = "[viewer] $($result.reason); history gap possible. Restarting with bounded context; earlier history may require separate review."
+                Set-WdConversationActionGap $view.ActionLog ([DateTime]::UtcNow)
                 $cursor = $null
                 $skipInitial = $false
                 $replayRows = [Math]::Max(40, $Tail)

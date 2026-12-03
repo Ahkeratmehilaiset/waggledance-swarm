@@ -31,7 +31,7 @@ def row(agent, minute, kind="message", status="info", task="", uuid=None, **fiel
                 agent_uuid=IDENTITIES.get(agent, "") if uuid is None else uuid, **fields)
 
 
-def log_lines(shell, rows, now=NOW, setup=""):
+def log_lines(shell, rows, now=NOW, setup="", after=""):
     audit = ROOT / ".codex-audit"
     audit.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="bridge-action-log-", dir=audit) as directory:
@@ -45,6 +45,7 @@ def log_lines(shell, rows, now=NOW, setup=""):
             # Windows PowerShell 5.1 returns a JSON array as one object; assigning it first unrolls it.
             f"$rows = [IO.File]::ReadAllText('{source}') | ConvertFrom-Json\n"
             "foreach ($r in $rows) { Update-WdConversationActionLog $log $r }\n"
+            f"{after}\n"
             f"$now = [DateTimeOffset]::Parse('{now}').UtcDateTime\n"
             "@(Get-WdConversationActionLines $log $now | ForEach-Object { @{text=$_.Text; color=$_.Color} }) | ConvertTo-Json -Compress\n"
         )
@@ -92,7 +93,9 @@ def test_trail_buckets_are_five_minutes_with_dot_colon_and_star(shell):
     rows.append(row("codex-tools-1", -1, "done", "done", "codex-tools-1/old", ts="2026-12-02T10:00:00Z"))
     lanes, _ = log_lines(shell, rows)
     # 13:00 now: 12:58 is the newest bucket, 12:31 is 29 min old, 12:02 and 12:03 share the oldest.
-    assert lanes["TOOLS"]["text"].startswith("TOOLS  *.....:....: | 4 done 1h, 5 since 10:00Z |")
+    # The 10:00Z row is read last here, like a row delivered late: it counts, and it does not
+    # move the start of the window back.
+    assert lanes["TOOLS"]["text"].startswith("TOOLS  *.....:....: | 4 done 1h, 5 since 12:02Z |")
 
 
 def test_state_names_a_claim_then_open_replies_then_the_last_row(shell):
@@ -401,7 +404,7 @@ def test_a_reply_verdict_is_read_from_the_result_object_and_the_top_level_wins(s
         row("claude-rco-1", 11, "message", "answered", task, in_reply_to_request_id="r-2", payload=nested),
         row("codex-lead-1", 12, "message", "answered", task, in_reply_to_request_id="r-1",
             payload=dict(result=dict(pr_number="2235", exact_head=HEAD_B.upper()))),
-        # The top level wins per field: this is PR 2229 at head A, whatever the result says.
+        # A top-level pair wins: this is PR 2229 at head A, whatever the result says.
         row("codex-tools-1", 13, "message", "answered", task, in_reply_to_request_id="r-1",
             payload=dict(pr=2229, head=HEAD_A, result=dict(pr=2230, head=HEAD_B))),
         row("codex-tools-1", 14, "message", "answered", task, in_reply_to_request_id="r-2",
@@ -418,6 +421,9 @@ def test_a_reply_verdict_is_read_from_the_result_object_and_the_top_level_wins(s
         # not an answer either.
         row("gemini-build-1", 18, "message", "answered", task, in_reply_to_request_id="r-1",
             payload=dict(result=dict(pr=2235, head=HEAD_B, renewal_of=HEAD_A))),
+        # RCO1 on this fix: a pair is never made from two levels (pr on top, head in the result).
+        row("claude-rco-3", 19, "message", "answered", task, in_reply_to_request_id="r-1",
+            payload=dict(pr=2235, result=dict(head=HEAD_A))),
     ]
     lanes, _ = log_lines(shell, rows)
     assert "| 1 verdict 1h, 1 since 12:10Z |" in lanes["RCO1"]["text"]  # same head twice: once
@@ -427,6 +433,7 @@ def test_a_reply_verdict_is_read_from_the_result_object_and_the_top_level_wins(s
     assert "| 1 answer 1h, 1 since 12:10Z |" in lanes["GROKB"]["text"]
     assert "| 1 answer 1h, 1 since 12:10Z |" in lanes["FABLE"]["text"]
     assert "| no outcome 1h, 0 since 12:10Z |" in lanes["GEMINI"]["text"]
+    assert "| 1 answer 1h, 1 since 12:10Z |" in lanes["RCO3"]["text"]
     # Nothing nested reaches the quality line or the review rounds.
     assert lanes["RCO1"]["text"].endswith("| catches fixed 0, misses 0")
     assert "review rounds" not in lanes["FABLE"]["text"]
@@ -489,7 +496,8 @@ def test_an_unbound_result_row_counts_once_per_row(shell):
         row("grok-build-1", 48, "status", "answered", "operator/build"),
     ]
     lanes, _ = log_lines(shell, rows)
-    assert "| 2 answer 1h, 2 since 12:43Z |" in lanes["GROKB"]["text"]
+    # A report is the lane's own word, named apart from an answer to a request.
+    assert "| 2 report 1h, 2 since 12:43Z |" in lanes["GROKB"]["text"]
 
 
 def test_the_second_count_is_labelled_by_what_the_window_has_read(shell):
@@ -505,10 +513,13 @@ def test_the_second_count_is_labelled_by_what_the_window_has_read(shell):
     assert "rows this window has read" in header
     assert "| 1 done 1h, 2 since 06:01Z |" in lanes["TOOLS"]["text"]
     assert "| no outcome 1h, 0 since 06:01Z |" in lanes["LEAD"]["text"]
-    day_old = [row("codex-tools-1", -1, "done", "done", "codex-tools-1/old", ts="2026-12-01T13:00:00Z")] + rows
-    lanes, _ = log_lines(shell, day_old)
+    old = row("codex-tools-1", -1, "done", "done", "codex-tools-1/old", ts="2026-12-01T13:00:00Z")
+    lanes, _ = log_lines(shell, [old] + rows)
     # The day-old row itself is outside the 24 hours it now names.
     assert "| 1 done 1h, 2 24h |" in lanes["TOOLS"]["text"]
+    # RCO1 and RCO2 on this fix: the same old row read late does not turn the label into 24h.
+    lanes, _ = log_lines(shell, rows + [old])
+    assert "| 1 done 1h, 2 since 06:01Z |" in lanes["TOOLS"]["text"]
 
 
 def test_many_outcomes_are_counted_in_full_and_a_dropped_one_is_said(shell):
@@ -528,3 +539,107 @@ def test_many_outcomes_are_counted_in_full_and_a_dropped_one_is_said(shell):
     old = [row("codex-tools-1", -1, "done", "done", "codex-tools-1/old", ts="2026-12-01T12:00:00Z")] + few[:3]
     lanes, _ = log_lines(shell, old, setup="$script:WdConversationOutcomeLimit = 3")
     assert "| 3 done 1h, 3 24h |" in lanes["TOOLS"]["text"]
+
+
+def test_only_an_answered_message_or_an_accepting_decision_counts_as_a_bound_reply(shell):
+    # Lead on this fix: the count has its own rule, apart from the rule that ends a wait. A bound
+    # row with status closed, cancelled, update, done or accepted (a queue receipt) from an
+    # expected responder ended the wait and so counted; none of them is work, with or without a
+    # PR head at either level.
+    task = "fable-5/guard"
+    top = dict(pr=2235, head=HEAD_A)
+    nested = dict(result=dict(pr=2235, head=HEAD_A))
+    rows = [row("fable-5", 1, "message", "requested", task, request_id="q-1", to="codex-tools-1,claude-rco-1",
+                expected_responders={"codex-tools-1": {}, "claude-rco-1": {}})]
+    minute = 2
+    for status in ("closed", "cancelled", "update", "done", "accepted", "received", "info", "completed"):
+        for number, payload in enumerate((None, top, nested)):
+            extra = dict(payload=payload) if payload else {}
+            rows.append(row("codex-tools-1", minute, "message", status, task,
+                            in_reply_to_request_id=f"q-{status}-{number}", **extra))
+            minute += 1
+    lanes, _ = log_lines(shell, rows)
+    assert "| no outcome 1h, 0 since 12:01Z |" in lanes["TOOLS"]["text"]
+    positive = [
+        row("claude-rco-1", 40, "message", "answered", task, in_reply_to_request_id="q-1"),
+        row("claude-rco-1", 41, "message", "answered", task, in_reply_to_request_id="q-2", payload=nested),
+        row("claude-rco-2", 42, "decision", "accepted", task, in_reply_to_request_id="q-1"),
+        row("claude-rco-2", 43, "decision", "rejected", task, in_reply_to_request_id="q-2",
+            payload=dict(result=dict(pr=2235, head=HEAD_B))),
+        row("codex-lead-1", 44, "message", "answered_after_recovery", task, in_reply_to_request_id="q-1", payload=top),
+    ]
+    lanes, _ = log_lines(shell, rows + positive)
+    assert "| 1 verdict 1 answer 1h, 2 since 12:01Z |" in lanes["RCO1"]["text"]
+    assert "| 1 verdict 1 answer 1h, 2 since 12:01Z |" in lanes["RCO2"]["text"]
+    assert "| 1 verdict 1h, 1 since 12:01Z |" in lanes["LEAD"]["text"]
+    assert "| no outcome 1h, 0 since 12:01Z |" in lanes["TOOLS"]["text"]
+
+
+def test_the_known_author_of_a_pr_gives_no_verdict_on_it_from_any_task(shell):
+    # RCO2 on this fix: on a task named operator/... the task id names no author, so the log
+    # uses the author it already knows for the PR.
+    rows = [
+        row("claude-rco-1", 10, "decision", "rco_pass", "fable-5/guard", payload=dict(pr=2240, head=HEAD_A)),
+        row("fable-5", 11, "message", "answered", "operator/build", in_reply_to_request_id="q-1",
+            payload=dict(result=dict(pr=2240, head=HEAD_B))),
+        row("codex-lead-1", 12, "message", "answered", "operator/build", in_reply_to_request_id="q-1",
+            payload=dict(result=dict(pr=2240, head=HEAD_B))),
+    ]
+    lanes, _ = log_lines(shell, rows)
+    assert "| 1 answer 1h, 1 since 12:10Z |" in lanes["FABLE"]["text"]
+    assert "| 1 verdict 1h, 1 since 12:10Z |" in lanes["LEAD"]["text"]
+
+
+def test_a_reader_restart_makes_every_count_a_lower_bound(shell):
+    # RCO1 on this fix: after a truncated or replaced log only a bounded tail is replayed, so
+    # rows in between were never read and no count may look whole.
+    rows = [row("codex-tools-1", 30, "done", "done", "codex-tools-1/a")]
+    gap = "Set-WdConversationActionGap $log ([DateTimeOffset]::Parse('2026-12-02T12:40:00Z').UtcDateTime)"
+    lanes, _ = log_lines(shell, rows, after=gap)
+    assert "| 1 done or more 1h, 1 or more since 12:30Z |" in lanes["TOOLS"]["text"]
+    assert "| not all rows read 1h, 0 or more since 12:30Z |" in lanes["LEAD"]["text"]
+    lanes, _ = log_lines(shell, rows, after=gap, now="2026-12-02T13:45:00Z")
+    assert "| no outcome 1h, 1 or more since 12:30Z |" in lanes["TOOLS"]["text"]
+    lanes, _ = log_lines(shell, rows, after=gap, now="2026-12-03T12:45:00Z")
+    assert "| no outcome 1h, 0 24h |" in lanes["TOOLS"]["text"]
+    source = SCRIPT.read_text(encoding="utf-8")
+    restart = source.index("history gap possible. Restarting with bounded context")
+    assert "Set-WdConversationActionGap $view.ActionLog" in source[restart:restart + 400]
+
+
+def test_a_row_dated_in_the_future_does_not_empty_the_list(shell):
+    # RCO2 on this fix: age was measured from the row just read, so one row dated ahead removed
+    # every earlier outcome of its lane without a word.
+    rows = [
+        row("codex-tools-1", 10, "done", "done", "codex-tools-1/a"),
+        row("codex-tools-1", -1, "done", "done", "codex-tools-1/b", ts="2099-01-01T00:00:00Z"),
+        row("codex-tools-1", 12, "done", "done", "codex-tools-1/c"),
+    ]
+    lanes, _ = log_lines(shell, rows)
+    assert "| 2 done 1h, 2 since 12:10Z |" in lanes["TOOLS"]["text"]
+
+
+def test_a_receipt_with_a_pr_head_and_a_reply_to_an_own_request_are_no_verdict(shell):
+    # Tools on this fix, reproduced on both PowerShell versions at b07978cf: a queued receipt
+    # (message, status accepted) with a nested pr and head added a verdict while the request
+    # still waited, and a lane's reply to its own request on an operator task did too.
+    nested = dict(result=dict(pr=2235, head=HEAD_A))
+    expected = {"codex-tools-1": {}, "claude-rco-1": {}}
+    rows = [
+        row("codex-lead-1", 5, "message", "requested", "operator/build", request_id="q-1",
+            to="codex-tools-1,claude-rco-1", expected_responders=expected),
+        row("codex-tools-1", 6, "message", "accepted", "operator/build", in_reply_to_request_id="q-1", payload=nested),
+        row("codex-lead-1", 7, "message", "answered", "operator/build", in_reply_to_request_id="q-1", payload=nested),
+        # The author's bound receipt that names its own head is not a pushed head either.
+        row("fable-5", 8, "message", "accepted", "fable-5/guard", in_reply_to_request_id="q-9",
+            payload=dict(pr=2235, head=HEAD_A)),
+    ]
+    lanes, _ = log_lines(shell, rows)
+    assert "| no outcome 1h, 0 since 12:05Z |" in lanes["TOOLS"]["text"]
+    assert "| no outcome 1h, 0 since 12:05Z | waiting on 2 of 2 replies since 12:05Z" in lanes["LEAD"]["text"]
+    assert "| no outcome 1h, 0 since 12:05Z |" in lanes["FABLE"]["text"]
+    # The positive control: a separate responder's answered row is a verdict and ends its wait.
+    lanes, _ = log_lines(shell, rows + [
+        row("claude-rco-1", 9, "message", "answered", "operator/build", in_reply_to_request_id="q-1", payload=nested)])
+    assert "| 1 verdict 1h, 1 since 12:05Z |" in lanes["RCO1"]["text"]
+    assert "waiting on 1 of 2 replies since 12:05Z" in lanes["LEAD"]["text"]

@@ -110,9 +110,9 @@ class Package:
         if pin:
             self.files[name] = sha(data)
 
-    def reseal(self, *, python: str, python_sha: str) -> None:
+    def reseal(self, *, python: str, python_sha: str, **more: str) -> None:
         self.python = python
-        manifest = json.dumps({"schema_version": 1, "files": self.files,
+        manifest = json.dumps({"schema_version": 1, "files": self.files, **more,
                                "bridge_code_package": {"python_executable": python,
                                                        "python_executable_sha256": python_sha}})
         (self.root / "deployment-manifest.json").write_bytes(manifest.encode("utf-8"))
@@ -396,14 +396,20 @@ def test_a_refused_start_that_is_already_closing_is_not_relabelled_by_a_close_re
 
 
 @needs_ordinary
+@pytest.mark.parametrize("sign", ["folder", "manifest"])
 @pytest.mark.parametrize("switch", ["close", "name"])
-def test_the_close_test_switches_are_refused_in_an_installed_bundle(tmp_path, shell, switch):
-    # An installed bundle's folder is named by its 40-character commit. There the file switch
-    # (a close with no confirmation) and a second window name are refused before anything starts.
+def test_the_close_test_switches_are_refused_in_an_installed_bundle(tmp_path, shell, switch, sign):
+    # An installed bundle's manifest names its source commit and its folder is named by that
+    # commit. With either sign the file switch (a close with no confirmation) and a second window
+    # name are refused before anything starts; the manifest sign holds on any path to the package.
     package = Package(tmp_path)
-    installed = package.root.with_name("0123456789abcdef0123456789abcdef01234567")
-    package.root.rename(installed)
-    package.root = installed
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    if sign == "folder":
+        installed = package.root.with_name(commit)
+        package.root.rename(installed)
+        package.root = installed
+    else:
+        package.reseal(python=package.python, python_sha=PYTHON_SHA, source_commit=commit)
     command = [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                "-File", str(package.root / "start-wd-mind-owner.ps1"),
                "-ExpectedManifestHash", package.anchor, "-OperatorPolicyPath", str(package.policy),
@@ -462,7 +468,8 @@ function Send-State([string] $State) {
     $stdout.Flush()
 }
 Send-State 'STARTING'
-[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'child-started.txt'), [string]$PID)
+$self = [string]$PID + ' ' + (Get-Process -Id $PID).StartTime.ToFileTimeUtc()
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'child-started.txt'), $self)
 $buffer = New-Object byte[] 1
 $count = [Console]::OpenStandardInput().Read($buffer, 0, 1)
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'child-control-read.txt'), [string]$count)
@@ -513,11 +520,22 @@ def test_the_close_key_reaches_the_real_owner_child_as_end_of_input_and_its_end_
 
 
 def end_leftover_child(package: Package) -> None:
-    # Only this test's own stand-in child, by the process id it wrote itself, and only if it never ended.
+    # Only this test's own stand-in child, and only if it never ended. It wrote its process id and
+    # its start time itself. A handle is taken first, so the id cannot pass to another process
+    # while it is checked; the live process must then have that start time. An id that was reused
+    # by another process has another start time and is left alone.
     started, ended = package.root / "child-started.txt", package.root / "child-end.txt"
-    if started.is_file() and not ended.is_file():
-        subprocess.run(["taskkill", "/F", "/PID", started.read_text(encoding="utf-8").strip()],
-                       capture_output=True, timeout=30, check=False)
+    if not started.is_file() or ended.is_file():
+        return
+    pid, _, start = started.read_text(encoding="utf-8").strip().partition(" ")
+    if not (pid.isdigit() and start.isdigit()):
+        return
+    probe = ("$p = Get-Process -Id ([int]$env:WD_TEST_PID) -ErrorAction SilentlyContinue; "
+             "if ($p) { $null = $p.Handle; "
+             "if ($p.StartTime.ToFileTimeUtc() -eq [long]$env:WD_TEST_START) { $p.Kill() } }")
+    subprocess.run([SHELLS[0], "-NoProfile", "-NonInteractive", "-Command", probe],
+                   env={**os.environ, "WD_TEST_PID": pid, "WD_TEST_START": start},
+                   capture_output=True, timeout=60, check=False)
 
 
 # Runs the window inside a real pseudo console, the same thing a Windows Terminal tab gives it: the
@@ -687,7 +705,7 @@ finally:
 """
 
 
-def in_console(tmp_path: Path, shell: str, package: Package, steps: list) -> dict:
+def in_console(tmp_path: Path, shell: str, package: Package, steps: list, **variables: str) -> dict:
     """The window in a pseudo console, started exactly as the Windows Terminal tab starts it."""
     folder = package.root.parent
     command = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass",
@@ -700,9 +718,9 @@ def in_console(tmp_path: Path, shell: str, package: Package, steps: list) -> dic
                                   "result": str(result)}), encoding="utf-8")
     try:
         if elevated():
-            run_ordinary(folder, [sys.executable, str(driver), str(config)], seconds=420)
+            run_ordinary(folder, [sys.executable, str(driver), str(config)], seconds=420, **variables)
         else:
-            subprocess.run([sys.executable, str(driver), str(config)], env=clean_env(), capture_output=True,
+            subprocess.run([sys.executable, str(driver), str(config)], env=clean_env(**variables), capture_output=True,
                            text=True, timeout=420, check=False)
         assert result.is_file(), "the console driver left no result"
         return json.loads(result.read_text(encoding="utf-8"))
@@ -723,17 +741,19 @@ ASK = "Close the Mind owner? Press Y within 30 seconds"
 @pytest.mark.parametrize("first", ["q", "\x03"], ids=["q", "ctrl-c"])
 def test_in_a_real_console_the_key_and_y_close_the_real_owner_child_and_the_tab_keeps_the_result(tmp_path, shell, first):
     # Real keyboard, real pinned helper, real pipes. Ctrl+C is read as a key: it asks, it does not
-    # end the window under the owner.
+    # end the window under the owner. The Y is pressed the moment the question is on screen and
+    # is not lost: one Y is enough.
     needs_child_shell(shell)
     package = protocol_package(tmp_path)
     started = str(package.root / "child-started.txt")
     got = in_console(tmp_path, shell, package, [["file", started], ["shown", KEY_HINT], ["key", first],
-                                                 ["shown", ASK], ["wait", "1"], ["key", "y"], ["exit", ""]])
+                                                 ["shown", ASK], ["key", "y"], ["exit", ""]])
     assert got["error"] == "" and got["exit_code"] == 2, got
     assert (package.root / "child-control-read.txt").read_text(encoding="utf-8") == "0"
     assert (package.root / "child-end.txt").is_file()
     shown_text = "".join(got["text"].split())
     for line in ("Mind owner: closing at your request (cooperative; no process is terminated).",
+                 "While the owner is closing its state reads HOLD. That is normal, not a fault.",
                  "Mind owner: STOPPED",
                  "Mind owner: closed at your request (STOPPED). This window can be closed now."):
         assert "".join(line.split()) in shown_text, got["text"]
@@ -748,7 +768,7 @@ def test_in_a_real_console_any_other_answer_keeps_the_owner_running(tmp_path, sh
     # Other keys are ignored; Q then N is a declined request. The owner's child has read nothing
     # from its control pipe at that point (the driver then closes the console to end the case).
     got = in_console(tmp_path, shell, package, [["file", started], ["shown", KEY_HINT], ["key", "x"], ["key", "y"],
-                                                 ["key", "q"], ["shown", ASK], ["wait", "1"], ["key", "n"],
+                                                 ["key", "q"], ["shown", ASK], ["key", "n"],
                                                  ["shown", "The Mind owner keeps running."],
                                                  ["absent", str(package.root / "child-control-read.txt")]])
     assert got["error"] == "", got
@@ -757,8 +777,8 @@ def test_in_a_real_console_any_other_answer_keeps_the_owner_running(tmp_path, sh
 
 @needs_ordinary
 def test_in_a_real_console_keys_that_arrive_with_the_request_are_not_its_confirmation(tmp_path, shell):
-    # A paste or a held key delivers Q and Y together. That Y was on its way before the question
-    # appeared, so it is dropped; only a Y pressed after the question closes the owner.
+    # A paste or a held key delivers Q and Y together. Those Y keys travelled with the request,
+    # before the question was on screen, so they are dropped; a Y pressed after it closes the owner.
     needs_child_shell(shell)
     package = protocol_package(tmp_path)
     started = str(package.root / "child-started.txt")
@@ -768,6 +788,24 @@ def test_in_a_real_console_keys_that_arrive_with_the_request_are_not_its_confirm
                                                  ["key", "y"], ["exit", ""]])
     assert got["error"] == "" and got["exit_code"] == 2, got
     assert got["text"].count("Close the Mind owner?") == 1, got["text"]
+
+
+@needs_ordinary
+def test_in_a_real_console_the_key_after_a_refused_start_only_says_the_close_is_under_way(tmp_path, shell):
+    # The window asked a refused start to close and the owner has not ended yet. Q does not ask
+    # again and sends nothing more; it says that the close was already requested.
+    needs_child_shell(shell)
+    package = Package(tmp_path)
+    call = tmp_path / "owner-call.json"
+    got = in_console(tmp_path, shell, package,
+                     [["shown", KEY_HINT], ["shown", "The Mind owner refused its start; asking it to close"],
+                      ["key", "q"], ["shown", "The close was already requested."], ["key", "y"], ["wait", "2"]],
+                     WD_TEST_OWNER_CALL=str(call), WD_TEST_OWNER_STATE="HOLD", WD_TEST_OWNER_DIAGNOSTIC="POLICY",
+                     WD_TEST_OWNER_STOP_STATE="HOLD")
+    assert got["error"] == "", got
+    shown_text = "".join(got["text"].split())
+    assert "ClosetheMindowner?" not in shown_text and "atyourrequest" not in shown_text, got["text"]
+    assert (tmp_path / "owner-call.json.stop").read_text(encoding="utf-8").split() == ["stop"]
 
 
 @needs_ordinary
@@ -815,7 +853,7 @@ def test_a_window_ended_from_outside_gives_the_real_owner_child_end_of_input_and
         direct = subprocess.Popen(command, env=clean_env(), stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        child = int(wait_for(package.root / "child-started.txt", 120, "the owner's child did not start"))
+        child = int(wait_for(package.root / "child-started.txt", 120, "the owner's child did not start").split()[0])
         # The window is the child's own parent, and it is this test's window: its script path is
         # unique to this test's folder. Nothing else is ever ended here.
         row = process_row(child)

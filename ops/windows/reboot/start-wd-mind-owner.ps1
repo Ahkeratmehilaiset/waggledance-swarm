@@ -117,11 +117,13 @@ function Test-WdMindOwnerCloseRequested {
   # True only after the operator's own confirmed request: Q or Ctrl+C, then Y within 30 seconds.
   # Any other answer, or none, keeps the owner running. Never blocks longer than the answer wait.
   param(
-    [AllowEmptyString()] [string] $TestPath
+    [AllowEmptyString()] [string] $TestPath,
+    # A close was already requested (by the operator, or by this window after a refused start).
+    [bool] $AlreadyClosing
   )
 
   if ($TestPath) {
-    return (Test-Path -LiteralPath $TestPath -PathType Leaf)
+    return ((-not $AlreadyClosing) -and (Test-Path -LiteralPath $TestPath -PathType Leaf))
   }
   if (-not $script:WdMindOwnerKeyboard) {
     return $false
@@ -138,13 +140,18 @@ function Test-WdMindOwnerCloseRequested {
     if (-not $asked) {
       return $false
     }
-    Write-Host 'Close the Mind owner? Press Y within 30 seconds to close it. Any other key keeps it running.' -ForegroundColor Yellow
-    # Keys that were already on their way when the question appeared (a paste, a held key) are
-    # not an answer to it: they are dropped, and only a key pressed after that counts.
+    if ($AlreadyClosing) {
+      Write-Host 'The close was already requested. This window is waiting for the owner to end.'
+      return $false
+    }
+    # Keys that travel with the request (a paste, a held key) are not an answer to a question
+    # that is not on screen yet: they are dropped first. Every key pressed after the question
+    # appears counts, so a quick Y is not lost.
     Start-Sleep -Milliseconds 300
     while ([Console]::KeyAvailable) {
       [void][Console]::ReadKey($true)
     }
+    Write-Host 'Close the Mind owner? Press Y within 30 seconds to close it. Any other key keeps it running.' -ForegroundColor Yellow
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     while ([DateTime]::UtcNow -lt $deadline) {
       if ([Console]::KeyAvailable) {
@@ -201,11 +208,13 @@ try {
   }
   [void](Read-WdMindOwnerEntryPinned -Root $root -Manifest $manifest -Name 'start-wd-mind-owner.ps1')
 
-  # An installed bundle lives in a folder named by its 40-character commit. The two close-test
-  # switches are refused there, so neither the unconfirmed close request nor a second window
-  # name can ever be used on the real Mind owner.
-  if (($CloseRequestPathForTest -or $OwnerWindowNameForTest) -and
-    (Split-Path -Leaf $root) -match '\A[0-9a-fA-F]{40}\z') {
+  # An installed bundle's anchored manifest names its source commit, and its folder is named by
+  # that 40-character commit. With either sign the two close-test switches are refused, so the
+  # unconfirmed close request and a second window name stay out of the real Mind owner's package.
+  # The manifest sign does not depend on the path the package was reached by.
+  if (($CloseRequestPathForTest -or $OwnerWindowNameForTest) -and (
+      $null -ne $manifest.PSObject.Properties['source_commit'] -or
+      (Split-Path -Leaf $root) -match '\A[0-9a-fA-F]{40}\z')) {
     throw 'the test-only switches are refused in an installed bundle'
   }
 
@@ -351,13 +360,14 @@ try {
     if ($operatorClose) { $waitSeconds = 1 }
     $waitUntil = [DateTime]::UtcNow.AddSeconds($waitSeconds)
     while ([DateTime]::UtcNow -lt $waitUntil) {
-      # Not after this window already asked a refused start to close: that end stays a refusal.
-      if (-not $operatorClose -and -not $closeRequested -and
-        (Test-WdMindOwnerCloseRequested -TestPath $CloseRequestPathForTest)) {
+      # Not after this window already asked a refused start to close: that end stays a refusal,
+      # and the key then only says that the close is already under way.
+      if (Test-WdMindOwnerCloseRequested -TestPath $CloseRequestPathForTest -AlreadyClosing $closeRequested) {
         $operatorClose = $true
         $closeRequested = $true
         Write-Host ('{0:u} Mind owner: closing at your request (cooperative; no process is terminated).' -f [DateTime]::UtcNow) -ForegroundColor Yellow
         Write-Host '  Keep this window open until it reports the end. A build in progress can keep the owner busy for a while.'
+        Write-Host '  While the owner is closing its state reads HOLD. That is normal, not a fault.'
         [void](Stop-WdMindManualOwner -Owner $owner)
         break
       }

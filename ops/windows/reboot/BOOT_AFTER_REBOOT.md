@@ -668,7 +668,8 @@ To close the Mind owner, press `Q` in that tab and confirm with `Y` within 30 se
 asks the same question; the tab reads it as a key and does not die on it). Any other answer,
 or none, keeps the owner running. A confirmed request sends the cooperative
 `Stop-WdMindManualOwner`: the owner's child reads end of input on its control pipe and closes
-by itself, no process is terminated. The tab stays open, prints each state, and ends with
+by itself, no process is terminated. While the owner is closing its state reads `HOLD`; that
+is normal, not a fault. The tab stays open, prints each state, and ends with
 `closed at your request (STOPPED)` and status 2, so the result stays on screen; an owner that
 does not end cleanly is printed in red with status 1 as before. A build in progress can keep
 the owner busy for a while before it reports the end; how long a close during the first vector

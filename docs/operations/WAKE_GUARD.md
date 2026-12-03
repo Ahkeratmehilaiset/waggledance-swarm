@@ -52,18 +52,35 @@ starts at the same moment is not disturbed (tested).
 | Input | Source | When it is missing |
 | --- | --- | --- |
 | `FleetRunId`, `BootStartedUtc` | the coordinating launcher, passed explicitly | every row is "cannot tell" |
-| lanes (`agent`, `folder`) | the verified rosters, resolved by the caller | no row for that lane |
-| `WorkByAgent`: `open_count`, `oldest_open_utc`, `turn_begun_utc`, `turn_completed_utc` | the shared wake state machine and the turn records | the row says "open work not known", and a missing waiter is a warning instead of an alert |
+| lanes (`agent`, `folder`) | the verified rosters, resolved by the caller | an entry with a bad name or no folder gets a "cannot tell" row; with no lanes at all the row says "cannot tell, no lanes given" |
+| `WorkByAgent`: `open_count`, `oldest_open_utc`, `turn_begun_utc`, `turn_completed_utc`, `turn_records_complete` | the shared wake state machine and the turn records | the row says "open work not known", and a missing waiter is a warning instead of an alert |
 | `ClosedOnPurpose` | the operator's own record that a lane is away | the lane is judged like any other |
+
+`turn_records_complete` is the producer's word that a missing turn time means "no turn was
+observed", not "the turn feed was unavailable". Only `true` counts. Without it the open
+count is still shown and a given turn time is still used, but a missing waiter and a missing
+turn are warnings with "turn records not complete" in the text, never alerts.
 
 The guard never guesses the fleet run or the boot time from a file name, a process or a
 worker session. A lease counts only when its `fleet_run_id` equals the one passed in.
 
+`fleet_run_id` is the **coordinating launcher's** id for this fleet start, the same value
+for every lane. It is not a lane's own session or run id. A waiter that copies its lane's
+own run id into the lease would be read as `never_came_up`; the launcher has to hand the
+fleet's id to every waiter, including the Tools, Grok and Gemini lanes whose sessions carry
+run ids of their own.
+
+Turn records from before `BootStartedUtc` are ignored: a turn that a shutdown cut has no
+recorded end and must not pass for a running turn after the restart. Open work from before
+the boot still counts.
+
 ## States
 
-A waiter ends when it wakes its lane. A lane that is in a turn therefore normally has no
-waiter, and that is not a fault. A turn is taken as running when one began and no later end
-is recorded; a turn with no recorded end is believed for one hour.
+A waiter ends when it wakes its lane. A lane may start its next waiter first thing in the
+turn (plan v4) or only when the turn ends; both read correctly. With a lock the lane is
+listening or working; without one, a running turn is `working`, and only a lane with no lock
+and no running turn is `no_waiter`. A turn is taken as running when one began and no later
+end is recorded; a turn with no recorded end is believed for one hour.
 
 | State | Grade | When |
 | --- | --- | --- |
@@ -75,9 +92,10 @@ is recorded; a turn with no recorded end is believed for one hour.
 | `quota_wait` | info / warn | the waiter says it waits for quota (warn when it gives no end time, or the end time passed 2 min ago) |
 | `closed_on_purpose` | info | the caller says the lane is away on purpose |
 | `turn_begun_no_answer` | warn | open work for 15 min while a turn runs, or a turn that took the request ended 5 min ago with the request still open |
-| `cannot_tell` | warn | the lock or the lease cannot be read, they do not add up, or the fleet run is not given |
-| `waiter_alive_no_turn` | alert | lock held, open work for 5 min, no turn began |
-| `no_waiter` | alert (warn when turn records are not known) | no lock and no turn for 2 min; the lane cannot be woken |
+| `request_unanswered` | warn | a request has been open for 45 min, whatever the turns do (a lane that keeps taking other turns must not look calm) |
+| `cannot_tell` | warn | the lock or the lease cannot be read, they do not add up (for example a taken lock beside a lease that says `ended` for 30 s), or the fleet run is not given |
+| `waiter_alive_no_turn` | alert (warn when turn records are not complete) | lock held, open work for 5 min, no turn began |
+| `no_waiter` | alert (warn when turn records are not complete) | no lock and no turn for 2 min; the lane cannot be woken |
 | `turn_failed` | alert | no lock, and the waiter recorded a failed turn that no later turn followed |
 | `never_came_up` | alert | 5 min after the fleet start there is still no lease of this run |
 
@@ -88,8 +106,11 @@ the shadow run and can be changed there.
 caller can report changes only. `Get-WdWakeGuardLine` builds the one row, for example:
 
 ```
-WAKE 4/6 listening | lane-c: NO WAITER for 5 min, 2 waiting, oldest 9 min | lane-b: waits for quota until 15:16Z
+WAKE 4/6 listening, 1 need attention | lane-c: NO WAITER for 5 min, 2 waiting, oldest 9 min | lane-b: waits for quota until 15:16Z
 ```
+
+The head counts the lanes with a warning or an alert, so a row that is cut at the window
+width cannot hide how many there are.
 
 Lanes that need the operator come first, in full words; lanes that are fine are only counted.
 Text that comes from a lease is shown as printable ASCII with a length cap, and only at that
@@ -100,7 +121,7 @@ point: the stored values stay as they were read.
 `tests/tools/test_wd_wake_guard.py`, on Windows PowerShell 5.1 and PowerShell 7, in strict
 mode, with files only under the test's temporary folder:
 
-- the decision table (44 cases);
+- the decision table (59 cases);
 - the lock with a real holder in a second process: held, free after a clean end, free after
   the holder is ended from outside, a second waiter refused, a waiter starting beside an open
   probe, an empty file, a file the guard may not read;

@@ -34,6 +34,11 @@ means free at that moment; an empty file, access denied and every other error me
 same lane and fleet run. Anything inconsistent is reported as "cannot tell" and sampled
 again on the next pass, never as "no waiter" and never as "listening".
 
+A waiter ends when it wakes its lane. A lane may start its next waiter first thing in the
+turn (plan v4) or only when the turn ends; both read correctly here. With a lock the lane
+is listening or working; without one, a running turn is working and only a lane with no
+lock and no running turn is reported as having no waiter.
+
 Works on Windows PowerShell 5.1 and PowerShell 7.
 #>
 
@@ -249,8 +254,11 @@ function Read-WdWakeWaiterLease {
 
 function Format-WdWakeGuardClock {
     # The operator's locale must not change the row: always HH:mm with a colon, in UTC.
-    param([DateTime]$Utc)
-    return $Utc.ToString('HH:mm', [Globalization.CultureInfo]::InvariantCulture) + 'Z'
+    # A time more than 20 hours from now carries its date, so a reset next week does not read as today.
+    param([DateTime]$Utc, $NowUtc = $null)
+    $format = 'HH:mm'
+    if ($null -ne $NowUtc -and [Math]::Abs(($Utc - $NowUtc).TotalHours) -ge 20) { $format = 'MM-dd HH:mm' }
+    return $Utc.ToString($format, [Globalization.CultureInfo]::InvariantCulture) + 'Z'
 }
 
 function Format-WdWakeGuardAge {
@@ -271,8 +279,13 @@ function Get-WdWakeGuardState {
                     "cannot tell", because no lease can be tied to this boot.
     Work            the lane's outstanding work and turn records from the shared wake state
                     machine and telemetry, or $null when they are not known: open_count,
-                    oldest_open_utc, turn_begun_utc, turn_completed_utc (the lane's latest).
+                    oldest_open_utc, turn_begun_utc, turn_completed_utc (the lane's latest),
+                    turn_records_complete ($true only when the producer vouches that a
+                    missing turn time means no turn; anything else keeps the open count
+                    but turns a missing waiter or a missing turn into a warning).
     WaiterMissingSinceUtc  when the caller first saw this lane without a held lock.
+    HeldWithEndedLeaseSinceUtc  when the caller first saw a held lock beside a lease that says
+                    "ended" (a new waiter whose lease write failed, or an old lease left behind).
     #>
     param(
         [Parameter(Mandatory)][string]$Agent,
@@ -283,13 +296,18 @@ function Get-WdWakeGuardState {
         [Parameter(Mandatory)]$LeaseResult,
         $Work = $null,
         $WaiterMissingSinceUtc = $null,
+        $HeldWithEndedLeaseSinceUtc = $null,
         [switch]$ClosedOnPurpose,
         [ValidateRange(30, 3600)][int]$BootGraceSeconds = 300,
         [ValidateRange(10, 3600)][int]$MissingWaiterSeconds = 120,
         [ValidateRange(30, 3600)][int]$OpenWorkSeconds = 300,
         [ValidateRange(60, 86400)][int]$AnswerSeconds = 900,
-        [ValidateRange(60, 86400)][int]$TurnTrustSeconds = 3600
+        [ValidateRange(60, 86400)][int]$TurnTrustSeconds = 3600,
+        [ValidateRange(60, 604800)][int]$RequestAgeSeconds = 2700,
+        [ValidateRange(1, 3600)][int]$EndedLeaseGraceSeconds = 30
     )
+    # A caller that passes local time must not shift every age by its time zone.
+    $NowUtc = ConvertTo-WdWakeGuardUtc $NowUtc
     $row = { param($state, $grade, $text)
         [pscustomobject]@{ agent = $Agent; state = $state; grade = $grade; text = (ConvertTo-WdWakeGuardCell $text 110) } }
 
@@ -302,6 +320,7 @@ function Get-WdWakeGuardState {
     $turnBegun = $null
     $turnCompleted = $null
     $workKnown = $null -ne $Work
+    $turnsKnown = $false
     if ($workKnown) {
         $rawCount = Get-WdWakeGuardField $Work 'open_count'
         if (($rawCount -is [int] -or $rawCount -is [long]) -and $rawCount -ge 0 -and $rawCount -le 100000) { $openCount = [int]$rawCount }
@@ -311,11 +330,17 @@ function Get-WdWakeGuardState {
         $turnCompleted = ConvertTo-WdWakeGuardUtc (Get-WdWakeGuardField $Work 'turn_completed_utc')
         if ($openCount -gt 0 -and $null -eq $oldestOpen) { $workKnown = $false }
         if (-not $workKnown) { $openCount = 0; $oldestOpen = $null; $turnBegun = $null; $turnCompleted = $null }
+        # A missing turn time means "no turn" only when the producer says its turn records are complete.
+        # Without that word a given time is still used, but the lack of one proves nothing.
+        else { $turnsKnown = (Get-WdWakeGuardField $Work 'turn_records_complete') -is [bool] -and (Get-WdWakeGuardField $Work 'turn_records_complete') }
     }
     $waiting = ''
     if (-not $workKnown) { $waiting = ', open work not known' }
-    elseif ($openCount -gt 0) {
-        $waiting = ', {0} waiting, oldest {1}' -f $openCount, (Format-WdWakeGuardAge ($NowUtc - $oldestOpen).TotalSeconds)
+    else {
+        if ($openCount -gt 0) {
+            $waiting = ', {0} waiting, oldest {1}' -f $openCount, (Format-WdWakeGuardAge ($NowUtc - $oldestOpen).TotalSeconds)
+        }
+        if (-not $turnsKnown) { $waiting += ', turn records not complete' }
     }
 
     if ($ClosedOnPurpose) { return & $row 'closed_on_purpose' 'info' ('closed on purpose' + $waiting) }
@@ -331,6 +356,10 @@ function Get-WdWakeGuardState {
         return & $row 'cannot_tell' 'warn' ('cannot tell, {0}{1}' -f $LeaseResult.reason, $waiting)
     }
     $sinceBoot = ($NowUtc - $bootStarted).TotalSeconds
+    # Turn records from before this boot say nothing about this boot: a turn that the shutdown cut has
+    # no recorded end and would otherwise pass for a running turn.
+    if ($null -ne $turnBegun -and $turnBegun -lt $bootStarted) { $turnBegun = $null }
+    if ($null -ne $turnCompleted -and $turnCompleted -lt $bootStarted) { $turnCompleted = $null }
     # A lock without this fleet run's lease, or this run's lease without a lock file, does not add up.
     # Right after the fleet start it is the first waiter between taking the lock and writing its lease.
     if ($Lock -ceq 'held' -and $null -eq $lease) {
@@ -354,6 +383,7 @@ function Get-WdWakeGuardState {
     # What the lane does about its open work: none | working | slow | not_begun (with the row text for slow).
     $progress = 'none'
     $slowText = ''
+    $openAge = 0
     if ($openCount -gt 0) {
         $openAge = ($NowUtc - $oldestOpen).TotalSeconds
         $covers = $null -ne $turnBegun -and $turnBegun -ge $oldestOpen
@@ -379,26 +409,43 @@ function Get-WdWakeGuardState {
         }
     }
 
+    # The age of a request has a limit of its own. A lane that keeps taking other turns can look busy
+    # for hours while one request waits; short turns must not keep that row calm.
+    $slowState = 'turn_begun_no_answer'
+    if ($progress -ceq 'working' -and $openAge -ge $RequestAgeSeconds) {
+        $progress = 'slow'
+        $slowState = 'request_unanswered'
+        $slowText = 'a request has waited {0} while turns run' -f (Format-WdWakeGuardAge $openAge)
+    }
+
     if ($Lock -ceq 'held') {
+        # A taken lock beside a lease that says "ended" does not add up once the hand-over moment has passed.
+        if ($lease.state -ceq 'ended') {
+            $oddSince = ConvertTo-WdWakeGuardUtc $HeldWithEndedLeaseSinceUtc
+            if ($null -ne $oddSince -and ($NowUtc - $oddSince).TotalSeconds -ge $EndedLeaseGraceSeconds) {
+                return & $row 'cannot_tell' 'warn' ('cannot tell, a lock is taken but the lease says ended' + $waiting)
+            }
+            return & $row 'between_waiters' 'info' ('between waiters' + $waiting)
+        }
         if ($lease.state -ceq 'quota_wait') {
             if ($null -ne $lease.quota_hold_until_utc) {
                 if (($NowUtc - $lease.quota_hold_until_utc).TotalSeconds -ge $MissingWaiterSeconds) {
-                    return & $row 'quota_wait' 'warn' ('quota wait was to end at {0}, the waiter still waits{1}' -f (Format-WdWakeGuardClock $lease.quota_hold_until_utc), $waiting)
+                    return & $row 'quota_wait' 'warn' ('quota wait was to end at {0}, the waiter still waits{1}' -f (Format-WdWakeGuardClock $lease.quota_hold_until_utc $NowUtc), $waiting)
                 }
-                return & $row 'quota_wait' 'info' ('waits for quota until {0}{1}' -f (Format-WdWakeGuardClock $lease.quota_hold_until_utc), $waiting)
+                return & $row 'quota_wait' 'info' ('waits for quota until {0}{1}' -f (Format-WdWakeGuardClock $lease.quota_hold_until_utc $NowUtc), $waiting)
             }
             return & $row 'quota_wait' 'warn' ('waits for quota, end time not known' + $waiting)
         }
-        if ($progress -ceq 'slow') { return & $row 'turn_begun_no_answer' 'warn' ($slowText + $waiting) }
+        if ($progress -ceq 'slow') { return & $row $slowState 'warn' ($slowText + $waiting) }
         if ($progress -ceq 'working') { return & $row 'working' 'info' ('working' + $waiting) }
         if ($progress -ceq 'not_begun') {
             if (($NowUtc - $oldestOpen).TotalSeconds -ge $OpenWorkSeconds) {
+                if (-not $turnsKnown) { return & $row 'waiter_alive_no_turn' 'warn' ('waiter runs, no turn seen' + $waiting) }
                 return & $row 'waiter_alive_no_turn' 'alert' ('waiter runs but no turn began' + $waiting)
             }
             return & $row 'waking' 'info' ('waking' + $waiting)
         }
-        if (-not $workKnown) { return & $row 'listening' 'ok' 'listening, open work not known' }
-        return & $row 'listening' 'ok' 'listening'
+        return & $row 'listening' 'ok' ('listening' + $waiting)
     }
 
     # No held lock from here on: free or absent.
@@ -410,10 +457,10 @@ function Get-WdWakeGuardState {
     if ($null -ne $errorUtc -and $errorUtc -ge $lease.waiter_started_utc -and ($null -eq $turnBegun -or $turnBegun -lt $errorUtc)) {
         $why = ConvertTo-WdWakeGuardCell $lease.last_turn_error_reason 40
         if (-not $why) { $why = 'no reason recorded' }
-        return & $row 'turn_failed' 'alert' ('turn failed at {0} ({1}), no waiter{2}' -f (Format-WdWakeGuardClock $errorUtc), $why, $waiting)
+        return & $row 'turn_failed' 'alert' ('turn failed at {0} ({1}), no waiter{2}' -f (Format-WdWakeGuardClock $errorUtc $NowUtc), $why, $waiting)
     }
     if ($turnRunning) {
-        if ($progress -ceq 'slow') { return & $row 'turn_begun_no_answer' 'warn' ($slowText + $waiting) }
+        if ($progress -ceq 'slow') { return & $row $slowState 'warn' ($slowText + $waiting) }
         return & $row 'working' 'info' ('working' + $waiting)
     }
     # No waiter and no turn. Count from when the guard first saw that, or from the end of the last turn.
@@ -424,14 +471,14 @@ function Get-WdWakeGuardState {
     if ($missingFor -lt $MissingWaiterSeconds) { return & $row 'between_waiters' 'info' ('between waiters' + $waiting) }
     $after = ''
     if ($lease.state -ceq 'printing') { $after = ' after a wake print' }
-    # Without the lane's turn records a running turn cannot be ruled out, so that is a warning only.
+    # Without complete turn records a running turn cannot be ruled out, so that is a warning only.
     $grade = 'alert'
-    if (-not $workKnown) { $grade = 'warn' }
+    if (-not $turnsKnown) { $grade = 'warn' }
     return & $row 'no_waiter' $grade ('NO WAITER for {0}{1}{2}' -f (Format-WdWakeGuardAge $missingFor), $after, $waiting)
 }
 
 function New-WdWakeGuardTracker {
-    return [pscustomobject]@{ MissingSince = @{}; LastState = @{} }
+    return [pscustomobject]@{ MissingSince = @{}; HeldEndedSince = @{}; LastState = @{} }
 }
 
 function Get-WdWakeGuardSnapshot {
@@ -451,18 +498,31 @@ function Get-WdWakeGuardSnapshot {
         [hashtable]$WorkByAgent = @{},
         [string[]]$ClosedOnPurpose = @()
     )
+    $NowUtc = ConvertTo-WdWakeGuardUtc $NowUtc
     $rows = New-Object Collections.Generic.List[object]
     foreach ($lane in $Lanes) {
-        $agent = [string]$lane.agent
-        if ($agent -cnotmatch '\A[a-z][a-z0-9_-]{1,32}\z') { continue }
-        $lock = Test-WdWakeWaiterLock -LockPath (Join-Path ([string]$lane.folder) 'wake-waiter.lock')
-        $leaseResult = Read-WdWakeWaiterLease -LeasePath (Join-Path ([string]$lane.folder) 'wake-waiter-lease.json') -Agent $agent
+        $agent = [string](Get-WdWakeGuardField $lane 'agent')
+        $folder = Get-WdWakeGuardField $lane 'folder'
+        if ($agent -cnotmatch '\A[a-z][a-z0-9_-]{1,32}\z' -or $folder -isnot [string] -or -not $folder) {
+            # A roster entry the guard cannot use still gets a row, so the count never looks complete without it.
+            $shown = ConvertTo-WdWakeGuardCell $agent 32
+            if (-not $shown) { $shown = '?' }
+            $rows.Add([pscustomobject]@{ agent = $shown; state = 'cannot_tell'; grade = 'warn'
+                    text = 'cannot tell, lane name or folder not valid'; changed = $false })
+            continue
+        }
+        $lock = Test-WdWakeWaiterLock -LockPath (Join-Path $folder 'wake-waiter.lock')
+        $leaseResult = Read-WdWakeWaiterLease -LeasePath (Join-Path $folder 'wake-waiter-lease.json') -Agent $agent
         if ($lock -ceq 'held') { $Tracker.MissingSince.Remove($agent) }
         elseif ($lock -cne 'unknown' -and -not $Tracker.MissingSince.ContainsKey($agent)) { $Tracker.MissingSince[$agent] = $NowUtc }
+        $heldEnded = $lock -ceq 'held' -and $leaseResult.status -ceq 'ok' -and $leaseResult.lease.state -ceq 'ended'
+        if (-not $heldEnded) { $Tracker.HeldEndedSince.Remove($agent) }
+        elseif (-not $Tracker.HeldEndedSince.ContainsKey($agent)) { $Tracker.HeldEndedSince[$agent] = $NowUtc }
         $work = $null
         if ($WorkByAgent.ContainsKey($agent)) { $work = $WorkByAgent[$agent] }
         $row = Get-WdWakeGuardState -Agent $agent -NowUtc $NowUtc -FleetRunId $FleetRunId -BootStartedUtc $BootStartedUtc `
             -Lock $lock -LeaseResult $leaseResult -Work $work -WaiterMissingSinceUtc $Tracker.MissingSince[$agent] `
+            -HeldWithEndedLeaseSinceUtc $Tracker.HeldEndedSince[$agent] `
             -ClosedOnPurpose:($ClosedOnPurpose -ccontains $agent)
         $changed = (-not $Tracker.LastState.ContainsKey($agent)) -or ($Tracker.LastState[$agent] -cne $row.state)
         $Tracker.LastState[$agent] = $row.state
@@ -479,14 +539,18 @@ function Get-WdWakeGuardLine {
     #>
     param([object[]]$Rows = @(), [ValidateRange(40, 400)][int]$Width = 160)
     $order = @{ alert = 0; warn = 1; info = 2; ok = 3 }
+    if ($null -eq $Rows -or @($Rows).Count -eq 0) { return 'WAKE cannot tell, no lanes given' }
     $sorted = @($Rows | Sort-Object @{ Expression = { $order[[string]$_.grade] } }, @{ Expression = { [string]$_.agent } })
     $fine = @($sorted | Where-Object { $_.grade -ceq 'ok' }).Count
+    $attention = @($sorted | Where-Object { $_.grade -ceq 'alert' -or $_.grade -ceq 'warn' }).Count
     $parts = New-Object Collections.Generic.List[string]
     foreach ($row in $sorted) {
         if ($row.grade -ceq 'ok') { continue }
         $parts.Add(('{0}: {1}' -f $row.agent, $row.text))
     }
+    # The count of lanes that need the operator is in the head, so a row cut at the width cannot hide it.
     $head = 'WAKE {0}/{1} listening' -f $fine, $sorted.Count
+    if ($attention -gt 0) { $head += ', {0} need attention' -f $attention }
     $line = $head
     if ($parts.Count -gt 0) { $line = $head + ' | ' + ($parts -join ' | ') }
     $line = $line -replace '[^\x20-\x7E]', '?'

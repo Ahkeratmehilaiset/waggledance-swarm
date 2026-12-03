@@ -67,8 +67,8 @@ def lease(run=RUN, state='waiting', started=3000, quota=None, error=None, reason
     return {'run': run, 'state': state, 'started': started, 'quota': quota, 'error': error, 'reason': reason}
 
 
-def work(count=0, oldest=None, turn=None, done=None):
-    return {'count': count, 'oldest': oldest, 'turn': turn, 'done': done}
+def work(count=0, oldest=None, turn=None, done=None, complete=True):
+    return {'count': count, 'oldest': oldest, 'turn': turn, 'done': done, 'complete': complete}
 
 
 CASES = {
@@ -89,8 +89,18 @@ CASES = {
     'turn_just_ended': dict(lock='held', lease=lease(), work=work(1, 300, 250, 100), want=('working', 'info')),
     'turn_ended_no_answer': dict(lock='held', lease=lease(), work=work(1, 1000, 900, 500),
                                  want=('turn_begun_no_answer', 'warn'), text='turn ended 8 min ago, no answer yet'),
-    'old_turn_without_end': dict(lock='held', lease=lease(), work=work(1, 5000, 4000),
+    'old_turn_without_end': dict(lock='held', lease=lease(), boot=6000, work=work(1, 5000, 4000),
                                  want=('turn_begun_no_answer', 'warn'), text='no end recorded'),
+    # The age of a request has a limit of its own: short turns must not keep the row calm.
+    'old_request_many_short_turns': dict(lock='held', lease=lease(), boot=30000, work=work(1, 25000, 60),
+                                         want=('request_unanswered', 'warn'),
+                                         text='a request has waited 6 h while turns run'),
+    'old_request_turn_just_ended': dict(lock='held', lease=lease(), boot=30000, work=work(1, 25000, 200, 100),
+                                        want=('request_unanswered', 'warn')),
+    'old_request_no_waiter_in_turn': dict(lock='free', lease=lease(), boot=30000, missing=600,
+                                          work=work(1, 25000, 60), want=('request_unanswered', 'warn')),
+    'request_under_the_age_limit': dict(lock='held', lease=lease(), boot=30000, work=work(1, 2000, 60),
+                                        want=('working', 'info')),
     'count_is_text': dict(lock='held', lease=lease(), work=work('2', 400), want=('listening', 'ok'),
                           text='open work not known'),
     'working': dict(lock='held', lease=lease(), work=work(1, 400, 350), want=('working', 'info')),
@@ -98,6 +108,14 @@ CASES = {
                       text='turn began 16 min ago'),
     'quota_until': dict(lock='held', lease=lease(state='quota_wait', quota=-600), work=work(1, 400),
                         want=('quota_wait', 'info'), text='until 12:10Z'),
+    'quota_until_next_week': dict(lock='held', lease=lease(state='quota_wait', quota=-432000), work=work(),
+                                  want=('quota_wait', 'info'), text='until 12-08 12:00Z'),
+    'quota_time_just_passed': dict(lock='held', lease=lease(state='quota_wait', quota=60), work=work(),
+                                   want=('quota_wait', 'info')),
+    'lock_with_ended_lease_first_look': dict(lock='held', lease=lease(state='ended'), work=work(),
+                                             want=('between_waiters', 'info')),
+    'lock_with_ended_lease': dict(lock='held', lease=lease(state='ended'), odd=40, work=work(1, 100),
+                                  want=('cannot_tell', 'warn'), text='the lease says ended, 1 waiting'),
     'quota_time_passed': dict(lock='held', lease=lease(state='quota_wait', quota=600), work=work(),
                               want=('quota_wait', 'warn'), text='quota wait was to end at 11:50Z'),
     'quota_no_time': dict(lock='held', lease=lease(state='quota_wait'), work=work(), want=('quota_wait', 'warn')),
@@ -121,6 +139,16 @@ CASES = {
                       text='NO WAITER for 5 min, 2 waiting, oldest 4 min'),
     'no_waiter_without_work': dict(lock='free', lease=lease(), missing=300, work=work(),
                                    want=('no_waiter', 'alert')),
+    # "No turn observed" and "turn records not available" are different: only the first can alert.
+    'no_waiter_turn_records_incomplete': dict(lock='free', lease=lease(), missing=300,
+                                              work=work(2, 250, complete=False), want=('no_waiter', 'warn'),
+                                              text='2 waiting, oldest 4 min, turn records not complete'),
+    'no_waiter_bare_open_count': dict(lock='free', lease=lease(), missing=300, work='bare',
+                                      want=('no_waiter', 'warn'), text='turn records not complete'),
+    'waiter_no_turn_seen_incomplete': dict(lock='held', lease=lease(), work=work(2, 400, complete=False),
+                                           want=('waiter_alive_no_turn', 'warn'), text='waiter runs, no turn seen, 2 waiting'),
+    'incomplete_records_still_show_a_turn': dict(lock='free', lease=lease(), missing=600,
+                                                 work=work(1, 200, 150, complete=False), want=('working', 'info')),
     'no_waiter_work_unknown': dict(lock='free', lease=lease(), missing=300, work=None, want=('no_waiter', 'warn'),
                                    text='open work not known'),
     'no_waiter_after_print': dict(lock='free', lease=lease(state='printing'), missing=300, work=work(1, 280),
@@ -136,8 +164,16 @@ CASES = {
                                           want=('between_waiters', 'info')),
     'turn_ended_no_new_waiter': dict(lock='free', lease=lease(), missing=2000, work=work(0, None, 2000, 300),
                                      want=('no_waiter', 'alert'), text='NO WAITER for 5 min'),
-    'old_turn_without_end_hides_nothing': dict(lock='free', lease=lease(), missing=5000, work=work(0, None, 5000),
+    'old_turn_without_end_hides_nothing': dict(lock='free', lease=lease(), boot=6000, missing=5000,
+                                               work=work(0, None, 5000),
                                                want=('no_waiter', 'alert'), text='NO WAITER for 83 min'),
+    # The reboot case: a turn that the shutdown cut has no recorded end and must not pass for a running turn.
+    'turn_from_before_the_boot': dict(lock='free', lease=lease(started=500), boot=600, missing=300,
+                                      work=work(1, 900, 800), want=('no_waiter', 'alert')),
+    'turn_end_from_before_the_boot': dict(lock='held', lease=lease(started=500), boot=600,
+                                          work=work(1, 900, 800, 700), want=('waiter_alive_no_turn', 'alert')),
+    'turn_in_this_boot': dict(lock='free', lease=lease(started=500), boot=600, missing=300,
+                              work=work(1, 900, 400), want=('working', 'info')),
     'error_then_a_new_turn': dict(lock='free', lease=lease(error=500), missing=600, work=work(0, None, 100),
                                   want=('working', 'info')),
     'turn_failed': dict(lock='free', lease=lease(error=100, reason='quota "429"\nä<x>' + 'y' * 80), missing=300,
@@ -166,8 +202,12 @@ foreach ($p in $cases.PSObject.Properties) {
             last_turn_error_reason = $c.lease.reason } }
     }
     $work = $null
-    if ($null -ne $c.work) { $work = [pscustomobject]@{ open_count = $c.work.count; oldest_open_utc = (Ago $c.work.oldest); turn_begun_utc = (Ago $c.work.turn); turn_completed_utc = (Ago $c.work.done) } }
-    $row = Get-WdWakeGuardState -Agent 'lane-a' -NowUtc $now -FleetRunId $c.run -BootStartedUtc (Ago $c.boot) -Lock $c.lock `
+    if ($c.work -is [string]) { $work = @{ open_count = 0 } }
+    elseif ($null -ne $c.work) { $work = [pscustomobject]@{ open_count = $c.work.count; oldest_open_utc = (Ago $c.work.oldest); turn_begun_utc = (Ago $c.work.turn); turn_completed_utc = (Ago $c.work.done); turn_records_complete = [bool]$c.work.complete } }
+    # Two cases pass the time as local time: the guard must not shift the ages by the time zone.
+    $nowGiven = $now
+    if ($p.Name -ceq 'never_came_up' -or $p.Name -ceq 'no_waiter') { $nowGiven = $now.ToLocalTime() }
+    $row = Get-WdWakeGuardState -Agent 'lane-a' -NowUtc $nowGiven -HeldWithEndedLeaseSinceUtc (Ago $c.odd) -FleetRunId $c.run -BootStartedUtc (Ago $c.boot) -Lock $c.lock `
         -LeaseResult $leaseResult -Work $work -WaiterMissingSinceUtc (Ago $c.missing) -ClosedOnPurpose:([bool]$c.closed)
     $Report[$p.Name] = $row
 }
@@ -179,7 +219,7 @@ def test_decision_table(host, tmp_path):
     for name, case in CASES.items():
         cases[name] = {'lock': case['lock'], 'lease': case['lease'], 'work': case['work'],
                        'boot': case.get('boot', 3600), 'missing': case.get('missing'),
-                       'closed': case.get('closed', False), 'run': case.get('run', RUN)}
+                       'closed': case.get('closed', False), 'run': case.get('run', RUN), 'odd': case.get('odd')}
     path = tmp_path / 'cases.json'
     path.write_text(json.dumps(cases), encoding='utf-8')
     report = run_script(host, tmp_path, TABLE % {'now': NOW, 'cases': path})
@@ -386,8 +426,8 @@ $root = '%(folder)s'
 $lanes = @('lane-a', 'lane-b', 'lane-c', 'Bad Name') | ForEach-Object { [pscustomobject]@{ agent = $_; folder = (Join-Path $root $_) } }
 $held = New-WdWakeWaiterLock -LockPath (Join-Path $root 'lane-a\wake-waiter.lock')
 $tracker = New-WdWakeGuardTracker
-$work = @{ 'lane-a' = [pscustomobject]@{ open_count = 0; oldest_open_utc = $null; turn_begun_utc = $null }
-           'lane-c' = [pscustomobject]@{ open_count = 2; oldest_open_utc = $now.AddSeconds(-250); turn_begun_utc = $null } }
+$work = @{ 'lane-a' = [pscustomobject]@{ open_count = 0; oldest_open_utc = $null; turn_begun_utc = $null; turn_records_complete = $true }
+           'lane-c' = [pscustomobject]@{ open_count = 2; oldest_open_utc = $now.AddSeconds(-250); turn_begun_utc = $null; turn_records_complete = $true } }
 $common = @{ Tracker = $tracker; Lanes = $lanes; FleetRunId = '%(run)s'; BootStartedUtc = $now.AddSeconds(-3600); WorkByAgent = $work }
 $first = Get-WdWakeGuardSnapshot @common -NowUtc $now
 $second = Get-WdWakeGuardSnapshot @common -NowUtc $now.AddSeconds(60)
@@ -395,7 +435,7 @@ $third = Get-WdWakeGuardSnapshot @common -NowUtc $now.AddSeconds(300)
 $held.Dispose()
 $fourth = Get-WdWakeGuardSnapshot @common -NowUtc $now.AddSeconds(310)
 $Report.first = $first; $Report.second = $second; $Report.third = $third; $Report.fourth = $fourth
-$Report.line = Get-WdWakeGuardLine -Rows $third
+$Report.line = Get-WdWakeGuardLine -Rows $third -Width 300
 $Report.narrow = Get-WdWakeGuardLine -Rows $third -Width 60
 $Report.nothing = Get-WdWakeGuardLine -Rows @()
 $Report.no_identity = @(Get-WdWakeGuardSnapshot -Tracker (New-WdWakeGuardTracker) -Lanes $lanes -NowUtc $now | ForEach-Object { $_.state })
@@ -415,20 +455,25 @@ def test_snapshot_marks_changes_and_builds_one_row(host, tmp_path):
     def states(rows):
         return [(row['agent'], row['state'], row['changed']) for row in rows]
 
+    # A roster entry with a name the guard cannot use keeps a row of its own.
+    bad = ('Bad Name', 'cannot_tell', False)
     assert states(report['first']) == [('lane-a', 'listening', True), ('lane-b', 'never_came_up', True),
-                                       ('lane-c', 'between_waiters', True)]
+                                       ('lane-c', 'between_waiters', True), bad]
     assert states(report['second']) == [('lane-a', 'listening', False), ('lane-b', 'never_came_up', False),
-                                        ('lane-c', 'between_waiters', False)]
+                                        ('lane-c', 'between_waiters', False), bad]
     assert states(report['third']) == [('lane-a', 'listening', False), ('lane-b', 'never_came_up', False),
-                                       ('lane-c', 'no_waiter', True)]
+                                       ('lane-c', 'no_waiter', True), bad]
     assert states(report['fourth'])[0] == ('lane-a', 'between_waiters', True)
     line = report['line']
-    assert line.startswith('WAKE 1/3 listening | lane-b: never came up since the fleet start 65 min ago')
+    assert line.startswith('WAKE 1/4 listening, 3 need attention | ')
+    assert 'lane-b: never came up since the fleet start 65 min ago' in line
     assert 'lane-c: NO WAITER for 5 min, 2 waiting, oldest 9 min' in line
-    assert 'lane-a' not in line and line.isascii() and line.isprintable()
+    assert 'lane-a' not in line and line.isascii() and line.isprintable() and len(line) <= 300
+    assert 'Bad Name: cannot tell, lane name or folder not valid' in line
     assert len(report['narrow']) == 60 and report['narrow'].endswith('...')
-    assert report['nothing'] == 'WAKE 0/0 listening'
-    assert report['no_identity'] == ['cannot_tell'] * 3
+    assert report['narrow'].startswith('WAKE 1/4 listening, 3 need attention | ')
+    assert report['nothing'] == 'WAKE cannot tell, no lanes given'
+    assert report['no_identity'] == ['cannot_tell'] * 4
 
 
 # -----------------------------------------------------------------------------------------------

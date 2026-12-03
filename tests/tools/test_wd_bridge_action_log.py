@@ -703,3 +703,20 @@ def test_a_reply_to_an_own_request_is_known_from_its_binding_after_the_table_for
     for odd in ("codex-lead-1", {"agent": 7}, {}):
         lanes, _ = log_lines(shell, [dict(own, in_reply_to_requester=odd)])
         assert "| 1 verdict 1h, 1 since 12:20Z |" in lanes["LEAD"]["text"], odd
+
+
+def test_an_outcome_leaves_the_list_only_when_no_render_can_count_it(shell):
+    # RCO1 on this fix: eviction measured from the row just read removed an outcome that was a
+    # day older than that row to the second, while a render a second earlier still counted it.
+    rows = [
+        row("codex-tools-1", -1, "done", "done", "codex-tools-1/a", ts="2026-12-01T13:00:30Z"),
+        row("codex-tools-1", -1, "done", "done", "codex-tools-1/b", ts="2026-12-02T13:04:00Z"),
+    ]
+    # The second row is dated four minutes after the render and less than a day and five
+    # minutes after the first one, which the render still counts.
+    lanes, _ = log_lines(shell, rows, now="2026-12-02T13:00:00Z")
+    assert "| no outcome 1h, 1 since 13:00Z |" in lanes["TOOLS"]["text"]
+    # A day and five minutes older than the row just read: no render after that row counts it.
+    rows.append(row("codex-tools-1", -1, "done", "done", "codex-tools-1/c", ts="2026-12-02T13:05:30Z"))
+    lanes, _ = log_lines(shell, rows, now="2026-12-02T13:06:00Z")
+    assert "| 2 done 1h, 2 24h |" in lanes["TOOLS"]["text"]

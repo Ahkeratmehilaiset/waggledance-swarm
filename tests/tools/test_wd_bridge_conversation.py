@@ -302,15 +302,20 @@ $global:view.Interactive = $false
 $global:view.Controls = $true
 $global:poll = 0
 $global:keyPoll = -1
-$global:keys = @('P', '', 'P', 'P', '', 'P', 'Q')
+$global:keys = @('P', '', 'P', 'P', '', 'P', 'QQ')
+$global:pending = [Collections.Generic.Queue[string]]::new()
 $global:reads = [Collections.Generic.List[object]]::new()
 $global:frames = [Collections.Generic.List[object]]::new()
 $global:firstCursor = [pscustomobject]@{offset=100; file_identity='ordinary-fixture'; generation=$null}
 function New-WdConversationView { return $global:view }
 function Get-WdConversationKey {
-    if ($global:keyPoll -eq $global:poll) { return '' }
-    $global:keyPoll = $global:poll
-    return $global:keys[$global:poll]
+    # One entry per poll; each of its characters is one key press in that poll (Q closes on the second).
+    if ($global:keyPoll -ne $global:poll) {
+        $global:keyPoll = $global:poll
+        foreach ($press in ([string]$global:keys[$global:poll]).ToCharArray()) { $global:pending.Enqueue([string]$press) }
+    }
+    if ($global:pending.Count -eq 0) { return '' }
+    return $global:pending.Dequeue()
 }
 function Start-Sleep { param($Milliseconds) $global:poll++ }
 function Read-BridgeEventTail {
@@ -371,7 +376,9 @@ Update-WdConversationControl $view 'P'
 $paused = $view.Paused
 Update-WdConversationControl $view 'Spacebar'
 Update-WdConversationControl $view 'Q'
-@{bounded=$bounded; agent_first=$agentFirst; agents_seen=$agentsSeen; grok_filter=$grokFilter; worker_filters=@($grokBuildFilter, $geminiBuildFilter); type_first=$typeFirst; agent_all=$view.Agent; type_all=$view.Kind;
+$quitAfterOne = $view.Quit
+Update-WdConversationControl $view 'Q'
+@{quit_after_one=$quitAfterOne; bounded=$bounded; agent_first=$agentFirst; agents_seen=$agentsSeen; grok_filter=$grokFilter; worker_filters=@($grokBuildFilter, $geminiBuildFilter); type_first=$typeFirst; agent_all=$view.Agent; type_all=$view.Kind;
     count=$view.Entries.Count; first=$view.Entries[0].Text; last=$view.Entries[199].Text;
     rows=$view.Counts.rows; visible=$view.Counts.visible;
     paused=$paused; resumed=(-not $view.Paused); quit=$view.Quit} | ConvertTo-Json -Depth 5 -Compress
@@ -385,6 +392,7 @@ Update-WdConversationControl $view 'Q'
     assert (report["count"], report["first"], report["last"]) == (200, "line-5", "line-204")
     assert report["rows"] == 12 and report["visible"] == 9
     assert report["paused"] and report["resumed"] and report["quit"]
+    assert report["quit_after_one"] is False
 
 
 def test_interactive_filters_replay_sanitized_rows_and_keep_reviewer_objections(runtime):
@@ -964,3 +972,37 @@ def test_every_colour_in_use_is_readable_on_both_measured_backgrounds(shell):
             drawn = tuple(shades.get(name, table[name]))
             assert contrast(drawn, background) >= 3, (name, drawn, background)
     assert contrast(tuple(shades["DarkMagenta"]), CLASSIC[5]) > 7
+
+
+def test_one_stray_q_does_not_close_the_window(runtime):
+    # Operator 2026-12-03: the monitor window was gone. The viewer ended on one Q and the window
+    # closes with it, so Q now closes only when pressed again within five seconds.
+    report = run_view_functions(runtime, r"""
+$view = New-WdConversationView
+$view.Controls = $true
+$out = [ordered]@{}
+Update-WdConversationControl $view 'Q'
+$out.one = $view.Quit
+$out.asked = Test-WdConversationQuitAsked $view.QuitAsked
+# Any other key withdraws the first Q, and does its own work.
+Update-WdConversationControl $view 'L'
+$out.withdrawn = ($null -eq $view.QuitAsked)
+Update-WdConversationControl $view 'Q'
+$out.after_other_key = $view.Quit
+# A first Q older than five seconds, or dated ahead, is no longer asked: this Q asks again.
+$view.QuitAsked = [DateTime]::UtcNow.AddSeconds(-6)
+Update-WdConversationControl $view 'Q'
+$out.after_six_seconds = $view.Quit
+$view.QuitAsked = [DateTime]::UtcNow.AddSeconds(30)
+Update-WdConversationControl $view 'Q'
+$out.after_future = $view.Quit
+$out.asked_again = Test-WdConversationQuitAsked $view.QuitAsked
+Update-WdConversationControl $view 'Q'
+$out.two = $view.Quit
+$out | ConvertTo-Json -Compress
+""")
+    assert report == dict(one=False, asked=True, withdrawn=True, after_other_key=False,
+                          after_six_seconds=False, after_future=False, asked_again=True, two=True)
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert "Q AGAIN within 5 s CLOSES this window" in source
+    assert source.count("$View.Quit = $true") == 1

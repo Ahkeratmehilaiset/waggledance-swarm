@@ -604,10 +604,12 @@ function Update-WdConversationActionLog {
     }
     if ($outcome -and (Add-WdConversationActionKey $Log $key)) {
         $lane.Outcomes.Add([pscustomobject]@{ At = $at; Kind = $outcome })
-        # Age is measured from the row just read. A row dated ahead of the clock removes
-        # nothing, so one such row cannot empty the list.
+        # Age is measured from the row just read. A row may be dated up to five minutes ahead
+        # of the clock, so an outcome leaves only when it is a day and those five minutes older
+        # than the row: the display filters by age, and nothing it still counts is removed. A
+        # row dated further ahead removes nothing, so one such row cannot empty the list.
         if ($at -le [DateTime]::UtcNow.AddMinutes(5)) {
-            while ($lane.Outcomes.Count -gt 1 -and ($at - $lane.Outcomes[0].At).TotalMinutes -ge 1440) {
+            while ($lane.Outcomes.Count -gt 1 -and ($at - $lane.Outcomes[0].At).TotalMinutes -ge 1445) {
                 $lane.Outcomes.RemoveAt(0)
             }
         }
@@ -918,7 +920,7 @@ function New-WdConversationView {
     }
     $registry = Get-WdConversationIdentityRegistry
     [pscustomobject]@{
-        Interactive = $interactive; Paused = $false; Quit = $false
+        Interactive = $interactive; Paused = $false; Quit = $false; QuitAsked = $null
         Agent = $AgentFilter; Kind = $TypeFilter
         Counts = @{ rows=[long]0; visible=[long]0; hb=[long]0; wake=[long]0; ack=[long]0; filter=[long]0; skipped=[long]0 }
         Lag = $null; Reader = 'unknown'; Reason = ''; Diagnostic = ''; DiagnosticColor = 'Gray'
@@ -974,12 +976,26 @@ function Get-WdConversationKey {
     return ''
 }
 
+function Test-WdConversationQuitAsked {
+    param($Asked)
+    if ($null -eq $Asked) { return $false }
+    $age = ([DateTime]::UtcNow - [DateTime]$Asked).TotalSeconds
+    return $age -ge 0 -and $age -lt 5
+}
+
 function Update-WdConversationControl {
     param($View, [string] $Key)
+    # The window closes when the viewer ends, so one stray key must not end it: Q closes only
+    # when it is pressed again within five seconds, and any other key withdraws the first Q.
+    $asked = $View.QuitAsked
+    $View.QuitAsked = $null
     switch ($Key) {
         'P' { $View.Paused = -not $View.Paused }
         'Spacebar' { $View.Paused = -not $View.Paused }
-        'Q' { $View.Quit = $true }
+        'Q' {
+            if (Test-WdConversationQuitAsked $asked) { $View.Quit = $true }
+            else { $View.QuitAsked = [DateTime]::UtcNow }
+        }
         'L' { $View.ShowActions = -not $View.ShowActions }
         'A' {
             $agents = @('', 'codex-lead-1', 'codex-tools-1', 'claude-rco-1', 'claude-rco-2', 'claude-rco-3', 'fable-5', 'grok-scout-1', 'grok-build-1', 'gemini-build-1')
@@ -1056,7 +1072,9 @@ function Show-WdConversationFrame {
         $frame = [Collections.Generic.List[object]]::new()
         $frame.Add([pscustomobject]@{ Text=$summary.Substring(0, $split); Color='Cyan' })
         $frame.Add([pscustomobject]@{ Text=$summary.Substring($split + 3); Color='Gray' })
-        $keys = if ($View.Controls) { 'P pause A sender T type L log Q quit' } else { 'keyboard unavailable' }
+        $keys = if (-not $View.Controls) { 'keyboard unavailable' }
+            elseif (Test-WdConversationQuitAsked $View.QuitAsked) { 'Q AGAIN within 5 s CLOSES this window, any other key keeps it open' }
+            else { 'P pause A sender T type L log Q Q quit' }
         $frame.Add([pscustomobject]@{ Text="agent=$agent type=$kind | $keys | counts=read observations, not work"; Color='Gray' })
         $reason = ConvertTo-WdConversationText "$($View.Reader)/$($View.Reason) $($View.Diagnostic)" 500
         $frame.Add([pscustomobject]@{ Text=$reason; Color=$View.DiagnosticColor })

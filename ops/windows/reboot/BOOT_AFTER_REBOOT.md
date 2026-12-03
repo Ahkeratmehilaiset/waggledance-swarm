@@ -677,7 +677,8 @@ build takes, and what the next start prints after such a close, has not been mea
 Closing the tab itself is not the close route. The child still reads end of input and ends by
 itself (tested with a stand-in child, both for the console close event a closed tab sends and
 for a window ended from outside), but its last status has no reader then, so nobody sees
-whether the close was clean. Use the key.
+whether the close was clean. Use the key. `Ctrl+Break` still ends the window at once, like
+closing the tab.
 
 ## Source and integrity
 

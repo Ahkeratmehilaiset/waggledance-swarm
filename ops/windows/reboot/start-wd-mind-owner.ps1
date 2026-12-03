@@ -117,43 +117,61 @@ function Test-WdMindOwnerCloseRequested {
   # True only after the operator's own confirmed request: Q or Ctrl+C, then Y within 30 seconds.
   # Any other answer, or none, keeps the owner running. Never blocks longer than the answer wait.
   param(
-    [AllowEmptyString()] [string] $TestPath,
-    [bool] $Keyboard
+    [AllowEmptyString()] [string] $TestPath
   )
 
   if ($TestPath) {
     return (Test-Path -LiteralPath $TestPath -PathType Leaf)
   }
-  if (-not $Keyboard) {
+  if (-not $script:WdMindOwnerKeyboard) {
     return $false
   }
-  $asked = $false
-  while ([Console]::KeyAvailable) {
-    $key = [Console]::ReadKey($true)
-    if ($key.Key -eq [ConsoleKey]::Q -or
-      ($key.Key -eq [ConsoleKey]::C -and ($key.Modifiers -band [ConsoleModifiers]::Control))) {
-      $asked = $true
-    }
-  }
-  if (-not $asked) {
-    return $false
-  }
-  Write-Host 'Close the Mind owner? Press Y within 30 seconds to close it. Any other key keeps it running.' -ForegroundColor Yellow
-  $deadline = [DateTime]::UtcNow.AddSeconds(30)
-  while ([DateTime]::UtcNow -lt $deadline) {
-    if ([Console]::KeyAvailable) {
-      if ([Console]::ReadKey($true).Key -eq [ConsoleKey]::Y) {
-        return $true
+  try {
+    $asked = $false
+    while ([Console]::KeyAvailable) {
+      $key = [Console]::ReadKey($true)
+      if ($key.Key -eq [ConsoleKey]::Q -or
+        ($key.Key -eq [ConsoleKey]::C -and ($key.Modifiers -band [ConsoleModifiers]::Control))) {
+        $asked = $true
       }
-      break
     }
-    Start-Sleep -Milliseconds 100
+    if (-not $asked) {
+      return $false
+    }
+    Write-Host 'Close the Mind owner? Press Y within 30 seconds to close it. Any other key keeps it running.' -ForegroundColor Yellow
+    # Keys that were already on their way when the question appeared (a paste, a held key) are
+    # not an answer to it: they are dropped, and only a key pressed after that counts.
+    Start-Sleep -Milliseconds 300
+    while ([Console]::KeyAvailable) {
+      [void][Console]::ReadKey($true)
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while ([DateTime]::UtcNow -lt $deadline) {
+      if ([Console]::KeyAvailable) {
+        $answer = [Console]::ReadKey($true)
+        # A plain Y only: Ctrl+Y or Alt+Y is not a confirmation.
+        if ($answer.Key -eq [ConsoleKey]::Y -and
+          -not ($answer.Modifiers -band ([ConsoleModifiers]::Control -bor [ConsoleModifiers]::Alt))) {
+          return $true
+        }
+        break
+      }
+      Start-Sleep -Milliseconds 100
+    }
+    Write-Host 'The Mind owner keeps running.'
+    return $false
   }
-  Write-Host 'The Mind owner keeps running.'
-  return $false
+  catch {
+    # A console that stops answering must not end this window under the owner (that would close
+    # the owner with no confirmation). The key is switched off and the owner keeps running.
+    $script:WdMindOwnerKeyboard = $false
+    Write-Host 'The close key stopped working in this window. The Mind owner keeps running.' -ForegroundColor Yellow
+    return $false
+  }
 }
 
 $hold = $null
+$script:WdMindOwnerKeyboard = $false
 try {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
   if (([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -182,6 +200,14 @@ try {
     throw 'the deployment manifest has no file hashes'
   }
   [void](Read-WdMindOwnerEntryPinned -Root $root -Manifest $manifest -Name 'start-wd-mind-owner.ps1')
+
+  # An installed bundle lives in a folder named by its 40-character commit. The two close-test
+  # switches are refused there, so neither the unconfirmed close request nor a second window
+  # name can ever be used on the real Mind owner.
+  if (($CloseRequestPathForTest -or $OwnerWindowNameForTest) -and
+    (Split-Path -Leaf $root) -match '\A[0-9a-fA-F]{40}\z') {
+    throw 'the test-only switches are refused in an installed bundle'
+  }
 
   # The policy path is fixed: an absolute .json path, no parent steps. Its bytes are checked
   # against the approved hash by Start-WdMindManualOwner, which also refuses a reparse point.
@@ -249,19 +275,18 @@ try {
 
   # The close key needs a real keyboard. Ctrl+C becomes a key, so it asks instead of ending this
   # window under the owner. A window without a console (a test, a redirected run) has no key.
-  $keyboard = $false
   if (-not $CloseRequestPathForTest) {
     try {
       if (-not [Console]::IsInputRedirected) {
         [Console]::TreatControlCAsInput = $true
-        $keyboard = $true
+        $script:WdMindOwnerKeyboard = $true
       }
     }
     catch {
-      $keyboard = $false
+      $script:WdMindOwnerKeyboard = $false
     }
   }
-  if ($keyboard) {
+  if ($script:WdMindOwnerKeyboard) {
     Write-Host 'To close the Mind owner, press Q here and confirm with Y. Do not close the window itself.'
   }
 
@@ -296,9 +321,13 @@ try {
     if ($operatorClose -or @('STOPPED', 'FAILED') -ccontains $state) {
       # During a requested close the diagnostic is shown as soon as the owner writes it.
       $close = $null
-      try { $close = Get-WdMindManualOwnerCloseDiagnostic -Owner $owner } catch { $close = $null }
-      if ($null -ne $close) {
-        $text = $close | ConvertTo-Json -Compress -Depth 4
+      $text = ''
+      try {
+        $close = Get-WdMindManualOwnerCloseDiagnostic -Owner $owner
+        if ($null -ne $close) { $text = [string]($close | ConvertTo-Json -Compress -Depth 4) }
+      }
+      catch { $close = $null }
+      if ($null -ne $close -and $text) {
         if ($text -cne $lastClose) {
           Write-Host ('  close diagnostic: ' + $text)
           $lastClose = $text
@@ -324,7 +353,7 @@ try {
     while ([DateTime]::UtcNow -lt $waitUntil) {
       # Not after this window already asked a refused start to close: that end stays a refusal.
       if (-not $operatorClose -and -not $closeRequested -and
-        (Test-WdMindOwnerCloseRequested -TestPath $CloseRequestPathForTest -Keyboard $keyboard)) {
+        (Test-WdMindOwnerCloseRequested -TestPath $CloseRequestPathForTest)) {
         $operatorClose = $true
         $closeRequested = $true
         Write-Host ('{0:u} Mind owner: closing at your request (cooperative; no process is terminated).' -f [DateTime]::UtcNow) -ForegroundColor Yellow
@@ -341,6 +370,10 @@ catch {
   exit 1
 }
 finally {
+  if ($script:WdMindOwnerKeyboard) {
+    # Ctrl+C is given back to the console this window ran in.
+    try { [Console]::TreatControlCAsInput = $false } catch { $script:WdMindOwnerKeyboard = $false }
+  }
   if ($null -ne $hold) {
     $hold.Dispose()
   }

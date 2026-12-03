@@ -396,6 +396,31 @@ def test_a_refused_start_that_is_already_closing_is_not_relabelled_by_a_close_re
 
 
 @needs_ordinary
+@pytest.mark.parametrize("switch", ["close", "name"])
+def test_the_close_test_switches_are_refused_in_an_installed_bundle(tmp_path, shell, switch):
+    # An installed bundle's folder is named by its 40-character commit. There the file switch
+    # (a close with no confirmation) and a second window name are refused before anything starts.
+    package = Package(tmp_path)
+    installed = package.root.with_name("0123456789abcdef0123456789abcdef01234567")
+    package.root.rename(installed)
+    package.root = installed
+    command = [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+               "-File", str(package.root / "start-wd-mind-owner.ps1"),
+               "-ExpectedManifestHash", package.anchor, "-OperatorPolicyPath", str(package.policy),
+               "-StatusIntervalSeconds", "1", "-MaxStatusChecks", "1", "-ChildExecutionPolicyForTest", "RemoteSigned"]
+    command += (["-CloseRequestPathForTest", str(confirmed_close(tmp_path))] if switch == "close"
+                else ["-OwnerWindowNameForTest", own_window_name()])
+    call = tmp_path / "owner-call.json"
+    variables = {"WD_TEST_OWNER_CALL": str(call), "WD_TEST_OWNER_STATE": "STARTING"}
+    if elevated():
+        result = run_ordinary(tmp_path, command, **variables)
+    else:
+        result = subprocess.run(command, env=clean_env(**variables), capture_output=True, text=True, timeout=120)
+    assert result.returncode == 1 and not call.exists()
+    assert "Mind owner: NOT running. the test-only switches are refused in an installed bundle" in result.stdout
+
+
+@needs_ordinary
 def test_without_a_close_request_the_owner_is_never_asked_to_stop(tmp_path, shell):
     package = Package(tmp_path)
     absent = tmp_path / "close-requested.txt"
@@ -411,8 +436,12 @@ def test_the_close_key_asks_for_a_confirmation_and_ctrl_c_is_a_key_not_an_end():
     assert "[Console]::TreatControlCAsInput = $true" in source
     assert "[ConsoleKey]::Q" in source and "[ConsoleModifiers]::Control" in source
     ask = source.index("Close the Mind owner? Press Y within 30 seconds")
-    confirm = source.index("[Console]::ReadKey($true).Key -eq [ConsoleKey]::Y", ask)
+    confirm = source.index("$answer.Key -eq [ConsoleKey]::Y", ask)
     assert confirm < source.index("The Mind owner keeps running.", ask)
+    # A console error switches the key off and keeps the window (and so the owner) running.
+    failed = source.index("The close key stopped working in this window. The Mind owner keeps running.", confirm)
+    assert source.index("$script:WdMindOwnerKeyboard = $false", confirm) < failed
+    assert "[Console]::TreatControlCAsInput = $false" in source[source.rindex("finally {"):]
     # Exactly two cooperative close calls exist: the refused start and the operator's request.
     assert source.count("Stop-WdMindManualOwner -Owner $owner") == 2
     assert "Stop-Process" not in source and ".Kill(" not in source
@@ -620,6 +649,8 @@ try:
                 if time.monotonic() > deadline or not running(process):
                     raise TimeoutError("not shown: " + value)
                 time.sleep(0.1)
+        elif kind == "wait":
+            time.sleep(float(value))
         elif kind == "absent":
             time.sleep(1.5)
             if Path(value).exists():
@@ -697,7 +728,7 @@ def test_in_a_real_console_the_key_and_y_close_the_real_owner_child_and_the_tab_
     package = protocol_package(tmp_path)
     started = str(package.root / "child-started.txt")
     got = in_console(tmp_path, shell, package, [["file", started], ["shown", KEY_HINT], ["key", first],
-                                                 ["shown", ASK], ["key", "y"], ["exit", ""]])
+                                                 ["shown", ASK], ["wait", "1"], ["key", "y"], ["exit", ""]])
     assert got["error"] == "" and got["exit_code"] == 2, got
     assert (package.root / "child-control-read.txt").read_text(encoding="utf-8") == "0"
     assert (package.root / "child-end.txt").is_file()
@@ -717,11 +748,26 @@ def test_in_a_real_console_any_other_answer_keeps_the_owner_running(tmp_path, sh
     # Other keys are ignored; Q then N is a declined request. The owner's child has read nothing
     # from its control pipe at that point (the driver then closes the console to end the case).
     got = in_console(tmp_path, shell, package, [["file", started], ["shown", KEY_HINT], ["key", "x"], ["key", "y"],
-                                                 ["key", "q"], ["shown", ASK], ["key", "n"],
+                                                 ["key", "q"], ["shown", ASK], ["wait", "1"], ["key", "n"],
                                                  ["shown", "The Mind owner keeps running."],
                                                  ["absent", str(package.root / "child-control-read.txt")]])
     assert got["error"] == "", got
     assert "closingatyourrequest" not in "".join(got["text"].split()), got["text"]
+
+
+@needs_ordinary
+def test_in_a_real_console_keys_that_arrive_with_the_request_are_not_its_confirmation(tmp_path, shell):
+    # A paste or a held key delivers Q and Y together. That Y was on its way before the question
+    # appeared, so it is dropped; only a Y pressed after the question closes the owner.
+    needs_child_shell(shell)
+    package = protocol_package(tmp_path)
+    started = str(package.root / "child-started.txt")
+    got = in_console(tmp_path, shell, package, [["file", started], ["shown", KEY_HINT], ["key", "qyyy"],
+                                                 ["shown", ASK],
+                                                 ["absent", str(package.root / "child-control-read.txt")],
+                                                 ["key", "y"], ["exit", ""]])
+    assert got["error"] == "" and got["exit_code"] == 2, got
+    assert got["text"].count("Close the Mind owner?") == 1, got["text"]
 
 
 @needs_ordinary

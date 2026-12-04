@@ -685,7 +685,7 @@ def test_for_you_lists_a_head_only_with_both_verified_reviewer_passes(runtime):
     ])
     output = run_view(runtime, extra="-PlainText")
     assert strip(output) == [
-        "FOR YOU 1 | from reviewer decisions only",
+        "FOR YOU 1 | from decision rows only",
         "#2228 @2a302332 | RCO1 pass 10:31Z RCO2 pass 10:32Z | LEAD build 10:31Z TOOLS no build row"
         " | CI reported 6/6 green by RCO1 10:31Z | RCO passes 2/2 class a",
     ]
@@ -707,7 +707,7 @@ def test_one_pass_an_older_head_or_an_unproven_identity_never_reaches_for_you(ru
         event("PR 2230 rco_pass at " + HEAD_A + " by claude-rco-1", agent="claude-rco-1"),
     ])
     assert strip(run_view(runtime, extra="-PlainText")) == [
-        "FOR YOU 0 | unverified rows 1 | from reviewer decisions only"]
+        "FOR YOU 0 | unverified rows 1 | from decision rows only"]
 
 
 def test_class_b_with_a_pass_is_lane_owned_not_counted_and_a_newer_head_drops_old_passes(runtime):
@@ -715,7 +715,7 @@ def test_class_b_with_a_pass_is_lane_owned_not_counted_and_a_newer_head_drops_ol
         decision("claude-rco-2", "rco_pass", "2026-12-02T09:00:00Z", dict(pr=2224, head=HEAD_B, **{"class": "b"})),
     ])
     output = run_view(runtime, extra="-PlainText")
-    assert strip(output) == ["FOR YOU 0 | lane-owned: #2224 | from reviewer decisions only"]
+    assert strip(output) == ["FOR YOU 0 | lane-owned: #2224 | from decision rows only"]
     assert [item["color"] for item in output if item["text"].startswith("FOR YOU")] == ["DarkGray"]
     path.write_text(path.read_text(encoding="utf-8") + json.dumps(decision(
         "fable-5", "requested", "2026-12-02T09:10:00Z", dict(pr=2224, head=HEAD_A), kind="message")) + "\n",
@@ -734,7 +734,7 @@ def test_an_objection_outranks_a_pass_shows_under_any_filter_and_clears_only_by_
     ])
     output = run_view(runtime, extra="-PlainText -AgentFilter codex-tools-1 -TypeFilter test")
     assert strip(output) == [
-        "FOR YOU 0 | open objections 2 | from reviewer decisions only",
+        "FOR YOU 0 | open objections 2 | from decision rows only",
         "OBJECTION #2231 RCO2 decision/changes_requested at 2a302332 11:05Z",
         "OBJECTION #2299 RCO1 decision/changes_requested at ? 11:07Z identity unverified",
     ]
@@ -742,7 +742,7 @@ def test_an_objection_outranks_a_pass_shows_under_any_filter_and_clears_only_by_
     path.write_text(path.read_text(encoding="utf-8") + json.dumps(decision(
         "claude-rco-2", "rco_pass", "2026-12-02T11:20:00Z", dict(pr=2231, head=HEAD_A, **A))) + "\n", encoding="utf-8")
     assert strip(run_view(runtime, extra="-PlainText"))[:2] == [
-        "FOR YOU 1 | open objections 1 | historical objections 1 | from reviewer decisions only",
+        "FOR YOU 1 | open objections 1 | historical objections 1 | from decision rows only",
         "OBJECTION #2299 RCO1 decision/changes_requested at ? 11:07Z identity unverified",
     ]
 
@@ -763,7 +763,7 @@ def test_a_task_joined_objection_and_a_merge_commit_from_a_verified_lane_clear_t
         "fable-5", "info", "2026-12-02T12:31:00Z", dict(pr=2232, merge_commit=HEAD_B), kind="message")) + "\n",
         encoding="utf-8")
     assert strip(run_view(runtime, extra="-PlainText")) == [
-        "FOR YOU 0 | historical objections 1 | unverified rows 1 | from reviewer decisions only"]
+        "FOR YOU 0 | historical objections 1 | unverified rows 1 | from decision rows only"]
 
 
 def test_a_complete_pr_with_no_row_for_twelve_bridge_hours_folds_to_maybe_merged(runtime):
@@ -774,7 +774,7 @@ def test_a_complete_pr_with_no_row_for_twelve_bridge_hours_folds_to_maybe_merged
         decision("claude-rco-2", "rco_pass", "2026-12-01T21:05:00Z", dict(pr=2227, head=HEAD_B, **A)),
     ])
     assert strip(run_view(runtime, extra="-PlainText")) == [
-        "FOR YOU 1 | maybe merged 1 | from reviewer decisions only",
+        "FOR YOU 1 | maybe merged 1 | from decision rows only",
         "#2227 @38ef1f63 | RCO1 pass 21:00Z RCO2 pass 21:05Z | LEAD no build row TOOLS no build row | CI ? | RCO passes 2/2 class a",
         "maybe merged: #2226 (passes complete, no row on them for 12h or more)",
     ]
@@ -820,7 +820,7 @@ Update-WdConversationForYou $missing (& $pass 'claude-rco-1' '2026-12-02T10:31:0
   missing=@(Get-WdConversationForYouLines $missing | ForEach-Object { $_.Text })} | ConvertTo-Json -Depth 4 -Compress
 """.replace("HEAD", HEAD_A))
     assert report["lines"] == [
-        "FOR YOU 1 | oldest 2h15m | from reviewer decisions only",
+        "FOR YOU 1 | oldest 2h15m | from decision rows only",
         "#2228 @2a302332 | RCO1 pass 10:31Z RCO2 pass 10:32Z | LEAD no build row TOOLS no build row"
         " | CI reported 6/6 green by RCO1 10:31Z | RCO passes 2/2 class a",
     ]
@@ -828,7 +828,7 @@ Update-WdConversationForYou $missing (& $pass 'claude-rco-1' '2026-12-02T10:31:0
     assert texts[4].startswith("FOR YOU 1 | oldest ") and texts[5].startswith("#2228 @2a302332")
     assert texts.index("ordinary visible discussion") > 5
     assert report["missing"] == [
-        "FOR YOU ? | identity registry unavailable, no pass counted | unverified rows 1 | from reviewer decisions only"]
+        "FOR YOU ? | identity registry unavailable, no pass counted | unverified rows 1 | from decision rows only"]
 
 
 def test_every_objection_status_of_the_stream_blocks_in_the_strip_too(runtime):
@@ -839,7 +839,7 @@ def test_every_objection_status_of_the_stream_blocks_in_the_strip_too(runtime):
         decision("claude-rco-1", "review_failed", "2026-12-02T11:03:00Z", dict(pr=2241, head=HEAD_B)),
     ])
     assert strip(run_view(runtime, extra="-PlainText")) == [
-        "FOR YOU 0 | open objections 2 | from reviewer decisions only",
+        "FOR YOU 0 | open objections 2 | from decision rows only",
         "OBJECTION #2240 RCO2 decision/RCO_FAIL at 2a302332 11:02Z",
         "OBJECTION #2241 RCO1 decision/review_failed at 38ef1f63 11:03Z",
     ]
@@ -855,14 +855,14 @@ def test_a_backup_reviewer_objection_blocks_ready_and_its_pass_only_retires_it(r
     ]
     write_rows(runtime, rows)
     assert strip(run_view(runtime, extra="-PlainText")) == [
-        "FOR YOU 0 | open objections 1 | from reviewer decisions only",
+        "FOR YOU 0 | open objections 1 | from decision rows only",
         "OBJECTION #2242 RCO3 finding/open at 2a302332 11:02Z",
     ]
     # Its own pass retires the objection, but fills no pass slot: still RCO1 and RCO2 only.
     write_rows(runtime, rows + [
         decision("claude-rco-3", "rco_pass", "2026-12-02T11:05:00Z", dict(pr=2242, head=HEAD_A))])
     assert strip(run_view(runtime, extra="-PlainText")) == [
-        "FOR YOU 1 | historical objections 1 | from reviewer decisions only",
+        "FOR YOU 1 | historical objections 1 | from decision rows only",
         "#2242 @2a302332 | RCO1 pass 11:00Z RCO2 pass 11:01Z | LEAD no build row TOOLS no build row"
         " | CI ? | RCO passes 2/2 class a",
     ]
@@ -897,7 +897,7 @@ def test_two_passes_without_one_stated_class_are_named_never_counted_and_never_h
     output = run_view(runtime, extra="-PlainText")
     assert strip(output) == [
         "FOR YOU 0 | classification needed: #2235@2a302332 #2236@38ef1f63 #2237@2a302332"
-        " | from reviewer decisions only"]
+        " | from decision rows only"]
     assert [item["color"] for item in output if item["text"].startswith("FOR YOU")] == ["Yellow"]
 
 
@@ -907,7 +907,7 @@ def test_one_reviewer_stating_the_class_is_enough_and_its_later_row_corrects_it(
         decision("claude-rco-2", "rco_pass", "2026-12-02T10:01:00Z", dict(pr=2244, head=HEAD_A)),
     ])
     assert strip(run_view(runtime, extra="-PlainText")) == [
-        "FOR YOU 0 | lane-owned: #2244 | from reviewer decisions only"]
+        "FOR YOU 0 | lane-owned: #2244 | from decision rows only"]
     # The same reviewer corrects its own class at the same head; a pass row without a class
     # afterwards keeps the corrected one.
     path.write_text(path.read_text(encoding="utf-8") + "".join(json.dumps(row) + "\n" for row in [
@@ -915,7 +915,7 @@ def test_one_reviewer_stating_the_class_is_enough_and_its_later_row_corrects_it(
         decision("claude-rco-1", "rco_pass", "2026-12-02T10:03:00Z", dict(pr=2244, head=HEAD_A)),
     ]), encoding="utf-8")
     assert strip(run_view(runtime, extra="-PlainText")) == [
-        "FOR YOU 1 | from reviewer decisions only",
+        "FOR YOU 1 | from decision rows only",
         "#2244 @2a302332 | RCO1 pass 10:03Z RCO2 pass 10:01Z | LEAD no build row TOOLS no build row"
         " | CI ? | RCO passes 2/2 class a",
     ]
@@ -935,7 +935,7 @@ def test_a_new_head_drops_the_class_of_the_old_head(runtime):
         decision("claude-rco-2", "rco_pass", "2026-12-02T09:31:00Z", dict(pr=2245, head=HEAD_A)),
     ])
     assert strip(run_view(runtime, extra="-PlainText")) == [
-        "FOR YOU 0 | classification needed: #2245@2a302332 | from reviewer decisions only"]
+        "FOR YOU 0 | classification needed: #2245@2a302332 | from decision rows only"]
 
 
 def test_a_referral_from_lead_or_tools_counts_once_without_any_pass_and_says_decision_needed(runtime):
@@ -946,7 +946,7 @@ def test_a_referral_from_lead_or_tools_counts_once_without_any_pass_and_says_dec
     ])
     output = run_view(runtime, extra="-PlainText")
     assert strip(output) == [
-        "FOR YOU 1 | from reviewer decisions only",
+        "FOR YOU 1 | from decision rows only",
         "#2235 @2a302332 | RCO1 ? RCO2 ? | LEAD no build row TOOLS no build row | CI ?"
         " | decision needed: receipt preflight refused, referred by LEAD 10:00Z",
     ]
@@ -961,7 +961,7 @@ def test_a_referral_outranks_class_b_and_is_counted_once(runtime):
         referral("codex-tools-1", "2026-12-02T10:05:00Z", 2246, HEAD_A),
     ])
     assert strip(run_view(runtime, extra="-PlainText")) == [
-        "FOR YOU 1 | from reviewer decisions only",
+        "FOR YOU 1 | from decision rows only",
         "#2246 @2a302332 | RCO1 pass 10:00Z RCO2 ? | LEAD no build row TOOLS no build row | CI ?"
         " | decision needed, referred by TOOLS 10:05Z",
     ]
@@ -986,7 +986,7 @@ def test_only_a_verified_lead_or_tools_row_with_a_real_boolean_status_and_head_r
                  uuid="00000000-0000-0000-0000-000000000000"),
     ])
     assert strip(run_view(runtime, extra="-PlainText")) == [
-        "FOR YOU 0 | unverified rows 1 | from reviewer decisions only"]
+        "FOR YOU 0 | unverified rows 1 | from decision rows only"]
 
 
 def test_a_referral_ends_by_its_own_writer_a_new_head_or_a_merge_and_old_heads_never_refer(runtime):
@@ -1005,7 +1005,7 @@ def test_a_referral_ends_by_its_own_writer_a_new_head_or_a_merge_and_old_heads_n
         return strip(run_view(runtime, extra="-PlainText"))
 
     assert add(referral("codex-lead-1", "2026-12-02T10:00:00Z", 2260, HEAD_A))[0] == (
-        "FOR YOU 1 | from reviewer decisions only")
+        "FOR YOU 1 | from decision rows only")
     # Tools cannot take back Lead's referral; Lead can.
     assert add(referral("codex-tools-1", "2026-12-02T10:10:00Z", 2260, HEAD_A, flag=False))[0].startswith("FOR YOU 1")
     # (Plain mode prints the strip only when it differs from its empty state.)
@@ -1022,7 +1022,7 @@ def test_a_referral_is_dropped_by_a_new_head_but_not_by_twelve_quiet_hours_or_ne
         decision("claude-rco-1", "rco_pass", "2026-12-02T09:00:00Z", dict(pr=2262, head=HEAD_A)),
     ])
     assert strip(run_view(runtime, extra="-PlainText"))[:2] == [
-        "FOR YOU 1 | from reviewer decisions only",
+        "FOR YOU 1 | from decision rows only",
         "#2261 @38ef1f63 | RCO1 ? RCO2 ? | LEAD no build row TOOLS no build row | CI ?"
         " | decision needed, referred by LEAD 08:00Z",
     ]
@@ -1044,8 +1044,39 @@ for ($i = 1; $i -le 80; $i++) { Update-WdConversationForYou $tracker (& $row 'cl
 """.replace("HEAD", HEAD_A))
     assert report["kept"] is True and report["items"] == 8
     assert report["lines"][0] == (
-        "FOR YOU 1 | lane-owned: #2074 #2075 #2076 #2077 +3 more | from reviewer decisions only")
+        "FOR YOU 1 | lane-owned: #2074 #2075 #2076 #2077 +3 more | from decision rows only")
     assert report["lines"][1].endswith("| decision needed, referred by TOOLS 10:00Z")
+
+
+def test_a_ninth_protected_pr_is_never_the_one_pushed_out_and_the_hard_bound_stays(runtime):
+    # Lead build review of PR 2240 at 522071cf: the bound ran before the new row's referral was
+    # stored, so the ninth open referral was dropped at once.
+    report = run_view_functions(runtime, r"""
+$registry = Get-WdConversationIdentityRegistry
+$row = { param($agent, $status, $pr, $extra) $payload = [ordered]@{ pr=$pr; head='HEAD' }
+    foreach ($key in $extra.Keys) { $payload[$key] = $extra[$key] }
+    [pscustomobject]@{ agent=$agent; type='decision'; status=$status; ts_utc='2026-12-02T10:00:00Z';
+        task_id=('task-' + $pr); agent_uuid=$registry[$agent]; payload=[pscustomobject]$payload } }
+$refer = @{ operator_decision_required=$true }
+$nine = New-WdConversationForYou $registry
+for ($i = 1; $i -le 9; $i++) { Update-WdConversationForYou $nine (& $row 'codex-lead-1' 'operator_decision_required' (1000 + $i) $refer) }
+$mixed = New-WdConversationForYou $registry
+for ($i = 1; $i -le 5; $i++) {
+    Update-WdConversationForYou $mixed (& $row 'codex-tools-1' 'operator_decision_required' (3000 + $i) $refer)
+    Update-WdConversationForYou $mixed (& $row 'claude-rco-2' 'changes_requested' (4000 + $i) @{})
+    for ($j = 1; $j -le 4; $j++) { Update-WdConversationForYou $mixed (& $row 'claude-rco-1' 'rco_pass' (5000 + 10 * $i + $j) @{ class='b' }) }
+}
+$many = New-WdConversationForYou $registry
+for ($i = 1; $i -le 70; $i++) { Update-WdConversationForYou $many (& $row 'codex-lead-1' 'operator_decision_required' (6000 + $i) $refer) }
+@{nine=$nine.Items.Count; ninth=$nine.Items.Contains('1009'); nine_header=(Get-WdConversationForYouLines $nine)[0].Text;
+  mixed=@($mixed.Items.Keys); mixed_header=(Get-WdConversationForYouLines $mixed)[0].Text;
+  many=$many.Items.Count; many_first=@($many.Items.Keys)[0]; many_last=$many.Items.Contains('6070')} | ConvertTo-Json -Depth 4 -Compress
+""".replace("HEAD", HEAD_A))
+    assert report["nine"] == 9 and report["ninth"] is True
+    assert report["nine_header"] == "FOR YOU 9 | from decision rows only"
+    assert sorted(report["mixed"]) == [str(3000 + i) for i in range(1, 6)] + [str(4000 + i) for i in range(1, 6)]
+    assert report["mixed_header"] == "FOR YOU 5 | open objections 5 | from decision rows only"
+    assert report["many"] == 64 and report["many_first"] == "6007" and report["many_last"] is True
 
 
 def colour_cases(shell, script):

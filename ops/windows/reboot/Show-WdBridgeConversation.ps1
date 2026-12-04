@@ -230,6 +230,15 @@ function Remove-WdConversationForYouOverflow {
 }
 
 function Update-WdConversationForYou {
+    # The bounds are applied only after the row has been taken in full, so that the row's own
+    # protection (an objection, a referral to the operator) is in place before anything is
+    # pushed out: a new protected pull request is never the one that goes.
+    param($Tracker, $Event)
+    Update-WdConversationForYouItem $Tracker $Event
+    Remove-WdConversationForYouOverflow $Tracker
+}
+
+function Update-WdConversationForYouItem {
     param($Tracker, $Event)
     $at = Get-WdConversationUtc $Event
     if ($null -ne $at -and ($null -eq $Tracker.LastAt -or $at -gt $Tracker.LastAt)) { $Tracker.LastAt = $at }
@@ -276,7 +285,6 @@ function Update-WdConversationForYou {
         $Tracker.Items[$pr] = $item
     }
     if ($verified -and $task) { $Tracker.Tasks[$task] = $pr }
-    Remove-WdConversationForYouOverflow $Tracker
     if ($null -ne $at -and ($null -eq $item.LastAt -or $at -gt $item.LastAt)) { $item.LastAt = $at }
     if ($isMerge -and $verified) {
         $item.Merged = $true
@@ -422,7 +430,7 @@ function Get-WdConversationForYouLines {
     if ($stale.Count -gt 0) { $header += " | maybe merged $($stale.Count)" }
     if ($Tracker.Historical -gt 0) { $header += " | historical objections $($Tracker.Historical)" }
     if ($Tracker.Unverified -gt 0) { $header += " | unverified rows $($Tracker.Unverified)" }
-    $header += ' | from reviewer decisions only'
+    $header += ' | from decision rows only'
     $color = if ($objections.Count -gt 0) { 'Red' } elseif ($ready.Count -gt 0 -or $noClass.Count -gt 0) { 'Yellow' } else { 'DarkGray' }
     $lines = [Collections.Generic.List[object]]::new()
     $lines.Add([pscustomobject]@{ Text = $header; Color = $color })
@@ -1008,7 +1016,7 @@ function New-WdConversationView {
         # A plain stream prints the strip only once something waits.
         ForYou = New-WdConversationForYou $registry
         ActionLog = New-WdConversationActionLog $registry; ShowActions = $true
-        ForYouText = 'FOR YOU 0 | from reviewer decisions only'
+        ForYouText = 'FOR YOU 0 | from decision rows only'
     }
 }
 

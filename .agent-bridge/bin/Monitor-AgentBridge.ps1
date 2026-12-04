@@ -20,6 +20,23 @@
     shared wake policy and suppress identical events within this process's
     last 4096 emitted events. Human/dashboard mode retains informational rows.
 
+    The indexed route is opt-in: it is on only when the five -Wake* names of
+    one fleet run are given, and only for the agent inbox. The monitor then
+    holds the lane's pinned waiter lease and asks the pinned bounded index
+    reader about each bound request addressed to -Agent before it prints it.
+    A request is printed when the reader knows exactly that event, inside the
+    log prefix this monitor read, for this log generation, and does not
+    report it closed. A request the reader reports closed is not printed.
+    Rows that are not bound requests - controls, answers, closeouts - never
+    wait for the index: they are printed first, before any indexed read of
+    their page. A page is consumed, and the cursor saved, only when every
+    bound request in it was printed or reported closed. While a read ends at
+    its deadline because the index does not cover the row yet, the page is
+    read again at the next poll, for at most -WakeHoldLimitMilliseconds; then,
+    and at once for any other unavailable or conflicting answer, the monitor
+    ends with an error and the page stays unconsumed. Without the -Wake*
+    names nothing of this runs and the monitor behaves as before.
+
 .PARAMETER Agent
     The local agent running the monitor. Own emissions are ignored.
 
@@ -37,8 +54,15 @@
 
 .PARAMETER MaxIterations
     0 means run forever. A positive value makes the monitor testable.
+
+.PARAMETER WakeReadBudgetMilliseconds
+    Indexed route: the deadline of one indexed read, counted from its start.
+
+.PARAMETER WakeHoldLimitMilliseconds
+    Indexed route: how long one unconsumed page may wait for the index to
+    cover its bound requests. 0 ends the monitor at the first such read.
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Legacy')]
 param(
     [Parameter(Mandatory)]
     [ValidateScript({ $_ -cmatch '^[a-z][a-z0-9_-]{1,32}$' })]
@@ -57,7 +81,18 @@ param(
     # Agent inbox monitors must include addressed task wake requests. Keep the
     # historical dashboard default quiet unless this is explicitly selected.
     [switch] $IncludeWakeRequests,
-    [switch] $Json
+    [switch] $Json,
+
+    [Parameter(Mandatory, ParameterSetName='Indexed')][string] $WakeFleetDirectory,
+    [Parameter(Mandatory, ParameterSetName='Indexed')][string] $WakeLaneDirectory,
+    [Parameter(Mandatory, ParameterSetName='Indexed')][string] $WakeFleetRunId,
+    [Parameter(Mandatory, ParameterSetName='Indexed')][ValidatePattern('^[0-9a-f]{32}$')]
+    [string] $WakeLogGeneration,
+    [Parameter(Mandatory, ParameterSetName='Indexed')][string] $WakeSessionGeneration,
+    [Parameter(ParameterSetName='Indexed')][ValidateRange(1,10000)]
+    [int] $WakeReadBudgetMilliseconds = 8000,
+    [Parameter(ParameterSetName='Indexed')][ValidateRange(0,3600000)]
+    [int] $WakeHoldLimitMilliseconds = 300000
 )
 
 $ErrorActionPreference = 'Stop'
@@ -185,6 +220,151 @@ function Save-Cursor {
     }
 }
 
+# Full immutable event identity, never task ID: revisions and late corrections
+# remain distinct even for the same request.
+function Get-MonitorEventKey {
+    param([Parameter(Mandatory)] [object] $Event)
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try {
+        return [BitConverter]::ToString($hasher.ComputeHash(
+            [Text.Encoding]::UTF8.GetBytes((ConvertTo-BridgeContractJson $Event))))
+    } finally { $hasher.Dispose() }
+}
+
+function Write-MonitorEvent {
+    param([Parameter(Mandatory)] [object] $Event)
+    if ($agentInbox -and -not (Add-MonitorSeenEvent (Get-MonitorEventKey $Event))) { return }
+    if ($Json) {
+        Write-Output ($Event | ConvertTo-Json -Depth 12 -Compress)
+    } else {
+        Write-Output (Format-MonitorLine -Event $Event)
+    }
+}
+
+function Add-MonitorSeenEvent {
+    param([Parameter(Mandatory)] [string] $Key)
+    if (-not $seenEvents.Add($Key)) { return $false }
+    $seenOrder.Enqueue($Key)
+    if ($seenOrder.Count -gt 4096) { [void]$seenEvents.Remove($seenOrder.Dequeue()) }
+    return $true
+}
+
+# Indexed route. The installed monitor, the waiter library, its guard and the
+# bridge wrapper must be the files the externally anchored manifest pins.
+function Get-VerifiedMonitorWaiterPath {
+    $anchor = [string]$env:WD_REBOOT_EXPECTED_MANIFEST_HASH
+    if ($anchor -notmatch '\A[0-9a-f]{64}\z' -or
+        [string]$env:WD_BRIDGE_BUNDLE_ROOT -notmatch '\A[A-Za-z]:[\\/]') {
+        throw 'Indexed monitor requires a launcher bundle and external manifest anchor'
+    }
+    $bundle = [IO.Path]::GetFullPath($env:WD_BRIDGE_BUNDLE_ROOT).TrimEnd('\')
+    if ($PSScriptRoot -ine (Join-Path $bundle 'tools-bootstrap/.agent-bridge/bin') -or
+        $env:WD_BRIDGE_PYTHON_WRAPPER -ine (Join-Path $bundle 'Invoke-WdBridgePython.ps1')) {
+        throw 'Indexed monitor requires the installed monitor and bridge wrapper'
+    }
+
+    $manifestPath = Join-Path $bundle 'deployment-manifest.json'
+    $stream = [IO.File]::Open($manifestPath, 'Open', 'Read', 'Read')
+    try {
+        $size = $stream.Length
+        if ($size -lt 1 -or $size -gt 4194304) { throw 'Invalid indexed monitor manifest size' }
+        $reader = [IO.BinaryReader]::new($stream)
+        try { $bytes = $reader.ReadBytes([int]$size) } finally { $reader.Dispose() }
+        if ($bytes.Length -ne $size) { throw 'Truncated indexed monitor manifest' }
+    } finally { $stream.Dispose() }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') }
+    finally { $sha.Dispose() }
+    if ($hash -ine $anchor) { throw 'Indexed monitor manifest anchor mismatch' }
+    $manifest = ([Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)) | ConvertFrom-Json
+    if ($manifest.schema_version -ne 1 -or $manifest.files -isnot [pscustomobject]) {
+        throw 'Invalid indexed monitor deployment manifest'
+    }
+
+    $lease = 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1'
+    foreach ($relative in @('tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1',
+            'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1',
+            'tools-bootstrap/.agent-bridge/bin/BridgeEventClassifier.ps1',
+            'tools-bootstrap/.agent-bridge/bin/BridgeRequestContract.ps1',
+            $lease, 'tools-bootstrap/tools/wd_wake_guard.ps1', 'Invoke-WdBridgePython.ps1')) {
+        $pin = $manifest.files.PSObject.Properties[$relative]
+        $item = Join-Path $bundle $relative
+        if ($null -eq $pin -or $pin.Value -isnot [string] -or
+            (Get-FileHash -LiteralPath $item -Algorithm SHA256).Hash -ine $pin.Value) {
+            throw "Indexed monitor pin mismatch for $relative"
+        }
+    }
+    return Join-Path $bundle $lease
+}
+
+function Test-MonitorBoundRequest {
+    param([Parameter(Mandatory)] [object] $Event)
+    return ($null -ne (Get-BridgeContractField $Event 'request_id') -and (Test-BridgeRequestLikeEvent $Event))
+}
+
+# One bound request against the index: 'deliver', 'closed', or 'held' when the
+# read ended at its deadline (the reason is left in $script:monitorHoldReason).
+# Anything else the reader cannot stand behind throws.
+function Test-IndexedMonitorRequest {
+    param($Session, $Event, $Cursor, [string] $LogPath, [long] $DeadlineTimestamp)
+    $id = Get-BridgeContractField $Event 'request_id'
+    $digest = Get-BridgeContractField $Event 'request_digest'
+    $revision = Get-BridgeContractField $Event 'task_revision'
+    if ($id -isnot [string] -or !$id -or $digest -isnot [string] -or $digest -cnotmatch '\A[0-9a-f]{64}\z' -or
+        ($null -ne $revision -and $revision -isnot [string] -and $revision -isnot [int] -and
+            $revision -isnot [long] -and $revision -isnot [bool])) {
+        throw 'Invalid canonical monitor request binding'
+    }
+    if ($null -eq $Cursor -or $Cursor.offset -lt 1 -or $Cursor.file_identity -isnot [string] -or !$Cursor.file_identity) {
+        throw 'Indexed monitor requires a canonical complete-prefix cursor'
+    }
+    $readOptions = @{Session=$Session; LogPath=$LogPath; RequestId=$id; Revision=$revision
+        CoverOffset=$Cursor.offset; DeadlineTimestamp=$DeadlineTimestamp}
+    $read = Wait-WdWakeWaiterRequest @readOptions
+    if ($read.Status -cne 'known') {
+        if ($read.Expired) { $script:monitorHoldReason = [string]$read.Reason; return 'held' }
+        throw "Indexed monitor request unavailable: $($read.Reason)"
+    }
+
+    $json = @{ErrorAction='Stop'}
+    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $json.DateKind = 'String' }
+    $wire = ConvertFrom-Json -InputObject $read.Wire @json
+    $covered = $wire.result.boundary.log
+    $row = $wire.result.request
+    if ($covered.file_identity -cne $Cursor.file_identity -or $covered.generation -cne $Session.LogGeneration -or
+        $covered.offset -lt $Cursor.offset -or
+        ($row.offset -isnot [int] -and $row.offset -isnot [long]) -or $row.offset -lt 0 -or
+        ($row.length -isnot [int] -and $row.length -isnot [long]) -or $row.length -lt 1 -or
+        $row.length -gt $Cursor.offset -or $row.offset -gt ($Cursor.offset - $row.length) -or
+        (ConvertTo-BridgeContractJson $wire.query.revision) -cne (ConvertTo-BridgeContractJson $revision) -or
+        (ConvertTo-BridgeContractJson $wire.result.request.event) -cne (ConvertTo-BridgeContractJson $Event) -or
+        $wire.result.closed -isnot [bool]) {
+        throw 'Indexed monitor evidence conflicts with the canonical request observation'
+    }
+    # The printed row is a delivery hint. The receiving turn still checks current controls.
+    if ($wire.result.closed) { return 'closed' }
+    return 'deliver'
+}
+
+$seenEvents = New-Object 'Collections.Generic.HashSet[string]'
+$seenOrder = New-Object 'Collections.Generic.Queue[string]'
+$waiter = $null
+if ($PSCmdlet.ParameterSetName -ceq 'Indexed') {
+    if (-not $agentInbox) {
+        throw 'Monitor-AgentBridge: the indexed route needs the agent inbox (-TargetedOnly -IncludeWakeRequests)'
+    }
+    . (Get-VerifiedMonitorWaiterPath)
+    $waiterOptions = @{Directory=$WakeLaneDirectory; Agent=$Agent; FleetRunId=$WakeFleetRunId
+        SessionGeneration=$WakeSessionGeneration; FleetDirectory=$WakeFleetDirectory}
+    $waiter = Open-WdWakeWaiterLease @waiterOptions
+    if ($null -eq $waiter) { throw 'Monitor-AgentBridge: the indexed lane already has a waiter' }
+}
+try {
+if ($null -ne $waiter) {
+    if ($waiter.LogGeneration -cne $WakeLogGeneration) { throw 'Monitor-AgentBridge: indexed log generation mismatch' }
+    Write-WdWakeWaiterLease -Session $waiter -State waiting -Cursor $null -PrintedIds @()
+}
+
 $state = Read-BridgeIncrementalState -StatePath $StatePath
 if ($state.status -ceq 'BLOCKED') {
     throw "Monitor-AgentBridge: refusing invalid cursor state '$StatePath'"
@@ -206,10 +386,11 @@ if ($state.status -ceq 'OK') {
 }
 
 $iteration = 0
-$seenEvents = New-Object 'Collections.Generic.HashSet[string]'
-$seenOrder = New-Object 'Collections.Generic.Queue[string]'
+$heldSince = $null
+$script:monitorHoldReason = ''
 while ($MaxIterations -le 0 -or $iteration -lt $MaxIterations) {
     $iteration++
+    if ($null -ne $waiter -and (Test-WdWakeWaiterStop $waiter)) { break }
 
     $result = Read-BridgeEventDelta -Path $eventsPath -Cursor $cursor
     if ($result.status -ceq 'RETRY') {
@@ -217,34 +398,57 @@ while ($MaxIterations -le 0 -or $iteration -lt $MaxIterations) {
     } elseif ($result.status -ceq 'BLOCKED') {
         throw "Monitor-AgentBridge: bridge read blocked: $($result.reason)"
     } elseif ($result.status -ceq 'OK') {
-        foreach ($event in @($result.rows)) {
-            if (-not (Test-SubstantiveMonitorEvent `
+        $rows = @(foreach ($event in @($result.rows)) {
+            if (Test-SubstantiveMonitorEvent `
                     -Event $event `
                     -LocalAgent $Agent `
                     -SenderFilter $FromAgent `
-                    -OnlyTargeted ([bool]$TargetedOnly))) {
-                continue
+                    -OnlyTargeted ([bool]$TargetedOnly)) { $event }
+        })
+        $consume = $true
+        $closed = @{}
+        $answer = ''
+        if ($null -ne $waiter) {
+            # Control precedence: a row that is not a bound request never waits for the index.
+            foreach ($event in $rows) {
+                if (-not (Test-MonitorBoundRequest $event)) { Write-MonitorEvent -Event $event }
             }
-            if ($agentInbox) {
-                # Full immutable event identity, never task ID: revisions and
-                # late corrections remain distinct even for the same request.
-                $hasher = [Security.Cryptography.SHA256]::Create()
-                try {
-                    $key = [BitConverter]::ToString($hasher.ComputeHash(
-                        [Text.Encoding]::UTF8.GetBytes((ConvertTo-BridgeContractJson $event))))
-                } finally { $hasher.Dispose() }
-                if (-not $seenEvents.Add($key)) { continue }
-                $seenOrder.Enqueue($key)
-                if ($seenOrder.Count -gt 4096) { [void]$seenEvents.Remove($seenOrder.Dequeue()) }
+            # Every bound request of the page is settled before any of them is printed.
+            foreach ($event in $rows) {
+                if (-not (Test-MonitorBoundRequest $event)) { continue }
+                $key = Get-MonitorEventKey $event
+                if ($seenEvents.Contains($key)) { continue }
+                $deadline = [Diagnostics.Stopwatch]::GetTimestamp() +
+                    [long][Math]::Ceiling($WakeReadBudgetMilliseconds * [Diagnostics.Stopwatch]::Frequency / 1000.0)
+                # A fleet stop during the read ends the monitor like a stop between polls.
+                try { $answer = Test-IndexedMonitorRequest $waiter $event $result.candidate_cursor $eventsPath $deadline }
+                catch [OperationCanceledException] { $answer = 'stopped' }
+                if ($answer -ceq 'stopped') { $consume = $false; break }
+                if ($answer -ceq 'held') { $consume = $false; break }
+                if ($answer -ceq 'closed') { $closed[$key] = $true }
             }
-            if ($Json) {
-                Write-Output ($event | ConvertTo-Json -Depth 12 -Compress)
+            if ($answer -ceq 'stopped') { break }
+            if ($consume) {
+                $heldSince = $null
             } else {
-                Write-Output (Format-MonitorLine -Event $event)
+                if ($null -eq $heldSince) { $heldSince = [Diagnostics.Stopwatch]::StartNew() }
+                if ($heldSince.ElapsedMilliseconds -ge $WakeHoldLimitMilliseconds) {
+                    throw "Monitor-AgentBridge: indexed request unavailable: $script:monitorHoldReason"
+                }
             }
+            if ($consume -and (Test-WdWakeWaiterStop $waiter)) { break }
         }
-        $cursor = $result.candidate_cursor
-        Save-Cursor -Value $cursor
+        if ($consume) {
+            foreach ($event in $rows) {
+                if ($null -ne $waiter -and (Test-MonitorBoundRequest $event)) {
+                    $key = Get-MonitorEventKey $event
+                    if ($closed.ContainsKey($key)) { [void](Add-MonitorSeenEvent $key); continue }
+                }
+                Write-MonitorEvent -Event $event
+            }
+            $cursor = $result.candidate_cursor
+            Save-Cursor -Value $cursor
+        }
     } elseif ($null -ne $result.candidate_cursor -and $null -eq $cursor) {
         $cursor = $result.candidate_cursor
         Save-Cursor -Value $cursor
@@ -252,4 +456,11 @@ while ($MaxIterations -le 0 -or $iteration -lt $MaxIterations) {
 
     if ($MaxIterations -gt 0 -and $iteration -ge $MaxIterations) { break }
     Start-Sleep -Milliseconds $PollIntervalMs
+}
+} finally {
+    if ($null -ne $waiter) {
+        try { Write-WdWakeWaiterLease -Session $waiter -State ended -Cursor $null -PrintedIds @() }
+        catch { Write-Warning -WarningAction Continue 'Indexed monitor waiter lease could not be retired' }
+        finally { $waiter.Lock.Dispose() }
+    }
 }

@@ -3,19 +3,57 @@
 # the last lease write. Opening a new session leaves any previous lease intact.
 . (Join-Path $PSScriptRoot 'wd_wake_guard.ps1')
 
+function Get-WdWakeDirectory {
+    param([Parameter(Mandatory)][string]$Directory)
+    $item = Get-Item -LiteralPath $Directory -ErrorAction Stop
+    if ($item -isnot [IO.DirectoryInfo]) { throw 'Expected an existing wake directory' }
+    for ($parent = $item; $null -ne $parent; $parent = $parent.Parent) {
+        if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse point in wake directory' }
+    }
+    return $item.FullName
+}
+
+# All lanes use the same private control directory. An empty marker stops exactly
+# one fleet run. It is never removed or overwritten when a new run starts.
+function Get-WdWakeWaiterStopPath {
+    param([string]$Directory, [string]$FleetRunId)
+    $parent = Get-WdWakeDirectory $Directory
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($FleetRunId)) }
+    finally { $sha.Dispose() }
+    return [IO.Path]::Combine($parent, ('wake-stop-' + [BitConverter]::ToString($digest).Replace('-', '')))
+}
+
+function Request-WdWakeWaiterStop {
+    param(
+        [Parameter(Mandatory)][string]$Directory,
+        [Parameter(Mandatory)][ValidateLength(1,128)][string]$FleetRunId
+    )
+    $path = Get-WdWakeWaiterStopPath $Directory $FleetRunId
+    try { [IO.File]::Open($path, 'CreateNew', 'Write', 'Read').Dispose() }
+    catch [IO.IOException] {
+        # Windows reports ERROR_FILE_EXISTS or ERROR_ALREADY_EXISTS on a repeated request.
+        if (($_.Exception.GetBaseException().HResult -band 65535) -notin 80,183) { throw }
+    }
+}
+
+function Test-WdWakeWaiterStop {
+    param([Parameter(Mandatory)]$Session)
+    if (!$Session.StopPath) { return $false }
+    try { [void][IO.File]::GetAttributes($Session.StopPath); return $true }
+    catch [IO.FileNotFoundException] { return $false }
+}
+
 function Open-WdWakeWaiterLease {
     param(
         [Parameter(Mandatory)][string]$Directory,
         [Parameter(Mandatory)][ValidateScript({ $_ -cmatch '\A[a-z][a-z0-9_-]{1,32}\z' })][string]$Agent,
         [Parameter(Mandatory)][ValidateLength(1,128)][string]$FleetRunId,
-        [Parameter(Mandatory)][ValidateLength(1,128)][string]$SessionGeneration
+        [Parameter(Mandatory)][ValidateLength(1,128)][string]$SessionGeneration,
+        [string]$StopDirectory
     )
-    $item = Get-Item -LiteralPath $Directory -ErrorAction Stop
-    if ($item -isnot [IO.DirectoryInfo]) { throw 'Expected an existing lane directory' }
-    for ($parent = $item; $null -ne $parent; $parent = $parent.Parent) {
-        if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse point in lane directory' }
-    }
-    $lockPath = Join-Path $item.FullName 'wake-waiter.lock'
+    $lockPath = Join-Path (Get-WdWakeDirectory $Directory) 'wake-waiter.lock'
+    $stopPath = if ($StopDirectory) { Get-WdWakeWaiterStopPath $StopDirectory $FleetRunId }
     if ([IO.File]::Exists($lockPath) -and ([IO.File]::GetAttributes($lockPath) -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'Reparse point at waiter lock'
     }
@@ -23,14 +61,19 @@ function Open-WdWakeWaiterLease {
     try { $start = $self.StartTime.ToUniversalTime().ToString('o') } finally { $self.Dispose() }
     $lock = New-WdWakeWaiterLock -LockPath $lockPath
     if ($null -eq $lock) { return $null }
-    [pscustomobject]@{
+    $session = [pscustomobject]@{
         Lock = $lock
+        StopPath = $stopPath
         Agent = $Agent
         FleetRunId = $FleetRunId
         SessionGeneration = $SessionGeneration
         ProcessStartUtc = $start
         WaiterStartedUtc = [DateTime]::UtcNow.ToString('o')
     }
+    try {
+        if (Test-WdWakeWaiterStop $session) { throw [OperationCanceledException]::new('Fleet stop requested') }
+        return $session
+    } catch { $lock.Dispose(); throw }
 }
 
 function Write-WdWakeWaiterLease {
@@ -45,6 +88,9 @@ function Write-WdWakeWaiterLease {
     )
     $lock = $Session.Lock
     if ($lock -isnot [IO.FileStream] -or !$lock.CanWrite) { throw 'Waiter lock is not open' }
+    if ($State -ne 'ended' -and (Test-WdWakeWaiterStop $Session)) {
+        throw [OperationCanceledException]::new('Fleet stop requested')
+    }
     if ($State -eq 'quota_wait' -and $null -eq $QuotaHoldUntilUtc) { throw 'Quota wait needs a reset time' }
     $quota = $null
     $failure = $null

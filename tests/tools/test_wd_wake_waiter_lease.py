@@ -69,3 +69,45 @@ try {
         capture_output=True, text=True, timeout=30,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows waiter lock")
+@pytest.mark.parametrize("host", ["powershell", "pwsh"])
+def test_fleet_stop_applies_to_running_and_restarting_waiters(host, tmp_path):
+    executable = shutil.which(host)
+    if not executable:
+        pytest.skip(f"{host} unavailable")
+    lane = tmp_path / "lane"
+    control = tmp_path / "control"
+    lane.mkdir()
+    control.mkdir()
+    script = r"""
+$ErrorActionPreference = 'Stop'
+. ./tools/wd_wake_waiter_lease.ps1
+$open = @{Directory=$env:WD_TEST_LANE; StopDirectory=$env:WD_TEST_CONTROL; Agent='test-lane'; FleetRunId='run-1'; SessionGeneration='s1'}
+$writer = Open-WdWakeWaiterLease @open
+try {
+    Write-WdWakeWaiterLease -Session $writer -State waiting -Cursor @{offset=10} -PrintedIds @()
+    Request-WdWakeWaiterStop -Directory $open.StopDirectory -FleetRunId 'run-1'
+    Request-WdWakeWaiterStop -Directory $open.StopDirectory -FleetRunId 'run-1'
+    if (!(Test-WdWakeWaiterStop -Session $writer)) {throw 'running waiter missed stop'}
+    try {
+        Write-WdWakeWaiterLease -Session $writer -State printing -Cursor @{offset=90} -PrintedIds @('pending')
+        throw 'printed after stop'
+    } catch [OperationCanceledException] {}
+    $current = [IO.File]::ReadAllText((Join-Path $open.Directory 'wake-waiter-lease.json')) | ConvertFrom-Json
+    if ($current.cursor.offset -ne 10 -or $current.printed_ids.Count -ne 0) {throw 'consumed undelivered work'}
+    Write-WdWakeWaiterLease -Session $writer -State ended -Cursor @{offset=10} -PrintedIds @()
+} finally { $writer.Lock.Dispose() }
+try { $again = Open-WdWakeWaiterLease @open; throw 'reopened stopped run' } catch [OperationCanceledException] {}
+$open.FleetRunId = 'run-2'
+$next = Open-WdWakeWaiterLease @open
+try { if (Test-WdWakeWaiterStop -Session $next) {throw 'stale stop applied to new run'} }
+finally { $next.Lock.Dispose() }
+"""
+    proc = subprocess.run(
+        [executable, "-NoProfile", "-NonInteractive", "-Command", script],
+        cwd=ROOT, env={**os.environ, "WD_TEST_LANE": str(lane), "WD_TEST_CONTROL": str(control)},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr

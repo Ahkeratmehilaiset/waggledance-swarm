@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 @pytest.mark.skipif(os.name != "nt", reason="Windows fleet waiter")
 @pytest.mark.parametrize("host", ["powershell", "pwsh"])
 def test_fleet_waiter_reads_pinned_request(host, tmp_path):
+    from tools.wd_wake_first_publication import publish_first
     from tools.wd_wake_offline_index import publish
 
     executable = shutil.which(host)
@@ -41,6 +42,7 @@ def test_fleet_waiter_reads_pinned_request(host, tmp_path):
         "ts_utc": "2026-12-03T11:00:00Z", "payload": {"task_revision": "1"},
     }) + "\n")
     boundary = publish(db, log, generation).boundary
+    publish_first(run, log)
     wrapper = tmp_path / "wrapper.ps1"
     wrapper.write_text("""
 if ($args[0] -cne 'tools/wd_wake_dispatch_read.py') { throw 'Unexpected entry point' }
@@ -53,6 +55,8 @@ $ErrorActionPreference = 'Stop'
 $session = Open-WdWakeWaiterLease -Directory $env:WD_LANE -FleetDirectory $env:WD_RUN -FleetRunId run-1 -Agent test-lane -SessionGeneration s
 try {
     $read = @{Session=$session; Boundary=($env:WD_TEST_BOUNDARY | ConvertFrom-Json); IndexPath=$env:WD_TEST_DB; LogPath=$env:WD_TEST_LOG; RequestId='fixture'}
+    $implicit = Read-WdWakeWaiterRequest -Session $session -LogPath $env:WD_TEST_LOG -RequestId fixture -Revision '1' | ConvertFrom-Json
+    if ($implicit.coverage -cne 'known' -or $implicit.result.request.event.request_id -cne 'fixture') {throw 'Failed fleet handoff'}
     $wire = Read-WdWakeWaiterRequest @read -Revision '1' | ConvertFrom-Json
     if ($wire.coverage -cne 'known' -or $wire.result.request.event.request_id -cne 'fixture') { throw 'Expected request' }
     $wire = Read-WdWakeWaiterRequest @read -Revision 1 | ConvertFrom-Json

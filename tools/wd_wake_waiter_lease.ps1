@@ -162,10 +162,11 @@ function Open-WdWakeWaiterLease {
 # Return the reader's original JSON so PowerShell never rewrites dates or revision
 # types in the evidence. A valid unknown-coverage response also passes through.
 function Read-WdWakeWaiterRequest {
+    [CmdletBinding(DefaultParameterSetName='FleetPublication')]
     param(
         [Parameter(Mandatory)]$Session,
-        [Parameter(Mandatory)]$Boundary,
-        [Parameter(Mandatory)][string]$IndexPath,
+        [Parameter(ParameterSetName='Pinned',Mandatory)]$Boundary,
+        [Parameter(ParameterSetName='Pinned',Mandatory)][string]$IndexPath,
         [Parameter(Mandatory)][string]$LogPath,
         [Parameter(Mandatory)][string]$RequestId,
         [Parameter(Mandatory)][AllowNull()][AllowEmptyString()]$Revision
@@ -173,6 +174,19 @@ function Read-WdWakeWaiterRequest {
     $ErrorActionPreference = 'Stop'
     if ($Session.Lock -isnot [IO.FileStream] -or !$Session.Lock.CanWrite -or !$Session.GenerationPath) {
         throw 'Indexed read requires an open fleet waiter'
+    }
+    if ($PSCmdlet.ParameterSetName -eq 'FleetPublication') {
+        $directory = Get-WdWakeDirectory (Join-Path (Split-Path -Parent $Session.GenerationPath) 'wake-index')
+        $state = Read-WdWakeFleetJson (Join-Path $directory 'state.json') 4096
+        if ($state -isnot [pscustomobject] -or $state.schema -isnot [string] -or
+            $state.state -isnot [string] -or $state.fleet_run_id -isnot [string] -or
+            $state.generation -isnot [string] -or $state.boundary -isnot [pscustomobject] -or
+            $state.schema -cne 'wd.wake-index-state.v1' -or $state.state -cne 'ready' -or
+            $state.fleet_run_id -cne $Session.FleetRunId -or $state.generation -cne $Session.LogGeneration) {
+            throw 'No ready wake index for this fleet run'
+        }
+        $Boundary = $state.boundary
+        $IndexPath = Join-Path $directory 'index.sqlite'
     }
     if ($Boundary.log.generation -isnot [string] -or
         ![string]::Equals($Boundary.log.generation, $Session.LogGeneration, [StringComparison]::Ordinal)) {

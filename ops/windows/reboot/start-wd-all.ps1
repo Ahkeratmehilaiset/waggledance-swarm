@@ -124,6 +124,7 @@ function Initialize-WdFleetWakeGeneration {
     }
     $fleetRecord = [ordered]@{
       schema = 'wd.wake-fleet.v1'
+      index_publication = 'wd.wake-index-state.v1'
       fleet_run_id = [IO.Path]::GetFileName($HandshakeDirectory)
       boot_started_utc = $BootStartedUtc.ToUniversalTime().ToString('o')
       lanes = @(foreach ($lane in $lanes) {
@@ -3805,6 +3806,29 @@ try {
     } catch {
       Write-Warning ("Conversation window could not open; restore is not yet verified: {0}" -f $_.Exception.Message)
     }
+  }
+  # Publish once, after the viewer can open and before starting any lane.
+  Write-Host 'Building the first wake index for this fleet run...'
+  try {
+    $global:LASTEXITCODE = 1
+    $wakePublication = @(& (Join-Path $PSScriptRoot 'Invoke-WdBridgePython.ps1') `
+      -Tool 'tools/wd_wake_first_publication.py' -VerifyPackage `
+      --run-directory $handshakeDirectory --log $bridgeSafetyBaseline.canonical.path)
+    if ($global:LASTEXITCODE -ne 0 -or $wakePublication.Count -ne 1) {
+      throw "First publication exited with code $global:LASTEXITCODE"
+    }
+    $wakeReady = $wakePublication[0] | ConvertFrom-Json -ErrorAction Stop
+    if ($wakeReady -isnot [pscustomobject] -or $wakeReady.schema -isnot [string] -or
+        $wakeReady.state -isnot [string] -or $wakeReady.fleet_run_id -isnot [string] -or
+        $wakeReady.generation -isnot [string] -or $wakeReady.generation -cnotmatch '\A[0-9a-f]{32}\z' -or
+        $wakeReady.boundary.log.generation -isnot [string] -or
+        $wakeReady.schema -cne 'wd.wake-index-state.v1' -or $wakeReady.state -cne 'ready' -or
+        $wakeReady.fleet_run_id -cne $RunId -or !$wakeReady.boundary -or
+        $wakeReady.boundary.log.generation -cne $wakeReady.generation) {
+      throw 'First publication returned an unexpected boundary'
+    }
+  } catch {
+    Write-Warning ("Wake index unavailable for this run: {0}" -f $_.Exception.Message)
   }
   # Console containment -Apply disables and stops the legacy merge-driver loop and rewrites two task
   # actions, so under the standing Supervisor OFF it never runs: no scheduled task is mutated. The

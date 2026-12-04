@@ -1445,6 +1445,10 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
         throw "Wake publisher handoff $($wdPublisher.State): $($wdPublisher.Detail)"
     }
     try {
+        $wdReady = Wait-WdWakePublisherReady -Session $wdPublisher.Session -TimeoutMilliseconds ($HandshakeTimeoutSeconds * 1000)
+        if ($wdReady.State -cne 'ready') {
+            throw "Wake index readiness $($wdReady.State): $($wdReady.Detail)"
+        }
         Write-Host 'Starting four supervised bridge watchers and Tools from this non-elevated wrapper (Supervisor OFF); native Lead owns its session producer...'
         $wdBridgeResult = Invoke-WdBridgeWrapperBootstrap `
             -BundleRoot $wdBridgeBundleRoot `

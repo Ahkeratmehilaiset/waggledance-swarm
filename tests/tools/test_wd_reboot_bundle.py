@@ -8150,6 +8150,8 @@ function Open-WdMindOwner {
         ("limited_auto_worker_library_tampered", False, "-Auto"),
         ("limited_auto_publisher_library_tampered", False, "-Auto"),
         ("limited_auto_retirement_pending", False, "-Auto"),
+        ("limited_auto_index_pending", False, "-Auto"),
+        ("limited_auto_publisher_exited", False, "-Auto"),
         ("limited_auto_worker_lanes_failed", False, "-Auto"),
         ("apply", True, "-Apply"),
         ("dry_run", False, "-DryRun"),
@@ -8172,7 +8174,14 @@ def test_generated_fleet_wrapper_starts_bridge_workers_only_from_a_limited_auto(
             "handshake_root": str(tmp_path / "new-handshakes" if case == "limited_auto_first_boot" else tmp_path),
             "runtime_root": str(tmp_path),
         }).encode(),
-        "WdWakePublisherLifecycle.ps1": b"# lifecycle fixture\n",
+        "WdWakePublisherLifecycle.ps1": b"""
+function Wait-WdWakePublisherReady {
+    param($Session, $TimeoutMilliseconds)
+    if ($Session -cne 'private-session' -or $TimeoutMilliseconds -ne 90000) {throw 'incorrect readiness wait'}
+    $global:wdWakeSteps.Add('wait-ready')
+    return @{State=$global:wdIndexState; Detail='fixture'}
+}
+""",
         "WdWakePublisherRetirement.ps1": r"""
 function Get-WdWakePublisherOwner {
     param($HandshakeRoot)
@@ -8300,6 +8309,11 @@ $global:wdWakeSteps = New-Object System.Collections.Generic.List[string]
 $global:wdFleetDirectory = ''
 $global:wdRetirementPending = '__CASE__' -eq 'limited_auto_retirement_pending'
 $global:wdFirstBoot = '__CASE__' -eq 'limited_auto_first_boot'
+$global:wdIndexState = switch ('__CASE__') {
+    limited_auto_index_pending {'pending'}
+    limited_auto_publisher_exited {'exited'}
+    default {'ready'}
+}
 $manifestPath = Join-Path '__BUNDLE__' 'deployment-manifest.json'
 function Start-Process {
     [CmdletBinding()]
@@ -8436,6 +8450,9 @@ if ('__CASE__' -eq 'limited_auto') {
         elif case == "limited_auto_retirement_pending":
             assert "retirement_pending" in observed["error"]
             assert counters["bootstrap"] == 0
+        elif case in {"limited_auto_index_pending", "limited_auto_publisher_exited"}:
+            assert counters["bootstrap"] == 0
+            assert "index readiness" in observed["error"]
         else:
             assert counters["bootstrap"] == 1
             passed = observed["bootstrap"]
@@ -8467,11 +8484,13 @@ if ('__CASE__' -eq 'limited_auto') {
     if opens_workers or case == "limited_auto_bootstrap_refused":
         assert Path(observed["fleet_directory"]).name == run_ids[0]
         observation = [] if case == "limited_auto_first_boot" else ["observe"]
-        assert steps == observation + ["elevate", "start", "bootstrap"] + (
+        assert steps == observation + ["elevate", "start", "wait-ready", "bootstrap"] + (
             ["close"] if case == "limited_auto_bootstrap_refused" else []
         )
     elif case == "limited_auto_retirement_pending":
         assert steps == ["observe", "elevate", "start"]
+    elif case in {"limited_auto_index_pending", "limited_auto_publisher_exited"}:
+        assert steps == ["observe", "elevate", "start", "wait-ready", "close"]
     elif counters["process"]:
         assert steps == ["observe", "elevate"]
     else:

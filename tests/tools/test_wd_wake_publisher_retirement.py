@@ -1,0 +1,467 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Hand the wake publisher over between private fleet runs on both Windows PowerShell hosts.
+
+Every publisher here is the real follow publisher behind a fixture wrapper, started by the
+lifecycle helper inside a temporary handshake root. Launchers that die are separate processes
+of this rig. Nothing outside the temporary folder is read or written.
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+LIFECYCLE = ROOT / "ops/windows/reboot/WdWakePublisherLifecycle.ps1"
+HELPER = ROOT / "ops/windows/reboot/WdWakePublisherRetirement.ps1"
+
+pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows publisher retirement")
+
+WRAPPER = r"""
+param([string]$Tool, [switch]$VerifyPackage, [string[]]$ToolArguments)
+if ($Tool -cne 'tools/wd_wake_first_publication.py' -or !$VerifyPackage -or $ToolArguments.Count -ne 5 -or
+    $ToolArguments[0] -cne '--run-directory' -or $ToolArguments[4] -cne '--follow') {
+    throw 'Fixture wrapper received the wrong invocation'
+}
+$run = $ToolArguments[1]
+if (Test-Path -LiteralPath (Join-Path $run 'fixture-wait')) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (!(Test-Path -LiteralPath (Join-Path $run 'fixture-go'))) {
+        if ($clock.ElapsedMilliseconds -gt 40000) { throw 'Fixture gate timed out' }
+        Start-Sleep -Milliseconds 50
+    }
+}
+& $env:WD_FIXTURE_PYTHON -B $env:WD_FIXTURE_PUBLISHER @ToolArguments
+"""
+
+PRELUDE = r"""
+$ErrorActionPreference = 'Stop'
+. $env:WD_FIXTURE_LIFECYCLE
+. $env:WD_FIXTURE_HELPER
+$root = $env:WD_FIXTURE_ROOT
+function New-Run([string]$Name, [switch]$Gated) {
+    $directory = Join-Path $root $Name
+    [void][IO.Directory]::CreateDirectory($directory)
+    [IO.File]::WriteAllText((Join-Path $directory 'wake-fleet.json'), (@{schema='wd.wake-fleet.v1'; fleet_run_id=$Name} | ConvertTo-Json -Compress))
+    [IO.File]::WriteAllText((Join-Path $directory 'wake-log-generation.json'), ('{"generation":"' + [guid]::NewGuid().ToString('N') + '"}'))
+    if ($Gated) { [IO.File]::WriteAllText((Join-Path $directory 'fixture-wait'), 'x') }
+}
+function Start-Run([string]$Name, $Observed, [int]$Retire = 20000, [int]$Lock = 20000) {
+    Start-WdWakePublisherAfterRetirement -HandshakeRoot $root -BundleRoot $env:WD_FIXTURE_BUNDLE `
+        -ExpectedManifestHash $env:WD_FIXTURE_ANCHOR -FleetDirectory (Join-Path $root $Name) -LogPath $env:WD_FIXTURE_LOG `
+        -ObservedOwner $Observed -RetireTimeoutMilliseconds $Retire -LockTimeoutMilliseconds $Lock
+}
+function Owner { Get-WdWakePublisherOwner -HandshakeRoot $root }
+function Ready($Result) {
+    $seen = Wait-WdWakePublisherReady -Session $Result.Session -TimeoutMilliseconds 20000
+    if ($seen.State -cne 'ready') { throw ('publisher not ready: ' + ($seen | ConvertTo-Json -Compress -Depth 3)) }
+}
+function Close-Run($Result) {
+    $closed = Close-WdWakePublisherOwner -HandshakeRoot $root -Session $Result.Session -TimeoutMilliseconds 20000 -LockTimeoutMilliseconds 20000
+    if ($closed.State -cne 'stopped' -or !$closed.Recorded) { throw ('close: ' + ($closed | ConvertTo-Json -Compress -Depth 2)) }
+}
+function State([string]$Name) {
+    $path = Join-Path $root "$Name\wake-index\state.json"
+    for ($i = 0; $i -lt 40; $i++) {
+        if (!(Test-Path -LiteralPath $path)) { return '' }
+        try { return [string](Read-WdWakePublisherJson $path 4096).state } catch { Start-Sleep -Milliseconds 25 }
+    }
+    throw "state record of $Name cannot be read"
+}
+function Marker([string]$Name) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Name)) } finally { $sha.Dispose() }
+    return Test-Path -LiteralPath (Join-Path $root ("$Name\wake-stop-" + [BitConverter]::ToString($digest).Replace('-', '')))
+}
+function Started([string]$Name) { return Test-Path -LiteralPath (Join-Path $root "$Name\wake-publisher.owner") }
+function Expect($Result, [string]$State, [string]$Proof, [string]$Detail = '') {
+    $line = "-> $($Result.State) proof=$($Result.Proof) previous=$($Result.PreviousRunId) detail=$($Result.Detail)"
+    [Console]::Out.WriteLine($line)
+    if ($Result.State -cne $State -or [string]$Result.Proof -cne $Proof -or $Result.Detail -notmatch $Detail -or
+        (($State -ceq 'started') -ne ($null -ne $Result.Session))) { throw "expected $State $Proof $Detail, got $line" }
+}
+# A launcher of this rig in its own process and console. It ends without closing anything.
+function Start-Launcher([string]$Name, [string]$Body) {
+    $path = Join-Path $env:WD_FIXTURE_BASE "launcher-$Name.ps1"
+    $text = $env:WD_FIXTURE_PRELUDE + "`n`$resultPath = '" + $path.Replace("'", "''") + ".result'`n" +
+        "function Result(`$value) { [IO.File]::WriteAllText(`$resultPath, (`$value | ConvertTo-Json -Compress)) }`n" +
+        "try {`n" + $Body + "`n} catch { [IO.File]::WriteAllText(`$resultPath + '.error', [string]`$_); exit 1 }`n"
+    [IO.File]::WriteAllText($path, $text)
+    $exe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    return Start-Process -FilePath $exe -WindowStyle Hidden -PassThru -ArgumentList @(
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $path + '"'))
+}
+function Wait-Launcher($Process, [string]$Name) {
+    if (!$Process.WaitForExit(60000)) { throw "launcher $Name did not end" }
+    $path = Join-Path $env:WD_FIXTURE_BASE "launcher-$Name.ps1.result"
+    if (Test-Path -LiteralPath ($path + '.error')) { throw ("launcher ${Name}: " + [IO.File]::ReadAllText($path + '.error')) }
+    return [IO.File]::ReadAllText($path) | ConvertFrom-Json
+}
+"""
+
+
+EXIT = "\nexit 0\n"
+
+
+@pytest.fixture(params=["powershell.exe", "pwsh.exe"])
+def host(request):
+    executable = shutil.which(request.param)
+    if not executable:
+        pytest.skip(f"{request.param} unavailable")
+    return executable
+
+
+@pytest.fixture
+def rig(tmp_path):
+    base = tmp_path / "space's"
+    bundle, root = base / ("1" * 40), base / "handshake root"
+    root.mkdir(parents=True)
+    package = bundle / "tools-bootstrap/tools"
+    package.mkdir(parents=True)
+    (bundle / "Invoke-WdBridgePython.ps1").write_text(WRAPPER, encoding="ascii")
+    for name in ("wd_wake_waiter_lease.ps1", "wd_wake_guard.ps1"):
+        shutil.copyfile(ROOT / "tools" / name, package / name)
+    files = {
+        file.relative_to(bundle).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest()
+        for file in bundle.rglob("*") if file.is_file()
+    }
+    manifest = json.dumps({"schema_version": 1, "source_commit": bundle.name, "files": files})
+    (bundle / "deployment-manifest.json").write_text(manifest, encoding="ascii")
+    log = base / "operator's log.jsonl"
+    log.write_bytes(b'{"type":"fixture"}\n')
+    return {
+        **os.environ,
+        "WD_FIXTURE_BASE": str(base), "WD_FIXTURE_ROOT": str(root), "WD_FIXTURE_LOG": str(log),
+        "WD_FIXTURE_BUNDLE": str(bundle),
+        "WD_FIXTURE_ANCHOR": hashlib.sha256(manifest.encode("ascii")).hexdigest(),
+        "WD_FIXTURE_PYTHON": sys.executable,
+        "WD_FIXTURE_PUBLISHER": str(ROOT / "tools/wd_wake_first_publication.py"),
+        "WD_FIXTURE_LIFECYCLE": str(LIFECYCLE), "WD_FIXTURE_HELPER": str(HELPER),
+        "WD_FIXTURE_PRELUDE": PRELUDE,
+    }
+
+
+def invoke(host, rig, script, *, left_as_found=()):
+    """Run one driver script, then end every publisher of the rig through its own stop marker."""
+    root = Path(rig["WD_FIXTURE_ROOT"])
+    try:
+        result = subprocess.run(
+            [host, "-NoProfile", "-NonInteractive", "-Command", PRELUDE + script + EXIT],
+            cwd=ROOT, env=rig, capture_output=True, text=True, timeout=180,
+        )
+    finally:
+        runs = [entry for entry in root.iterdir() if entry.is_dir()]
+        for run in runs:
+            (run / ("wake-stop-" + hashlib.sha256(run.name.encode()).hexdigest().upper())).touch()
+            (run / "fixture-go").touch()
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            words = {}
+            for run in runs:
+                state = run / "wake-index" / "state.json"
+                if (run / "wake-publisher.owner").exists() and run.name not in left_as_found:
+                    try:
+                        words[run.name] = json.loads(state.read_text(encoding="utf-8")).get("state")
+                    except (OSError, ValueError):
+                        words[run.name] = None
+            if all(word == "stopped" for word in words.values()):
+                break
+            time.sleep(0.1)
+    print(result.stdout)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert all(word == "stopped" for word in words.values()), words
+
+
+def test_one_launcher_hands_over_between_its_runs(host, rig):
+    invoke(host, rig, r"""
+if ($null -ne (Owner)) { throw 'owner before any start' }
+New-Run 'run a'
+$a = Start-Run 'run a' $null 0
+Expect $a started ''
+Ready $a
+$owner = Owner
+if ($owner.fleet_run_id -cne 'run a' -or $owner.state -cne 'active' -or $null -eq $owner.child_pid -or
+    $owner.child_pid -ne (Get-WdWakePublisherOwnedRun $a.Session).Process.Id) { throw 'owner record does not name the child' }
+$again = Start-Run 'run a' $owner 0
+if ($again.State -cne 'started' -or ![object]::ReferenceEquals($again.Session, $a.Session)) { throw 'the owning launcher did not get its session back' }
+
+# The next run: the previous publisher ends through its own marker and says so.
+New-Run 'run b'
+$b = Start-Run 'run b' $owner
+Expect $b started stopped
+if ($b.PreviousRunId -cne 'run a' -or (State 'run a') -cne 'stopped' -or !(Marker 'run a') -or (Marker 'run b')) { throw 'handoff' }
+if (!(Get-WdWakePublisherOwnedRun $a.Session).Process.WaitForExit(20000)) { throw 'previous child still running' }
+Ready $b
+if ((Owner).fleet_run_id -cne 'run b') { throw 'owner not switched' }
+
+# An orderly close is recorded, and the start after it has nothing to wait for.
+Close-Run $b
+$owner = Owner
+if ($owner.fleet_run_id -cne 'run b' -or $owner.state -cne 'retired') { throw 'close not recorded' }
+New-Run 'run c'
+$c = Start-Run 'run c' $owner 0
+Expect $c started recorded
+Ready $c
+Close-Run $c
+try { $null = Close-WdWakePublisherOwner -HandshakeRoot $root -Session ([pscustomobject]@{}) -TimeoutMilliseconds 0 -LockTimeoutMilliseconds 0; throw 'foreign session closed' }
+catch { if ($_.Exception.Message -notlike '*not owned*') { throw } }
+""")
+
+
+def test_a_launcher_that_died_leaves_a_publisher_the_next_start_retires(host, rig):
+    invoke(host, rig, r"""
+New-Run 'run a'
+$launcher = Start-Launcher 'a' @'
+$r = Start-Run 'run a' $null 0
+Ready $r
+Result @{state=$r.State}
+'@
+if ((Wait-Launcher $launcher 'a').state -cne 'started') { throw 'first launcher' }
+$owner = Owner
+if ($owner.fleet_run_id -cne 'run a' -or $owner.state -cne 'active' -or (State 'run a') -cne 'ready') { throw 'orphan publisher expected' }
+
+# A launcher that observed no owner does not touch this one.
+New-Run 'run x'
+$x = Start-Run 'run x' $null
+Expect $x refused '' 'not the one this launcher observed'
+if ((Marker 'run a') -or (Started 'run x') -or (Owner).fleet_run_id -cne 'run a') { throw 'refusal changed something' }
+
+# With the observed owner: marker, the orphan says stopped, the new run starts.
+New-Run 'run b'
+$b = Start-Run 'run b' $owner
+Expect $b started stopped
+if ((State 'run a') -cne 'stopped') { throw 'previous publisher not stopped' }
+Ready $b
+Close-Run $b
+""")
+
+
+def test_a_previous_publisher_that_is_gone_is_proven_by_both_identities(host, rig):
+    invoke(host, rig, r"""
+# Both processes of the previous run are ended by the rig itself, as a restart would leave them.
+New-Run 'run a'
+$launcher = Start-Launcher 'a' @'
+$r = Start-Run 'run a' $null 0
+Ready $r
+$child = (Get-WdWakePublisherOwnedRun $r.Session).Process
+$null = & taskkill.exe /F /T /PID $child.Id 2>&1
+if (!$child.WaitForExit(20000)) { throw 'rig child did not end' }
+Result @{state=$r.State}
+'@
+$null = Wait-Launcher $launcher 'a'
+$owner = Owner
+$publisher = (Read-WdWakePublisherJson (Join-Path $root 'run a\wake-index\state.json') 4096).publisher_pid
+for ($i = 0; $i -lt 200 -and (Get-Process -Id $publisher -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 50 }
+if ((State 'run a') -cne 'ready') { throw 'the record of the ended publisher should still say ready' }
+New-Run 'run b'
+$b = Start-Run 'run b' $owner 3000
+Expect $b started gone
+if (!(Marker 'run a')) { throw 'marker not written' }
+Ready $b
+
+# The child of this run ends, its publisher lives on: a child that is gone is no proof.
+$child = (Get-WdWakePublisherOwnedRun $b.Session).Process
+$child.Kill()
+if (!$child.WaitForExit(20000)) { throw 'rig child did not end' }
+$owner = Owner
+$seen = Get-WdWakeRetirementProof (Join-Path $root 'run b') $owner
+[Console]::Out.WriteLine("child gone, publisher alive -> proof=$($seen.Proof) detail=$($seen.Detail)")
+if ($seen.Proof -or $seen.Detail -notmatch 'publisher process is present') { throw 'a missing child was taken as proof' }
+New-Run 'run c'
+$c = Start-Run 'run c' $owner
+Expect $c started stopped
+Ready $c
+Close-Run $c
+""", left_as_found=("run a",))
+
+
+def test_reserved_runs_are_retired_only_when_no_child_can_exist(host, rig):
+    invoke(host, rig, r"""
+# Reserved, and the lifecycle helper never reached process creation: proven, and refused for good.
+New-Run 'run a'
+Write-WdWakeOwnerRecord $root 'run a' (Get-WdWakePublisherGeneration (Join-Path $root 'run a') 'run a') 'reserved' $null $null
+$owner = Owner
+New-Run 'run b'
+$b = Start-Run 'run b' $owner 0
+Expect $b started never
+if (!(Marker 'run a')) { throw 'marker not written' }
+try { $null = Start-WdWakePublisher -BundleRoot $env:WD_FIXTURE_BUNDLE -ExpectedManifestHash $env:WD_FIXTURE_ANCHOR -FleetDirectory (Join-Path $root 'run a') -LogPath $env:WD_FIXTURE_LOG; throw 'retired run started' }
+catch { if ($_.Exception.Message -notlike '*fresh run directory*') { throw } }
+Ready $b
+Close-Run $b
+
+# Reserved with the helper's owner file and no recorded child: nothing proves it either way.
+New-Run 'run c'
+Write-WdWakeOwnerRecord $root 'run c' (Get-WdWakePublisherGeneration (Join-Path $root 'run c') 'run c') 'reserved' $null $null
+[IO.File]::WriteAllBytes((Join-Path $root 'run c\wake-publisher.owner'), [byte[]]@())
+$owner = Owner
+New-Run 'run d'
+foreach ($attempt in 1, 2) {
+    $d = Start-Run 'run d' $owner 400
+    Expect $d retirement_pending '' 'reserved and its start was not recorded'
+    if ((Started 'run d') -or (Owner).fleet_run_id -cne 'run c' -or !(Marker 'run c')) { throw 'pending changed the owner or started' }
+}
+# Its publisher's own last word arrives: now it is proven.
+[void][IO.Directory]::CreateDirectory((Join-Path $root 'run c\wake-index'))
+[IO.File]::WriteAllText((Join-Path $root 'run c\wake-index\state.json'), (@{schema='wd.wake-index-state.v1'; fleet_run_id='run c'; generation=$owner.generation; publisher_pid=1; state='stopped'} | ConvertTo-Json -Compress))
+$d = Start-Run 'run d' $owner 0
+Expect $d started stopped
+Ready $d
+Close-Run $d
+
+# A start that throws leaves the run reserved, and the next start does not assume there is no child.
+$owner = Owner
+New-Run 'run e'
+[void][IO.Directory]::CreateDirectory((Join-Path $root 'run e\wake-index'))
+try { $null = Start-Run 'run e' $owner 0; throw 'start with leftovers accepted' }
+catch { if ($_.Exception.Message -notlike '*fresh run directory*') { throw } }
+$owner = Owner
+if ($owner.fleet_run_id -cne 'run e' -or $owner.state -cne 'reserved') { throw 'a thrown start was not left reserved' }
+$same = Start-Run 'run e' $owner 0
+Expect $same refused '' 'used before'
+New-Run 'run f'
+$f = Start-Run 'run f' $owner 300
+Expect $f retirement_pending '' 'reserved and its start was not recorded'
+if (Started 'run f') { throw 'started over an unresolved run' }
+""")
+
+
+def test_a_live_previous_child_keeps_the_start_pending_and_the_lock_serializes(host, rig):
+    invoke(host, rig, r"""
+New-Run 'run a' -Gated
+$a = Start-Run 'run a' $null 0
+Expect $a started ''
+$owner = Owner
+New-Run 'run b'
+$b = Start-Run 'run b' $owner 600
+Expect $b retirement_pending '' 'the previous publisher child is present'
+if ((Started 'run b') -or (Owner).fleet_run_id -cne 'run a' -or !(Marker 'run a')) { throw 'pending changed the owner or started' }
+
+# Another launcher inside its transition: busy, nothing done.
+$held = [IO.File]::Open((Join-Path $root 'wake-publisher-owner.lock'), 'Open', 'ReadWrite', 'None')
+try {
+    $busy = Start-Run 'run b' $owner 0 200
+    Expect $busy busy '' 'another launcher'
+    if (Started 'run b') { throw 'started while busy' }
+} finally { $held.Dispose() }
+
+# The previous child gets on, finds its marker and says stopped: the same call now starts.
+[IO.File]::WriteAllText((Join-Path $root 'run a\fixture-go'), 'x')
+$b = Start-Run 'run b' $owner
+Expect $b started stopped
+if (!(Get-WdWakePublisherOwnedRun $a.Session).Process.WaitForExit(20000)) { throw 'previous child still running' }
+Ready $b
+Close-Run $b
+""")
+
+
+def test_a_delayed_or_racing_start_cannot_retire_a_newer_owner(host, rig):
+    invoke(host, rig, r"""
+New-Run 'run a'
+$a = Start-Run 'run a' $null 0
+Ready $a
+$seen = Owner
+New-Run 'run b'
+New-Run 'run c'
+# The later launcher hands over first.
+$c = Start-Run 'run c' $seen
+Expect $c started stopped
+Ready $c
+# The delayed launcher still carries its old observation.
+$b = Start-Run 'run b' $seen
+Expect $b refused '' 'not the one this launcher observed'
+if ((Marker 'run c') -or (Started 'run b') -or (Owner).fleet_run_id -cne 'run c' -or (State 'run c') -cne 'ready') { throw 'a newer owner was touched' }
+
+# Two launchers of the rig observe the same owner and start at the same moment.
+$body = @'
+$mine = '{0}'
+$seen = Owner
+[IO.File]::WriteAllText((Join-Path $env:WD_FIXTURE_BASE ('observed-' + $mine)), 'x')
+while (!(Test-Path -LiteralPath (Join-Path $env:WD_FIXTURE_BASE 'race-go'))) {{ Start-Sleep -Milliseconds 5 }}
+$r = Start-Run ('run ' + $mine) $seen
+if ($r.State -ceq 'started') {{ Ready $r }}
+Result @{{state=$r.State; detail=$r.Detail; proof=$r.Proof}}
+'@
+New-Run 'run d'
+New-Run 'run e'
+$first = Start-Launcher 'd' ($body -f 'd')
+$second = Start-Launcher 'e' ($body -f 'e')
+for ($i = 0; $i -lt 1200 -and !((Test-Path -LiteralPath (Join-Path $env:WD_FIXTURE_BASE 'observed-d')) -and (Test-Path -LiteralPath (Join-Path $env:WD_FIXTURE_BASE 'observed-e'))); $i++) { Start-Sleep -Milliseconds 25 }
+[IO.File]::WriteAllText((Join-Path $env:WD_FIXTURE_BASE 'race-go'), 'x')
+$results = @{ d = (Wait-Launcher $first 'd'); e = (Wait-Launcher $second 'e') }
+foreach ($name in 'd', 'e') { [Console]::Out.WriteLine("racing launcher $name -> $($results[$name].state) $($results[$name].detail)") }
+$winners = @('d', 'e' | Where-Object { $results[$_].state -ceq 'started' })
+$losers = @('d', 'e' | Where-Object { $results[$_].state -ceq 'refused' })
+if ($winners.Count -ne 1 -or $losers.Count -ne 1) { throw 'expected exactly one start and one refusal' }
+$winner = 'run ' + $winners[0]
+$loser = 'run ' + $losers[0]
+if ((Owner).fleet_run_id -cne $winner -or (State $winner) -cne 'ready' -or (Marker $winner) -or (Started $loser) -or
+    (State 'run c') -cne 'stopped') { throw 'race left more or less than one publisher' }
+# The launcher of the retired run closes late: its own child is over, the newer owner's record is not touched.
+$before = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $root 'wake-publisher-owner.json')))
+$late = Close-WdWakePublisherOwner -HandshakeRoot $root -Session $c.Session -TimeoutMilliseconds 20000 -LockTimeoutMilliseconds 20000
+if ($late.State -cne 'stopped' -or $late.Recorded -or
+    $before -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $root 'wake-publisher-owner.json')))) { throw 'a late close changed the newer owner' }
+""")
+
+
+def test_records_and_runs_that_do_not_add_up_are_refused_untouched(host, rig):
+    invoke(host, rig, r"""
+New-Run 'run a'
+$generation = Get-WdWakePublisherGeneration (Join-Path $root 'run a') 'run a'
+$path = Join-Path $root 'wake-publisher-owner.json'
+New-Run 'run n'
+function Refused([string]$Name, $Observed, [string]$Detail) {
+    $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
+    $r = Start-Run 'run n' $Observed 0
+    [Console]::Out.WriteLine("$Name -> $($r.State) $($r.Detail)")
+    if ($r.State -cne 'refused' -or $r.Detail -notmatch $Detail -or (Started 'run n') -or (Marker 'run a') -or
+        $before -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))) { throw "accepted or changed: $Name" }
+}
+$good = [ordered]@{schema='wd.wake-publisher-owner.v1'; fleet_run_id='run a'; generation=$generation; state='active'; child_pid=4; child_start_ticks='638000000000000000'; written_utc='2026-12-04T16:00:00.0000000Z'}
+$unreadable = [ordered]@{
+    'not JSON' = '{'
+    'a list' = '[1]'
+    'too large' = '{"pad":"' + ('a' * 5000) + '"}'
+    'other schema' = { $c = [ordered]@{} + $good; $c.schema = 'wd.wake-publisher-owner.v2'; $c }
+    'unknown state' = { $c = [ordered]@{} + $good; $c.state = 'not_started'; $c }
+    'generation of another shape' = { $c = [ordered]@{} + $good; $c.generation = 'D' * 32; $c }
+    'child number without a start time' = { $c = [ordered]@{} + $good; $c.child_start_ticks = $null; $c }
+    'child number as text' = { $c = [ordered]@{} + $good; $c.child_pid = '4'; $c }
+    'run name as a number' = { $c = [ordered]@{} + $good; $c.fleet_run_id = 7; $c }
+}
+foreach ($name in $unreadable.Keys) {
+    $value = $unreadable[$name]
+    [IO.File]::WriteAllText($path, $(if ($value -is [string]) { $value } else { (& $value) | ConvertTo-Json -Compress }))
+    $failed = $false
+    try { $null = Owner } catch { $failed = $true }
+    if (!$failed) { throw "owner record read: $name" }
+    Refused $name $null 'owner record: '
+}
+$inconsistent = [ordered]@{
+    'a path as the run name' = { $c = [ordered]@{} + $good; $c.fleet_run_id = '..\run a'; $c }
+    'a run that has no directory' = { $c = [ordered]@{} + $good; $c.fleet_run_id = 'run z'; $c }
+    'a generation that is not the run''s' = { $c = [ordered]@{} + $good; $c.generation = 'e' * 32; $c }
+}
+foreach ($name in $inconsistent.Keys) {
+    [IO.File]::WriteAllText($path, ((& $inconsistent[$name]) | ConvertTo-Json -Compress))
+    Refused $name (Owner) 'previous run: '
+}
+# A fleet directory that is not directly under the handshake root is not a run of it.
+[void][IO.Directory]::CreateDirectory((Join-Path $root 'run n\inner'))
+try {
+    $null = Start-WdWakePublisherAfterRetirement -HandshakeRoot $root -BundleRoot $env:WD_FIXTURE_BUNDLE -ExpectedManifestHash $env:WD_FIXTURE_ANCHOR `
+        -FleetDirectory (Join-Path $root 'run n\inner') -LogPath $env:WD_FIXTURE_LOG -ObservedOwner $null -RetireTimeoutMilliseconds 0 -LockTimeoutMilliseconds 0
+    throw 'nested directory accepted'
+} catch { if ($_.Exception.Message -notlike '*directly under the handshake root*') { throw } }
+# The helper refuses to work without the lifecycle helper's functions.
+Remove-Item -LiteralPath function:Start-WdWakePublisher
+try { $null = Owner; throw 'worked without the lifecycle helper' } catch { if ($_.Exception.Message -notlike '*lifecycle helper*') { throw } }
+""")

@@ -3889,7 +3889,7 @@ try {
     }
   }
   if ($wdLimitedOwnsPublisher) {
-    Write-Host 'The Limited wrapper will start the wake publisher after this restore.'
+    Write-Host 'The Limited wrapper owns the wake publisher for this restore.'
   } else {
     # Direct Apply publishes once, after the viewer can open and before starting any lane.
     Write-Host 'Building the first wake index for this fleet run...'

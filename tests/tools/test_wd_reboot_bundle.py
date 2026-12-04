@@ -7936,13 +7936,13 @@ def test_conversation_window_is_opt_out_and_visible_during_restore():
 @pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda p: Path(p).stem)
 def test_conversation_does_not_extend_elevated_restore_wait(tmp_path, ps):
     deployer = (REBOOT / "Deploy-WdRebootBundle.ps1").read_text(encoding="utf-8")
-    start = deployer.index("        $elevated = Start-Process")
-    end = deployer.index("\n    }\n    catch", start)
-    launch = deployer[start:end]
+    start = deployer.index("$elevated = Start-Process")
+    launch = deployer[start:deployer.index("-ErrorAction Stop", start) + len("-ErrorAction Stop")]
+    wait = deployer[deployer.index("$restoreWatch =", start):deployer.index("$elevated.Refresh()", start) + len("$elevated.Refresh()")]
     # Start-Process -Wait follows descendants on Windows, including the
     # indefinite conversation viewer. Only the restore process may be awaited.
     assert "-Wait `" not in launch
-    assert "$elevated.WaitForExit()" in launch
+    assert "$elevated.WaitForExit()" in wait
     result = _run_powershell(f"""
 $ErrorActionPreference = 'Stop'
 $elevationHost = 'unused-fixture-host'
@@ -7967,7 +7967,8 @@ function Start-Process {{
   }}
   return $process
 }}
-. {{ {launch} }} 6> '{tmp_path / 'progress.txt'}'
+. {{ {launch}
+    {wait} }} 6> '{tmp_path / 'progress.txt'}'
 [pscustomobject]@{{ steps = @($global:steps); exit_code = $elevated.ExitCode }} |
   ConvertTo-Json -Compress
 """, executable=ps)
@@ -7975,7 +7976,7 @@ function Start-Process {{
     assert data == {"steps": ["start", "poll-parent", "poll-parent", "wait-parent", "refresh"], "exit_code": 7}
     progress_bytes = (tmp_path / 'progress.txt').read_bytes()
     progress = progress_bytes.decode('utf-16' if progress_bytes.startswith(b'\xff\xfe') else 'utf-8-sig')
-    assert 'Administrator restore started' in progress
+    assert 'Administrator restore started' in deployer
     assert 'Restore still running; elapsed=' in progress
     assert 'Waiting for a bounded worker reply' in progress
 
@@ -8101,11 +8102,14 @@ def test_the_supervisor_off_switch_is_inert_before_the_fleet_manifest(tmp_path, 
 
 FAKE_BRIDGE_HELPER = r"""
 function Invoke-WdBridgeWrapperBootstrap {
-    param($BundleRoot, $FleetManifest, $SupervisorConfig, $SupervisorScript, $HostPath)
+    param($BundleRoot, $FleetManifest, $SupervisorConfig, $SupervisorScript, $HostPath,
+          $WakeWatcherContextPath, $WakeWatcherContextSha256)
     $global:wdCounters.bootstrap++
     $global:wdWakeSteps.Add('bootstrap')
     $global:wdBootstrapArgs = [ordered]@{
         BundleRoot = $BundleRoot
+        ContextPath = $WakeWatcherContextPath
+        ContextHash = $WakeWatcherContextSha256
         FleetInput = $FleetManifest.tools_supervisor.fixture
         SupervisorInput = $SupervisorConfig.driver_containment.fixture
         SupervisorScript = $SupervisorScript; HostPath = $HostPath
@@ -8142,6 +8146,12 @@ function Open-WdMindOwner {
         ("limited_auto_first_boot", False, "-Auto"),
         ("limited_auto_bootstrap_refused", False, "-Auto"),
         ("limited_auto_restore_failed", False, "-Auto"),
+        ("limited_auto_no_context", False, "-Auto"),
+        ("limited_auto_wrong_digest", False, "-Auto"),
+        ("limited_auto_wrong_generation", False, "-Auto"),
+        ("limited_auto_wrong_ready_generation", False, "-Auto"),
+        ("limited_auto_late_exit", False, "-Auto"),
+        ("limited_auto_readiness_lost", False, "-Auto"),
         ("limited_auto_helper_tampered", False, "-Auto"),
         ("limited_auto_anchor_tampered", False, "-Auto"),
         ("limited_auto_fleet_tampered", False, "-Auto"),
@@ -8175,12 +8185,42 @@ def test_generated_fleet_wrapper_starts_bridge_workers_only_from_a_limited_auto(
             "handshake_root": str(tmp_path / "new-handshakes" if case == "limited_auto_first_boot" else tmp_path),
             "runtime_root": str(tmp_path),
         }).encode(),
+        "WdWakeRestoreChannel.ps1": b"""
+function New-WdWakeRestoreChannel {
+    return @{Name=('wd-wake-restore-' + [guid]::NewGuid().ToString('N')); Pipe=[IO.MemoryStream]::new()}
+}
+function Receive-WdWakeRestoreChildContext {
+    param($Channel, $Child, $TimeoutMilliseconds)
+    if ($global:wdFixtureCase -in 'limited_auto_restore_failed','limited_auto_no_context') {return}
+    $dir = Join-Path $wdHandshakeRoot $targetParameters['RunId']
+    [void][IO.Directory]::CreateDirectory($dir)
+    $generation = if ($global:wdFixtureCase -eq 'limited_auto_wrong_generation') {'c'*32} else {'a'*32}
+    $context = @{schema='wd.supervised-wake.v1'; fleet_directory=$dir; fleet_run_id=$targetParameters['RunId'];
+                 log_generation=$generation}
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($context | ConvertTo-Json -Compress))
+    [IO.File]::WriteAllBytes((Join-Path $dir 'wake-supervised-watchers.json'), $bytes)
+    if ($global:wdFixtureCase -eq 'limited_auto_wrong_digest') {return ('B'*64)}
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {return [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')} finally {$sha.Dispose()}
+}
+function Confirm-WdWakeRestoreReady { param($Channel) $global:wdWakeSteps.Add('confirm') }
+""",
         "WdWakePublisherLifecycle.ps1": b"""
+function Read-WdWakePublisherJson {
+    param($Path,$Limit,$ExpectedHash)
+    return Read-WdWrapperPinnedJson -Path $Path -ExpectedHash $ExpectedHash
+}
+function Get-WdWakePublisherGeneration { param($RunDirectory,$RunId) return ('a'*32) }
 function Wait-WdWakePublisherReady {
     param($Session, $TimeoutMilliseconds)
-    if ($Session -cne 'private-session' -or $TimeoutMilliseconds -ne 90000) {throw 'incorrect readiness wait'}
-    $global:wdWakeSteps.Add('wait-ready')
-    return @{State=$global:wdIndexState; Detail='fixture'}
+    if ($Session -cne 'private-session' -or $TimeoutMilliseconds -notin 0,90000) {throw 'incorrect readiness wait'}
+    if ($TimeoutMilliseconds) {$global:wdWakeSteps.Add('wait-ready')}
+    else {
+        $global:wdWakeSteps.Add('recheck')
+        if ($global:wdFixtureCase -eq 'limited_auto_readiness_lost') {return @{State='exited'}}
+    }
+    $generation = if ($global:wdFixtureCase -eq 'limited_auto_wrong_ready_generation') {'b'*32} else {'a'*32}
+    return @{State=$global:wdIndexState; Boundary=@{log=@{generation=$generation}}; Detail='fixture'}
 }
 """,
         "WdWakePublisherRetirement.ps1": r"""
@@ -8309,6 +8349,7 @@ $global:wdTargetModes = New-Object System.Collections.Generic.List[string]
 $global:wdWakeSteps = New-Object System.Collections.Generic.List[string]
 $global:wdFleetDirectory = ''
 $global:wdRetirementPending = '__CASE__' -eq 'limited_auto_retirement_pending'
+$global:wdFixtureCase = '__CASE__'
 $global:wdFirstBoot = '__CASE__' -eq 'limited_auto_first_boot'
 $global:wdIndexState = switch ('__CASE__') {
     limited_auto_index_pending {'pending'}
@@ -8329,8 +8370,12 @@ function Start-Process {
         )
     }
     $child = [pscustomobject]@{ Handle = 1; ExitCode = $global:wdChildExit }
-    $child | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { if ($args.Count) { return $true } }
+    $child | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+        if ($args.Count) { return $true }
+        $global:wdWakeSteps.Add('restore-exit')
+    }
     $child | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }
+    $child | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
     return $child
 }
 function Write-Host { }
@@ -8393,7 +8438,7 @@ if ('__CASE__' -eq 'limited_auto') {
         .replace("__ROOT__", str(tmp_path).replace("'", "''"))
         .replace("__BUNDLE__", str(bundle).replace("'", "''"))
         .replace("__ADMIN__", "$true" if administrator else "$false")
-        .replace("__CHILD_EXIT__", "1" if case == "limited_auto_restore_failed" else "0")
+        .replace("__CHILD_EXIT__", "1" if case in {"limited_auto_restore_failed", "limited_auto_late_exit"} else "0")
         .replace("__BOOTSTRAP_OK__", "$false" if case == "limited_auto_bootstrap_refused" else "$true")
         .replace("__WORKERS_FAIL__", "$true" if case == "limited_auto_worker_lanes_failed" else "$false")
         .replace("__DEPLOYMENT_HASH__", hashlib.sha256(deployment_bytes).hexdigest().upper())
@@ -8442,22 +8487,32 @@ if ('__CASE__' -eq 'limited_auto') {
         assert child.index("-SupervisorOff -DryRun") < child.index("-SupervisorOff -Apply")
         marker = f"$global:WdLimitedPublisherRunId = '{run_ids[0]}'"
         assert child.index("-SupervisorOff -DryRun") < child.index(marker) < child.index("-SupervisorOff -Apply")
+        assert child.index(marker) < child.index("$global:WdLimitedRestoreChannel =") < child.index("-SupervisorOff -Apply")
         if case in {"limited_auto_config_changed_after_child", "limited_auto_anchor_changed_after_child"}:
             assert "integrity mismatch" in observed["error"]
             assert counters["bootstrap"] == 0
-        elif case == "limited_auto_restore_failed":
+        elif case in {"limited_auto_restore_failed", "limited_auto_late_exit"}:
             assert "elevated automatic restore failed with exit code 1" in observed["error"]
+            assert counters["bootstrap"] == 0
+        elif case in {"limited_auto_no_context", "limited_auto_wrong_digest", "limited_auto_wrong_generation",
+                      "limited_auto_readiness_lost"}:
+            expected = {"limited_auto_no_context": "without supplying", "limited_auto_wrong_digest": "integrity mismatch",
+                        "limited_auto_wrong_generation": "does not match", "limited_auto_readiness_lost": "lost readiness"}
+            assert expected[case] in observed["error"]
             assert counters["bootstrap"] == 0
         elif case == "limited_auto_retirement_pending":
             assert "retirement_pending" in observed["error"]
             assert counters["bootstrap"] == 0
-        elif case in {"limited_auto_index_pending", "limited_auto_publisher_exited"}:
+        elif case in {"limited_auto_index_pending", "limited_auto_publisher_exited", "limited_auto_wrong_ready_generation"}:
             assert counters["bootstrap"] == 0
             assert "index readiness" in observed["error"]
         else:
             assert counters["bootstrap"] == 1
             passed = observed["bootstrap"]
             assert passed["BundleRoot"] == str(bundle)
+            context = Path(observed["fleet_directory"]) / "wake-supervised-watchers.json"
+            assert passed["ContextPath"] == str(context)
+            assert passed["ContextHash"] == hashlib.sha256(context.read_bytes()).hexdigest().upper()
             assert passed["FleetInput"] == "pinned-fleet"
             assert passed["SupervisorInput"] == "pinned-supervisor"
             assert passed["SupervisorScript"] == str(tmp_path / "wd_supervisor.ps1")
@@ -8485,12 +8540,17 @@ if ('__CASE__' -eq 'limited_auto') {
     if opens_workers or case == "limited_auto_bootstrap_refused":
         assert Path(observed["fleet_directory"]).name == run_ids[0]
         observation = [] if case == "limited_auto_first_boot" else ["observe"]
-        assert steps == observation + ["elevate", "start", "wait-ready", "bootstrap"] + (
+        assert steps == observation + ["elevate", "start", "wait-ready", "confirm", "restore-exit", "recheck", "bootstrap"] + (
             ["close"] if case == "limited_auto_bootstrap_refused" else []
         )
     elif case == "limited_auto_retirement_pending":
         assert steps == ["observe", "elevate", "start"]
-    elif case in {"limited_auto_index_pending", "limited_auto_publisher_exited"}:
+    elif case in {"limited_auto_no_context", "limited_auto_restore_failed"}:
+        assert steps == ["observe", "elevate", "restore-exit"]
+    elif case in {"limited_auto_late_exit", "limited_auto_readiness_lost"}:
+        recheck = ["recheck"] if case == "limited_auto_readiness_lost" else []
+        assert steps == ["observe", "elevate", "start", "wait-ready", "confirm", "restore-exit", *recheck, "close"]
+    elif case in {"limited_auto_index_pending", "limited_auto_publisher_exited", "limited_auto_wrong_ready_generation"}:
         assert steps == ["observe", "elevate", "start", "wait-ready", "close"]
     elif counters["process"]:
         assert steps == ["observe", "elevate"]

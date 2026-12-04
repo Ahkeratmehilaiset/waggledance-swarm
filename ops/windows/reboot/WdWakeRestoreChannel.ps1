@@ -69,13 +69,25 @@ function Receive-WdWakeRestoreContext {
     param([Parameter(Mandatory)] $Channel, [Parameter(Mandatory)][int] $ChildProcessId,
         [ValidateRange(1,600000)][int] $TimeoutMilliseconds = 90000)
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    if (-not $Channel.Pipe.WaitForConnectionAsync().Wait($TimeoutMilliseconds)) {
+    if (-not $Channel.Pipe.IsConnected -and -not $Channel.Pipe.WaitForConnectionAsync().Wait($TimeoutMilliseconds)) {
         throw 'Restore channel connection timed out'
     }
     Assert-WdWakeRestorePeer -Pipe $Channel.Pipe -ProcessId $ChildProcessId -Client
     $digest = Read-WdWakeRestoreFrame $Channel.Pipe 32 $clock $TimeoutMilliseconds
     $Channel.Received = $true
     return [BitConverter]::ToString($digest).Replace('-', '')
+}
+
+function Receive-WdWakeRestoreChildContext {
+    param([Parameter(Mandatory)] $Channel, [Parameter(Mandatory)][Diagnostics.Process] $Child,
+        [ValidateRange(1,600000)][int] $TimeoutMilliseconds = 90000)
+    # Preflight runs before Apply can connect. Observe its exit independently so
+    # a failed preflight can report its original exit code and transcript.
+    $connection = $Channel.Pipe.WaitForConnectionAsync()
+    while (-not $connection.Wait(250)) {
+        if ($Child.HasExited) { return }
+    }
+    Receive-WdWakeRestoreContext -Channel $Channel -ChildProcessId $Child.Id -TimeoutMilliseconds $TimeoutMilliseconds
 }
 
 function Confirm-WdWakeRestoreReady {

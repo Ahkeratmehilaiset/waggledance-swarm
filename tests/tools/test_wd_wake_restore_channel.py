@@ -15,7 +15,7 @@ DIGEST = "AE" * 32
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows paired restore")
 @pytest.mark.parametrize("host", ["powershell", "pwsh"])
-@pytest.mark.parametrize("case", ["ready", "wrong-child", "wrong-parent", "no-ready", "invalid-ready"])
+@pytest.mark.parametrize("case", ["ready", "wrong-child", "wrong-parent", "no-ready", "invalid-ready", "preflight-exit"])
 def test_restore_digest_and_readiness_bind_both_processes(tmp_path, host, case):
     executable = shutil.which(host)
     if not executable:
@@ -24,6 +24,7 @@ def test_restore_digest_and_readiness_bind_both_processes(tmp_path, host, case):
     client.write_text(r"""
 $ErrorActionPreference = 'Stop'
 try {
+    if ($env:WD_TEST_CASE -eq 'preflight-exit') { exit 7 }
     . $env:WD_TEST_LIBRARY
     Send-WdWakeRestoreContext -Name $env:WD_TEST_NAME -ParentProcessId ([int]$env:WD_TEST_PARENT) `
         -ContextSha256 $env:WD_TEST_DIGEST -TimeoutMilliseconds ([int]$env:WD_TEST_TIMEOUT)
@@ -43,8 +44,14 @@ try {
         $null = $proc.Handle
         $childId = if ($env:WD_TEST_CASE -eq 'wrong-child') { $PID } else { $proc.Id }
         try {
-            $digest = Receive-WdWakeRestoreContext -Channel $channel -ChildProcessId $childId -TimeoutMilliseconds 15000
-            if ($digest -cne $env:WD_TEST_DIGEST) { throw 'Wrong digest' }
+            $digest = if ($env:WD_TEST_CASE -eq 'wrong-child') {
+                Receive-WdWakeRestoreContext -Channel $channel -ChildProcessId $childId -TimeoutMilliseconds 15000
+            } else {
+                Receive-WdWakeRestoreChildContext -Channel $channel -Child $proc -TimeoutMilliseconds 15000
+            }
+            if ($env:WD_TEST_CASE -eq 'preflight-exit') {
+                if ($digest -or $channel.Received -or $proc.ExitCode -ne 7) {throw 'Expected early preflight exit'}
+            } elseif ($digest -cne $env:WD_TEST_DIGEST) { throw 'Wrong digest' }
             if ($env:WD_TEST_CASE -eq 'ready') { Confirm-WdWakeRestoreReady -Channel $channel }
             if ($env:WD_TEST_CASE -eq 'invalid-ready') { $channel.Pipe.WriteByte(2); $channel.Pipe.Flush() }
             if ($env:WD_TEST_CASE -like 'wrong-*') { throw 'Unexpected successful exchange' }

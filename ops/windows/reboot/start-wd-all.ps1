@@ -37,6 +37,11 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $script:WdGitExecutable = ''
 $fleetBootStartedUtc = [datetime]::UtcNow
+# The paired elevated child sets a run-specific PowerShell variable after its
+# dry run. Consume it before starting any lanes. Child processes never inherit it.
+$wdPairedRun = Get-Variable -Name WdLimitedPublisherRunId -Scope Global -ErrorAction SilentlyContinue
+$wdLimitedOwnsPublisher = $Apply -and $RunId -and $null -ne $wdPairedRun -and $wdPairedRun.Value -ceq $RunId
+if ($wdLimitedOwnsPublisher) { Remove-Variable -Name WdLimitedPublisherRunId -Scope Global }
 
 function Join-WdTerminalArguments {
   param([Parameter(Mandatory)] [string[]] $Arguments)
@@ -3807,28 +3812,32 @@ try {
       Write-Warning ("Conversation window could not open; restore is not yet verified: {0}" -f $_.Exception.Message)
     }
   }
-  # Publish once, after the viewer can open and before starting any lane.
-  Write-Host 'Building the first wake index for this fleet run...'
-  try {
-    $global:LASTEXITCODE = 1
-    $wakePublication = @(& (Join-Path $PSScriptRoot 'Invoke-WdBridgePython.ps1') `
-      -Tool 'tools/wd_wake_first_publication.py' -VerifyPackage `
-      --run-directory $handshakeDirectory --log $bridgeSafetyBaseline.canonical.path)
-    if ($global:LASTEXITCODE -ne 0 -or $wakePublication.Count -ne 1) {
-      throw "First publication exited with code $global:LASTEXITCODE"
+  if ($wdLimitedOwnsPublisher) {
+    Write-Host 'The Limited wrapper will start the wake publisher after this restore.'
+  } else {
+    # Direct Apply publishes once, after the viewer can open and before starting any lane.
+    Write-Host 'Building the first wake index for this fleet run...'
+    try {
+      $global:LASTEXITCODE = 1
+      $wakePublication = @(& (Join-Path $PSScriptRoot 'Invoke-WdBridgePython.ps1') `
+        -Tool 'tools/wd_wake_first_publication.py' -VerifyPackage `
+        --run-directory $handshakeDirectory --log $bridgeSafetyBaseline.canonical.path)
+      if ($global:LASTEXITCODE -ne 0 -or $wakePublication.Count -ne 1) {
+        throw "First publication exited with code $global:LASTEXITCODE"
+      }
+      $wakeReady = $wakePublication[0] | ConvertFrom-Json -ErrorAction Stop
+      if ($wakeReady -isnot [pscustomobject] -or $wakeReady.schema -isnot [string] -or
+          $wakeReady.state -isnot [string] -or $wakeReady.fleet_run_id -isnot [string] -or
+          $wakeReady.generation -isnot [string] -or $wakeReady.generation -cnotmatch '\A[0-9a-f]{32}\z' -or
+          $wakeReady.boundary.log.generation -isnot [string] -or
+          $wakeReady.schema -cne 'wd.wake-index-state.v1' -or $wakeReady.state -cne 'ready' -or
+          $wakeReady.fleet_run_id -cne $RunId -or !$wakeReady.boundary -or
+          $wakeReady.boundary.log.generation -cne $wakeReady.generation) {
+        throw 'First publication returned an unexpected boundary'
+      }
+    } catch {
+      Write-Warning ("Wake index unavailable for this run: {0}" -f $_.Exception.Message)
     }
-    $wakeReady = $wakePublication[0] | ConvertFrom-Json -ErrorAction Stop
-    if ($wakeReady -isnot [pscustomobject] -or $wakeReady.schema -isnot [string] -or
-        $wakeReady.state -isnot [string] -or $wakeReady.fleet_run_id -isnot [string] -or
-        $wakeReady.generation -isnot [string] -or $wakeReady.generation -cnotmatch '\A[0-9a-f]{32}\z' -or
-        $wakeReady.boundary.log.generation -isnot [string] -or
-        $wakeReady.schema -cne 'wd.wake-index-state.v1' -or $wakeReady.state -cne 'ready' -or
-        $wakeReady.fleet_run_id -cne $RunId -or !$wakeReady.boundary -or
-        $wakeReady.boundary.log.generation -cne $wakeReady.generation) {
-      throw 'First publication returned an unexpected boundary'
-    }
-  } catch {
-    Write-Warning ("Wake index unavailable for this run: {0}" -f $_.Exception.Message)
   }
   # Console containment -Apply disables and stops the legacy merge-driver loop and rewrites two task
   # actions, so under the standing Supervisor OFF it never runs: no scheduled task is mutated. The

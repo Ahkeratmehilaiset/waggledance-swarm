@@ -8102,6 +8102,7 @@ FAKE_BRIDGE_HELPER = r"""
 function Invoke-WdBridgeWrapperBootstrap {
     param($BundleRoot, $FleetManifest, $SupervisorConfig, $SupervisorScript, $HostPath)
     $global:wdCounters.bootstrap++
+    $global:wdWakeSteps.Add('bootstrap')
     $global:wdBootstrapArgs = [ordered]@{
         BundleRoot = $BundleRoot
         FleetInput = $FleetManifest.tools_supervisor.fixture
@@ -8137,6 +8138,7 @@ function Open-WdMindOwner {
     [
         ("elevated_auto", True, "-Auto"),
         ("limited_auto", False, "-Auto"),
+        ("limited_auto_first_boot", False, "-Auto"),
         ("limited_auto_bootstrap_refused", False, "-Auto"),
         ("limited_auto_restore_failed", False, "-Auto"),
         ("limited_auto_helper_tampered", False, "-Auto"),
@@ -8146,6 +8148,8 @@ function Open-WdMindOwner {
         ("limited_auto_config_changed_after_child", False, "-Auto"),
         ("limited_auto_anchor_changed_after_child", False, "-Auto"),
         ("limited_auto_worker_library_tampered", False, "-Auto"),
+        ("limited_auto_publisher_library_tampered", False, "-Auto"),
+        ("limited_auto_retirement_pending", False, "-Auto"),
         ("limited_auto_worker_lanes_failed", False, "-Auto"),
         ("apply", True, "-Apply"),
         ("dry_run", False, "-DryRun"),
@@ -8163,7 +8167,39 @@ def test_generated_fleet_wrapper_starts_bridge_workers_only_from_a_limited_auto(
     worker_library = bundle / "WdWorkerLanes.ps1"
     worker_library.write_text(FAKE_WORKER_LANES, encoding="utf-8")
     staged_inputs = {
-        "wd-fleet.json": b'{"tools_supervisor":{"fixture":"pinned-fleet"}}',
+        "wd-fleet.json": json.dumps({
+            "tools_supervisor": {"fixture": "pinned-fleet"},
+            "handshake_root": str(tmp_path / "new-handshakes" if case == "limited_auto_first_boot" else tmp_path),
+            "runtime_root": str(tmp_path),
+        }).encode(),
+        "WdWakePublisherLifecycle.ps1": b"# lifecycle fixture\n",
+        "WdWakePublisherRetirement.ps1": r"""
+function Get-WdWakePublisherOwner {
+    param($HandshakeRoot)
+    if ($HandshakeRoot -ne '__ROOT__') {throw 'incorrect handshake root'}
+    $global:wdWakeSteps.Add('observe')
+    return 'observed-owner'
+}
+function Start-WdWakePublisherAfterRetirement {
+    param($HandshakeRoot,$BundleRoot,$ExpectedManifestHash,$FleetDirectory,$LogPath,$ObservedOwner,
+          $RetireTimeoutMilliseconds,$LockTimeoutMilliseconds)
+    $expectedOwner = if (!$global:wdFirstBoot) {'observed-owner'}
+    if ($ObservedOwner -cne $expectedOwner -or $BundleRoot -ne $global:wdBundleRoot -or
+        $ExpectedManifestHash -ne $env:WD_REBOOT_EXPECTED_MANIFEST_HASH -or
+        (Split-Path $FleetDirectory) -ne $HandshakeRoot -or
+        $LogPath -ne (Join-Path '__ROOT__' 'shared/events.jsonl')) {throw 'incorrect publisher arguments'}
+    $global:wdWakeSteps.Add('start')
+    $global:wdFleetDirectory = $FleetDirectory
+    if ($global:wdRetirementPending) {return @{State='retirement_pending'; Detail='no stop proof'}}
+    return @{State='started'; Session='private-session'}
+}
+function Close-WdWakePublisherOwner {
+    param($HandshakeRoot,$Session,$TimeoutMilliseconds,$LockTimeoutMilliseconds)
+    if ($Session -cne 'private-session') {throw 'closed wrong publisher'}
+    $global:wdWakeSteps.Add('close')
+    return @{State='stopped';Recorded=$true}
+}
+""".replace("__ROOT__", str(tmp_path).replace("'", "''")).encode(),
         "wd_supervisor_loop.json": b'{"driver_containment":{"fixture":"pinned-supervisor"}}',
     }
     for name, content in staged_inputs.items():
@@ -8181,6 +8217,8 @@ def test_generated_fleet_wrapper_starts_bridge_workers_only_from_a_limited_auto(
         deployment_path.write_bytes(deployment_bytes + b"\n")
     elif case == "limited_auto_fleet_tampered":
         (bundle / "wd-fleet.json").write_bytes(staged_inputs["wd-fleet.json"] + b"\n")
+    elif case == "limited_auto_publisher_library_tampered":
+        (bundle / "WdWakePublisherRetirement.ps1").write_bytes(b"throw 'unverified code ran'")
     alternate = tmp_path / "other-fleet.json"
     alternate.write_bytes(staged_inputs["wd-fleet.json"])
     deploy = str(REBOOT / "Deploy-WdRebootBundle.ps1").replace("'", "''")
@@ -8258,11 +8296,16 @@ $global:wdWorkersFail = __WORKERS_FAIL__
 $global:wdWarnings = New-Object 'System.Collections.Generic.List[string]'
 $global:wdChildArguments = @()
 $global:wdTargetModes = New-Object System.Collections.Generic.List[string]
+$global:wdWakeSteps = New-Object System.Collections.Generic.List[string]
+$global:wdFleetDirectory = ''
+$global:wdRetirementPending = '__CASE__' -eq 'limited_auto_retirement_pending'
+$global:wdFirstBoot = '__CASE__' -eq 'limited_auto_first_boot'
 $manifestPath = Join-Path '__BUNDLE__' 'deployment-manifest.json'
 function Start-Process {
     [CmdletBinding()]
     param($FilePath, $Verb, $ArgumentList, $WindowStyle, [switch] $PassThru)
     $global:wdCounters.process++
+    $global:wdWakeSteps.Add('elevate')
     $global:wdChildArguments = @($ArgumentList)
     if ($global:wdChangeAfterChild) {
         [IO.File]::AppendAllText(
@@ -8315,6 +8358,8 @@ $json = [pscustomobject]@{
     mind_args = $global:wdMindArgs
     warnings = @($global:wdWarnings)
     targets = @($global:wdTargetModes)
+    wake_steps = @($global:wdWakeSteps)
+    fleet_directory = $global:wdFleetDirectory
 } | ConvertTo-Json -Compress -Depth 5
 if ('__CASE__' -eq 'limited_auto') {
     & $wrapperFile -Auto -SupervisorOff
@@ -8355,7 +8400,8 @@ if ('__CASE__' -eq 'limited_auto') {
     if case == "elevated_auto":
         assert "Supervisor OFF: an elevated -Auto cannot start" in observed["error"]
         assert counters == {"admin": 1, "process": 0, "target": 0, "bootstrap": 0}
-    elif case in {"limited_auto_helper_tampered", "limited_auto_worker_library_tampered"}:
+    elif case in {"limited_auto_helper_tampered", "limited_auto_worker_library_tampered",
+                  "limited_auto_publisher_library_tampered"}:
         # A bad bundle refuses before the one elevation.
         assert "integrity mismatch" in observed["error"]
         assert counters == {"admin": 1, "process": 0, "target": 0, "bootstrap": 0}
@@ -8379,11 +8425,16 @@ if ('__CASE__' -eq 'limited_auto') {
         else:
             assert re.fullmatch(r"wd-reboot-\d{8}T\d{6}Z-[a-f0-9]{32}", run_ids[0])
         assert child.index("-SupervisorOff -DryRun") < child.index("-SupervisorOff -Apply")
+        marker = f"$global:WdLimitedPublisherRunId = '{run_ids[0]}'"
+        assert child.index("-SupervisorOff -DryRun") < child.index(marker) < child.index("-SupervisorOff -Apply")
         if case in {"limited_auto_config_changed_after_child", "limited_auto_anchor_changed_after_child"}:
             assert "integrity mismatch" in observed["error"]
             assert counters["bootstrap"] == 0
         elif case == "limited_auto_restore_failed":
             assert "elevated automatic restore failed with exit code 1" in observed["error"]
+            assert counters["bootstrap"] == 0
+        elif case == "limited_auto_retirement_pending":
+            assert "retirement_pending" in observed["error"]
             assert counters["bootstrap"] == 0
         else:
             assert counters["bootstrap"] == 1
@@ -8396,7 +8447,7 @@ if ('__CASE__' -eq 'limited_auto') {
             # (pwsh on Linux CI, 2026-10-01); the elevated restore it names exists only on Windows.
             if os.name == "nt":
                 assert passed["HostPath"].lower().endswith("\\windowspowershell\\v1.0\\powershell.exe")
-            if case in {"limited_auto", "limited_auto_worker_lanes_failed"}:
+            if case in {"limited_auto", "limited_auto_first_boot", "limited_auto_worker_lanes_failed"}:
                 # A worker lane failure is only a warning: the restore itself succeeded.
                 assert observed["error"] is None
             else:
@@ -8411,7 +8462,20 @@ if ('__CASE__' -eq 'limited_auto') {
         }[case]]
     # Worker lanes open exactly once, last, and only from a limited automatic restore whose
     # bridge bootstrap succeeded: never from a dry run, an Apply or any refused restore.
-    opens_workers = case in {"limited_auto", "limited_auto_worker_lanes_failed"}
+    opens_workers = case in {"limited_auto", "limited_auto_first_boot", "limited_auto_worker_lanes_failed"}
+    steps = observed["wake_steps"]
+    if opens_workers or case == "limited_auto_bootstrap_refused":
+        assert Path(observed["fleet_directory"]).name == run_ids[0]
+        observation = [] if case == "limited_auto_first_boot" else ["observe"]
+        assert steps == observation + ["elevate", "start", "bootstrap"] + (
+            ["close"] if case == "limited_auto_bootstrap_refused" else []
+        )
+    elif case == "limited_auto_retirement_pending":
+        assert steps == ["observe", "elevate", "start"]
+    elif counters["process"]:
+        assert steps == ["observe", "elevate"]
+    else:
+        assert steps == []
     assert observed["workers"] == (1 if opens_workers else 0)
     worker_warnings = [line for line in observed["warnings"] if "Worker lanes" in line]
     if opens_workers:
@@ -8427,3 +8491,40 @@ if ('__CASE__' -eq 'limited_auto') {
         ["Worker lanes were not opened: fake worker lane failure"]
         if case == "limited_auto_worker_lanes_failed" else []
     )
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell unavailable")
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).name)
+def test_paired_apply_defers_publication_only_once_for_the_matching_run(tmp_path, ps):
+    source = (REBOOT / "start-wd-all.ps1").read_text(encoding="utf-8-sig")
+    marker = source[source.index("$wdPairedRun ="):source.index("function Join-WdTerminalArguments")]
+    publish = source[source.index("  if ($wdLimitedOwnsPublisher)"):source.index("  # Console containment -Apply")]
+    fixture = tmp_path / "publish.ps1"
+    fixture.write_text(
+        "param([string]$RunId)\n$Apply=$true\n$handshakeDirectory='fixture'\n"
+        "$bridgeSafetyBaseline=@{canonical=@{path='fixture'}}\n" + marker + publish,
+        encoding="utf-8-sig",
+    )
+    (tmp_path / "Invoke-WdBridgePython.ps1").write_text(
+        "$global:publications++\n$global:LASTEXITCODE=0\n"
+        "$g='a'*32\n@{schema='wd.wake-index-state.v1'; state='ready'; fleet_run_id=$RunId;"
+        " generation=$g; boundary=@{log=@{generation=$g}}} |ConvertTo-Json -Depth 4 -Compress",
+        encoding="utf-8-sig",
+    )
+    script = r"""
+$ErrorActionPreference='Stop'
+function Write-Host { }
+function Write-Warning {param($Message) throw $Message}
+$global:publications=0
+$global:WdLimitedPublisherRunId='paired'
+& '__FIXTURE__' -RunId other
+if ($publications -ne 1 -or $global:WdLimitedPublisherRunId -cne 'paired') {throw 'Other run affected'}
+& '__FIXTURE__' -RunId paired
+if ($publications -ne 1 -or (Get-Variable WdLimitedPublisherRunId -Scope Global -ErrorAction SilentlyContinue)) {
+    throw 'Paired run failed to consume the deferral'
+}
+& '__FIXTURE__' -RunId paired
+if ($publications -ne 2) {throw 'Direct apply lost its first publication'}
+""".replace("__FIXTURE__", str(fixture).replace("'", "''"))
+    completed = _run_powershell(script, executable=ps, check=False)
+    assert completed.returncode == 0, completed.stderr

@@ -1220,7 +1220,7 @@ function ConvertTo-WdSingleQuotedLiteral {
     param([AllowEmptyString()] [string] $Value)
     return "'" + $Value.Replace("'", "''") + "'"
 }
-function Read-WdWrapperPinnedJson {
+function Read-WdWrapperPinnedText {
     param([string] $Path, [string] $ExpectedHash)
 
     if ($ExpectedHash -cnotmatch '^[0-9A-Fa-f]{64}$') {
@@ -1240,8 +1240,11 @@ function Read-WdWrapperPinnedJson {
     if ($actual -cne $ExpectedHash.ToUpperInvariant()) {
         throw "WD reboot bundle integrity mismatch for $Path"
     }
-    return [Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF) |
-        ConvertFrom-Json -ErrorAction Stop
+    return [Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF)
+}
+function Read-WdWrapperPinnedJson {
+    param([string] $Path, [string] $ExpectedHash)
+    return Read-WdWrapperPinnedText $Path $ExpectedHash | ConvertFrom-Json -ErrorAction Stop
 }
 if ($Auto -and -not (Test-WdWrapperAdministrator)) {
     # Supervisor OFF is standing: WD-Supervisor stays exactly Disabled, so after the one elevated
@@ -1262,7 +1265,7 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
     }
     $wdFleetHash = [string]$wdBridgeManifest.files.'wd-fleet.json'
     $wdSupervisorHash = [string]$wdBridgeManifest.files.'wd_supervisor_loop.json'
-    [void](Read-WdWrapperPinnedJson -Path $wdBridgeFleetManifest -ExpectedHash $wdFleetHash)
+    $wdBridgeFleet = Read-WdWrapperPinnedJson -Path $wdBridgeFleetManifest -ExpectedHash $wdFleetHash
     [void](Read-WdWrapperPinnedJson -Path $wdBridgeSupervisorConfig -ExpectedHash $wdSupervisorHash)
     $targetParameters['ManifestPath'] = $wdBridgeFleetManifest
     # Keep the same handshake generation in the Limited wrapper and both elevated calls.
@@ -1289,6 +1292,18 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
         throw "WD reboot bundle integrity mismatch for $wdWorkerLanes"
     }
     . $wdWorkerLanes
+    foreach ($name in 'WdWakePublisherLifecycle.ps1', 'WdWakePublisherRetirement.ps1') {
+        $library = Read-WdWrapperPinnedText (Join-Path $wdBridgeBundleRoot $name) $wdBridgeManifest.files.$name
+        . ([scriptblock]::Create($library))
+    }
+    # A slow restore may outlive another launch. Compare the observed owner under
+    # the retirement lock before asking a previous publisher to stop.
+    $wdHandshakeRoot = [string]$wdBridgeFleet.handshake_root
+    $wdHasHandshakeRoot = $true
+    try { [void][IO.File]::GetAttributes($wdHandshakeRoot) }
+    catch [IO.FileNotFoundException] { $wdHasHandshakeRoot = $false }
+    catch [IO.DirectoryNotFoundException] { $wdHasHandshakeRoot = $false }
+    $wdObservedOwner = if ($wdHasHandshakeRoot) { Get-WdWakePublisherOwner -HandshakeRoot $wdHandshakeRoot }
     $elevationHost = [IO.Path]::Combine(
         [Environment]::SystemDirectory,
         'WindowsPowerShell',
@@ -1353,6 +1368,7 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
         "  Write-Host 'Running byte-inert fleet preflight before automatic restore...'",
         ("  {0} -DryRun" -f $restoreCommand),
         "  Write-Host 'Preflight passed; applying the verified fleet restore...'",
+        ('  $global:WdLimitedPublisherRunId = {0}' -f (ConvertTo-WdSingleQuotedLiteral $targetParameters['RunId'])),
         ("  {0} -Apply" -f $restoreCommand),
         '}',
         'catch {',
@@ -1420,17 +1436,35 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
     [void](Read-WdWrapperPinnedJson -Path $manifestPath -ExpectedHash $env:WD_REBOOT_EXPECTED_MANIFEST_HASH)
     $wdBridgeFleet = Read-WdWrapperPinnedJson -Path $wdBridgeFleetManifest -ExpectedHash $wdFleetHash
     $wdBridgeSupervisor = Read-WdWrapperPinnedJson -Path $wdBridgeSupervisorConfig -ExpectedHash $wdSupervisorHash
-    Write-Host 'Starting four supervised bridge watchers and Tools from this non-elevated wrapper (Supervisor OFF); native Lead owns its session producer...'
-    $wdBridgeResult = Invoke-WdBridgeWrapperBootstrap `
-        -BundleRoot $wdBridgeBundleRoot `
-        -FleetManifest $wdBridgeFleet `
-        -SupervisorConfig $wdBridgeSupervisor `
-        -SupervisorScript (Join-Path (Split-Path -Parent $PSCommandPath) 'wd_supervisor.ps1') `
-        -HostPath $elevationHost
-    Write-Host ($wdBridgeResult | ConvertTo-Json -Depth 6 -Compress)
-    if (-not [bool]$wdBridgeResult.ok) {
-        throw ('Bridge Limited bootstrap refused at stage {0}: {1}' -f
-            [string]$wdBridgeResult.stage, (@($wdBridgeResult.reasons) -join '; '))
+    $wdPublisher = Start-WdWakePublisherAfterRetirement -HandshakeRoot $wdHandshakeRoot `
+        -BundleRoot $wdBridgeBundleRoot -ExpectedManifestHash $env:WD_REBOOT_EXPECTED_MANIFEST_HASH `
+        -FleetDirectory (Join-Path $wdHandshakeRoot $targetParameters['RunId']) `
+        -LogPath (Join-Path $wdBridgeFleet.runtime_root 'shared/events.jsonl') `
+        -ObservedOwner $wdObservedOwner -RetireTimeoutMilliseconds 10000 -LockTimeoutMilliseconds 1000
+    if ($wdPublisher.State -cne 'started' -or !$wdPublisher.Session) {
+        throw "Wake publisher handoff $($wdPublisher.State): $($wdPublisher.Detail)"
+    }
+    try {
+        Write-Host 'Starting four supervised bridge watchers and Tools from this non-elevated wrapper (Supervisor OFF); native Lead owns its session producer...'
+        $wdBridgeResult = Invoke-WdBridgeWrapperBootstrap `
+            -BundleRoot $wdBridgeBundleRoot `
+            -FleetManifest $wdBridgeFleet `
+            -SupervisorConfig $wdBridgeSupervisor `
+            -SupervisorScript (Join-Path (Split-Path -Parent $PSCommandPath) 'wd_supervisor.ps1') `
+            -HostPath $elevationHost
+        Write-Host ($wdBridgeResult | ConvertTo-Json -Depth 6 -Compress)
+        if (-not [bool]$wdBridgeResult.ok) {
+            throw ('Bridge Limited bootstrap refused at stage {0}: {1}' -f
+                [string]$wdBridgeResult.stage, (@($wdBridgeResult.reasons) -join '; '))
+        }
+    } catch {
+        $failure = $_
+        try {
+            $closed = Close-WdWakePublisherOwner -HandshakeRoot $wdHandshakeRoot -Session $wdPublisher.Session `
+                -TimeoutMilliseconds 10000 -LockTimeoutMilliseconds 1000
+            if (!$closed.Recorded) { Write-Warning "Wake publisher cleanup: $($closed.State), retirement unconfirmed" }
+        } catch { Write-Warning "Wake publisher cleanup failed: $($_.Exception.Message)" }
+        throw $failure
     }
     Write-Host 'Fleet restore complete: four supervised watchers and Tools are process-current (native Lead producer and responsiveness not certified); WD-Supervisor untouched (Disabled).' -ForegroundColor Green
     # The core restore succeeded. A worker lane that cannot open is named below and never fails

@@ -254,6 +254,74 @@ def test_historical_id_conflict_is_counted_and_scoped(tmp_path, event_type, stat
     assert _lookup(paths, publication.boundary, unrelated).request.event == unrelated
 
 
+@pytest.mark.parametrize("name", ["request_id", "in_reply_to_request_id", "replaces"])
+@pytest.mark.parametrize("value", [[1, 2, 3], 7, {"legacy": "metadata"}, "", "x" * 513])
+def test_legacy_payload_key_shapes_are_preserved_with_scoped_ambiguity(tmp_path, name, value):
+    paths = _paths(tmp_path)
+    database, log, _ = paths
+    related = _request(LANES[1])
+    unrelated = _request(LANES[2])
+    original = _wire((related, unrelated))
+    log.write_bytes(original)
+    earlier = index.publish(*paths)
+    legacy = dict(
+        agent="operator", type="message", status="requested", to=related["to"],
+        task_id=related["task_id"], ts_utc="2026-12-03T11:00:10Z", payload={name: value},
+    )
+    row = _wire((legacy,))
+    with log.open("ab") as stream:
+        stream.write(row)
+
+    publication = index.publish(*paths)
+    assert publication.indexed_rows == publication.conflicting_rows == 1
+    assert log.read_bytes() == original + row
+    with sqlite3.connect(database) as db:
+        assert db.execute(
+            "SELECT decision_evidence, key_conflict FROM events WHERE offset = ?", (len(original),)
+        ).fetchone() == (1, 1)
+    assert _lookup(paths, earlier.boundary, related).request.event == related
+    assert _lookup(paths, publication.boundary, unrelated).request.event == unrelated
+    with pytest.raises(index.CoverageUnknown, match="conflicting canonical key in scoped evidence"):
+        _lookup(paths, publication.boundary, related)
+    assert index.publish(*paths).conflicting_rows == 0
+
+
+def test_bad_payload_alias_preserves_the_direct_key_as_ambiguity_evidence(tmp_path):
+    paths = _paths(tmp_path)
+    _, log, _ = paths
+    affected = _request(LANES[1])
+    unrelated = _request(LANES[2])
+    alias = dict(
+        agent="operator", type="message", status="notice", task_id="fixture/legacy",
+        replaces=affected["request_id"], payload={"replaces": ["legacy"]},
+    )
+    log.write_bytes(_wire((affected, unrelated, alias)))
+    current = index.publish(*paths)
+    assert current.conflicting_rows == 1
+    with pytest.raises(index.CoverageUnknown, match="conflicting canonical key for the requested ID"):
+        _lookup(paths, current.boundary, affected)
+    assert _lookup(paths, current.boundary, unrelated).request.event == unrelated
+
+
+@pytest.mark.parametrize("event_type,status,blocked", [("message", "notice", False), ("decision", "hold", True)])
+def test_unscoped_payload_shape_does_not_override_control_scope(tmp_path, event_type, status, blocked):
+    paths = _paths(tmp_path)
+    database, log, _ = paths
+    request = _request(LANES[1])
+    legacy = dict(agent="operator", type=event_type, status=status, payload={"replaces": [1, 2, 3]})
+    log.write_bytes(_wire((request, legacy)))
+    publication = index.publish(*paths)
+    assert publication.conflicting_rows == 1
+    with sqlite3.connect(database) as db:
+        assert db.execute(
+            "SELECT global_control, key_conflict FROM events ORDER BY offset DESC LIMIT 1"
+        ).fetchone() == (int(blocked), 1)
+    if blocked:
+        with pytest.raises(index.CoverageUnknown, match="conflicting canonical key in scoped evidence"):
+            _lookup(paths, publication.boundary, request)
+    else:
+        assert _lookup(paths, publication.boundary, request).request.event == request
+
 def test_long_task_skips_only_rows_irrelevant_to_its_decision(tmp_path, monkeypatch):
     paths = _paths(tmp_path)
     _, log, generation = paths

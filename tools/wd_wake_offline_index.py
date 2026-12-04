@@ -163,24 +163,35 @@ def _revision(value: Any) -> str:
     return key
 
 
+def _valid_key(value: Any) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 512
+
+
 def _key(value: Any) -> str:
-    if not isinstance(value, str) or not value or len(value) > 512:
+    if not _valid_key(value):
         raise CoverageUnknown("missing, conflicting, or oversized request key")
     return value
 
 
-def _index_key(event: Mapping[str, Any], name: str, conflicts: set[str]) -> str | None:
+def _index_key(
+    event: Mapping[str, Any], name: str, conflicts: set[str],
+) -> tuple[str | None, bool]:
+    """Return a usable key and whether this row carries ambiguity."""
     value = field(event, name)
     if value is None:
-        return None
+        return None, False
     try:
         if value is _CONFLICT:
-            # Keep both spellings as evidence of ambiguity, without making either a target.
-            payload = event["payload"]
-            candidates = (_key(event[name]), _key(payload[name]))
-            conflicts.update(candidates)
-            return None
-        return _key(value)
+            # Keep identifiable candidates without turning either into a target.
+            conflicts.add(_key(event[name]))
+            nested = event["payload"][name]
+            if _valid_key(nested):
+                conflicts.add(nested)
+            return None, True
+        if event.get(name) is None and not _valid_key(value):
+            # Legacy payload data is not a canonical top-level correlation key.
+            return None, True
+        return _key(value), False
     except CoverageUnknown as exc:
         raise CoverageUnknown(f"invalid canonical {name}: {exc}") from exc
 
@@ -190,7 +201,7 @@ def _is_control(event: Mapping[str, Any]) -> bool:
     decision = str(event.get("decision_status", "")).lower()
     return (
         _is_control_signal(event)
-        or field(event, "replaces") is not None
+        or _valid_key(field(event, "replaces"))
         or status in CONTROL_STATUSES
         or decision in CONTROL_STATUSES
         or event.get("type") == "finding"
@@ -265,35 +276,36 @@ def _begin_publication(db: sqlite3.Connection) -> None:
 def _index_row(db: sqlite3.Connection, offset: int, raw: bytes) -> bool:
     event = _parse_row(raw, offset)
     conflicts: set[str] = set()
-    request_id = _index_key(event, "request_id", conflicts)
-    reply_id = _index_key(event, "in_reply_to_request_id", conflicts)
-    replaces_id = _index_key(event, "replaces", conflicts)
+    request_id, request_ambiguous = _index_key(event, "request_id", conflicts)
+    reply_id, reply_ambiguous = _index_key(event, "in_reply_to_request_id", conflicts)
+    replaces_id, replaces_ambiguous = _index_key(event, "replaces", conflicts)
+    ambiguous = request_ambiguous or reply_ambiguous or replaces_ambiguous
     task = _task_id(event)
     pr = _pr_closure_key_for_event(event)
     control = _is_control(event)
     request_like = _is_request_like(event)
     # Keep every kind of row consumed by the canonical closure classifier, at every offset.
     decision_evidence = bool(
-        conflicts or control or request_like or _is_answer_like(event) or _is_correlated_bound_message(event)
+        ambiguous or control or request_like or _is_answer_like(event) or _is_correlated_bound_message(event)
     )
     global_control = int(not task and not pr and bool(control or conflicts))
     db.execute(
         "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (offset, len(raw), hashlib.sha256(raw).hexdigest(),
          request_id, reply_id, replaces_id, task, pr, global_control,
-         int(decision_evidence), int(bool(conflicts))),
+         int(decision_evidence), int(ambiguous)),
     )
     if conflicts:
         db.executemany("INSERT INTO conflict_keys VALUES (?, ?)",
                        ((key, offset) for key in sorted(conflicts)))
-    elif request_id is not None and request_like:
+    if not ambiguous and request_id is not None and request_like:
         revision = _revision(field(event, "task_revision"))
         db.executemany(
             "INSERT INTO targets VALUES (?, ?, ?, ?)",
             ((request_id, revision, _key(lane), offset)
              for lane in set(_event_recipients(event))),
         )
-    return bool(conflicts)
+    return ambiguous
 
 
 def _log_boundary(row: sqlite3.Row) -> LogBoundary:
@@ -337,7 +349,7 @@ def publish(
     The writer hashes the prior prefix without parsing it and rechecks the
     frozen prefix before commit. Appends after the frozen EOF are for the next
     publication. A rotated log or an older index schema needs a new, empty index.
-    Conflicting text keys are recorded separately and counted among newly indexed rows.
+    Rows with ambiguous keys are counted, and usable candidate keys are kept as evidence.
     """
     resolved = index.resolve()
     # Use the database name SQLite will open, including its derived side paths.

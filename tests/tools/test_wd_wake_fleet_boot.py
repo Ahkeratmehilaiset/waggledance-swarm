@@ -40,9 +40,17 @@ def test_fleet_publishes_only_from_pinned_bundle(host, workers_enabled, tmp_path
     pins = {}
     for name in ("WdWorkerLanes.ps1", "start-wd-worker-lane.ps1", "wd-worker-lanes.json", "wd-fleet.json"):
         data = (LAUNCHER.parent / name).read_bytes()
-        if name == "wd-worker-lanes.json":
+        if name in {"wd-fleet.json", "wd-worker-lanes.json"}:
             config = json.loads(data)
-            config["enabled"] = workers_enabled
+            lanes = list(config["lanes"])
+            if name == "wd-fleet.json":
+                lanes.append(config["tools_supervisor"])
+            else:
+                config["enabled"] = workers_enabled
+            for lane in lanes:
+                worktree = tmp_path / "worktrees" / lane["agent"]
+                (worktree / ".codex-audit").mkdir(parents=True)
+                lane["worktree"] = str(worktree)
             data = json.dumps(config).encode()
         (bundle / name).write_bytes(data)
         pins[name] = hashlib.sha256(data).hexdigest().upper()
@@ -72,6 +80,13 @@ Initialize-WdFleetWakeGeneration @boot
 $file = Join-Path $boot.HandshakeDirectory 'wake-log-generation.json'
 $record = [IO.File]::ReadAllText($file) | ConvertFrom-Json
 if ($record.generation -cnotmatch '^[0-9a-f]{32}$') {throw 'bad generation'}
+. (Join-Path $bundle $lease)
+$toolsFolder = [IO.Path]::Combine($env:WD_FIXTURE, 'worktrees', 'codex-tools-1', '.codex-audit')
+$session = Open-WdWakeWaiterLease -Directory $toolsFolder -Agent 'codex-tools-1' -FleetRunId 'run-one' `
+    -FleetDirectory $boot.HandshakeDirectory -SessionGeneration 'fixture-session'
+try {
+    if ($session.LogGeneration -cne $record.generation) {throw 'Tools waiter opened a different log generation'}
+} finally { $session.Lock.Dispose() }
 $failed = $false
 try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $true }
 if (!$failed -or ([IO.File]::ReadAllText($file)|ConvertFrom-Json).generation -cne $record.generation) {throw 'replaced an existing run'}
@@ -97,6 +112,10 @@ foreach ($name in $guard,$lease,$worker) {
     for name in ("wd-fleet.json", "wd-worker-lanes.json"):
         if name == "wd-worker-lanes.json" and not workers_enabled:
             continue
-        for lane in json.loads((bundle / name).read_bytes())["lanes"]:
+        config = json.loads((bundle / name).read_bytes())
+        lanes = list(config["lanes"])
+        if name == "wd-fleet.json":
+            lanes.append(config["tools_supervisor"])
+        for lane in lanes:
             expected.append({"agent": lane["agent"], "folder": str(Path(lane["worktree"]) / ".codex-audit")})
     assert fleet["lanes"] == expected

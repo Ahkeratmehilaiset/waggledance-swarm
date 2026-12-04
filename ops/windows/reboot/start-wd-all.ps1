@@ -112,8 +112,12 @@ function Initialize-WdFleetWakeGeneration {
     . (Join-Path $BundleRoot 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1')
     . (Join-Path $BundleRoot 'WdWorkerLanes.ps1')
     $bundle = Get-WdWorkerLaneBundle -BundleRoot $BundleRoot -ExpectedManifestHash $ExpectedManifestHash
-    $lanes = @($bundle.fleet.lanes)
+    # Tools starts separately, but its waiter consumes the same fleet record.
+    $lanes = @($bundle.fleet.lanes) + @($bundle.fleet.tools_supervisor)
     if ($bundle.enabled) { $lanes += @($bundle.lanes) }
+    if (@($lanes.agent | Sort-Object -Unique).Count -ne $lanes.Count) {
+      throw 'Duplicate lane in the wake fleet record'
+    }
     $fleetRecord = [ordered]@{
       schema = 'wd.wake-fleet.v1'
       fleet_run_id = [IO.Path]::GetFileName($HandshakeDirectory)

@@ -1749,7 +1749,11 @@ def test_reboot_path_cannot_create_git_worktrees_or_rearm_merge_driver() -> None
     assert "Test-NamedCommandLineLeafArgument `" in supervisor
     assert "-Value $ScriptName" not in supervisor
     assert "-Name 'Agent' `" in supervisor
-    assert "'-RuntimeRoot', $runtimeRoot" in supervisor
+    watcher_launch = supervisor.split("function Start-WdSupervisorWatcherProcess {", 1)[1]
+    watcher_launch = watcher_launch.split("\nfunction ", 1)[0]
+    assert "'-Agent', $Agent, '-RuntimeRoot', $RuntimeRoot" in watcher_launch
+    assert "ArgumentList = $arguments" in watcher_launch
+    assert watcher_launch.count("Start-OutOfTaskJobPowerShell @launch") == 1
     assert "CommandLineToArgvW" in supervisor
     assert "Get-WdPowerShellFileInvocation" in supervisor
     assert "Test-WdCanonicalWatcherProcess `" in supervisor
@@ -1781,8 +1785,9 @@ def test_reboot_path_cannot_create_git_worktrees_or_rearm_merge_driver() -> None
     )
     assert "$watcherProcesses `" in watcher_lock
     assert watcher_lock.index("foreach ($agent in $watcherPlanAgents)") < (
-        watcher_lock.index("Start-OutOfTaskJobPowerShell `")
+        watcher_lock.index("Start-WdSupervisorWatcherProcess -HostPath")
     )
+    assert "-Agent $plan.agent -RuntimeRoot $runtimeRoot" in watcher_lock
     assert "watcher reconciliation mutex is owned by another supervisor" in (
         watcher_lock
     )
@@ -1905,7 +1910,7 @@ def test_reboot_path_cannot_create_git_worktrees_or_rearm_merge_driver() -> None
     assert "EnvironmentVariables = [string[]]$environment.ToArray()" in (
         supervisor
     )
-    assert supervisor.count("Start-OutOfTaskJobPowerShell `") == 3
+    assert supervisor[tools_lock:].count("Start-OutOfTaskJobPowerShell `") == 2
     assert "Tools consumer preflight did not resolve stable Windows PowerShell" in (
         supervisor
     )

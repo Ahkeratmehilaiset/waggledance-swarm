@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Verify the waiter publishes a complete lease that the existing guard can read."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows waiter lock")
+@pytest.mark.parametrize("host", ["powershell", "pwsh"])
+def test_owned_atomic_lease(host, tmp_path):
+    executable = shutil.which(host)
+    if not executable:
+        pytest.skip(f"{host} unavailable")
+    script = r"""
+$ErrorActionPreference = 'Stop'
+. ./tools/wd_wake_waiter_lease.ps1
+$session = Open-WdWakeWaiterLease -Directory $env:WD_TEST_LEASE -Agent 'test-lane' -FleetRunId 'run-1' -SessionGeneration 'session-1'
+try {
+    $argsForWrite = @{Session=$session; Cursor=@{offset=17}; PrintedIds=@('request-one')}
+    Write-WdWakeWaiterLease @argsForWrite -State waiting
+    $path = Join-Path $env:WD_TEST_LEASE 'wake-waiter-lease.json'
+    $guard = Read-WdWakeWaiterLease -LeasePath $path -Agent 'test-lane'
+    $owner = Read-WdWakeWaiterLockOwner -LockPath $session.Lock.Name
+    if ($guard.status -ne 'ok' -or (Test-WdWakeLockOwnerIsLease $owner $guard.lease) -ne 'match') {throw 'guard owner'}
+    $startArgs = @{Directory=$env:WD_TEST_LEASE; Agent='test-lane'; FleetRunId='run-1'; SessionGeneration='session-2'}
+    $second = Open-WdWakeWaiterLease @startArgs
+    if ($null -ne $second) { $second.Lock.Dispose(); throw 'two simultaneous owners' }
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $old = [IO.File]::Open($path, 'Open', 'Read', $share)
+    try {
+        Write-WdWakeWaiterLease @argsForWrite -State printing
+        $reader = [IO.StreamReader]::new($old)
+        try { $first = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+        if ($first.state -cne 'waiting') {throw 'previous lease changed in place'}
+    } finally { $old.Dispose() }
+    $current = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+    if ($current.state -cne 'printing' -or $current.cursor.offset -ne 17 -or $current.printed_ids[0] -cne 'request-one' -or $current.session_generation -cne 'session-1') {throw 'lost progress'}
+    Write-WdWakeWaiterLease @argsForWrite -State quota_wait -QuotaHoldUntilUtc '2026-12-05T05:30:00Z' -LastTurnErrorUtc '2026-12-04T15:00:00Z' -LastTurnErrorReason 'quota'
+    $guard = Read-WdWakeWaiterLease -LeasePath $path -Agent 'test-lane'
+    if ($guard.status -ne 'ok' -or $guard.lease.state -cne 'quota_wait' -or $guard.lease.last_turn_error_reason -cne 'quota') {throw 'quota state'}
+    $prior = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
+    $refused = $false
+    try { Write-WdWakeWaiterLease -Session $session -State printing -Cursor $null -PrintedIds @(('a' * 65536)) } catch { $refused = $true }
+    if (!$refused -or $prior -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))) {throw 'oversize write'}
+} finally { $session.Lock.Dispose() }
+$refused = $false
+try { Write-WdWakeWaiterLease @argsForWrite -State ended } catch { $refused = $true }
+if (!$refused -or $prior -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))) {throw 'write after release'}
+$next = Open-WdWakeWaiterLease @startArgs
+try {
+    if ($null -eq $next -or $prior -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))) {throw 'lost lease during restart'}
+} finally { if ($null -ne $next) { $next.Lock.Dispose() } }
+"""
+    proc = subprocess.run(
+        [executable, "-NoProfile", "-NonInteractive", "-Command", script],
+        cwd=ROOT, env={**os.environ, "WD_TEST_LEASE": str(tmp_path)},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr

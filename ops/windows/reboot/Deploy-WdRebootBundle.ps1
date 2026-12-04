@@ -1265,6 +1265,12 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
     [void](Read-WdWrapperPinnedJson -Path $wdBridgeFleetManifest -ExpectedHash $wdFleetHash)
     [void](Read-WdWrapperPinnedJson -Path $wdBridgeSupervisorConfig -ExpectedHash $wdSupervisorHash)
     $targetParameters['ManifestPath'] = $wdBridgeFleetManifest
+    # Keep the same handshake generation in the Limited wrapper and both elevated calls.
+    if (-not $targetParameters['RunId']) {
+        $targetParameters['RunId'] = 'wd-reboot-' + [DateTime]::UtcNow.ToString(
+            'yyyyMMddTHHmmssZ', [Globalization.CultureInfo]::InvariantCulture
+        )
+    }
     if (
         -not (Test-Path -LiteralPath $wdBridgeHelper -PathType Leaf) -or
         (Get-FileHash -LiteralPath $wdBridgeHelper -Algorithm SHA256).Hash -cne

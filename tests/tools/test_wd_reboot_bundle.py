@@ -8330,7 +8330,7 @@ $json = [pscustomobject]@{
         }.get(case, ""))
         .replace("__MANIFEST_ARGUMENT__", "-ManifestPath '" + str(alternate).replace("'", "''") + "'"
                  if case == "limited_auto_alternate_fleet" else "")
-        .replace("__MODE__", mode)
+        .replace("__MODE__", mode + (" -RunId 'operator-run.01'" if case == "limited_auto_worker_lanes_failed" else ""))
     )
     completed = _run_powershell(script, executable=ps, check=False)
     assert completed.returncode == 0, completed.stderr
@@ -8359,6 +8359,12 @@ $json = [pscustomobject]@{
         assert " -Auto" not in child
         pinned_path = str(bundle / "wd-fleet.json").replace("'", "''")
         assert child.count(f"-ManifestPath '{pinned_path}'") == 2
+        run_ids = re.findall(r"-RunId '([^']+)'", child)
+        assert len(run_ids) == 2 and run_ids[0] == run_ids[1]
+        if case == "limited_auto_worker_lanes_failed":
+            assert run_ids[0] == "operator-run.01"
+        else:
+            assert re.fullmatch(r"wd-reboot-\d{8}T\d{6}Z", run_ids[0])
         assert child.index("-SupervisorOff -DryRun") < child.index("-SupervisorOff -Apply")
         if case in {"limited_auto_config_changed_after_child", "limited_auto_anchor_changed_after_child"}:
             assert "integrity mismatch" in observed["error"]

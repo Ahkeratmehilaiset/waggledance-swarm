@@ -155,7 +155,8 @@ function Read-BridgeEventDelta {
         [string] $Path,
         [AllowNull()] $Cursor = $null,
         [int64] $MaxBytes = 4194304,
-        [int] $MaxRows = 10000
+        [int] $MaxRows = 10000,
+        [switch] $RequireGeneration
     )
 
     $pathResult = Resolve-BridgeFileSystemPath -Path $Path
@@ -165,6 +166,10 @@ function Read-BridgeEventDelta {
     }
     $Path = $pathResult.path
     $generationPath = Get-BridgeEventGenerationPath -Path $Path
+    if ($RequireGeneration -and -not $generationPath) {
+        $offset = (Get-BridgeCursorValidation -Cursor $Cursor).offset
+        return New-BridgeLogReadResult -Status 'BLOCKED' -Reason 'generation_required' -RequestedOffset $offset
+    }
     $result = Read-BridgeLogSnapshotDelta -Path $Path -Cursor $Cursor `
         -MaxBytes $MaxBytes -MaxRows $MaxRows -GenerationPath $generationPath
     $generationPathAfter = Get-BridgeEventGenerationPath -Path $Path

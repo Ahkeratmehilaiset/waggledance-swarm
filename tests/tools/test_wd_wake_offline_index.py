@@ -82,6 +82,19 @@ def _is_closed(rows, request):
                    for row in _open_requests_for_agent(agent=request["to"], events=rows))
 
 
+def test_offline_snapshot_byte_bound(tmp_path, monkeypatch):
+    assert index.MAX_LOG_BYTES == 1024**3
+    paths = _paths(tmp_path)
+    _, log, _ = paths
+    log.write_bytes(_wire([_request(LANES[0])]))
+    monkeypatch.setattr(index, "MAX_LOG_BYTES", log.stat().st_size)
+    index.publish(*paths)
+    with log.open("ab") as stream:
+        stream.write(b"x")
+    with pytest.raises(index.CoverageUnknown, match="canonical capture exceeds byte bound"):
+        index.publish(*paths)
+
+
 @pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
 @pytest.mark.parametrize("operand", ["log", "generation"])
 @pytest.mark.parametrize("hardlink", [False, True], ids=["path", "hardlink"])

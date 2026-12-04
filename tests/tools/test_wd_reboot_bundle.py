@@ -8006,6 +8006,7 @@ def test_supervisor_off_is_standing_and_the_fleet_wrapper_ships_the_bridge_boots
     assert "Supervisor OFF: restore refused before Administrator checks" not in deployer
     required = deployer[deployer.index("foreach ($required in @("):]
     assert "'WdBridgeLimitedBootstrap.ps1'," in required[:required.index(")) {")]
+    assert "'WdSupervisedWatcherReservations.ps1'," in required[:required.index(")) {")]
     # The sibling supervisor launcher declares -BridgeWorkersOnly and forwards every bound parameter; as an
     # advanced script it turns an older launcher or supervisor without the switch into a binding error.
     assert ("'supervisor' {\n@'\nparam(\n    [switch] $Apply,\n    [switch] $BridgeWorkersOnly,\n"
@@ -8517,7 +8518,8 @@ if ('__CASE__' -eq 'limited_auto') {
 def test_paired_apply_defers_publication_only_once_for_the_matching_run(tmp_path, ps):
     source = (REBOOT / "start-wd-all.ps1").read_text(encoding="utf-8-sig")
     marker = source[source.index("$wdPairedRun ="):source.index("function Join-WdTerminalArguments")]
-    publish = source[source.index("  if ($wdLimitedOwnsPublisher)"):source.index("  # Console containment -Apply")]
+    after_generation = source.index("  Initialize-WdFleetWakeGeneration -BundleRoot")
+    publish = source[source.index("  if ($wdLimitedOwnsPublisher)", after_generation):source.index("  # Console containment -Apply")]
     fixture = tmp_path / "publish.ps1"
     fixture.write_text(
         "param([string]$RunId)\n$Apply=$true\n$handshakeDirectory='fixture'\n"

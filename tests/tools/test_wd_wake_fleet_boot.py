@@ -39,7 +39,8 @@ def test_fleet_publishes_only_from_pinned_bundle(host, workers_enabled, tmp_path
         env["WD_" + label] = hashlib.sha256(data).hexdigest().upper()
     bundle = tools.parents[1]
     pins = {}
-    for name in ("WdWorkerLanes.ps1", "start-wd-worker-lane.ps1", "wd-worker-lanes.json", "wd-fleet.json"):
+    for name in ("WdWorkerLanes.ps1", "start-wd-worker-lane.ps1", "wd-worker-lanes.json", "wd-fleet.json",
+                 "WdSupervisedWatcherReservations.ps1", "WdBridgeLimitedBootstrap.ps1"):
         data = (LAUNCHER.parent / name).read_bytes()
         if name in {"wd-fleet.json", "wd-worker-lanes.json"}:
             config = json.loads(data)
@@ -74,6 +75,10 @@ $lease = 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1'
 $pins = [pscustomobject]@{$guard=$env:WD_GUARD; $lease=$env:WD_LEASE}
 $worker = 'WdWorkerLanes.ps1'
 $pins | Add-Member -NotePropertyName $worker -NotePropertyValue $env:WD_WORKER_PIN
+$manifest = Get-Content -Raw (Join-Path $bundle 'deployment-manifest.json') | ConvertFrom-Json
+foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1') {
+    $pins | Add-Member -NotePropertyName $lib -NotePropertyValue $manifest.files.$lib
+}
 $boot = @{BundleRoot=$bundle; FilePins=$pins; HandshakeDirectory=(Join-Path $env:WD_FIXTURE 'run-one'); LogDirectory=(Join-Path $env:WD_FIXTURE 'log')}
 $boot.ExpectedManifestHash = $env:WD_FIXTURE_MANIFEST_HASH
 $boot.BootStartedUtc = [datetime]::UtcNow
@@ -100,6 +105,33 @@ foreach ($name in $guard,$lease,$worker) {
     if (!$failed -or (Test-Path -LiteralPath $boot.HandshakeDirectory)) {throw 'unverified input accepted or left state'}
     $pins.$name = $pin
 }
+$boot.SupervisedLaneStates = @((Get-Content -Raw (Join-Path $bundle 'wd-fleet.json') | ConvertFrom-Json).lanes |
+    ForEach-Object { [pscustomobject]@{lane=$_; live=@()} })
+$boot.AttestationPaths = @{}
+$boot.HandshakeDirectory = Join-Path $env:WD_FIXTURE 'paired'
+$target = $boot.SupervisedLaneStates | Where-Object { $_.lane.agent -eq 'fable-5' }
+$target.live = @(Get-CimInstance Win32_Process -Filter "ProcessId=$PID")
+# Exercise the retained path with the test host's real PID and lifetime.
+function Test-LaneGenerationAttestation($Lane,$Process) {
+    return ($fixtureAttested -and $Lane.agent -ceq 'fable-5' -and $Process.ProcessId -eq $PID)
+}
+function Get-NamedCommandLineArgumentValue($CommandLine,$Name) {
+    if ($Name -cne 'RunId' -or $CommandLine -cne $target.live[0].CommandLine) { throw 'Wrong retained process' }
+    return 'prior-run'
+}
+$fixtureAttested = $false
+$failed = $false
+try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $_ -like '*unique attested launcher*' }
+if (!$failed -or (Test-Path $boot.HandshakeDirectory)) {throw 'Bad retained evidence produced a run'}
+$fixtureAttested = $true
+foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1') {
+    $pins.$lib = '0' * 64
+    $failed = $false
+    try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $_ -like '*hash mismatch*' }
+    if (!$failed -or (Test-Path $boot.HandshakeDirectory)) {throw 'Unverified paired helper accepted'}
+    $pins.$lib = $manifest.files.$lib
+}
+Initialize-WdFleetWakeGeneration @boot
 """
     proc = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script],
                           env=env, capture_output=True, text=True, timeout=40)
@@ -120,6 +152,15 @@ foreach ($name in $guard,$lease,$worker) {
         for lane in lanes:
             expected.append({"agent": lane["agent"], "folder": str(Path(lane["worktree"]) / ".codex-audit")})
     assert fleet["lanes"] == expected
+    assert not (tmp_path / "run-one/wake-supervised-watchers.json").exists()
+    context = json.loads((tmp_path / "paired/wake-supervised-watchers.json").read_bytes())
+    generation = json.loads((tmp_path / "paired/wake-log-generation.json").read_bytes())["generation"]
+    assert context["fleet_run_id"] == "paired" and context["log_generation"] == generation
+    reservation = hashlib.sha256(f"wd-watcher-codex-tools-1.v1/paired/{generation}".encode()).hexdigest()
+    assert {row["agent"]: row["session_generation"] for row in context["lanes"]} == {
+        "codex-tools-1": f"wd-watcher-codex-tools-1-{reservation}",
+        "claude-rco-1": "paired", "claude-rco-2": "paired", "fable-5": "prior-run",
+    }
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows viewer launcher")

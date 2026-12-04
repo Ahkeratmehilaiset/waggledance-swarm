@@ -97,7 +97,9 @@ function Initialize-WdFleetWakeGeneration {
     [Parameter(Mandatory)] [string] $ExpectedManifestHash,
     [Parameter(Mandatory)] [datetime] $BootStartedUtc,
     [Parameter(Mandatory)] [string] $HandshakeDirectory,
-    [Parameter(Mandatory)] [string] $LogDirectory
+    [Parameter(Mandatory)] [string] $LogDirectory,
+    [object[]] $SupervisedLaneStates,
+    [hashtable] $AttestationPaths
   )
 
   # The waiter library imports the guard next to it. Keep both verified files
@@ -105,8 +107,13 @@ function Initialize-WdFleetWakeGeneration {
   $streams = [Collections.Generic.List[IO.FileStream]]::new()
   $sha = [Security.Cryptography.SHA256]::Create()
   try {
-    foreach ($relative in 'tools-bootstrap/tools/wd_wake_guard.ps1',
-        'tools-bootstrap/tools/wd_wake_waiter_lease.ps1', 'WdWorkerLanes.ps1') {
+    $libraries = @('tools-bootstrap/tools/wd_wake_guard.ps1',
+      'tools-bootstrap/tools/wd_wake_waiter_lease.ps1', 'WdWorkerLanes.ps1')
+    $prepareWatchers = $PSBoundParameters.ContainsKey('SupervisedLaneStates')
+    if ($prepareWatchers) {
+      $libraries += 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1'
+    }
+    foreach ($relative in $libraries) {
       $pin = $FilePins.PSObject.Properties[$relative]
       if ($null -eq $pin -or [string]$pin.Value -cnotmatch '^[0-9A-Fa-f]{64}$') {
         throw "Missing deployment hash for $relative"
@@ -136,16 +143,55 @@ function Initialize-WdFleetWakeGeneration {
         [ordered]@{ agent = $lane.agent; folder = [IO.Path]::Combine($lane.worktree, '.codex-audit') }
       })
     }
+    $generation = [guid]::NewGuid().ToString('N')
+    if ($prepareWatchers) {
+      . (Join-Path $BundleRoot 'WdSupervisedWatcherReservations.ps1')
+      . (Join-Path $BundleRoot 'WdBridgeLimitedBootstrap.ps1')
+      $retained = @()
+      $plans = @(foreach ($state in $SupervisedLaneStates) {
+        $lane = $state.lane
+        if ($lane.agent -cnotin @('claude-rco-1', 'claude-rco-2', 'fable-5')) { continue }
+        $session = $fleetRecord.fleet_run_id
+        $mode = 'planned'
+        if ($state.live.Count -gt 0) {
+          $observed = $state.live[0]
+          if ($state.live.Count -ne 1 -or -not (Test-LaneGenerationAttestation -Lane $lane -Process $observed @AttestationPaths)) {
+            throw "Cannot reserve retained watcher for $($lane.agent) without a unique attested launcher"
+          }
+          $process = Get-Process -Id $observed.ProcessId -ErrorAction Stop
+          try {
+            $started = $process.StartTime.ToUniversalTime()
+            # CIM creation times omit the last (100 ns) digit.
+            $ticks = $started.Ticks - $observed.CreationDate.ToUniversalTime().Ticks
+            if ($ticks -lt 0 -or $ticks -gt 9) { throw "Retained launcher PID changed for $($lane.agent)" }
+          } finally { $process.Dispose() }
+          $mode = 'retained'
+          $session = Get-NamedCommandLineArgumentValue -CommandLine $observed.CommandLine -Name 'RunId'
+          $retained += [pscustomobject]@{agent=$lane.agent; agent_uuid=$lane.agent_uuid; session_id=$session
+            pid=[int]$observed.ProcessId; process_start_utc=([datetimeoffset]$started).ToString('o')}
+        }
+        [pscustomobject]@{agent=$lane.agent; agent_uuid=$lane.agent_uuid; mode=$mode; session_id=$session}
+      })
+      $reservations = @(Get-WdSupervisedWatcherReservations -FleetRunId $fleetRecord.fleet_run_id `
+        -LogGeneration $generation -InteractivePlans $plans -RetainedEvidence $retained)
+    }
     [void](Assert-WdFleetPathWithoutReparse -Path $HandshakeDirectory `
       -TrustedRoot ([IO.Path]::GetPathRoot($HandshakeDirectory)) -ExpectedType Directory -AllowMissing)
     [void](New-Item -ItemType Directory -Path $HandshakeDirectory -ErrorAction Stop)
     [void](Initialize-WdWakeLogGeneration -Directory $HandshakeDirectory `
-      -LogDirectory $LogDirectory -Generation ([guid]::NewGuid().ToString('N')))
+      -LogDirectory $LogDirectory -Generation $generation)
     $temp = Join-Path $HandshakeDirectory ([IO.Path]::GetRandomFileName())
     try {
-      [IO.File]::WriteAllText($temp, ($fleetRecord | ConvertTo-Json -Compress -Depth 4))
+      $bytes = [Text.Encoding]::UTF8.GetBytes(($fleetRecord | ConvertTo-Json -Compress -Depth 4))
+      [IO.File]::WriteAllBytes($temp, $bytes)
       [IO.File]::Move($temp, (Join-Path $HandshakeDirectory 'wake-fleet.json'))
     } finally { [IO.File]::Delete($temp) }
+    if ($prepareWatchers) {
+      $fleetHash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+      [void](New-WdSupervisedWatcherContext -EnableIndexedWake -FleetDirectory $HandshakeDirectory `
+        -FleetRunId $fleetRecord.fleet_run_id -FleetRecordSha256 $fleetHash -LogGeneration $generation `
+        -WatcherSessions $reservations)
+    }
   } finally {
     foreach ($stream in $streams) { $stream.Dispose() }
     $sha.Dispose()
@@ -3796,9 +3842,13 @@ try {
     }
   }
 
+  $watcherPlan = @{}
+  if ($wdLimitedOwnsPublisher) {
+    $watcherPlan = @{SupervisedLaneStates=$laneStates; AttestationPaths=$laneAttestationPaths}
+  }
   Initialize-WdFleetWakeGeneration -BundleRoot $PSScriptRoot -FilePins $deploymentAnchor.files `
     -ExpectedManifestHash $bundleManifestAnchor -BootStartedUtc $fleetBootStartedUtc `
-    -HandshakeDirectory $handshakeDirectory -LogDirectory (Split-Path -Parent $bridgeSafetyBaseline.canonical.path)
+    -HandshakeDirectory $handshakeDirectory -LogDirectory (Split-Path -Parent $bridgeSafetyBaseline.canonical.path) @watcherPlan
   if (-not $NoBridgeConversation) {
     try {
       $conversationProcess = Start-WdBridgeConversationWindow `

@@ -1267,9 +1267,8 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
     $targetParameters['ManifestPath'] = $wdBridgeFleetManifest
     # Keep the same handshake generation in the Limited wrapper and both elevated calls.
     if (-not $targetParameters['RunId']) {
-        $targetParameters['RunId'] = 'wd-reboot-' + [DateTime]::UtcNow.ToString(
-            'yyyyMMddTHHmmssZ', [Globalization.CultureInfo]::InvariantCulture
-        )
+        $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ', [Globalization.CultureInfo]::InvariantCulture)
+        $targetParameters['RunId'] = 'wd-reboot-{0}-{1}' -f $stamp, [Guid]::NewGuid().ToString('N')
     }
     if (
         -not (Test-Path -LiteralPath $wdBridgeHelper -PathType Leaf) -or

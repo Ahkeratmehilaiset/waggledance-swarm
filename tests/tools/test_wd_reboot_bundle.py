@@ -8229,6 +8229,9 @@ function Test-WdWrapperAdministrator {
 }
 '@
 $body = $wrapper.Substring($start).Replace($admin.Extent.Text, $fakeAdmin)
+if ('__CASE__' -eq 'limited_auto') {
+    $body = $body.Replace('[DateTime]::UtcNow', "([DateTime]'2026-12-04T12:00:00Z').ToUniversalTime()")
+}
 $body = @(
     '$manifestPath = Join-Path ''__BUNDLE__'' ''deployment-manifest.json'''
     '$env:WD_REBOOT_EXPECTED_MANIFEST_HASH = ''__DEPLOYMENT_HASH__'''
@@ -8313,10 +8316,20 @@ $json = [pscustomobject]@{
     warnings = @($global:wdWarnings)
     targets = @($global:wdTargetModes)
 } | ConvertTo-Json -Compress -Depth 5
+if ('__CASE__' -eq 'limited_auto') {
+    & $wrapperFile -Auto -SupervisorOff
+    $at = [array]::IndexOf([object[]]$global:wdChildArguments, '-EncodedCommand')
+    $second = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($global:wdChildArguments[$at + 1]))
+    $pattern = "-RunId '([^']+)'"
+    if ([regex]::Match($child, $pattern).Groups[1].Value -ceq [regex]::Match($second, $pattern).Groups[1].Value) {
+        throw 'Two automatic restores in the same second used the same fleet directory'
+    }
+}
 [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
 """
     script = (
         script.replace("__DEPLOY__", deploy)
+        .replace("__CASE__", case)
         .replace("__ROOT__", str(tmp_path).replace("'", "''"))
         .replace("__BUNDLE__", str(bundle).replace("'", "''"))
         .replace("__ADMIN__", "$true" if administrator else "$false")
@@ -8364,7 +8377,7 @@ $json = [pscustomobject]@{
         if case == "limited_auto_worker_lanes_failed":
             assert run_ids[0] == "operator-run.01"
         else:
-            assert re.fullmatch(r"wd-reboot-\d{8}T\d{6}Z", run_ids[0])
+            assert re.fullmatch(r"wd-reboot-\d{8}T\d{6}Z-[a-f0-9]{32}", run_ids[0])
         assert child.index("-SupervisorOff -DryRun") < child.index("-SupervisorOff -Apply")
         if case in {"limited_auto_config_changed_after_child", "limited_auto_anchor_changed_after_child"}:
             assert "integrity mismatch" in observed["error"]

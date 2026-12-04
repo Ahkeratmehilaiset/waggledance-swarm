@@ -395,6 +395,17 @@ function Wait-WdWakeWaiterRequest {
         $wire = [string]$lines[0]
         $reply = ConvertFrom-Json -InputObject $wire
         if ($reply.coverage -ceq 'known') {
+            # The index may already include later appends. Only the complete
+            # request row must fit the waiter's cursor; newer controls still apply.
+            $row = $reply.result.request
+            if (($row.offset -isnot [long] -and $row.offset -isnot [int]) -or $row.offset -lt 0 -or
+                ($row.length -isnot [long] -and $row.length -isnot [int]) -or $row.length -lt 1) {
+                throw 'Invalid indexed request byte span'
+            }
+            if ($row.length -gt ($CoverOffset - $row.offset)) {
+                $answer.Reason = 'indexed request is outside the observed log prefix'
+                break
+            }
             $answer.Status = 'known'
             $answer.Wire = $wire
             break

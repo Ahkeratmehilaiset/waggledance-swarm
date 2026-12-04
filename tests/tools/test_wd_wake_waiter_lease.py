@@ -111,6 +111,15 @@ try {
     $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 30)
     Expect $got 'appended, then covered' known $false 1 '\A\z'
     if ($got.BoundaryOffset -ne $second -or ($got.Wire | ConvertFrom-Json).result.request.event.request_id -cne 'later') { throw 'wrong boundary or request' }
+    # The publisher can be ahead of the watcher's cursor. Even the final LF of
+    # the request must have passed the cursor before it can produce a wake hint.
+    foreach ($cursor in $first, ($second - 1)) {
+        $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $cursor -DeadlineTimestamp (Deadline 30)
+        Expect $got 'request past cursor' unavailable $false 1 'outside the observed log prefix'
+        if ($null -ne $got.Wire) { throw 'request beyond the cursor escaped as evidence' }
+    }
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId fixture -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 30)
+    Expect $got 'earlier request within cursor' known $false 1 '\A\z'
     # The single read is as it was.
     if ((Read-WdWakeWaiterRequest -Session $session -LogPath $env:WD_TEST_LOG -RequestId later -Revision '1' | ConvertFrom-Json).coverage -cne 'known') { throw 'single read changed' }
 

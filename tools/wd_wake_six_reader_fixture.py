@@ -6,12 +6,14 @@ canonical bridge log reader (`waggledance.core.bridge_log_reader` +
 `tools.bridge_next_action`) using six independent reader processes released at
 a common barrier.
 
-Strict scope boundary (see `docs/operations/WAKE_PARALLEL_READ_ACCEPTANCE.md`):
+Scope:
 - Purely offline on caller-supplied or temporary fixture files.
 - No runtime wiring, installation, fleet process startup, or production bridge
   reads/writes.
 - Measures offline index construction, recovery, indexed lookup, and synthetic
-  deterministic compute only; real wake queue, coalescing, native adapter
+  deterministic compute only. With concurrent append, log bytes are appended
+  before release and publication runs alongside the readers. The full-read
+  counts describe the fixture procedure. Real wake queue, coalescing, native adapter
   delivery, model turn startup, installed runtime control rechecks, and
   canonical durable reply publication are reported as explicit unknowns.
 """
@@ -26,6 +28,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+from queue import Empty
 import sys
 import tempfile
 from time import perf_counter_ns
@@ -837,16 +840,31 @@ def run_six_reader_benchmark(
     release_utc = ""
     release_ns = 0
 
+    def collect_outputs() -> None:
+        nonlocal release_utc, release_ns
+        release_utc = datetime.now(timezone.utc).isoformat()
+        release_ns = perf_counter_ns()
+        release_event.set()
+        for _ in readers:
+            try:
+                raw_outputs.append(output_queue.get(timeout=barrier_timeout_s))
+            except Empty:
+                break
+
+    failures: list[str] = []
     try:
         for reader in readers:
             reader.start()
 
         ready_lanes: set[str] = set()
         for _ in readers:
-            ready_lanes.add(str(ready_queue.get(timeout=barrier_timeout_s)))
+            try:
+                ready_lanes.add(str(ready_queue.get(timeout=barrier_timeout_s)))
+            except Empty:
+                break
         if ready_lanes != set(eligible_lanes):
-            raise RuntimeError(
-                f"barrier readiness mismatch: ready={sorted(ready_lanes)} expected={sorted(eligible_lanes)}"
+            failures.append(
+                f"barrier_readiness_mismatch: ready={sorted(ready_lanes)} expected={sorted(eligible_lanes)}"
             )
 
         if on_before_release is not None:
@@ -854,48 +872,49 @@ def run_six_reader_benchmark(
 
         if concurrent_append and requests:
             replies = [make_bound_reply(req) for req in requests]
-            with paths.log.open("ab") as stream:
-                stream.write(encode_jsonl_rows(replies))
 
-            def _publish_append() -> tuple[offline_index.Publication, float]:
-                t0 = perf_counter_ns()
-                pub = offline_index.publish(paths.index, paths.log, paths.generation)
-                return pub, (perf_counter_ns() - t0) / 1e6
+            def publish_append() -> tuple[offline_index.Publication, float]:
+                start_ns = perf_counter_ns()
+                publication = offline_index.publish(paths.index, paths.log, paths.generation)
+                return publication, (perf_counter_ns() - start_ns) / 1e6
 
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                pending_append = pool.submit(_publish_append)
-                release_utc = datetime.now(timezone.utc).isoformat()
-                release_ns = perf_counter_ns()
-                release_event.set()
-                raw_outputs = [
-                    output_queue.get(timeout=barrier_timeout_s) for _ in readers
-                ]
-                appended_pub, append_ms = pending_append.result(timeout=barrier_timeout_s)
-            post_closed = [
-                offline_index.lookup(
-                    paths.index,
-                    paths.log,
-                    paths.generation,
-                    appended_pub.boundary,
-                    request_id=req["request_id"],
-                    revision=req["payload"]["task_revision"],
-                    responder=req["to"],
-                ).closed
-                for req in requests
-            ]
-            append_info = {
-                "enabled": True,
-                "indexed_rows": appended_pub.indexed_rows,
-                "canonical_bytes_read": appended_pub.canonical_bytes_read,
-                "publish_ms": round(append_ms, 3),
-                "post_append_all_closed": all(post_closed),
-                "error": None,
-            }
+            try:
+                with paths.log.open("ab") as stream:
+                    stream.write(encode_jsonl_rows(replies))
+            except OSError as exc:
+                append_info["error"] = f"append_write_failed:{exc!r}"
+                collect_outputs()
+            else:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending_append = pool.submit(publish_append)
+                    collect_outputs()
+                    try:
+                        appended_pub, append_ms = pending_append.result(timeout=barrier_timeout_s)
+                    except Exception as exc:
+                        append_info["error"] = f"append_publish_failed:{exc!r}"
+                    else:
+                        append_info.update(
+                            indexed_rows=appended_pub.indexed_rows,
+                            canonical_bytes_read=appended_pub.canonical_bytes_read,
+                            publish_ms=round(append_ms, 3),
+                        )
+                        try:
+                            append_info["post_append_all_closed"] = all(
+                                offline_index.lookup(
+                                    paths.index,
+                                    paths.log,
+                                    paths.generation,
+                                    appended_pub.boundary,
+                                    request_id=req["request_id"],
+                                    revision=req["payload"]["task_revision"],
+                                    responder=req["to"],
+                                ).closed
+                                for req in requests
+                            )
+                        except offline_index.CoverageUnknown as exc:
+                            append_info["error"] = f"post_append_lookup_failed:{exc!r}"
         else:
-            release_utc = datetime.now(timezone.utc).isoformat()
-            release_ns = perf_counter_ns()
-            release_event.set()
-            raw_outputs = [output_queue.get(timeout=barrier_timeout_s) for _ in readers]
+            collect_outputs()
     finally:
         release_event.set()
         for reader in readers:
@@ -910,7 +929,8 @@ def run_six_reader_benchmark(
     }
     raw_by_lane = {str(item["lane"]): item for item in raw_outputs}
     observations: list[LaneObservation] = []
-    failures: list[str] = []
+    if append_info["error"] is not None:
+        failures.append(append_info["error"])
 
     for lane in eligible_lanes:
         ref = references[lane]

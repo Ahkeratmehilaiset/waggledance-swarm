@@ -20,10 +20,8 @@ from tools import wd_wake_six_reader_fixture as fixture
 def _hold_readonly_wal_shm(index_path: Path):
     """Hold a read-only SQLite connection so `-shm` stays mapped across the barrier.
 
-    Explicitly labeled open-connection test helper (not an ordinary closed-database
-    start): PR #2236 (`tools/wd_wake_offline_index.py:221`) opens readers with
-    `timeout=0`, so six processes hitting a freshly closed WAL database may hit
-    `CoverageUnknown('offline index unavailable: database is locked')`.
+    This runs an explicitly labeled open-connection scenario independently
+    of the ordinary closed-database start.
     """
     holder: dict[str, sqlite3.Connection] = {}
 
@@ -41,7 +39,7 @@ def _hold_readonly_wal_shm(index_path: Path):
 
 
 def test_ordinary_closed_database_start_accounts_for_all_six_reader_outcomes(tmp_path):
-    """Ordinary closed-database cold start counts all six reader outcomes including errors."""
+    """Ordinary closed-database cold start returns six matching results."""
     report = fixture.run_six_reader_benchmark(
         tmp_path,
         filler_rows=500,
@@ -59,30 +57,15 @@ def test_ordinary_closed_database_start_accounts_for_all_six_reader_outcomes(tmp
     assert summary["total_readers"] == 6
     assert summary["observed_readers"] == 6
     assert summary["all_six_accounted_for"] is True
-    assert summary["succeeded"] + summary["failed"] == 6
-    assert sum(summary["by_outcome_class"].values()) == 6
-    assert len(summary["failed_lanes"]) == summary["failed"]
-
+    assert summary["succeeded"] == 6
+    assert summary["failed"] == 0
+    assert summary["by_outcome_class"] == {"ok": 6}
+    assert report["fixture_lookup_passed"] is True
+    assert report["failures"] == []
     for obs in report["per_lane"]:
-        if obs["error"] is None:
-            assert obs["outcome_class"] == "ok"
-            assert obs["reference_match"] is True
-            assert obs["answer_match"] is True
-        else:
-            expected_cls = fixture.classify_reader_error(obs["error"])
-            assert obs["outcome_class"] == expected_cls
-            assert obs["outcome_class"] != "ok"
-            assert obs["reference_match"] is False
-            assert obs["lane"] in summary["failed_lanes"]
-            if "database is locked" in obs["error"].lower():
-                assert obs["outcome_class"] == "sqlite_busy_locked"
-
-    if summary["failed"] == 0:
-        assert report["fixture_lookup_passed"] is True
-        assert report["failures"] == []
-    else:
-        assert report["fixture_lookup_passed"] is False
-        assert len(report["failures"]) >= summary["failed"]
+        assert obs["error"] is None
+        assert obs["reference_match"] is True
+        assert obs["answer_match"] is True
 
 
 def test_closed_start_series_aggregates_all_trials_and_reader_outcomes(tmp_path):
@@ -99,11 +82,13 @@ def test_closed_start_series_aggregates_all_trials_and_reader_outcomes(tmp_path)
     assert series["ordinary_closed_start"] is True
     assert series["live_six_lane_acceptance"] == "unknown_offline_fixture_only"
     assert series["trials_run"] == 2
-    assert series["trials_passed"] + series["trials_failed"] == 2
-    assert series["all_trials_passed"] == (series["trials_failed"] == 0)
+    assert series["trials_passed"] == 2
+    assert series["trials_failed"] == 0
+    assert series["all_trials_passed"] is True
     assert series["total_reader_attempts"] == 12
-    assert series["total_reader_succeeded"] + series["total_reader_failed"] == 12
-    assert sum(series["by_outcome_class"].values()) == 12
+    assert series["total_reader_succeeded"] == 12
+    assert series["total_reader_failed"] == 0
+    assert series["by_outcome_class"] == {"ok": 12}
     assert len(series["per_trial"]) == 2
     for trial in series["per_trial"]:
         assert trial["reader_outcome_summary"]["all_six_accounted_for"] is True
@@ -429,13 +414,56 @@ def test_replaced_log_before_barrier_records_all_six_reader_failures(tmp_path):
     assert report["reader_outcome_summary"]["failed"] == 6
     assert report["reader_outcome_summary"]["succeeded"] == 0
     assert report["reader_outcome_summary"]["all_six_accounted_for"] is True
-    assert all(obs["error"] is not None for obs in report["per_lane"])
+    errors = [obs["error"] for obs in report["per_lane"]]
+    assert all(error and "canonical file was replaced" in error for error in errors), errors
     assert all(obs["reference_match"] is False for obs in report["per_lane"])
-    assert all(
-        obs["outcome_class"] in ("coverage_unknown_other", "sqlite_busy_locked")
-        for obs in report["per_lane"]
-    )
+    assert all(obs["outcome_class"] == "coverage_unknown_other" for obs in report["per_lane"])
     assert len(report["failures"]) >= 6
+
+
+def test_append_publish_failure_is_reported_with_reader_outcomes(tmp_path, monkeypatch):
+    publish = offline_index.publish
+    calls = 0
+
+    def fail_append(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise offline_index.CoverageUnknown("injected append publication failure")
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(offline_index, "publish", fail_append)
+    report = fixture.run_six_reader_benchmark(tmp_path, filler_rows=20)
+
+    assert report["fixture_lookup_passed"] is False
+    assert report["reader_outcome_summary"]["succeeded"] == 6
+    assert report["failures"] == [
+        "append_publish_failed:CoverageUnknown('injected append publication failure')"
+    ]
+    assert report["index_construction"]["concurrent_append"]["error"] == report["failures"][0]
+
+
+def _exit_without_observation(*args):
+    request_spec = args[4]
+    ready_queue = args[6]
+    if request_spec["lane"] == fixture.DEFAULT_LANES[0]:
+        ready_queue.put(request_spec["lane"])
+        return
+    fixture._reader_process_entry(*args)
+
+
+def test_missing_reader_observation_is_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(fixture, "_reader_process_entry", _exit_without_observation)
+    report = fixture.run_six_reader_benchmark(
+        tmp_path, filler_rows=20, concurrent_append=False, barrier_timeout_s=5.0
+    )
+
+    missing_lane = fixture.DEFAULT_LANES[0]
+    assert report["fixture_lookup_passed"] is False
+    assert report["reader_outcome_summary"]["by_outcome_class"] == {
+        "ok": 5, "missing_observation": 1
+    }
+    assert f"missing_observation:{missing_lane}" in report["failures"]
 
 
 def test_reference_mismatch_and_wrong_answer_prevent_pass():

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the fleet launcher's generation publication with an isolated bundle."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -23,7 +24,8 @@ def test_fleet_generation_precedes_consumers_and_follows_dry_run():
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows fleet launcher")
 @pytest.mark.parametrize("host", ["powershell", "pwsh"])
-def test_fleet_publishes_only_from_pinned_bundle(host, tmp_path):
+@pytest.mark.parametrize("workers_enabled", [True, False])
+def test_fleet_publishes_only_from_pinned_bundle(host, workers_enabled, tmp_path):
     executable = shutil.which(host)
     if not executable:
         pytest.skip(f"{host} unavailable")
@@ -34,6 +36,20 @@ def test_fleet_publishes_only_from_pinned_bundle(host, tmp_path):
         data = (ROOT / "tools" / name).read_bytes()
         (tools / name).write_bytes(data)
         env["WD_" + label] = hashlib.sha256(data).hexdigest().upper()
+    bundle = tools.parents[1]
+    pins = {}
+    for name in ("WdWorkerLanes.ps1", "start-wd-worker-lane.ps1", "wd-worker-lanes.json", "wd-fleet.json"):
+        data = (LAUNCHER.parent / name).read_bytes()
+        if name == "wd-worker-lanes.json":
+            config = json.loads(data)
+            config["enabled"] = workers_enabled
+            data = json.dumps(config).encode()
+        (bundle / name).write_bytes(data)
+        pins[name] = hashlib.sha256(data).hexdigest().upper()
+    manifest = json.dumps({"files": pins}).encode()
+    env["WD_WORKER_PIN"] = pins["WdWorkerLanes.ps1"]
+    (bundle / "deployment-manifest.json").write_bytes(manifest)
+    env["WD_FIXTURE_MANIFEST_HASH"] = hashlib.sha256(manifest).hexdigest()
     (tmp_path / "log").mkdir()
     script = r"""
 $ErrorActionPreference = 'Stop'
@@ -47,7 +63,11 @@ $bundle = Join-Path $env:WD_FIXTURE 'bundle'
 $guard = 'tools-bootstrap/tools/wd_wake_guard.ps1'
 $lease = 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1'
 $pins = [pscustomobject]@{$guard=$env:WD_GUARD; $lease=$env:WD_LEASE}
+$worker = 'WdWorkerLanes.ps1'
+$pins | Add-Member -NotePropertyName $worker -NotePropertyValue $env:WD_WORKER_PIN
 $boot = @{BundleRoot=$bundle; FilePins=$pins; HandshakeDirectory=(Join-Path $env:WD_FIXTURE 'run-one'); LogDirectory=(Join-Path $env:WD_FIXTURE 'log')}
+$boot.ExpectedManifestHash = $env:WD_FIXTURE_MANIFEST_HASH
+$boot.BootStartedUtc = [datetime]::UtcNow
 Initialize-WdFleetWakeGeneration @boot
 $file = Join-Path $boot.HandshakeDirectory 'wake-log-generation.json'
 $record = [IO.File]::ReadAllText($file) | ConvertFrom-Json
@@ -55,7 +75,7 @@ if ($record.generation -cnotmatch '^[0-9a-f]{32}$') {throw 'bad generation'}
 $failed = $false
 try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $true }
 if (!$failed -or ([IO.File]::ReadAllText($file)|ConvertFrom-Json).generation -cne $record.generation) {throw 'replaced an existing run'}
-foreach ($name in $guard,$lease) {
+foreach ($name in $guard,$lease,$worker) {
     $boot.HandshakeDirectory = Join-Path $env:WD_FIXTURE 'bad-run'
     $pin = $pins.$name
     $pins.$name = '0' * 64
@@ -69,3 +89,14 @@ foreach ($name in $guard,$lease) {
                           env=env, capture_output=True, text=True, timeout=40)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert list((tmp_path / "log").iterdir()) == []
+    fleet = json.loads((tmp_path / "run-one/wake-fleet.json").read_text(encoding="utf-8-sig"))
+    assert fleet["schema"] == "wd.wake-fleet.v1"
+    assert fleet["fleet_run_id"] == "run-one"
+    assert fleet["boot_started_utc"].endswith("Z")
+    expected = []
+    for name in ("wd-fleet.json", "wd-worker-lanes.json"):
+        if name == "wd-worker-lanes.json" and not workers_enabled:
+            continue
+        for lane in json.loads((bundle / name).read_bytes())["lanes"]:
+            expected.append({"agent": lane["agent"], "folder": str(Path(lane["worktree"]) / ".codex-audit")})
+    assert fleet["lanes"] == expected

@@ -36,6 +36,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $script:WdGitExecutable = ''
+$fleetBootStartedUtc = [datetime]::UtcNow
 
 function Join-WdTerminalArguments {
   param([Parameter(Mandatory)] [string[]] $Arguments)
@@ -84,6 +85,8 @@ function Initialize-WdFleetWakeGeneration {
   param(
     [Parameter(Mandatory)] [string] $BundleRoot,
     [Parameter(Mandatory)] $FilePins,
+    [Parameter(Mandatory)] [string] $ExpectedManifestHash,
+    [Parameter(Mandatory)] [datetime] $BootStartedUtc,
     [Parameter(Mandatory)] [string] $HandshakeDirectory,
     [Parameter(Mandatory)] [string] $LogDirectory
   )
@@ -93,8 +96,8 @@ function Initialize-WdFleetWakeGeneration {
   $streams = [Collections.Generic.List[IO.FileStream]]::new()
   $sha = [Security.Cryptography.SHA256]::Create()
   try {
-    foreach ($name in 'wd_wake_guard.ps1', 'wd_wake_waiter_lease.ps1') {
-      $relative = 'tools-bootstrap/tools/' + $name
+    foreach ($relative in 'tools-bootstrap/tools/wd_wake_guard.ps1',
+        'tools-bootstrap/tools/wd_wake_waiter_lease.ps1', 'WdWorkerLanes.ps1') {
       $pin = $FilePins.PSObject.Properties[$relative]
       if ($null -eq $pin -or [string]$pin.Value -cnotmatch '^[0-9A-Fa-f]{64}$') {
         throw "Missing deployment hash for $relative"
@@ -107,11 +110,28 @@ function Initialize-WdFleetWakeGeneration {
       if ($digest -ine $pin.Value) { throw "Deployment hash mismatch for $relative" }
     }
     . (Join-Path $BundleRoot 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1')
+    . (Join-Path $BundleRoot 'WdWorkerLanes.ps1')
+    $bundle = Get-WdWorkerLaneBundle -BundleRoot $BundleRoot -ExpectedManifestHash $ExpectedManifestHash
+    $lanes = @($bundle.fleet.lanes)
+    if ($bundle.enabled) { $lanes += @($bundle.lanes) }
+    $fleetRecord = [ordered]@{
+      schema = 'wd.wake-fleet.v1'
+      fleet_run_id = [IO.Path]::GetFileName($HandshakeDirectory)
+      boot_started_utc = $BootStartedUtc.ToUniversalTime().ToString('o')
+      lanes = @(foreach ($lane in $lanes) {
+        [ordered]@{ agent = $lane.agent; folder = [IO.Path]::Combine($lane.worktree, '.codex-audit') }
+      })
+    }
     [void](Assert-WdFleetPathWithoutReparse -Path $HandshakeDirectory `
       -TrustedRoot ([IO.Path]::GetPathRoot($HandshakeDirectory)) -ExpectedType Directory -AllowMissing)
     [void](New-Item -ItemType Directory -Path $HandshakeDirectory -ErrorAction Stop)
     [void](Initialize-WdWakeLogGeneration -Directory $HandshakeDirectory `
       -LogDirectory $LogDirectory -Generation ([guid]::NewGuid().ToString('N')))
+    $temp = Join-Path $HandshakeDirectory ([IO.Path]::GetRandomFileName())
+    try {
+      [IO.File]::WriteAllText($temp, ($fleetRecord | ConvertTo-Json -Compress -Depth 4))
+      [IO.File]::Move($temp, (Join-Path $HandshakeDirectory 'wake-fleet.json'))
+    } finally { [IO.File]::Delete($temp) }
   } finally {
     foreach ($stream in $streams) { $stream.Dispose() }
     $sha.Dispose()
@@ -3763,6 +3783,7 @@ try {
   }
 
   Initialize-WdFleetWakeGeneration -BundleRoot $PSScriptRoot -FilePins $deploymentAnchor.files `
+    -ExpectedManifestHash $bundleManifestAnchor -BootStartedUtc $fleetBootStartedUtc `
     -HandshakeDirectory $handshakeDirectory -LogDirectory (Split-Path -Parent $bridgeSafetyBaseline.canonical.path)
   if (-not $NoBridgeConversation) {
     try {

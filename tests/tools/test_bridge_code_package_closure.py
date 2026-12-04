@@ -437,6 +437,20 @@ def staged_mind_source(tmp_path):
     return staged
 
 
+def test_staged_wake_dispatch_reader_entrypoint(staged_mind_source):
+    entrypoints = _definition()["python_entrypoints"]
+    assert entrypoints.get("wake_dispatch_read") == "tools/wd_wake_dispatch_read.py"
+    assert "tools/wd_wake_offline_index.py" not in entrypoints.values()
+    assert (staged_mind_source / "tools/wd_wake_offline_index.py").is_file()
+    reader = staged_mind_source / entrypoints["wake_dispatch_read"]
+    run = subprocess.run(
+        [sys.executable, "-E", "-B", str(reader), "--help"],
+        cwd=staged_mind_source.parent, capture_output=True, text=True, timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    assert "--wake-generation-path" in run.stdout
+
+
 def test_staged_mind_modules_import_with_stdlib_only(staged_mind_source):
     script = (
         "import importlib, json, pathlib, sys\n"

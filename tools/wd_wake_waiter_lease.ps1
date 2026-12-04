@@ -159,6 +159,49 @@ function Open-WdWakeWaiterLease {
     } catch { $lock.Dispose(); throw }
 }
 
+# Return the reader's original JSON so PowerShell never rewrites dates or revision
+# types in the evidence. A valid unknown-coverage response also passes through.
+function Read-WdWakeWaiterRequest {
+    param(
+        [Parameter(Mandatory)]$Session,
+        [Parameter(Mandatory)]$Boundary,
+        [Parameter(Mandatory)][string]$IndexPath,
+        [Parameter(Mandatory)][string]$LogPath,
+        [Parameter(Mandatory)][string]$RequestId,
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyString()]$Revision
+    )
+    $ErrorActionPreference = 'Stop'
+    if ($Session.Lock -isnot [IO.FileStream] -or !$Session.Lock.CanWrite -or !$Session.GenerationPath) {
+        throw 'Indexed read requires an open fleet waiter'
+    }
+    if ($Boundary.log.generation -isnot [string] -or
+        ![string]::Equals($Boundary.log.generation, $Session.LogGeneration, [StringComparison]::Ordinal)) {
+        throw 'Waiter log generation mismatch'
+    }
+    if (Test-WdWakeWaiterStop $Session) { throw [OperationCanceledException]::new('Fleet stop requested') }
+    if (!$env:WD_BRIDGE_PYTHON_WRAPPER -or $env:WD_REBOOT_EXPECTED_MANIFEST_HASH -notmatch '^[a-f0-9]{64}$') {
+        throw 'Missing launcher wrapper or manifest anchor'
+    }
+    $json = ConvertTo-Json -InputObject @{boundary=$Boundary; revision=$Revision} -Compress -Depth 12
+    $token = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+    $arguments = @('--index', $IndexPath, '--log', $LogPath, '--wake-generation-path', $Session.GenerationPath,
+        '--lookup-json-base64', $token, '--request-id', $RequestId, '--responder', $Session.Agent)
+    $lines = @(& $env:WD_BRIDGE_PYTHON_WRAPPER tools/wd_wake_dispatch_read.py @arguments)
+    $code = $LASTEXITCODE
+    if (Test-WdWakeWaiterStop $Session) { throw [OperationCanceledException]::new('Fleet stop requested') }
+    if ($code -notin 0,1 -or $lines.Count -ne 1 -or $lines[0] -isnot [string]) {
+        throw "Unexpected indexed reader output (exit $code)"
+    }
+    $reply = ConvertFrom-Json -InputObject $lines[0]
+    if ($reply.schema -cne 'wd.wake-dispatch-read.v1' -or $reply.authority_effect -cne 'none' -or
+        ($code -eq 1 -and ($reply.coverage -cne 'unknown' -or $null -ne $reply.result -or !$reply.reason)) -or
+        ($code -eq 0 -and ($reply.coverage -cne 'known' -or $null -eq $reply.result -or
+            $reply.query.request_id -cne $RequestId -or $reply.query.responder -cne $Session.Agent))) {
+        throw 'Unexpected indexed reader response'
+    }
+    return $lines[0]
+}
+
 function Write-WdWakeWaiterLease {
     param(
         [Parameter(Mandatory)]$Session,

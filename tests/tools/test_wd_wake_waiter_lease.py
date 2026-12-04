@@ -6,11 +6,73 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+from dataclasses import asdict
 
 import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows fleet waiter")
+@pytest.mark.parametrize("host", ["powershell", "pwsh"])
+def test_fleet_waiter_reads_pinned_request(host, tmp_path):
+    from tools.wd_wake_offline_index import publish
+
+    executable = shutil.which(host)
+    if not executable:
+        pytest.skip(f"{host} unavailable")
+    lane, run = tmp_path / "lane", tmp_path / "run-1"
+    lane.mkdir()
+    run.mkdir()
+    agent = "test-lane"
+    (run / "wake-fleet.json").write_text(json.dumps({
+        "schema": "wd.wake-fleet.v1", "fleet_run_id": run.name,
+        "lanes": [{"agent": agent, "folder": str(lane)}],
+    }))
+    generation = run / "wake-log-generation.json"
+    generation.write_text(json.dumps({"generation": "d" * 32}))
+    log, db = tmp_path / "events.jsonl", tmp_path / "capture.sqlite"
+    log.write_text(json.dumps({
+        "agent": "operator", "to": agent, "type": "message", "status": "requested",
+        "task_id": "test/read", "request_id": "fixture", "request_digest": "a" * 64,
+        "expected_responders": {agent: {"agent_uuid": "uuid", "session_id": "s", "run_id": "r"}},
+        "ts_utc": "2026-12-03T11:00:00Z", "payload": {"task_revision": "1"},
+    }) + "\n")
+    boundary = publish(db, log, generation).boundary
+    wrapper = tmp_path / "wrapper.ps1"
+    wrapper.write_text("""
+if ($args[0] -cne 'tools/wd_wake_dispatch_read.py') { throw 'Unexpected entry point' }
+& $env:WD_TEST_PYTHON @args
+if ($env:WD_TEST_STOP) { Request-WdWakeWaiterStop $env:WD_RUN 'run-1' }
+""")
+    script = r"""
+$ErrorActionPreference = 'Stop'
+. ./tools/wd_wake_waiter_lease.ps1
+$session = Open-WdWakeWaiterLease -Directory $env:WD_LANE -FleetDirectory $env:WD_RUN -FleetRunId run-1 -Agent test-lane -SessionGeneration s
+try {
+    $read = @{Session=$session; Boundary=($env:WD_TEST_BOUNDARY | ConvertFrom-Json); IndexPath=$env:WD_TEST_DB; LogPath=$env:WD_TEST_LOG; RequestId='fixture'}
+    $wire = Read-WdWakeWaiterRequest @read -Revision '1' | ConvertFrom-Json
+    if ($wire.coverage -cne 'known' -or $wire.result.request.event.request_id -cne 'fixture') { throw 'Expected request' }
+    $wire = Read-WdWakeWaiterRequest @read -Revision 1 | ConvertFrom-Json
+    if ($wire.coverage -cne 'unknown' -or $null -ne $wire.result) { throw 'Revision type lost' }
+    $read.Boundary.log.generation = 'e' * 32
+    try { Read-WdWakeWaiterRequest @read -Revision '1'; throw 'Stale boundary accepted' }
+    catch { if ($_.Exception.Message -notmatch 'generation mismatch') { throw } }
+    $read.Boundary.log.generation = $session.LogGeneration
+    $env:WD_TEST_STOP = '1'
+    try { Read-WdWakeWaiterRequest @read -Revision '1'; throw 'Stop during read ignored' }
+    catch [OperationCanceledException] {}
+} finally { $session.Lock.Dispose() }
+"""
+    proc = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script],
+                          cwd=ROOT, env={**os.environ, "WD_BRIDGE_PYTHON_WRAPPER": str(wrapper),
+                          "WD_REBOOT_EXPECTED_MANIFEST_HASH": "b" * 64,
+                          "WD_TEST_PYTHON": sys.executable, "WD_TEST_STOP": "", "WD_LANE": str(lane),
+                          "WD_RUN": str(run), "WD_TEST_BOUNDARY": json.dumps(asdict(boundary)),
+                          "WD_TEST_DB": str(db), "WD_TEST_LOG": str(log)}, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows waiter lock")

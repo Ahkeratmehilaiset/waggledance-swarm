@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BUSL-1.1
 """Run the dispatch reader against synthetic published boundaries."""
 
+import base64
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
@@ -28,44 +29,61 @@ def _append(log, event):
 
 
 @pytest.fixture()
-def capture(tmp_path):
+def capture(tmp_path, request):
     db = tmp_path / "capture.sqlite"
     log = tmp_path / "events.jsonl"
     private = tmp_path / "wake"
     private.mkdir()
     generation = private / "wake-log-generation.json"
     generation.write_text('{"generation":"fixture-g1"}', encoding="utf-8")
-    request = {
+    revision = getattr(request, "param", 1)
+    event = {
         "agent": "operator", **_identity("operator"), "to": RESPONDER,
         "type": "message", "status": "requested", "task_id": "fixture/dispatch",
         "ts_utc": "2026-12-03T11:00:00Z", "request_id": REQUEST_ID,
         "request_digest": "a" * 64, "expected_responders": {RESPONDER: _identity(RESPONDER)},
-        "payload": {"task_revision": 1, "nonce": "fixture-nonce"},
+        "payload": {"task_revision": revision, "nonce": "fixture-nonce"},
     }
-    _append(log, request)
+    _append(log, event)
     paths = (db, log, generation)
-    return paths, index.publish(*paths).boundary, request
+    return paths, index.publish(*paths).boundary, event
 
 
-def _run(paths, boundary, *, request_id=REQUEST_ID, revision_json="1", responder=RESPONDER):
+def _invoke(paths, *lookup_args, request_id=REQUEST_ID, responder=RESPONDER):
     db, log, generation = paths
-    boundary_json = boundary if isinstance(boundary, str) else json.dumps(asdict(boundary))
-    completed = subprocess.run(
+    return subprocess.run(
         [
             sys.executable, "-B", str(SCRIPT),
             "--index", str(db), "--log", str(log),
             "--wake-generation-path", str(generation),
-            "--boundary-json", boundary_json, "--request-id", request_id,
-            "--revision-json", revision_json, "--responder", responder,
+            "--request-id", request_id, "--responder", responder, *lookup_args,
         ],
         cwd=ROOT, capture_output=True, encoding="utf-8", timeout=15, check=False,
     )
+
+
+def _result(completed):
     assert not completed.stderr, completed.stderr
     wire = json.loads(completed.stdout)
     assert wire["schema"] == "wd.wake-dispatch-read.v1"
     assert wire["authority_effect"] == "none"
     return completed.returncode, wire
 
+
+def _run(paths, boundary, *, request_id=REQUEST_ID, revision_json="1", responder=RESPONDER):
+    boundary_json = boundary if isinstance(boundary, str) else json.dumps(asdict(boundary))
+    return _result(_invoke(
+        paths, "--boundary-json", boundary_json, "--revision-json", revision_json,
+        request_id=request_id, responder=responder,
+    ))
+
+
+def _encode_lookup(raw):
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _lookup_json(boundary, revision):
+    return json.dumps({"boundary": asdict(boundary), "revision": revision}, ensure_ascii=False).encode("utf-8")
 
 def test_bound_read_preserves_boundary_closure_controls_and_queue(capture):
     paths, boundary, request = capture
@@ -152,3 +170,68 @@ def test_unknown_does_not_report_absence_or_open_state(capture, change):
     assert wire["coverage"] == "unknown"
     assert wire["result"] is None
     assert wire["reason"]
+
+@pytest.mark.parametrize("capture", ['vaihe "kaksi" ä', None, True, 1], indirect=True)
+def test_base64_typed_revision_matches_legacy_and_keeps_inputs(capture):
+    paths, boundary, event = capture
+    revision = event["payload"]["task_revision"]
+    before = {path: path.read_bytes() for path in paths}
+    token = _encode_lookup(_lookup_json(boundary, revision))
+    wire = _result(_invoke(paths, "--lookup-json-base64", token))
+    assert wire == _run(paths, boundary, revision_json=json.dumps(revision))
+    assert wire[0] == 0
+    assert type(wire[1]["query"]["revision"]) is type(revision)
+    assert wire[1]["query"]["revision"] == revision
+    assert {path: path.read_bytes() for path in paths} == before
+
+
+def test_base64_accepts_exact_size_bound(capture):
+    paths, boundary, _ = capture
+    raw = _lookup_json(boundary, 1)
+    token = _encode_lookup(raw.ljust(12288))
+    assert len(token) == 16384
+    code, wire = _result(_invoke(paths, "--lookup-json-base64", token))
+    assert code == 0
+    assert wire["coverage"] == "known"
+
+
+@pytest.mark.parametrize("raw", [
+    b"\xff",
+    b'\xef\xbb\xbf{"boundary":{},"revision":null}',
+    b"{",
+    b'{"boundary":{},"revision":1,"revision":true}',
+    b'{"boundary":{}}',
+    b'{"boundary":{},"revision":1,"unexpected":true}',
+    b'{"boundary":{},"revision":[]}',
+    b'{"boundary":null,"revision":1}',
+])
+def test_invalid_base64_json_has_unknown_coverage(capture, raw):
+    paths, _, _ = capture
+    code, wire = _result(_invoke(paths, "--lookup-json-base64", _encode_lookup(raw)))
+    assert code == 1
+    assert wire["coverage"] == "unknown"
+    assert wire["result"] is None
+
+
+@pytest.mark.parametrize("token", ["", "a_--", "AB==", "AA==\n", "A" * 16385])
+def test_invalid_base64_transport_has_unknown_coverage(capture, token):
+    paths, _, _ = capture
+    code, wire = _result(_invoke(paths, "--lookup-json-base64", token))
+    assert code == 1
+    assert wire["coverage"] == "unknown"
+    assert wire["result"] is None
+
+
+@pytest.mark.parametrize("lookup_args", [
+    (),
+    ("--boundary-json", "{}"),
+    ("--revision-json", "1"),
+    ("--lookup-json-base64", "AAAA", "--boundary-json", "{}"),
+    ("--lookup-json-base64", "AAAA", "--revision-json", "1"),
+])
+def test_mixed_and_partial_lookup_arguments_report_usage(capture, lookup_args):
+    paths, _, _ = capture
+    completed = _invoke(paths, *lookup_args)
+    assert completed.returncode == 2
+    assert not completed.stdout
+    assert "usage:" in completed.stderr

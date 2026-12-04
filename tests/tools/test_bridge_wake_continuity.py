@@ -1,7 +1,12 @@
 """Awaited outcomes must survive an accidentally informational envelope."""
+import hashlib
 import json
 import os
+import shutil
 import subprocess
+import sys
+import time
+from dataclasses import asdict
 
 import pytest
 
@@ -36,3 +41,183 @@ def test_actual_watcher_informational_result(tmp_path, ps, kind, status, wakes):
         env=dict(os.environ, WAGGLE_BRIDGE_WAKE_ENABLED='1'))
     assert result.returncode == 0, result.stderr
     assert (tmp_path / 'wake_codex-lead-1').exists() is wakes
+
+
+
+@pytest.fixture
+def indexed_watcher(tmp_path):
+    """Private bundle, real lease, and real Python index/dispatch behind a pinned test wrapper."""
+    from tools.wd_wake_first_publication import publish_first
+
+    bundle = tmp_path / ('1' * 40)
+    code = bundle / 'tools-bootstrap'
+    bridge_bin = code / '.agent-bridge/bin'
+    shutil.copytree(ROOT / '.agent-bridge/bin', bridge_bin)
+    (code / 'tools').mkdir()
+    lease = code / 'tools/wd_wake_waiter_lease.ps1'
+    guard = code / 'tools/wd_wake_guard.ps1'
+    for path in (lease, guard):
+        shutil.copyfile(ROOT / 'tools' / path.name, path)
+    wrapper = bundle / 'Invoke-WdBridgePython.ps1'
+    wrapper.write_text(
+        "if ($args[0] -cne 'tools/wd_wake_dispatch_read.py') { throw 'Unexpected test tool' }\n"
+        "$dispatch = @($args | Select-Object -Skip 1)\n"
+        "$wire = & $env:FIXTURE_PYTHON -B $env:FIXTURE_DISPATCH @dispatch\n"
+        "if ($env:FIXTURE_ROW_OFFSET -and $LASTEXITCODE -eq 0) {\n"
+        "    $options = @{}\n"
+        "    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $options.DateKind = 'String' }\n"
+        "    $reply = ConvertFrom-Json -InputObject $wire @options\n"
+        "    $reply.result.request.offset = [long]$env:FIXTURE_ROW_OFFSET\n"
+        "    $reply | ConvertTo-Json -Depth 32 -Compress\n"
+        "} else { $wire }\n",
+        encoding='ascii',
+    )
+    watch = bridge_bin / 'Watch-Bridge.ps1'
+    manifest = bundle / 'deployment-manifest.json'
+    pins = {path.relative_to(bundle).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (watch, lease, guard, wrapper)}
+    manifest.write_text(json.dumps({'schema_version': 1, 'files': pins}), encoding='ascii')
+
+    runtime = tmp_path / 'runtime'
+    log = runtime / 'shared/events.jsonl'
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b'{"type":"fixture"}\n')
+    fleet, lane = tmp_path / 'run-1', tmp_path / 'lane'
+    fleet.mkdir()
+    lane.mkdir()
+    agent, generation = 'codex-lead-1', 'd' * 32
+    generation_path = fleet / 'wake-log-generation.json'
+    generation_path.write_text(json.dumps({'generation': generation}), encoding='ascii')
+    (fleet / 'wake-fleet.json').write_text(json.dumps({
+        'schema': 'wd.wake-fleet.v1', 'fleet_run_id': fleet.name,
+        'lanes': [{'agent': agent, 'folder': str(lane)}],
+    }), encoding='utf-8')
+    ready = tmp_path / 'watch-ready.txt'
+    request = {
+        'agent': 'operator', 'agent_uuid': 'operator-uuid', 'session_id': 'operator-s',
+        'run_id': 'operator-r', 'to': agent, 'type': 'message', 'status': 'requested',
+        'task_id': 'fixture/indexed-watch', 'request_id': 'request-exact', 'request_digest': 'a' * 64,
+        'payload': {'task_revision': 0, 'nonce': 'fixture'},
+        'expected_responders': {agent: {'agent_uuid': 'uuid', 'session_id': 's', 'run_id': 'r'}},
+        'ts_utc': '2026-12-03T11:00:00Z',
+    }
+    publish_first(fleet, log)
+    with log.open('ab') as stream:
+        stream.write(json.dumps(request).encode('ascii') + b'\n')
+
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.upper().startswith(('WD_BRIDGE_', 'AGENT_BRIDGE_'))
+                   and key.upper() != 'PSMODULEPATH'}
+    environment.update(
+        WAGGLE_BRIDGE_WAKE_ENABLED='1',
+        WD_BRIDGE_BUNDLE_ROOT=str(bundle),
+        WD_BRIDGE_PYTHON_WRAPPER=str(wrapper),
+        WD_REBOOT_EXPECTED_MANIFEST_HASH=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+        FIXTURE_PYTHON=sys.executable,
+        FIXTURE_DISPATCH=str(ROOT / 'tools/wd_wake_dispatch_read.py'),
+    )
+    options = [
+        '-NoProfile', '-NonInteractive', '-File', str(watch),
+        '-Agent', agent, '-RuntimeRoot', str(runtime), '-ReadyPath', str(ready),
+        '-StartLineCount', '0', '-MaxIterations', '1', '-PollIntervalMs', '1', '-DebounceMs', '1',
+        '-WakeFleetDirectory', str(fleet), '-WakeLaneDirectory', str(lane),
+        '-WakeFleetRunId', fleet.name, '-WakeLogGeneration', generation, '-WakeSessionGeneration', 'session-1',
+    ]
+    return options, environment, log, fleet, lane, ready, runtime / f'wake_{agent}'
+
+
+def _advance_indexed_watcher(fleet, log):
+    from tools.wd_wake_offline_index import publish
+
+    publication = publish(fleet / 'wake-index/index.sqlite', log, fleet / 'wake-log-generation.json')
+    state = {
+        'schema': 'wd.wake-index-state.v1', 'fleet_run_id': fleet.name,
+        'generation': publication.boundary.log.generation,
+        'publisher_pid': os.getpid(), 'state': 'ready', 'boundary': asdict(publication.boundary),
+    }
+    pending = fleet / 'wake-index/fixture-state.tmp'
+    pending.write_text(json.dumps(state), encoding='ascii')
+    pending.replace(fleet / 'wake-index/state.json')
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_indexed_watcher_delivers_after_covering_publication(ps, indexed_watcher):
+    options, environment, log, fleet, lane, ready, marker = indexed_watcher
+    process = subprocess.Popen(
+        [ps, *options, '-WakeReadBudgetMilliseconds', '8000'],
+        env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    with process:
+        try:
+            until = time.monotonic() + 10
+            while not ready.exists() and process.poll() is None and time.monotonic() < until:
+                time.sleep(0.02)
+            assert ready.exists()
+            assert not marker.exists()
+            _advance_indexed_watcher(fleet, log)
+            stdout, stderr = process.communicate(timeout=12)
+            assert process.returncode == 0, stdout + stderr
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+    observation = json.loads(marker.read_text(encoding='utf-8-sig'))
+    assert [row['request_id'] for row in observation['requests']] == ['request-exact']
+    assert json.loads((lane / 'wake-waiter-lease.json').read_text())['state'] == 'ended'
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('case,error', [
+    ('deadline', 'committed boundary'),
+    ('generation', 'log generation mismatch'),
+    ('pin', 'pin mismatch'),
+    ('past-cover', 'indexed request is outside the observed log prefix'),
+])
+def test_indexed_watcher_holds_unverified_requests(ps, indexed_watcher, case, error):
+    options, environment, log, fleet, lane, ready, marker = indexed_watcher
+    if case == 'generation':
+        options[options.index('-WakeLogGeneration') + 1] = 'e' * 32
+    elif case == 'pin':
+        with open(environment['WD_BRIDGE_PYTHON_WRAPPER'], 'a', encoding='ascii') as stream:
+            stream.write('# damaged pin\n')
+    elif case == 'past-cover':
+        _advance_indexed_watcher(fleet, log)
+        environment['FIXTURE_ROW_OFFSET'] = str(log.stat().st_size)
+
+    canonical = log.read_bytes()
+    budget = '200' if case == 'deadline' else '8000'
+    result = subprocess.run(
+        [ps, *options, '-WakeReadBudgetMilliseconds', budget], env=environment,
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode != 0 and error in result.stderr, result.stdout + result.stderr
+    assert not marker.exists()
+    assert log.read_bytes() == canonical
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_indexed_watcher_skips_exact_already_answered_request(ps, indexed_watcher):
+    options, environment, log, fleet, _, _, marker = indexed_watcher
+    request = json.loads(log.read_bytes().splitlines()[-1])
+    reply = {
+        'agent': request['to'], **request['expected_responders'][request['to']], 'to': request['agent'],
+        'type': 'message', 'status': 'answered', 'task_id': request['task_id'],
+        'ts_utc': '2026-12-03T11:01:00Z', 'in_reply_to_request_id': request['request_id'],
+        'in_reply_to_request_digest': request['request_digest'],
+        'in_reply_to_requester': {key: request[key] for key in ('agent', 'agent_uuid', 'session_id', 'run_id')},
+        'payload': request['payload'],
+    }
+    with log.open('ab') as stream:
+        stream.write(json.dumps(reply).encode('ascii') + b'\n')
+    _advance_indexed_watcher(fleet, log)
+    canonical = log.read_bytes()
+    result = subprocess.run(
+        [ps, *options, '-WakeReadBudgetMilliseconds', '8000'], env=environment,
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not marker.exists()
+    assert log.read_bytes() == canonical

@@ -22,6 +22,11 @@
     PowerShell 5.1's job/runspace boundaries cleanly. Background-job
     integration lives in Start-AgentBridgeSession.ps1.
 
+    The indexed waiter option uses the pinned fleet lease and lookup before
+    signalling bound requests. One observed page supplies the complete-prefix
+    offset and one monotonic read deadline. An unavailable indexed read stops
+    the watcher visibly before emitting that page's wake marker.
+
     Toggle: respects $env:WAGGLE_BRIDGE_WAKE_ENABLED. Watcher exits
     immediately if set to '0'.
 
@@ -40,7 +45,7 @@
 .PARAMETER ReadyPath
     Test/diagnostic hook: write a marker after the initial baseline is ready.
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Legacy')]
 param(
     [Parameter(Mandatory)]
     [ValidateScript({ $_ -cmatch '^[a-z][a-z0-9_-]{1,32}$' })]
@@ -59,7 +64,16 @@ param(
 
     [string] $RuntimeRoot = '',
 
-    [string] $ReadyPath = ''
+    [string] $ReadyPath = '',
+
+    [Parameter(Mandatory, ParameterSetName='Indexed')][string] $WakeFleetDirectory,
+    [Parameter(Mandatory, ParameterSetName='Indexed')][string] $WakeLaneDirectory,
+    [Parameter(Mandatory, ParameterSetName='Indexed')][string] $WakeFleetRunId,
+    [Parameter(Mandatory, ParameterSetName='Indexed')][ValidatePattern('^[0-9a-f]{32}$')]
+    [string] $WakeLogGeneration,
+    [Parameter(Mandatory, ParameterSetName='Indexed')][string] $WakeSessionGeneration,
+    [Parameter(ParameterSetName='Indexed')][ValidateRange(1,10000)]
+    [int] $WakeReadBudgetMilliseconds = 8000
 )
 
 $ErrorActionPreference = 'Stop'
@@ -114,70 +128,179 @@ function Test-IsTargeted {
     return ($targets -contains $WatchedAgent -and (Test-BridgeWakeEligible $Event))
 }
 
-# Establish a stable identity-bound baseline so replacement cannot masquerade
-# as an append with a coincidentally larger byte length.
-$cursor = $null
-if ($StartLineCount -ge 0) {
-    $cursor = Resolve-BridgeCursorForLineCount -Path $eventsPath `
-        -LineCount ([int64]$StartLineCount)
-} else {
-    $baseline = Read-BridgeEventTail -Path $eventsPath -MaxLines 1
-    if ($baseline.status -in @('BLOCKED','RETRY')) {
-        throw "Watch-Bridge: baseline unavailable: $($baseline.reason)"
+function Get-VerifiedWakeWaiterPath {
+    $anchor = [string]$env:WD_REBOOT_EXPECTED_MANIFEST_HASH
+    if ($anchor -notmatch '\A[0-9a-f]{64}\z' -or
+        [string]$env:WD_BRIDGE_BUNDLE_ROOT -notmatch '\A[A-Za-z]:[\\/]') {
+        throw 'Indexed wake requires a launcher bundle and external manifest anchor'
     }
-    $cursor = $baseline.candidate_cursor
+    $bundle = [IO.Path]::GetFullPath($env:WD_BRIDGE_BUNDLE_ROOT).TrimEnd('\')
+    if ($PSScriptRoot -ine (Join-Path $bundle 'tools-bootstrap/.agent-bridge/bin') -or
+        $env:WD_BRIDGE_PYTHON_WRAPPER -ine (Join-Path $bundle 'Invoke-WdBridgePython.ps1')) {
+        throw 'Indexed wake requires the installed watcher and bridge wrapper'
+    }
+
+    $manifestPath = Join-Path $bundle 'deployment-manifest.json'
+    $stream = [IO.File]::Open($manifestPath, 'Open', 'Read', 'Read')
+    try {
+        $size = $stream.Length
+        if ($size -lt 1 -or $size -gt 4194304) { throw 'Invalid indexed wake manifest size' }
+        $reader = [IO.BinaryReader]::new($stream)
+        try { $bytes = $reader.ReadBytes([int]$size) } finally { $reader.Dispose() }
+        if ($bytes.Length -ne $size) { throw 'Truncated indexed wake manifest' }
+    } finally { $stream.Dispose() }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') }
+    finally { $sha.Dispose() }
+    if ($hash -ine $anchor) { throw 'Indexed wake manifest anchor mismatch' }
+    $manifest = ([Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)) | ConvertFrom-Json
+    if ($manifest.schema_version -ne 1 -or $manifest.files -isnot [pscustomobject]) {
+        throw 'Invalid indexed wake deployment manifest'
+    }
+
+    $lease = 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1'
+    foreach ($relative in @('tools-bootstrap/.agent-bridge/bin/Watch-Bridge.ps1',
+            $lease, 'tools-bootstrap/tools/wd_wake_guard.ps1', 'Invoke-WdBridgePython.ps1')) {
+        $pin = $manifest.files.PSObject.Properties[$relative]
+        $item = Join-Path $bundle $relative
+        if ($null -eq $pin -or $pin.Value -isnot [string] -or
+            (Get-FileHash -LiteralPath $item -Algorithm SHA256).Hash -ine $pin.Value) {
+            throw "Indexed wake pin mismatch for $relative"
+        }
+    }
+    return Join-Path $bundle $lease
 }
 
-if ($ReadyPath) {
-    Set-Content -LiteralPath $ReadyPath `
-        -Value ([datetime]::UtcNow.ToString('o')) `
-        -Encoding UTF8 -NoNewline -Force -ErrorAction Stop
+function Test-IndexedWakeRequest {
+    param($Session, $Event, $Cursor, [string] $LogPath, [long] $DeadlineTimestamp)
+    $id = Get-BridgeContractField $Event 'request_id'
+    if ($null -eq $id -or -not (Test-BridgeRequestLikeEvent $Event)) { return $true }
+    $digest = Get-BridgeContractField $Event 'request_digest'
+    $revision = Get-BridgeContractField $Event 'task_revision'
+    if ($id -isnot [string] -or !$id -or $digest -isnot [string] -or $digest -cnotmatch '\A[0-9a-f]{64}\z' -or
+        ($null -ne $revision -and $revision -isnot [string] -and $revision -isnot [int] -and
+            $revision -isnot [long] -and $revision -isnot [bool])) {
+        throw 'Invalid canonical wake request binding'
+    }
+    if ($null -eq $Cursor -or $Cursor.offset -lt 1 -or $Cursor.file_identity -isnot [string] -or !$Cursor.file_identity) {
+        throw 'Indexed wake requires a canonical complete-prefix cursor'
+    }
+    $readOptions = @{Session=$Session; LogPath=$LogPath; RequestId=$id; Revision=$revision
+        CoverOffset=$Cursor.offset; DeadlineTimestamp=$DeadlineTimestamp}
+    $read = Wait-WdWakeWaiterRequest @readOptions
+    if ($read.Status -cne 'known') { throw "Indexed wake request unavailable: $($read.Reason)" }
+
+    $json = @{ErrorAction='Stop'}
+    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $json.DateKind = 'String' }
+    $wire = ConvertFrom-Json -InputObject $read.Wire @json
+    $covered = $wire.result.boundary.log
+    $row = $wire.result.request
+    if ($covered.file_identity -cne $Cursor.file_identity -or $covered.generation -cne $Session.LogGeneration -or
+        $covered.offset -lt $Cursor.offset -or
+        ($row.offset -isnot [int] -and $row.offset -isnot [long]) -or $row.offset -lt 0 -or
+        ($row.length -isnot [int] -and $row.length -isnot [long]) -or $row.length -lt 1 -or
+        $row.length -gt $Cursor.offset -or $row.offset -gt ($Cursor.offset - $row.length) -or
+        (ConvertTo-BridgeContractJson $wire.query.revision) -cne (ConvertTo-BridgeContractJson $revision) -or
+        (ConvertTo-BridgeContractJson $wire.result.request.event) -cne (ConvertTo-BridgeContractJson $Event) -or
+        $wire.result.closed -isnot [bool]) {
+        throw 'Indexed wake evidence conflicts with the canonical request observation'
+    }
+    # The marker is a delivery hint. The receiving turn still checks current controls.
+    return -not $wire.result.closed
 }
 
-$iteration = 0
-$seenWakeEvents=New-Object 'Collections.Generic.HashSet[string]'
-$seenWakeOrder=New-Object 'Collections.Generic.Queue[string]'
-while ($MaxIterations -le 0 -or $iteration -lt $MaxIterations) {
-    $iteration++
-    Start-Sleep -Milliseconds $PollIntervalMs
+$waiter = $null
+if ($PSCmdlet.ParameterSetName -ceq 'Indexed') {
+    . (Get-VerifiedWakeWaiterPath)
+    $waiterOptions = @{Directory=$WakeLaneDirectory; Agent=$Agent; FleetRunId=$WakeFleetRunId
+        SessionGeneration=$WakeSessionGeneration; FleetDirectory=$WakeFleetDirectory}
+    $waiter = Open-WdWakeWaiterLease @waiterOptions
+    if ($null -eq $waiter) { throw 'Indexed wake lane already has a waiter' }
+}
+try {
+    if ($null -ne $waiter) {
+        if ($waiter.LogGeneration -cne $WakeLogGeneration) { throw 'Indexed wake log generation mismatch' }
+        Write-WdWakeWaiterLease -Session $waiter -State waiting -Cursor $null -PrintedIds @()
+    }
+    # Establish a stable identity-bound baseline so replacement cannot masquerade
+    # as an append with a coincidentally larger byte length.
+    $cursor = $null
+    if ($StartLineCount -ge 0) {
+        $cursor = Resolve-BridgeCursorForLineCount -Path $eventsPath `
+            -LineCount ([int64]$StartLineCount)
+    } else {
+        $baseline = Read-BridgeEventTail -Path $eventsPath -MaxLines 1
+        if ($baseline.status -in @('BLOCKED','RETRY')) {
+            throw "Watch-Bridge: baseline unavailable: $($baseline.reason)"
+        }
+        $cursor = $baseline.candidate_cursor
+    }
 
-    $result = Read-BridgeEventDelta -Path $eventsPath -Cursor $cursor
-    if ($result.status -ceq 'RETRY') {
-        throw "Watch-Bridge: bridge read retry required: $($result.reason)"
+    if ($ReadyPath) {
+        Set-Content -LiteralPath $ReadyPath `
+            -Value ([datetime]::UtcNow.ToString('o')) `
+            -Encoding UTF8 -NoNewline -Force -ErrorAction Stop
     }
-    if ($result.status -ceq 'BLOCKED') {
-        throw "Watch-Bridge: bridge read blocked: $($result.reason)"
-    }
-    if ($result.status -ne 'OK') {
-        if ($null -eq $cursor -and $null -ne $result.candidate_cursor) {
+
+    $iteration = 0
+    $seenWakeEvents=New-Object 'Collections.Generic.HashSet[string]'
+    $seenWakeOrder=New-Object 'Collections.Generic.Queue[string]'
+    while ($MaxIterations -le 0 -or $iteration -lt $MaxIterations) {
+        $iteration++
+        if ($null -ne $waiter -and (Test-WdWakeWaiterStop $waiter)) { break }
+        Start-Sleep -Milliseconds $PollIntervalMs
+
+        $result = Read-BridgeEventDelta -Path $eventsPath -Cursor $cursor
+        if ($result.status -ceq 'RETRY') {
+            throw "Watch-Bridge: bridge read retry required: $($result.reason)"
+        }
+        if ($result.status -ceq 'BLOCKED') {
+            throw "Watch-Bridge: bridge read blocked: $($result.reason)"
+        }
+        if ($result.status -ne 'OK') {
+            if ($null -eq $cursor -and $null -ne $result.candidate_cursor) {
+                $cursor = $result.candidate_cursor
+            }
+            continue
+        }
+
+        $shouldWake = $false
+        $wakeEvents=[Collections.Generic.List[object]]::new()
+        $deadline = if ($null -ne $waiter) {
+            [Diagnostics.Stopwatch]::GetTimestamp() +
+                [long][Math]::Ceiling($WakeReadBudgetMilliseconds * [Diagnostics.Stopwatch]::Frequency / 1000.0)
+        }
+        foreach ($ev in @($result.rows)) {
+            if (Test-IsTargeted -Event $ev -WatchedAgent $Agent) {
+                # Dedupe only an identical immutable event, not task IDs or payload
+                # similarity. A new revision, late answer or correction still wakes.
+                $hasher=[Security.Cryptography.SHA256]::Create()
+                try { $eventKey=[BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes((ConvertTo-BridgeContractJson $ev)))) }
+                finally { $hasher.Dispose() }
+                if (-not $seenWakeEvents.Add($eventKey)) { continue }
+                $seenWakeOrder.Enqueue($eventKey)
+                if ($seenWakeOrder.Count -gt 4096) { [void]$seenWakeEvents.Remove($seenWakeOrder.Dequeue()) }
+                if ($null -ne $waiter -and
+                    -not (Test-IndexedWakeRequest $waiter $ev $result.candidate_cursor $eventsPath $deadline)) { continue }
+                $shouldWake = $true
+                $wakeEvents.Add($ev)
+                try { Write-BridgeStageObservation -BridgeRoot $bridgeRoot -Stage watcher_seen -Request $ev -Target $Agent }
+                catch { Write-Warning ('Watcher latency observation unavailable: ' + $_.Exception.Message) }
+            }
+        }
+        if ($shouldWake) {
+            if ($null -ne $waiter -and (Test-WdWakeWaiterStop $waiter)) { break }
+            Write-BridgeWakeObservation -Path $wakePath -Events @($wakeEvents)
+            $cursor = $result.candidate_cursor
+            Start-Sleep -Milliseconds $DebounceMs
+        } else {
             $cursor = $result.candidate_cursor
         }
-        continue
     }
-
-    $shouldWake = $false
-    $wakeEvents=[Collections.Generic.List[object]]::new()
-    foreach ($ev in @($result.rows)) {
-        if (Test-IsTargeted -Event $ev -WatchedAgent $Agent) {
-            # Dedupe only an identical immutable event, not task IDs or payload
-            # similarity. A new revision, late answer or correction still wakes.
-            $hasher=[Security.Cryptography.SHA256]::Create()
-            try { $eventKey=[BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes((ConvertTo-BridgeContractJson $ev)))) }
-            finally { $hasher.Dispose() }
-            if (-not $seenWakeEvents.Add($eventKey)) { continue }
-            $seenWakeOrder.Enqueue($eventKey)
-            if ($seenWakeOrder.Count -gt 4096) { [void]$seenWakeEvents.Remove($seenWakeOrder.Dequeue()) }
-            $shouldWake = $true
-            $wakeEvents.Add($ev)
-            try { Write-BridgeStageObservation -BridgeRoot $bridgeRoot -Stage watcher_seen -Request $ev -Target $Agent }
-            catch { Write-Warning ('Watcher latency observation unavailable: ' + $_.Exception.Message) }
-        }
-    }
-    if ($shouldWake) {
-        Write-BridgeWakeObservation -Path $wakePath -Events @($wakeEvents)
-        $cursor = $result.candidate_cursor
-        Start-Sleep -Milliseconds $DebounceMs
-    } else {
-        $cursor = $result.candidate_cursor
+} finally {
+    if ($null -ne $waiter) {
+        try { Write-WdWakeWaiterLease -Session $waiter -State ended -Cursor $null -PrintedIds @() }
+        catch { Write-Warning -WarningAction Continue 'Indexed wake waiter lease could not be retired' }
+        finally { $waiter.Lock.Dispose() }
     }
 }

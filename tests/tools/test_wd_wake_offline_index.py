@@ -38,6 +38,12 @@ def _wire(rows):
     return b"".join(json.dumps(row, ensure_ascii=False).encode("utf-8") + b"\n" for row in rows)
 
 
+def _padded_wire(row, size, ending):
+    row["message"] = ""
+    row["message"] = "x" * (size - len(_wire([row])) + 1 - len(ending))
+    return _wire([row])[:-1] + ending
+
+
 def _identity(lane):
     return dict(agent_uuid=f"{lane}-uuid", session_id=f"{lane}-session", run_id=f"{lane}-run")
 
@@ -433,6 +439,85 @@ def test_changed_capture_fails_closed(tmp_path, change):
         index.publish(*paths)
     with pytest.raises(index.CoverageUnknown):
         _lookup(paths, current.boundary, request)
+
+
+@pytest.mark.parametrize(("size", "ending"), [
+    (2 * 1024**2 + 72, b"\n"),
+    (4 * 1024**2, b"\n"),
+    (4 * 1024**2, b"\r\n"),
+], ids=["reported-size", "limit-lf", "limit-crlf"])
+def test_complete_row_at_canonical_byte_bound(tmp_path, size, ending):
+    paths = _paths(tmp_path)
+    _, log, generation = paths
+    request = _request(LANES[1])
+    wire = _padded_wire(request, size, ending)
+    assert len(wire) == size
+    log.write_bytes(wire)
+
+    canonical = read_bridge_log(log, generation_path=generation)
+    assert canonical.status == BridgeReadStatus.OK, canonical.reason
+    assert canonical.rows == (request,)
+    initial = index.publish(*paths)
+    assert initial.boundary.log.offset == size
+    opened = _lookup(paths, initial.boundary, request)
+    assert opened.request.length == size and opened.request.event == request
+    assert opened.closed is False
+
+    wrong_reply = _reply(request, nonce="unrelated")
+    with log.open("ab") as stream:
+        stream.write(_wire([wrong_reply]))
+    with_wrong_reply = index.publish(*paths)
+    assert _lookup(paths, with_wrong_reply.boundary, request).closed is False
+
+    with log.open("ab") as stream:
+        stream.write(_wire([_reply(request)]))
+    closed = index.publish(*paths)
+    assert _lookup(paths, closed.boundary, request).closed is True
+    assert _lookup(paths, initial.boundary, request).closed is False
+
+
+@pytest.mark.parametrize(("size", "ending", "status", "reason", "error"), [
+    (4 * 1024**2 + 1, b"\n", BridgeReadStatus.BLOCKED, "record_exceeds_max_bytes", index.CoverageUnknown),
+    (4 * 1024**2, b"", BridgeReadStatus.BLOCKED, "record_exceeds_max_bytes", index.CoverageUnknown),
+    (4 * 1024**2 - 1, b"", BridgeReadStatus.IDLE, "partial_record", index.IncompleteFinalRow),
+], ids=["over-limit", "no-room-for-lf", "room-for-lf"])
+def test_canonical_byte_bound_requires_complete_row(tmp_path, size, ending, status, reason, error):
+    paths = _paths(tmp_path)
+    _, log, generation = paths
+    request = _request(LANES[1])
+    wire = _padded_wire(request, size, ending)
+    assert len(wire) == size
+    log.write_bytes(wire)
+
+    canonical = read_bridge_log(log, generation_path=generation)
+    assert (canonical.status, canonical.reason) == (status, reason)
+    with pytest.raises(error) as failure:
+        index.publish(*paths)
+    assert type(failure.value) is error
+    if error is index.IncompleteFinalRow:
+        with log.open("ab") as stream:
+            stream.write(b"\n")
+        committed = index.publish(*paths)
+        assert committed.boundary.log.offset == size + 1
+        assert _lookup(paths, committed.boundary, request).request.event == request
+
+
+def test_large_rows_still_respect_total_lookup_bound(tmp_path):
+    paths = _paths(tmp_path)
+    _, log, _ = paths
+    request = _request(LANES[1])
+    reply = _reply(request)
+    size = 4 * 1024**2
+    log.write_bytes(_padded_wire(request, size, b"\n") + _padded_wire(reply, size, b"\n"))
+    closed = index.publish(*paths)
+    assert _lookup(paths, closed.boundary, request).closed is True
+
+    with log.open("ab") as stream:
+        stream.write(_wire([_reply(request, nonce="unrelated")]))
+    over_budget = index.publish(*paths)
+    with pytest.raises(index.CoverageUnknown, match="total lookup bound"):
+        _lookup(paths, over_budget.boundary, request)
+    assert _lookup(paths, closed.boundary, request).closed is True
 
 
 @pytest.mark.parametrize("tail", [b"x" * 33, b"x" * 32, b"invalid JSON\n"],

@@ -32,6 +32,7 @@ from tools.bridge_next_action import (
     _task_id,
 )
 from waggledance.core.bridge_log_reader import (
+    DEFAULT_MAX_BYTES,
     _GenerationError,
     _file_identity,
     _open_log,
@@ -43,7 +44,8 @@ from waggledance.core.bridge_request_contract import _CONFLICT, field, request_c
 
 MAX_LOG_BYTES = 1024**3
 SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
-MAX_ROW_BYTES = 2 * 1024**2
+# A complete row, including its line terminator, must fit a default canonical read.
+MAX_ROW_BYTES = DEFAULT_MAX_BYTES
 MAX_EVIDENCE_ROWS = 1024
 MAX_EVIDENCE_BYTES = 8 * 1024**2
 MAX_ACCEPTED_ROWS = 4096

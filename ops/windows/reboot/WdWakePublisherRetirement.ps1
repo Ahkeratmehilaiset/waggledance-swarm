@@ -22,7 +22,7 @@
 # Record states:
 #   reserved   written before Start-WdWakePublisher is called for the run. It stays when that
 #              call throws: a throw alone does not prove that no child exists.
-#   active     written after it returned, with the child's process number and start time
+#   active     written once the returned child's process number and start time are known
 #   retired    the launcher that owned the child saw it end in order, or saw it end with
 #              its own receipt that the wrapper was never invoked
 #              (Close-WdWakePublisherOwner)
@@ -266,11 +266,10 @@ function Test-WdWakeSameOwner {
 # Start this run's publisher after the recorded previous one is proven over.
 # -ObservedOwner is what Get-WdWakePublisherOwner returned when the caller decided to start,
 # $null when it returned nothing.
-# State: started (Session is the lifecycle helper's session), retirement_pending (the stop
-# marker is written, no proof inside the bound; call again later), busy (another launcher is
-# in its transition) or refused (the owner is not the observed one, or the record or the
-# previous run is not what it should be). Only 'started' has started anything. An error of
-# Start-WdWakePublisher itself is thrown and the run stays reserved.
+# State: started (Session is the lifecycle helper's session and the child is recorded),
+# retirement_pending (retirement is unproven or the new child's identity is unavailable),
+# busy (another launcher is in its transition), or refused (the observed owner, record,
+# or run could not be used). An error of Start-WdWakePublisher itself is thrown and the run stays reserved.
 function Start-WdWakePublisherAfterRetirement {
     [CmdletBinding()]
     param(
@@ -311,6 +310,9 @@ function Start-WdWakePublisherAfterRetirement {
                 return New-WdWakeRetirementResult 'refused' $null 'the owner record names this run with another generation'
             }
             if ($record.state -ceq 'active') {
+                if ($null -eq $record.child_pid) {
+                    return New-WdWakeRetirementResult 'retirement_pending' $null 'this run has no recorded publisher child identity'
+                }
                 try { $session = Start-WdWakePublisher @start }
                 catch { return New-WdWakeRetirementResult 'refused' $null 'this run already has a registered publisher; supply a fresh run' }
                 return New-WdWakeRetirementResult 'started' $session 'already started by this launcher'
@@ -364,16 +366,25 @@ function Start-WdWakePublisherAfterRetirement {
         # A throw leaves the run reserved. Whether a child exists is then decided by the
         # proofs above at the next start, never assumed here.
         $session = Start-WdWakePublisher @start
+        $recorded = $false
         try {
             $process = (Get-WdWakePublisherOwnedRun $session).Process
-            $ticks = $null
-            $id = $null
-            try { $ticks = [string]$process.StartTime.ToUniversalTime().Ticks; $id = $process.Id } catch { $ticks = $null; $id = $null }
+            try {
+                $id = $process.Id
+                $ticks = [string]$process.StartTime.ToUniversalTime().Ticks
+                if ($id -isnot [int] -or $id -lt 1 -or $ticks -cnotmatch '\A[1-9][0-9]{0,17}\z') {
+                    throw 'Invalid publisher child identity'
+                }
+            } catch {
+                return New-WdWakeRetirementResult 'retirement_pending' $null 'the new publisher child identity is unavailable; its run remains reserved' $previous
+            }
             Write-WdWakeOwnerRecord $root $runId $generation 'active' $id $ticks
-        } catch {
-            # The child runs and the record does not name it. Ask it to end before reporting.
-            try { $null = Stop-WdWakePublisher -Session $session -TimeoutMilliseconds 0 } catch { }
-            throw
+            $recorded = $true
+        } finally {
+            # Ask the unrecorded child to end. The stop attempt does not release the reservation.
+            if (!$recorded) {
+                try { $null = Stop-WdWakePublisher -Session $session -TimeoutMilliseconds 0 } catch { }
+            }
         }
         return New-WdWakeRetirementResult 'started' $session '' $previous $proof
     } finally { $lock.Dispose() }

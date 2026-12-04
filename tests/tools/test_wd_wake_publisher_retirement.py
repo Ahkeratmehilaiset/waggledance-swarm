@@ -308,6 +308,85 @@ Close-Run $c
 """, left_as_found=("run a",))
 
 
+def test_unavailable_child_identity_keeps_the_publisher_reserved(host, rig):
+    invoke(host, rig, r"""
+$script:fixtureStarts = 0
+$script:fixtureStops = 0
+$script:fixtureSession = [pscustomobject]@{}
+$script:fixtureProcess = [pscustomobject]@{Id=7348}
+$script:fixtureProcess | Add-Member ScriptProperty StartTime {
+    throw [InvalidOperationException]::new('Fixture child already exited')
+}
+function Start-WdWakePublisher {
+    param($BundleRoot, $ExpectedManifestHash, $FleetDirectory, $LogPath)
+    $script:fixtureStarts++
+    [IO.File]::WriteAllText((Join-Path $FleetDirectory 'wake-publisher.owner'), 'fixture')
+    return $script:fixtureSession
+}
+function Get-WdWakePublisherOwnedRun {
+    param($Session)
+    if (![object]::ReferenceEquals($Session, $script:fixtureSession)) { throw 'Wrong fixture session' }
+    return [pscustomobject]@{Process=$script:fixtureProcess}
+}
+function Stop-WdWakePublisher {
+    param($Session, $TimeoutMilliseconds)
+    if (![object]::ReferenceEquals($Session, $script:fixtureSession) -or $TimeoutMilliseconds -ne 0) {
+        throw 'Wrong fixture stop request'
+    }
+    $script:fixtureStops++
+    throw [InvalidOperationException]::new('Fixture stop observation unavailable')
+}
+
+New-Run 'case unavailable'
+$result = Start-Run 'case unavailable' $null 0
+Expect $result retirement_pending '' 'child identity is unavailable'
+$owner = Owner
+if ($owner.state -cne 'reserved' -or $null -ne $owner.child_pid -or
+    $null -ne $owner.child_start_ticks -or $script:fixtureStarts -ne 1 -or $script:fixtureStops -ne 1) {
+    throw 'Missing metadata must leave the existing reservation in place'
+}
+Expect (Start-Run 'case unavailable' $owner 0) refused '' 'this run was used before'
+New-Run 'case next'
+Expect (Start-Run 'case next' $owner 0) retirement_pending '' 'start was not recorded'
+if ($script:fixtureStarts -ne 1 -or (Started 'case next') -or !(Marker 'case unavailable')) {
+    throw 'An unresolved reservation must prevent a second publisher'
+}
+
+# A later stopped record provides independent evidence for the original run.
+$index = Join-Path $root 'case unavailable/wake-index'
+[void][IO.Directory]::CreateDirectory($index)
+[IO.File]::WriteAllText((Join-Path $index 'state.json'), (@{
+    schema='wd.wake-index-state.v1'; fleet_run_id=$owner.fleet_run_id
+    generation=$owner.generation; state='stopped'
+} | ConvertTo-Json -Compress))
+$script:fixtureProcess = [pscustomobject]@{Id=7349; StartTime=[datetime]::UtcNow}
+Expect (Start-Run 'case next' $owner 0) started stopped
+$replacement = Owner
+if ($script:fixtureStarts -ne 2 -or $replacement.state -cne 'active' -or $replacement.child_pid -ne 7349) {
+    throw 'The verified handoff did not record the replacement'
+}
+""")
+
+
+def test_existing_active_record_without_child_identity_is_not_success(host, rig):
+    invoke(host, rig, r"""
+New-Run 'case existing'
+$directory = Join-Path $root 'case existing'
+$generation = Get-WdWakePublisherGeneration $directory 'case existing'
+Write-WdWakeOwnerRecord $root 'case existing' $generation 'active' $null $null
+$script:fixtureStarts = 0
+function Start-WdWakePublisher {
+    param($BundleRoot, $ExpectedManifestHash, $FleetDirectory, $LogPath)
+    $script:fixtureStarts++
+    return [pscustomobject]@{}
+}
+Expect (Start-Run 'case existing' (Owner) 0) retirement_pending '' 'child identity'
+if ($script:fixtureStarts -ne 0 -or (Owner).state -cne 'active') {
+    throw 'An existing owner with unknown identity must not be re-used or rewritten'
+}
+""")
+
+
 def test_reserved_runs_are_retired_only_when_no_child_can_exist(host, rig):
     invoke(host, rig, r"""
 # Reserved, and the lifecycle helper never reached process creation: proven, and refused for good.

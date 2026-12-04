@@ -1250,8 +1250,22 @@ function Get-WdSupervisorIndexedWatchers {
             -not $directories.Add($laneDirectory)) {
             throw "Indexed watcher lane directory is not unique and registered: $agent"
         }
+        $nativeMonitorOwner = $false
+        $owner = $registered[0].PSObject.Properties['wake_owner']
+        if ($owner) {
+            if ($owner.Value -isnot [string] -or $owner.Value -cne 'native_monitor' -or
+                -not $fleetPin -or -not $fleet.PSObject.Properties['startup_cursor'] -or
+                $fleet.startup_cursor -isnot [pscustomobject] -or
+                -not $fleet.PSObject.Properties['index_publication'] -or $fleet.index_publication -cne 'wd.wake-index-state.v1' -or
+                $agent -cnotin @('claude-rco-1','claude-rco-2','fable-5') -or
+                $lane.session_generation -cne $context.fleet_run_id) {
+                throw "Invalid native Monitor reservation for $agent"
+            }
+            $nativeMonitorOwner = $true
+        }
         $readyPath = Join-Path $fleetDirectory ("watcher-$agent-$($lane.session_generation).ready")
         $indexed[$agent] = [pscustomobject]@{
+            NativeMonitorOwner = $nativeMonitorOwner
             Arguments = @('-WakeFleetDirectory', $fleetDirectory, '-WakeLaneDirectory', $laneDirectory,
                 '-WakeFleetRunId', $context.fleet_run_id, '-WakeLogGeneration', $context.log_generation,
                 '-WakeSessionGeneration', $lane.session_generation, '-ReadyPath', $readyPath)
@@ -3421,6 +3435,12 @@ else {
                         'Watch-Bridge.ps1' `
                         $agent
                 )
+                if ($indexedWatchers.ContainsKey($agent) -and $indexedWatchers[$agent].NativeMonitorOwner) {
+                    if ($allAgentWatchers.Count -or (Test-Path -LiteralPath (Join-Path $watcherConflictRoot "$agent.json"))) {
+                        throw "Cannot hand $agent to native Monitor while a supervisor watcher or conflict marker exists"
+                    }
+                    continue
+                }
                 $exactAgentWatchers = @(
                     $allAgentWatchers |
                         Where-Object {
@@ -3641,6 +3661,12 @@ else {
                             'Watch-Bridge.ps1' `
                             $agent
                     )
+                    if ($indexedWatchers.ContainsKey($agent) -and $indexedWatchers[$agent].NativeMonitorOwner) {
+                        if ($allVerifiedAgentWatchers.Count -or (Test-Path -LiteralPath (Join-Path $watcherConflictRoot "$agent.json"))) {
+                            throw "Supervisor watcher conflict after native Monitor handoff for $agent"
+                        }
+                        continue
+                    }
                     $exactVerifiedAgentWatchers = @(
                         $allVerifiedAgentWatchers |
                             Where-Object {

@@ -127,6 +127,7 @@ def indexed_watcher(tmp_path):
 
 
 def _advance_indexed_watcher(fleet, log):
+    from tools.wd_wake_first_publication import _write_state
     from tools.wd_wake_offline_index import publish
 
     publication = publish(fleet / 'wake-index/index.sqlite', log, fleet / 'wake-log-generation.json')
@@ -135,9 +136,63 @@ def _advance_indexed_watcher(fleet, log):
         'generation': publication.boundary.log.generation,
         'publisher_pid': os.getpid(), 'state': 'ready', 'boundary': asdict(publication.boundary),
     }
-    pending = fleet / 'wake-index/fixture-state.tmp'
-    pending.write_text(json.dumps(state), encoding='ascii')
-    pending.replace(fleet / 'wake-index/state.json')
+    _write_state(fleet / 'wake-index', state)
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('change_generation', [False, True])
+def test_cold_watcher_retains_baseline_until_first_publication(ps, indexed_watcher, change_generation):
+    from tools.wd_wake_first_publication import _write_state
+
+    options, environment, log, fleet, lane, ready, marker = indexed_watcher
+    options = list(options)
+    start_arg = options.index('-StartLineCount')
+    del options[start_arg:start_arg + 2]
+    first_row, request = log.read_bytes().splitlines(keepends=True)
+    log.write_bytes(first_row)
+    fleet_path = fleet / 'wake-fleet.json'
+    record = json.loads(fleet_path.read_bytes())
+    record['index_publication'] = 'wd.wake-index-state.v1'
+    fleet_path.write_text(json.dumps(record), encoding='utf-8')
+    index = fleet / 'wake-index'
+    state = json.loads((index / 'state.json').read_bytes())
+    state.pop('boundary')
+    state['state'] = 'building'
+    _write_state(index, state)
+    with subprocess.Popen([ps, *options], env=environment, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as process:
+        try:
+            lease = lane / 'wake-waiter-lease.json'
+            until = time.monotonic() + 10
+            while not lease.exists() and process.poll() is None and time.monotonic() < until:
+                time.sleep(0.02)
+            assert lease.exists() and not ready.exists()
+            baseline = json.loads(lease.read_bytes())['cursor']
+            assert baseline and baseline['offset'] == len(first_row)
+            with log.open('ab') as stream:
+                stream.write(request)
+            if change_generation:
+                generation = fleet / 'wake-log-generation.json'
+                generation.write_text(json.dumps({'generation': 'e' * 32}), encoding='ascii')
+                state['generation'] = 'e' * 32
+                _write_state(index, state)
+            else:
+                _advance_indexed_watcher(fleet, log)
+            stdout, stderr = process.communicate(timeout=15)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+    if change_generation:
+        assert process.returncode != 0 and 'does not belong to this fleet run' in (stdout + stderr)
+        assert not ready.exists() and not marker.exists()
+    else:
+        assert process.returncode == 0, stdout + stderr
+        assert ready.exists()
+        observed = json.loads(marker.read_text(encoding='utf-8-sig'))
+        assert observed['correlation_complete']
+        assert [row['request_id'] for row in observed['requests']] == ['request-exact']
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')

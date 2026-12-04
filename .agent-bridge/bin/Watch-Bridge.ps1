@@ -220,7 +220,6 @@ if ($PSCmdlet.ParameterSetName -ceq 'Indexed') {
 try {
     if ($null -ne $waiter) {
         if ($waiter.LogGeneration -cne $WakeLogGeneration) { throw 'Indexed wake log generation mismatch' }
-        Write-WdWakeWaiterLease -Session $waiter -State waiting -Cursor $null -PrintedIds @()
     }
     # Establish a stable identity-bound baseline so replacement cannot masquerade
     # as an append with a coincidentally larger byte length.
@@ -234,6 +233,46 @@ try {
             throw "Watch-Bridge: baseline unavailable: $($baseline.reason)"
         }
         $cursor = $baseline.candidate_cursor
+    }
+
+    if ($null -ne $waiter -and $waiter.AwaitingFirstPublication) {
+        # Capture the complete-row position before waiting. A request can arrive
+        # during the first build and must still be read from this position.
+        if ($null -eq $cursor) {
+            if ($StartLineCount -ne 0) { throw 'Indexed wake startup requires a complete log baseline' }
+            $stream = Open-BridgeLogReadStream -Path $eventsPath
+            try {
+                $cursor = New-BridgeLogCandidateCursor -Offset 0 -FileIdentity (Get-BridgeLogFileIdentity $stream)
+            } finally { $stream.Dispose() }
+        }
+        $position = @{offset=$cursor.offset; file_identity=$cursor.file_identity; generation=$waiter.LogGeneration}
+        Write-WdWakeWaiterLease -Session $waiter -State waiting -Cursor $position -PrintedIds @()
+        $startup = [Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            if (Test-WdWakeWaiterStop $waiter) { return }
+            if ($startup.ElapsedMilliseconds -ge 10000) { throw 'Indexed wake startup timed out before first publication' }
+            $view = Get-WdWakeIndexView $waiter
+            if ($view.Kind -ceq 'final') { throw "Indexed wake startup refused: $($view.Reason)" }
+            if ($view.Kind -ceq 'ready') {
+                $log = $view.Boundary.log
+                if ($log.generation -cne $waiter.LogGeneration -or $log.file_identity -cne $cursor.file_identity -or
+                    $log.prefix_sha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Indexed wake startup boundary mismatch' }
+                if ($view.Offset -ge $cursor.offset) {
+                    $current = Read-WdWakeFleetJson $waiter.GenerationPath 4096
+                    $stream = Open-BridgeLogReadStream -Path $eventsPath
+                    try {
+                        if ($current.generation -cne $waiter.LogGeneration -or
+                            (Get-BridgeLogFileIdentity $stream) -cne $cursor.file_identity -or $stream.Length -lt $view.Offset) {
+                            throw 'Indexed wake startup log identity or generation changed'
+                        }
+                    } finally { $stream.Dispose() }
+                    break
+                }
+            }
+            Start-Sleep -Milliseconds 50
+        }
+    } elseif ($null -ne $waiter) {
+        Write-WdWakeWaiterLease -Session $waiter -State waiting -Cursor $null -PrintedIds @()
     }
 
     if ($ReadyPath) {

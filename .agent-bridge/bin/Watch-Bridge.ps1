@@ -72,6 +72,7 @@ param(
     [Parameter(Mandatory, ParameterSetName='Indexed')][ValidatePattern('^[0-9a-f]{32}$')]
     [string] $WakeLogGeneration,
     [Parameter(Mandatory, ParameterSetName='Indexed')][string] $WakeSessionGeneration,
+    [Parameter(ParameterSetName='Indexed')][ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string] $WakeFleetRecordSha256,
     [Parameter(ParameterSetName='Indexed')][ValidateRange(1,10000)]
     [int] $WakeReadBudgetMilliseconds = 8000
 )
@@ -214,9 +215,11 @@ if ($PSCmdlet.ParameterSetName -ceq 'Indexed') {
     . (Get-VerifiedWakeWaiterPath)
     $waiterOptions = @{Directory=$WakeLaneDirectory; Agent=$Agent; FleetRunId=$WakeFleetRunId
         SessionGeneration=$WakeSessionGeneration; FleetDirectory=$WakeFleetDirectory}
-    $waiter = Open-WdWakeWaiterLease @waiterOptions
+    if ($WakeFleetRecordSha256) { $waiterOptions.FleetRecordSha256 = $WakeFleetRecordSha256 }
+    $waiter = Open-WdWakeWaiterLease @waiterOptions -RequirePinnedStartupCursor
     if ($null -eq $waiter) { throw 'Indexed wake lane already has a waiter' }
 }
+$leaseCursor = $null
 try {
     if ($null -ne $waiter) {
         if ($waiter.LogGeneration -cne $WakeLogGeneration) { throw 'Indexed wake log generation mismatch' }
@@ -233,6 +236,35 @@ try {
             throw "Watch-Bridge: baseline unavailable: $($baseline.reason)"
         }
         $cursor = $baseline.candidate_cursor
+    }
+    if ($WakeFleetRecordSha256) {
+        if (!$cursor -and $StartLineCount -lt 0 -and $baseline.status -ceq 'IDLE' -and $baseline.reason -ceq 'no_rows') {
+            # A partial first row still has an identity-bound position at offset zero.
+            $first = Read-BridgeEventDelta -Path $eventsPath -Cursor $null -MaxRows 1
+            if ($first.status -in 'IDLE','OK') { $cursor = $first.candidate_cursor }
+        }
+        $start = Get-BridgeCursorValidation -Cursor $waiter.StartupCursor
+        if (!$start.valid -or !$cursor -or $cursor.file_identity -cne $start.file_identity -or
+            $cursor.generation -cne $start.generation -or $cursor.offset -lt $start.offset) {
+            throw 'Pinned startup cursor does not match the canonical log'
+        }
+        $offset = $start.offset
+        # A restarted waiter resumes its last processed batch within this same session.
+        $priorPath = Join-Path $WakeLaneDirectory 'wake-waiter-lease.json'
+        if ([IO.File]::Exists($priorPath)) {
+            $prior = Read-WdWakeFleetJson $priorPath 65536
+            if ($prior.agent -ceq $Agent -and $prior.fleet_run_id -ceq $WakeFleetRunId -and
+                $prior.session_generation -ceq $WakeSessionGeneration -and $null -ne $prior.cursor) {
+                $saved = Get-BridgeCursorValidation -Cursor $prior.cursor
+                if (!$saved.valid -or $saved.file_identity -cne $start.file_identity -or
+                    $saved.generation -cne $WakeLogGeneration -or $saved.offset -lt $offset -or $saved.offset -gt $cursor.offset) {
+                    throw 'Prior waiter cursor does not match the pinned fleet startup'
+                }
+                $offset = $saved.offset
+            }
+        }
+        $cursor = New-BridgeLogCandidateCursor -Offset $offset -FileIdentity $start.file_identity -Generation $start.generation
+        $leaseCursor = @{offset=$offset; file_identity=$start.file_identity; generation=$WakeLogGeneration}
     }
 
     if ($null -ne $waiter -and $waiter.AwaitingFirstPublication) {
@@ -335,10 +367,16 @@ try {
         } else {
             $cursor = $result.candidate_cursor
         }
+        if ($WakeFleetRecordSha256) {
+            $leaseCursor.offset = $cursor.offset
+            Write-WdWakeWaiterLease -Session $waiter -State waiting -Cursor $leaseCursor -PrintedIds @()
+        }
     }
 } finally {
     if ($null -ne $waiter) {
-        try { Write-WdWakeWaiterLease -Session $waiter -State ended -Cursor $null -PrintedIds @() }
+        try { if (!$WakeFleetRecordSha256 -or $null -ne $leaseCursor) {
+            Write-WdWakeWaiterLease -Session $waiter -State ended -Cursor $leaseCursor -PrintedIds @()
+        } }
         catch { Write-Warning -WarningAction Continue 'Indexed wake waiter lease could not be retired' }
         finally { $waiter.Lock.Dispose() }
     }

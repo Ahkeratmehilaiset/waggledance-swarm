@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from test_wd_reboot_bundle import LANE_TEST_SHELLS, ROOT
+from tools.wd_wake_first_publication import publish_first
 
 
 AGENTS = ['codex-tools-1', 'claude-rco-1', 'claude-rco-2', 'fable-5']
@@ -230,6 +231,16 @@ def private_fleet(tmp_path):
 def test_private_limited_supervisor_watchers(ps, private_fleet, case):
     driver, supervisor, context, env = private_fleet
     context_path = driver.parent / 'watcher context.json'
+    if case == 'indexed':
+        fleet = Path(context['fleet_directory'])
+        path = fleet / 'wake-fleet.json'
+        log = Path(env['FIXTURE_RUNTIME']) / 'shared/events.jsonl'
+        first = publish_first(fleet, log)['boundary']['log']
+        record = json.loads(path.read_bytes())
+        record['index_publication'] = 'wd.wake-index-state.v1'
+        record['startup_cursor'] = {'offset': first['offset'], 'file_identity': first['file_identity'], 'generation': None}
+        path.write_text(json.dumps(record), encoding='ascii')
+        context['fleet_record_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
     if case == 'shared-lane':
         context['lanes'][1]['lane_directory'] = context['lanes'][0]['lane_directory']
     data = json.dumps(context).encode('ascii')
@@ -269,11 +280,12 @@ def test_private_limited_supervisor_watchers(ps, private_fleet, case):
         assert actual['indexed_match'] is True and actual['default_match'] is False
         assert actual['lease']['pid'] == actual['pid']
         assert actual['lease']['session_generation'] == expected['session_generation']
-        assert actual['arguments'][:-2] == [
+        assert actual['arguments'][:-4] == [
             '-WakeFleetDirectory', context['fleet_directory'],
             '-WakeLaneDirectory', expected['lane_directory'],
             '-WakeFleetRunId', context['fleet_run_id'],
             '-WakeLogGeneration', context['log_generation'],
             '-WakeSessionGeneration', expected['session_generation'],
         ]
-        assert actual['arguments'][-2] == '-ReadyPath'
+        assert actual['arguments'][-4] == '-ReadyPath'
+        assert actual['arguments'][-2:] == ['-WakeFleetRecordSha256', context['fleet_record_sha256']]

@@ -513,6 +513,7 @@ function New-WdSupervisedWatcherContext {
 
         $context = [ordered]@{schema='wd.supervised-wake.v1'; fleet_directory=$fleetPath;
             fleet_run_id=$FleetRunId; log_generation=$LogGeneration; lanes=$lanes}
+        if ($fleet.PSObject.Properties['startup_cursor']) { $context.fleet_record_sha256 = $fleetHash }
         $bytes = $utf8.GetBytes(($context | ConvertTo-Json -Depth 6 -Compress))
         $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
         $path = Join-Path $fleetPath 'wake-supervised-watchers.json'

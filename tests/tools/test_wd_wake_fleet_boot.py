@@ -56,6 +56,13 @@ def test_fleet_publishes_only_from_pinned_bundle(host, workers_enabled, tmp_path
             data = json.dumps(config).encode()
         (bundle / name).write_bytes(data)
         pins[name] = hashlib.sha256(data).hexdigest().upper()
+    for name in ("BridgeLogReader.ps1", "BridgeIncrementalReader.ps1"):
+        data = (ROOT / ".agent-bridge/bin" / name).read_bytes()
+        relative = "tools-bootstrap/.agent-bridge/bin/" + name
+        target = bundle / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        pins[relative] = hashlib.sha256(data).hexdigest().upper()
     # Capture the digest at the transport boundary; the real pipe is exercised by
     # test_wd_wake_restore_channel with separate PowerShell processes.
     stub = b"""
@@ -73,6 +80,8 @@ function Send-WdWakeRestoreContext($Name, $ParentProcessId, $ContextSha256, $Tim
     (bundle / "deployment-manifest.json").write_bytes(manifest)
     env["WD_FIXTURE_MANIFEST_HASH"] = hashlib.sha256(manifest).hexdigest()
     (tmp_path / "log").mkdir()
+    first_line = b'{"type":"fixture"}\n' if workers_enabled else b''
+    (tmp_path / "log/events.jsonl").write_bytes(first_line + b'{"partial":')
     script = r"""
 $ErrorActionPreference = 'Stop'
 $tree = [Management.Automation.Language.Parser]::ParseFile($env:WD_LAUNCHER,[ref]$null,[ref]$null)
@@ -88,7 +97,8 @@ $pins = [pscustomobject]@{$guard=$env:WD_GUARD; $lease=$env:WD_LEASE}
 $worker = 'WdWorkerLanes.ps1'
 $pins | Add-Member -NotePropertyName $worker -NotePropertyValue $env:WD_WORKER_PIN
 $manifest = Get-Content -Raw (Join-Path $bundle 'deployment-manifest.json') | ConvertFrom-Json
-foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1', 'WdWakeRestoreChannel.ps1') {
+foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1', 'WdWakeRestoreChannel.ps1',
+    'tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1','tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1') {
     $pins | Add-Member -NotePropertyName $lib -NotePropertyValue $manifest.files.$lib
 }
 $boot = @{BundleRoot=$bundle; FilePins=$pins; HandshakeDirectory=(Join-Path $env:WD_FIXTURE 'run-one'); LogDirectory=(Join-Path $env:WD_FIXTURE 'log')}
@@ -154,7 +164,10 @@ $nativePins = Initialize-WdFleetWakeGeneration @boot
     proc = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script],
                           env=env, capture_output=True, text=True, timeout=40)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert list((tmp_path / "log").iterdir()) == []
+    assert (tmp_path / "log/events.jsonl").read_bytes() == first_line + b'{"partial":'
+    paired = json.loads((tmp_path / "paired/wake-fleet.json").read_bytes())
+    assert paired["startup_cursor"]["offset"] == len(first_line)
+    assert paired["startup_cursor"]["file_identity"].startswith("windows-v1:")
     fleet = json.loads((tmp_path / "run-one/wake-fleet.json").read_text(encoding="utf-8-sig"))
     assert fleet["schema"] == "wd.wake-fleet.v1"
     assert fleet["fleet_run_id"] == "run-one"
@@ -179,6 +192,7 @@ $nativePins = Initialize-WdFleetWakeGeneration @boot
         "FleetRecordSha256": hashlib.sha256((tmp_path / "paired/wake-fleet.json").read_bytes()).hexdigest().upper(),
         "LogGeneration": generation,
     }
+    assert context["fleet_record_sha256"] == hashlib.sha256((tmp_path / "paired/wake-fleet.json").read_bytes()).hexdigest().upper()
     assert context["fleet_run_id"] == "paired" and context["log_generation"] == generation
     reservation = hashlib.sha256(f"wd-watcher-codex-tools-1.v1/paired/{generation}".encode()).hexdigest()
     assert {row["agent"]: row["session_generation"] for row in context["lanes"]} == {

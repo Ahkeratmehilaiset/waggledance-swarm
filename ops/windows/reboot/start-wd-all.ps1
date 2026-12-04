@@ -127,7 +127,8 @@ function Initialize-WdFleetWakeGeneration {
       if (!$prepareWatchers -or $RestoreChannel.RunId -cne [IO.Path]::GetFileName($HandshakeDirectory)) {
         throw 'Restore channel requires the matching paired fleet run'
       }
-      $libraries += 'WdWakeRestoreChannel.ps1'
+      $libraries += 'WdWakeRestoreChannel.ps1', 'tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1',
+        'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1'
     }
     foreach ($relative in $libraries) {
       $pin = $FilePins.PSObject.Properties[$relative]
@@ -158,6 +159,25 @@ function Initialize-WdFleetWakeGeneration {
       lanes = @(foreach ($lane in $lanes) {
         [ordered]@{ agent = $lane.agent; folder = [IO.Path]::Combine($lane.worktree, '.codex-audit') }
       })
+    }
+    if ($RestoreChannel) {
+      . (Join-Path $BundleRoot 'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1')
+      $logPath = Join-Path $LogDirectory 'events.jsonl'
+      $baseline = Read-BridgeEventTail -Path $logPath -MaxLines 1
+      $startupCursor = $baseline.candidate_cursor
+      if ($baseline.status -ceq 'IDLE' -and $baseline.reason -ceq 'no_rows' -and !$startupCursor) {
+        # The first row is still being written. Preserve offset zero even if a
+        # newline arrives between the tail read and identification of the file.
+        $first = Read-BridgeEventDelta -Path $logPath -Cursor $null -MaxRows 1
+        if ($first.status -in 'IDLE','OK' -and $first.candidate_cursor) {
+          $startupCursor = New-BridgeLogCandidateCursor -Offset 0 -FileIdentity $first.candidate_cursor.file_identity `
+            -Generation $first.candidate_cursor.generation
+        }
+      }
+      if ($baseline.status -notin 'OK','IDLE' -or !$startupCursor) {
+        throw "Cannot establish a complete, identity-bound fleet startup cursor: $($baseline.reason)"
+      }
+      $fleetRecord.startup_cursor = $startupCursor
     }
     $generation = [guid]::NewGuid().ToString('N')
     if ($prepareWatchers) {

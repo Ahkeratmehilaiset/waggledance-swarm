@@ -279,13 +279,15 @@ function Get-WdNativeLeadWakeSessionArguments {
     throw 'Indexed wake log generation mismatch'
   }
 
-  return @{
+  $options = @{
     WakeFleetDirectory = $fleetDirectory
     WakeLaneDirectory = $laneDirectory
     WakeFleetRunId = $RunId
     WakeLogGeneration = $LogGeneration
     WakeSessionGeneration = $RunId
   }
+  if ($fleet.PSObject.Properties['startup_cursor']) { $options.WakeFleetRecordSha256 = $snapshot.Hash }
+  return $options
 }
 
 function Read-NonEmptyFile {

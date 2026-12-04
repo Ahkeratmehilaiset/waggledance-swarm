@@ -1221,7 +1221,13 @@ function Get-WdSupervisorIndexedWatchers {
         throw 'Invalid indexed watcher context'
     }
     $fleetDirectory = Assert-WdSupervisorPathWithoutReparse -Path $context.fleet_directory -ExpectedType Directory
-    $fleet = Read-WdWakeFleetJson (Join-Path $fleetDirectory 'wake-fleet.json') 65536
+    $fleetPin = $context.PSObject.Properties['fleet_record_sha256']
+    $pinOptions = @{}
+    if ($fleetPin) {
+        if ($fleetPin.Value -isnot [string] -or $fleetPin.Value -notmatch '\A[0-9a-f]{64}\z') { throw 'Invalid fleet record hash' }
+        $pinOptions.ExpectedSha256 = $fleetPin.Value
+    }
+    $fleet = Read-WdWakeFleetJson (Join-Path $fleetDirectory 'wake-fleet.json') 65536 @pinOptions
     $log = Read-WdWakeFleetJson (Join-Path $fleetDirectory 'wake-log-generation.json') 4096
     if ($fleet.schema -cne 'wd.wake-fleet.v1' -or $fleet.fleet_run_id -cne $context.fleet_run_id -or
         [IO.Path]::GetFileName($fleetDirectory) -cne $context.fleet_run_id -or
@@ -1253,6 +1259,7 @@ function Get-WdSupervisorIndexedWatchers {
             FleetRunId = $context.fleet_run_id
             ReadyPath = $readyPath
         }
+        if ($fleetPin) { $indexed[$agent].Arguments += @('-WakeFleetRecordSha256', $fleetPin.Value) }
     }
     return $indexed
 }

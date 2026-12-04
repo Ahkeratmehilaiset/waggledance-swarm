@@ -41,7 +41,8 @@ param(
     [string] $WakeLaneDirectory,
     [string] $WakeFleetRunId,
     [string] $WakeLogGeneration,
-    [string] $WakeSessionGeneration
+    [string] $WakeSessionGeneration,
+    [ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string] $WakeFleetRecordSha256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -58,6 +59,10 @@ if (-not $SkipWakeWatcher -and $wakeEnabled) {
     if ($watchOptions.Count -gt 0 -and ($watchOptions.Count -ne $wakeNames.Count -or
         @($watchOptions.Values | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count -gt 0)) {
         throw 'Indexed wake watcher requires all five Wake parameters'
+    }
+    if ($PSBoundParameters.ContainsKey('WakeFleetRecordSha256')) {
+        if (!$watchOptions.Count) { throw 'Fleet record hash requires indexed wake parameters' }
+        $watchOptions.WakeFleetRecordSha256 = $WakeFleetRecordSha256
     }
 }
 $indexedWake = $watchOptions.Count -gt 0

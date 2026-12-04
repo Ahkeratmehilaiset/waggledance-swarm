@@ -180,7 +180,11 @@ def test_native_lead_launch_passes_indexed_arguments_to_real_session(ps, tmp_pat
         json.dumps({"generation": GENERATION}), encoding="ascii",
     )
     if case == "indexed":
-        publish_first(fleet, runtime / "shared/events.jsonl")
+        boundary = publish_first(fleet, runtime / "shared/events.jsonl")["boundary"]["log"]
+        record = json.loads(fleet_record.read_bytes())
+        record["startup_cursor"] = {key: boundary[key] for key in ("offset", "file_identity")}
+        record["startup_cursor"]["generation"] = None
+        fleet_record.write_text(json.dumps(record), encoding="ascii")
     digest = "0" * 64 if case == "wrong-hash" else hashlib.sha256(fleet_record.read_bytes()).hexdigest()
     generation = "e" * 32 if case == "wrong-generation" else GENERATION
     driver = tmp_path / "driver.ps1"
@@ -207,6 +211,7 @@ def test_native_lead_launch_passes_indexed_arguments_to_real_session(ps, tmp_pat
                 "WakeFleetRunId": RUN,
                 "WakeLogGeneration": GENERATION,
                 "WakeSessionGeneration": RUN,
+                "WakeFleetRecordSha256": digest.upper(),
             }
             assert reply["lease"]["state"] == "waiting"
             assert reply["lease"]["pid"] != reply["parent_pid"]

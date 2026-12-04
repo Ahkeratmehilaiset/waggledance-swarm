@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: BUSL-1.1
+import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
+import time
 
 import pytest
 
 from tools import wd_wake_first_publication as boot
+from tools.wd_wake_dispatch_read import _boundary
+from tools.wd_wake_offline_index import CoverageUnknown, lookup
 
 
 def fleet(tmp_path):
@@ -53,3 +59,51 @@ def test_launcher_orders_publication_after_roster_before_lanes():
     assert source.index("  Initialize-WdFleetWakeGeneration -BundleRoot") < source.index(
         "-Tool 'tools/wd_wake_first_publication.py'"
     ) < source.index("  Write-Host 'Updating Grok Build once")
+
+
+def test_follow_publishes_completed_append_and_observes_run_stop(tmp_path):
+    run, log = fleet(tmp_path)
+    state = run / "wake-index" / "state.json"
+    stop = run / ("wake-stop-" + hashlib.sha256(run.name.encode()).hexdigest().upper())
+    process = subprocess.Popen([sys.executable, boot.__file__, "--follow", "--run-directory",
+                                str(run), "--log", str(log)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                pytest.fail(process.stderr.read().decode())
+            if state.exists():
+                record = json.loads(state.read_bytes())
+                if predicate(record):
+                    return record
+            time.sleep(0.05)
+        pytest.fail("timed out waiting for publisher state")
+
+    try:
+        first = wait_for(lambda row: row["state"] == "ready")
+        event = {"agent": "operator", "to": "test-lane", "type": "message", "status": "requested",
+                 "task_id": "test/wake", "ts_utc": "2026-12-04T11:00:00Z", "request_id": "post-boot",
+                 "request_digest": "a" * 64, "payload": {"task_revision": "01"},
+                 "expected_responders": {"test-lane": {"agent_uuid": "test", "run_id": "run", "session_id": "s"}}}
+        paths = (run / "wake-index" / "index.sqlite", log, run / "wake-log-generation.json")
+        query = {"request_id": "post-boot", "revision": "01", "responder": "test-lane"}
+        with log.open("ab") as stream:
+            stream.write(json.dumps(event).encode())
+        partial = wait_for(lambda row: row["state"] == "failed")
+        assert "boundary" not in partial
+        with log.open("ab") as stream:
+            stream.write(b'\n')
+        later = wait_for(lambda row: row["state"] == "ready" and
+                         row["boundary"]["log"]["offset"] == log.stat().st_size)
+        assert later["boundary"]["snapshot_id"] > first["boundary"]["snapshot_id"]
+        with pytest.raises(CoverageUnknown):
+            lookup(*paths, _boundary(first["boundary"]), **query)
+        assert lookup(*paths, _boundary(later["boundary"]), **query).request.event == event
+        stop.touch()
+        assert process.wait(timeout=10) == 0
+        assert json.loads(state.read_bytes())["state"] == "stopped"
+    finally:
+        stop.touch(exist_ok=True)
+        if process.poll() is None:
+            process.wait(timeout=10)

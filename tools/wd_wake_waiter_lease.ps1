@@ -88,7 +88,8 @@ function Read-WdWakeFleetJson {
     if ([IO.File]::GetAttributes($Path) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
         throw 'Expected a plain fleet record'
     }
-    $stream = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
+    # Keep the opened snapshot stable while permitting atomic state replacement.
+    $stream = [IO.File]::Open($Path, 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
     try {
         if ($stream.Length -lt 1 -or $stream.Length -gt $MaxBytes) { throw 'Fleet record size invalid' }
         $reader = [IO.BinaryReader]::new($stream)

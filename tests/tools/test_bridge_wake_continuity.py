@@ -63,6 +63,7 @@ def indexed_watcher(tmp_path):
         "if ($args[0] -cne 'tools/wd_wake_dispatch_read.py') { throw 'Unexpected test tool' }\n"
         "$dispatch = @($args | Select-Object -Skip 1)\n"
         "$wire = & $env:FIXTURE_PYTHON -B $env:FIXTURE_DISPATCH @dispatch\n"
+        "if ($env:FIXTURE_STOP_AFTER_READ -and $LASTEXITCODE -eq 0) { [IO.File]::WriteAllText($env:FIXTURE_STOP_AFTER_READ, '') }\n"
         "if ($env:FIXTURE_ROW_OFFSET -and $LASTEXITCODE -eq 0) {\n"
         "    $options = @{}\n"
         "    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $options.DateKind = 'String' }\n"
@@ -322,6 +323,21 @@ def test_indexed_watcher_holds_unverified_requests(ps, indexed_watcher, case, er
     assert result.returncode != 0 and error in result.stderr, result.stdout + result.stderr
     assert not marker.exists()
     assert log.read_bytes() == canonical
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_indexed_watcher_retires_when_fleet_stops_during_read(ps, indexed_watcher):
+    options, environment, log, fleet, lane, _, marker = indexed_watcher
+    _advance_indexed_watcher(fleet, log)
+    stop = fleet / ('wake-stop-' + hashlib.sha256(fleet.name.encode()).hexdigest().upper())
+    environment['FIXTURE_STOP_AFTER_READ'] = str(stop)
+    result = subprocess.run([ps, *options, '-WakeReadBudgetMilliseconds', '8000'],
+                            env=environment, capture_output=True, text=True, timeout=15)
+    assert stop.exists()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not marker.exists()
+    assert json.loads((lane / 'wake-waiter-lease.json').read_text())['state'] == 'ended'
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')

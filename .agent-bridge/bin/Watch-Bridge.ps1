@@ -372,6 +372,8 @@ try {
             Write-WdWakeWaiterLease -Session $waiter -State waiting -Cursor $leaseCursor -PrintedIds @()
         }
     }
+} catch [OperationCanceledException] {
+    if ($null -eq $waiter -or !(Test-WdWakeWaiterStop $waiter)) { throw }
 } finally {
     if ($null -ne $waiter) {
         try { if (!$WakeFleetRecordSha256 -or $null -ne $leaseCursor) {

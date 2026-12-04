@@ -46,11 +46,11 @@ A lane of another vendor reads what the builder wrote. In the example below, a r
 
 Every correction is a new commit, and approvals given to the old one no longer count: a reviewer's pass names the exact commit that reviewer read. The author of a change never approves it, and an open objection outranks any pass. Models from all four vendors shape the code, each in its own part: they plan it together, one builds, others review and check, and the gate wants approvals and a green CI run at the same exact commit. A sensitive step waits for your own decision while the other lanes work on.
 
-An automated merge needs the required build approvals (Codex) and an independent review (Claude) for the same commit, with green CI. Two vendors, and several separate agents on each side: the reviewers RCO1 and RCO2, for example, are two sessions of their own, and each can run a different model, so one of them can run a model that studies cyberattacks. Higher-risk changes need both reviewers, and changes to the gate itself also need the operator's own signature on the exact commit. Gemini and Grok lanes bring evidence and have no vote.
+On the gate's default route, an automated merge needs the build approvals of the Lead and Tools lanes (Codex) and an independent reviewer pass (Claude) for the same commit, with green CI. Which approvals a merge needs depends on the review policy in use; the [README](../README.md#development-agent-bridge) states both routes and their conditions. Two vendors, and several separate agents on each side: the reviewers RCO1 and RCO2, for example, are two sessions of their own, and each can run a different model, so one of them can run a model that studies cyberattacks. Higher-risk changes need both reviewers, and changes to the gate itself also need the operator's own signature on the exact commit. Gemini and Grok lanes bring evidence and have no vote.
 
 ### 7. Mind: a local memory that grows with the work
 
-One owner process turns Bridge history into 384-dimension vectors with a multilingual model that runs on this machine. No cloud call is made. The Bridge records of the lead, tools and implementation lanes feed Mind, and new records enter at the next Mind build: the longer the swarm works, the more Mind has to recall. No model is trained. A returning lane can ask for the passages closest in meaning to its question, gets back at most three, and can open the original Bridge entry to see who recorded it and when. Mind advises. It never decides a merge. What is not built yet, and what Mind has and has not been shown to do, is stated in the [README](../README.md#mind-the-swarms-local-memory-in-production-since-2026-11-25).
+One owner process turns Bridge history into 384-dimension vectors with a multilingual model that runs on this machine. No cloud call is made. The Bridge records of the lead, tools and implementation lanes feed Mind, and new records enter at the next Mind build: the longer the swarm works, the more Mind has to recall. No model is trained. A lane read asks Mind one fixed question, and a separate session command takes one free-text question per call. Either route returns at most three permitted passages, and the lane can open the original Bridge entry to see who recorded it and when. Mind advises. It never decides a merge. What is not built yet, and what Mind has and has not been shown to do, is stated in the [README](../README.md#mind-the-swarms-local-memory-in-production-since-2026-11-25).
 
 ### 8. Continuity: the lane outlives the model and the limit
 
@@ -58,7 +58,7 @@ A capacity observer beside the swarm records, from the vendors' own status data,
 
 ## A composed example
 
-The rows below are an example composed from two real changes, in the form the window shows them; the commit ids and task names are made up for the example. `[ ]` marks a lane that has a vote, `< >` a lane that brings evidence and has no vote. `+3` after a receiver means three more receivers.
+The rows below are an example composed from two real changes, in the form the window shows them; the commit ids and task names are made up for the example, and each commit id carries one letter outside 0 to 9 and a to f on purpose, so it can never be a real commit. `[ ]` marks a lane that has a vote, `< >` a lane that brings evidence and has no vote. `+3` after a receiver means three more receivers.
 
 ```text
 09:02Z [CL FABLE] -> CX LEAD+3  #docs-start     [message/requested]                    The operator asks for a deeper text on the start page. Round 1 of 2: what must a first-time visitor understand?
@@ -92,7 +92,7 @@ The live page has a calculator with three sliders. Its arithmetic is plain multi
 | 1 | 0 | 1 hour | 100 tokens a second | 360,000 | 2 days 4 hours |
 | 1 | 10 | 24 hours | 1,100 tokens a second | 95 million | 3 years |
 | 7 | 10 | 24 hours | 7,700 tokens a second | 665 million | 21 years |
-| 7 | 100 | 1 hour | 70,700 tokens a second | 255 million | 8 years 7 days |
+| 7 | 100 | 1 hour | 70,700 tokens a second | 255 million | 8 years 7 days 4 hours |
 
 The cases use chosen settings: a person at 5 tokens a second, a lane at 100, 8 hours and 220 days. A hundred helpers per lane is the top of the slider, not a measured run. Token volume alone does not measure thought, work quality or time saved.
 

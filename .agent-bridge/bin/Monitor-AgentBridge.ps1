@@ -37,6 +37,12 @@
     ends with an error and the page stays unconsumed. Without the -Wake*
     names nothing of this runs and the monitor behaves as before.
 
+    -ExitAfterDelivery makes the agent inbox monitor end with exit 0 after
+    the first poll that printed anything: the exiting background command
+    that wakes a Grok or Gemini lane. Rows printed while their page is still
+    unconsumed are remembered in <StatePath>.printed.json, so the next run
+    does not print them again and does not end at once on them.
+
 .PARAMETER Agent
     The local agent running the monitor. Own emissions are ignored.
 
@@ -54,6 +60,9 @@
 
 .PARAMETER MaxIterations
     0 means run forever. A positive value makes the monitor testable.
+
+.PARAMETER ExitAfterDelivery
+    Agent inbox only: end after the first poll that printed rows.
 
 .PARAMETER WakeReadBudgetMilliseconds
     Indexed route: the deadline of one indexed read, counted from its start.
@@ -82,6 +91,7 @@ param(
     # historical dashboard default quiet unless this is explicitly selected.
     [switch] $IncludeWakeRequests,
     [switch] $Json,
+    [switch] $ExitAfterDelivery,
 
     [Parameter(Mandatory, ParameterSetName='Indexed')][string] $WakeFleetDirectory,
     [Parameter(Mandatory, ParameterSetName='Indexed')][string] $WakeLaneDirectory,
@@ -234,6 +244,7 @@ function Get-MonitorEventKey {
 function Write-MonitorEvent {
     param([Parameter(Mandatory)] [object] $Event)
     if ($agentInbox -and -not (Add-MonitorSeenEvent (Get-MonitorEventKey $Event))) { return }
+    $script:printedThisRun++
     if ($Json) {
         Write-Output ($Event | ConvertTo-Json -Depth 12 -Compress)
     } else {
@@ -348,6 +359,40 @@ function Test-IndexedMonitorRequest {
 
 $seenEvents = New-Object 'Collections.Generic.HashSet[string]'
 $seenOrder = New-Object 'Collections.Generic.Queue[string]'
+$script:printedThisRun = 0
+$printedPath = $StatePath + '.printed.json'
+$keyPattern = '\A[0-9A-F]{2}(-[0-9A-F]{2}){31}\z'
+
+# The rows an exiting monitor printed, as event keys, so that the next run neither prints
+# them again nor ends at once on them. Written whole under another name, then renamed.
+function Save-MonitorPrinted {
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject @($seenOrder.ToArray()) -Compress))
+    $temp = $printedPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    try {
+        if ([IO.File]::Exists($printedPath)) {
+            [IO.File]::Replace($temp, $printedPath, [System.Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($temp, $printedPath) }
+    } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+}
+
+if ($ExitAfterDelivery) {
+    if (-not $agentInbox) {
+        throw 'Monitor-AgentBridge: -ExitAfterDelivery needs the agent inbox (-TargetedOnly -IncludeWakeRequests)'
+    }
+    if ([IO.File]::Exists($printedPath)) {
+        $info = [IO.FileInfo]::new($printedPath)
+        if ($info.Length -lt 2 -or $info.Length -gt 524288) { throw 'Monitor-AgentBridge: printed row record has an invalid size' }
+        $text = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($printedPath))
+        if (-not $text.TrimStart().StartsWith('[')) { throw 'Monitor-AgentBridge: printed row record is not a list' }
+        # Windows PowerShell 5.1 returns a JSON list as one object; foreach enumerates it on both hosts.
+        foreach ($key in (ConvertFrom-Json -InputObject $text -ErrorAction Stop)) {
+            if ($key -isnot [string] -or $key -cnotmatch $keyPattern) { throw 'Monitor-AgentBridge: printed row record holds an invalid key' }
+            [void](Add-MonitorSeenEvent $key)
+        }
+    }
+}
 $waiter = $null
 if ($PSCmdlet.ParameterSetName -ceq 'Indexed') {
     if (-not $agentInbox) {
@@ -454,6 +499,10 @@ while ($MaxIterations -le 0 -or $iteration -lt $MaxIterations) {
         Save-Cursor -Value $cursor
     }
 
+    if ($ExitAfterDelivery -and $script:printedThisRun -gt 0) {
+        Save-MonitorPrinted
+        break
+    }
     if ($MaxIterations -gt 0 -and $iteration -ge $MaxIterations) { break }
     Start-Sleep -Milliseconds $PollIntervalMs
 }

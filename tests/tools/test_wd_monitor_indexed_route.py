@@ -362,3 +362,65 @@ def test_one_waiter_per_lane_and_a_fleet_end_ends_a_waiting_monitor(ps, rig):
     # A monitor of an ended run does not start.
     code, rows, errors = rig.run(ps, '-MaxIterations', '1')
     assert code != 0 and rows == [] and not rig.cursor.exists(), errors
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_an_exiting_monitor_ends_after_its_first_delivery(ps, rig):
+    rig.append(REQUEST)
+    rig.cover()
+    code, rows, errors = rig.run(ps, '-ExitAfterDelivery')
+    assert code == 0, errors
+    assert rows == [REQUEST] and rig.cursor.exists() and rig.lease() == 'ended'
+    # The next exiting run starts after the consumed page and delivers only what is new.
+    rig.inbox.remove('-ReplayExisting')
+    rig.append(CONTROL)
+    code, rows, errors = rig.run(ps, '-ExitAfterDelivery')
+    assert code == 0, errors
+    assert rows == [CONTROL] and rig.read_count() == 1
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_an_exiting_monitor_wakes_on_a_control_and_then_waits_for_the_request(ps, rig):
+    rig.append(REQUEST, CONTROL)
+    # The control wakes at once, while the request of the same page is not covered yet.
+    code, rows, errors = rig.run(ps, '-ExitAfterDelivery')
+    assert code == 0, errors
+    assert rows == [CONTROL] and not rig.cursor.exists()
+    printed = json.loads(Path(str(rig.cursor) + '.printed.json').read_text(encoding='utf-8'))
+    assert len(printed) == 1
+    # The next run does not print the control again and does not end on it: it waits for the
+    # index, then delivers the request and ends.
+    running = Running(rig, ps, '-ExitAfterDelivery')
+    try:
+        time.sleep(1.5)
+        assert running.process.poll() is None and running.rows == []
+        rig.cover()
+        assert running.wait(lambda: running.process.poll() is not None, seconds=20)
+    finally:
+        code, rows, errors = running.end()
+    assert code == 0, errors
+    assert rows == [REQUEST] and rig.cursor.exists()
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('content,error', [
+    ('{"keys": []}', 'not a list'),
+    ('["not a key"]', 'invalid key'),
+    ('[1]', 'invalid key'),
+    ('', 'invalid size'),
+])
+def test_an_exiting_monitor_refuses_a_printed_record_it_cannot_trust(ps, rig, content, error):
+    rig.append(CONTROL)
+    Path(str(rig.cursor) + '.printed.json').write_text(content, encoding='ascii')
+    code, rows, errors = rig.run(ps, '-ExitAfterDelivery', indexed=False)
+    assert code != 0 and error in errors, errors
+    assert rows == [] and not rig.cursor.exists()
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_exit_after_delivery_needs_the_agent_inbox(ps, rig):
+    rig.append(CONTROL)
+    rig.inbox.remove('-IncludeWakeRequests')
+    code, rows, errors = rig.run(ps, '-ExitAfterDelivery', indexed=False)
+    assert code != 0 and 'needs the agent inbox' in errors, errors
+    assert rows == []

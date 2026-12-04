@@ -6,7 +6,7 @@
 function Open-WdWakeWaiterLease {
     param(
         [Parameter(Mandatory)][string]$Directory,
-        [Parameter(Mandatory)][ValidatePattern('^[a-z][a-z0-9_-]{1,32}$')][string]$Agent,
+        [Parameter(Mandatory)][ValidateScript({ $_ -cmatch '\A[a-z][a-z0-9_-]{1,32}\z' })][string]$Agent,
         [Parameter(Mandatory)][ValidateLength(1,128)][string]$FleetRunId,
         [Parameter(Mandatory)][ValidateLength(1,128)][string]$SessionGeneration
     )

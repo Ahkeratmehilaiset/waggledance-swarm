@@ -20,6 +20,12 @@ def test_owned_atomic_lease(host, tmp_path):
     script = r"""
 $ErrorActionPreference = 'Stop'
 . ./tools/wd_wake_waiter_lease.ps1
+$refused = $false
+try {
+    $wrong = Open-WdWakeWaiterLease -Directory $env:WD_TEST_LEASE -Agent 'Test-Lane' -FleetRunId 'run-1' -SessionGeneration 'session-1'
+    if ($null -ne $wrong) { $wrong.Lock.Dispose() }
+} catch { $refused = $true }
+if (!$refused) {throw 'accepted a lane name the guard refuses'}
 $session = Open-WdWakeWaiterLease -Directory $env:WD_TEST_LEASE -Agent 'test-lane' -FleetRunId 'run-1' -SessionGeneration 'session-1'
 try {
     $argsForWrite = @{Session=$session; Cursor=@{offset=17}; PrintedIds=@('request-one')}

@@ -172,10 +172,26 @@ function Get-VerifiedWakeWaiterPath {
     return Join-Path $bundle $lease
 }
 
+function Test-WakeNeedsIndex {
+    param($Event)
+    if ($null -eq (Get-BridgeContractField $Event 'request_id')) { return $false }
+    # A control can carry its own request ID. It must reach the lane even when
+    # a co-paged request is waiting for the publisher to cover the same bytes.
+    $kind = $Event.PSObject.Properties['type']
+    if (($kind -and $kind.Value -in 'finding','hold','cancel') -or (Get-BridgeContractField $Event 'replaces')) { return $false }
+    foreach ($name in 'status','decision_status') {
+        $property = $Event.PSObject.Properties[$name]
+        if ($null -eq $property) { continue }
+        $status = [string]$property.Value
+        if ($status -match '^(hold|held|unhold|cancelled|canceled|replaced|superseded|withdrawn|closed|changes_requested|rco_fail|rco_reject|review_failed|finding_retracted|veto)($|_)' -or
+            ($kind -and $kind.Value -eq 'decision' -and $status -match '^blocked($|_)')) { return $false }
+    }
+    return (Test-BridgeRequestLikeEvent $Event)
+}
+
 function Test-IndexedWakeRequest {
     param($Session, $Event, $Cursor, [string] $LogPath, [long] $DeadlineTimestamp)
     $id = Get-BridgeContractField $Event 'request_id'
-    if ($null -eq $id -or -not (Test-BridgeRequestLikeEvent $Event)) { return $true }
     $digest = Get-BridgeContractField $Event 'request_digest'
     $revision = Get-BridgeContractField $Event 'task_revision'
     if ($id -isnot [string] -or !$id -or $digest -isnot [string] -or $digest -cnotmatch '\A[0-9a-f]{64}\z' -or
@@ -189,6 +205,10 @@ function Test-IndexedWakeRequest {
     $readOptions = @{Session=$Session; LogPath=$LogPath; RequestId=$id; Revision=$revision
         CoverOffset=$Cursor.offset; DeadlineTimestamp=$DeadlineTimestamp}
     $read = Wait-WdWakeWaiterRequest @readOptions
+    if ($read.Expired -or $read.Reason -cin 'pinned index boundary is unavailable','wake index state is failed','no wake index state record for this fleet run') {
+        Write-Warning "Using canonical wake observation: $($read.Reason)"
+        return $true
+    }
     if ($read.Status -cne 'known') { throw "Indexed wake request unavailable: $($read.Reason)" }
 
     $json = @{ErrorAction='Stop'}
@@ -208,6 +228,18 @@ function Test-IndexedWakeRequest {
     }
     # The marker is a delivery hint. The receiving turn still checks current controls.
     return -not $wire.result.closed
+}
+
+function Publish-WakeEvents {
+    param([object[]]$Events)
+    if ($null -ne $waiter -and (Test-WdWakeWaiterStop $waiter)) {
+        throw [OperationCanceledException]::new('Fleet stop requested')
+    }
+    foreach ($event in $Events) {
+        try { Write-BridgeStageObservation -BridgeRoot $bridgeRoot -Stage watcher_seen -Request $event -Target $Agent }
+        catch { Write-Warning ('Watcher latency observation unavailable: ' + $_.Exception.Message) }
+    }
+    Write-BridgeWakeObservation -Path $wakePath -Events $Events
 }
 
 $waiter = $null
@@ -335,12 +367,8 @@ try {
             continue
         }
 
-        $shouldWake = $false
         $wakeEvents=[Collections.Generic.List[object]]::new()
-        $deadline = if ($null -ne $waiter) {
-            [Diagnostics.Stopwatch]::GetTimestamp() +
-                [long][Math]::Ceiling($WakeReadBudgetMilliseconds * [Diagnostics.Stopwatch]::Frequency / 1000.0)
-        }
+        $indexedEvents=[Collections.Generic.List[object]]::new()
         foreach ($ev in @($result.rows)) {
             if (Test-IsTargeted -Event $ev -WatchedAgent $Agent) {
                 # Dedupe only an identical immutable event, not task IDs or payload
@@ -351,22 +379,29 @@ try {
                 if (-not $seenWakeEvents.Add($eventKey)) { continue }
                 $seenWakeOrder.Enqueue($eventKey)
                 if ($seenWakeOrder.Count -gt 4096) { [void]$seenWakeEvents.Remove($seenWakeOrder.Dequeue()) }
-                if ($null -ne $waiter -and
-                    -not (Test-IndexedWakeRequest $waiter $ev $result.candidate_cursor $eventsPath $deadline)) { continue }
-                $shouldWake = $true
-                $wakeEvents.Add($ev)
-                try { Write-BridgeStageObservation -BridgeRoot $bridgeRoot -Stage watcher_seen -Request $ev -Target $Agent }
-                catch { Write-Warning ('Watcher latency observation unavailable: ' + $_.Exception.Message) }
+                if ($null -ne $waiter -and (Test-WakeNeedsIndex $ev)) {
+                    $indexedEvents.Add($ev)
+                } else { $wakeEvents.Add($ev) }
             }
         }
-        if ($shouldWake) {
-            if ($null -ne $waiter -and (Test-WdWakeWaiterStop $waiter)) { break }
-            Write-BridgeWakeObservation -Path $wakePath -Events @($wakeEvents)
-            $cursor = $result.candidate_cursor
-            Start-Sleep -Milliseconds $DebounceMs
-        } else {
-            $cursor = $result.candidate_cursor
+        $published = $wakeEvents.Count -gt 0
+        if ($published) { Publish-WakeEvents $wakeEvents.ToArray() }
+        if ($indexedEvents.Count) {
+            $wakeEvents.Clear()
+            $deadline = [Diagnostics.Stopwatch]::GetTimestamp() +
+                [long][Math]::Ceiling($WakeReadBudgetMilliseconds * [Diagnostics.Stopwatch]::Frequency / 1000.0)
+            foreach ($ev in $indexedEvents) {
+                if (Test-IndexedWakeRequest $waiter $ev $result.candidate_cursor $eventsPath $deadline) {
+                    $wakeEvents.Add($ev)
+                }
+            }
+            if ($wakeEvents.Count) {
+                Publish-WakeEvents $wakeEvents.ToArray()
+                $published = $true
+            }
         }
+        $cursor = $result.candidate_cursor
+        if ($published) { Start-Sleep -Milliseconds $DebounceMs }
         if ($WakeFleetRecordSha256) {
             $leaseCursor.offset = $cursor.offset
             Write-WdWakeWaiterLease -Session $waiter -State waiting -Cursor $leaseCursor -PrintedIds @()

@@ -351,7 +351,6 @@ def test_indexed_watcher_delivers_after_covering_publication(ps, indexed_watcher
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
 @pytest.mark.parametrize('case,error', [
-    ('deadline', 'committed boundary'),
     ('generation', 'log generation mismatch'),
     ('pin', 'pin mismatch'),
     ('past-cover', 'indexed request is outside the observed log prefix'),
@@ -368,14 +367,65 @@ def test_indexed_watcher_holds_unverified_requests(ps, indexed_watcher, case, er
         environment['FIXTURE_ROW_OFFSET'] = str(log.stat().st_size)
 
     canonical = log.read_bytes()
-    budget = '200' if case == 'deadline' else '8000'
     result = subprocess.run(
-        [ps, *options, '-WakeReadBudgetMilliseconds', budget], env=environment,
+        [ps, *options, '-WakeReadBudgetMilliseconds', '8000'], env=environment,
         capture_output=True, text=True, timeout=15,
     )
     assert result.returncode != 0 and error in result.stderr, result.stdout + result.stderr
     assert not marker.exists()
     assert log.read_bytes() == canonical
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('publisher,error', [('lagging', 'committed boundary'), ('failed', 'wake index state is failed')])
+def test_indexed_watcher_delivers_canonical_request_without_index(ps, indexed_watcher, publisher, error):
+    options, environment, _, fleet, _, _, marker = indexed_watcher
+    if publisher == 'failed':
+        path = fleet / 'wake-index/state.json'
+        state = json.loads(path.read_bytes())
+        state.pop('boundary')
+        path.write_text(json.dumps({**state, 'state': 'failed'}), encoding='ascii')
+    result = subprocess.run([ps, *options, '-WakeReadBudgetMilliseconds', '200'], env=environment,
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert error in result.stdout + result.stderr
+    observation = json.loads(marker.read_bytes().decode('utf-8-sig'))
+    assert observation['authority_effect'] == 'none'
+    assert [row['request_id'] for row in observation['requests']] == ['request-exact']
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_indexed_watcher_delivers_copaged_veto_before_publication(ps, indexed_watcher):
+    options, environment, log, fleet, _, ready, marker = indexed_watcher
+    request = json.loads(log.read_bytes().splitlines()[-1])
+    veto = {**request, 'type': 'decision', 'status': 'changes_requested_review',
+            'request_id': 'review-veto', 'request_digest': 'b' * 64}
+    with log.open('ab') as stream:
+        stream.write(json.dumps(veto).encode('ascii') + b'\n')
+    with subprocess.Popen([ps, *options, '-WakeReadBudgetMilliseconds', '10000'], env=environment,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+        try:
+            until = time.monotonic() + 10
+            while not ready.exists() and process.poll() is None and time.monotonic() < until:
+                time.sleep(0.02)
+            assert ready.exists()
+            until = time.monotonic() + 4
+            while not marker.exists() and process.poll() is None and time.monotonic() < until:
+                time.sleep(0.02)
+            assert marker.exists(), 'veto waited for the unpublished request'
+            early = json.loads(marker.read_bytes().decode('utf-8-sig'))
+            assert [row['request_id'] for row in early['requests']] == ['review-veto']
+            _advance_indexed_watcher(fleet, log)
+            stdout, stderr = process.communicate(timeout=15)
+            assert process.returncode == 0, stdout + stderr
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+    final = json.loads(marker.read_bytes().decode('utf-8-sig'))
+    assert [row['request_id'] for row in final['requests']] == ['review-veto', 'request-exact']
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')

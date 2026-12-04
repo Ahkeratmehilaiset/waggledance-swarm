@@ -361,13 +361,22 @@ function Test-IndexedMonitorRequest {
     $wire = ConvertFrom-Json -InputObject $read.Wire @json
     $covered = $wire.result.boundary.log
     $row = $wire.result.request
+    # The same request, not the same transport row: a repost with a new timestamp is the same
+    # request. The shared rule lives in the pinned request contract once it has it; until then
+    # the whole event must match.
+    $shared = Get-Command Test-BridgeSameIndexedRequest -CommandType Function -ErrorAction SilentlyContinue
+    $same = if ($null -ne $shared) {
+        [bool](Test-BridgeSameIndexedRequest -IndexedRequest $row.event -ObservedRequest $Event)
+    } else {
+        (ConvertTo-BridgeContractJson $row.event) -ceq (ConvertTo-BridgeContractJson $Event)
+    }
     if ($covered.file_identity -cne $Cursor.file_identity -or $covered.generation -cne $Session.LogGeneration -or
         $covered.offset -lt $Cursor.offset -or
         ($row.offset -isnot [int] -and $row.offset -isnot [long]) -or $row.offset -lt 0 -or
         ($row.length -isnot [int] -and $row.length -isnot [long]) -or $row.length -lt 1 -or
         $row.length -gt $Cursor.offset -or $row.offset -gt ($Cursor.offset - $row.length) -or
         (ConvertTo-BridgeContractJson $wire.query.revision) -cne (ConvertTo-BridgeContractJson $revision) -or
-        (ConvertTo-BridgeContractJson $wire.result.request.event) -cne (ConvertTo-BridgeContractJson $Event) -or
+        -not $same -or
         $wire.result.closed -isnot [bool]) {
         throw 'Indexed monitor evidence conflicts with the canonical request observation'
     }

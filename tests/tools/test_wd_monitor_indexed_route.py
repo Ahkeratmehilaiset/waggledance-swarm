@@ -141,6 +141,14 @@ class Rig:
         }
         _write_state(self.fleet / 'wake-index', state)
 
+    def add_to_contract(self, text):
+        """Append to the bundle's request contract and pin the bundle again."""
+        with (self.bundle / PINNED[3]).open('a', encoding='ascii') as stream:
+            stream.write(text)
+        pins = {name: hashlib.sha256((self.bundle / name).read_bytes()).hexdigest() for name in PINNED}
+        self.manifest.write_text(json.dumps({'schema_version': 1, 'files': pins}), encoding='ascii')
+        self.environment['WD_REBOOT_EXPECTED_MANIFEST_HASH'] = hashlib.sha256(self.manifest.read_bytes()).hexdigest()
+
     def pin_startup(self, ps, change=None):
         """Write a fleet record with the startup cursor at the log's current end; return its SHA-256."""
         reader = self.bundle / 'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1'
@@ -558,3 +566,39 @@ def test_exit_after_delivery_needs_the_agent_inbox(ps, rig):
     code, rows, errors = rig.run(ps, '-ExitAfterDelivery', indexed=False)
     assert code != 0 and 'needs the agent inbox' in errors, errors
     assert rows == []
+
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_a_repost_with_a_new_timestamp_is_the_same_request(ps, rig):
+    rig.append(REQUEST)
+    rig.cover()
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1')
+    assert code == 0 and rows == [REQUEST], errors
+    # The index answers with the first copy; the monitor reads the second. The shared rule in the
+    # pinned request contract (Test-BridgeSameIndexedRequest) knows them as one request.
+    repost = dict(REQUEST, ts_utc='2026-12-04T11:05:00Z')
+    rig.append(repost)
+    rig.cover()
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1')
+    assert code == 0 and rows == [repost], errors
+    assert FALLBACK not in errors and rig.read_count() == 2, errors
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_without_the_shared_rule_a_repost_is_printed_the_ordinary_way(ps, rig):
+    # A bundle whose request contract has no shared rule: the whole event must match.
+    contract = rig.bundle / PINNED[3]
+    text = contract.read_text(encoding='ascii').replace('function Test-BridgeSameIndexedRequest', 'function Test-RemovedRule')
+    contract.write_text(text, encoding='ascii')
+    rig.add_to_contract('')
+    rig.append(REQUEST)
+    rig.cover()
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1')
+    assert code == 0 and rows == [REQUEST], errors
+    repost = dict(REQUEST, ts_utc='2026-12-04T11:05:00Z')
+    rig.append(repost)
+    rig.cover()
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1')
+    assert code == 0 and rows == [repost], errors
+    assert said(errors, FALLBACK + ': request request-exact: Indexed monitor evidence conflicts'), errors

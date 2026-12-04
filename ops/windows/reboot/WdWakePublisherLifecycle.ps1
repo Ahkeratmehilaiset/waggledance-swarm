@@ -274,8 +274,11 @@ function Wait-WdWakePublisherReady {
                 $state = Read-WdWakePublisherJson $path 4096
                 if ($state.schema -cne 'wd.wake-index-state.v1' -or $state.fleet_run_id -cne $run.RunId -or
                     $state.generation -cne $run.Generation -or (($state.publisher_pid -isnot [int]) -and ($state.publisher_pid -isnot [long])) -or
-                    $state.publisher_pid -le 0 -or $state.state -cnotin @('building','ready','failed','stopped')) {
+                    $state.publisher_pid -le 0 -or $state.state -cnotin @('building','awaiting_append','ready','failed','stopped')) {
                     throw 'Invalid publisher state identity'
+                }
+                if ($state.state -ceq 'awaiting_append' -and $state.PSObject.Properties['boundary']) {
+                    throw 'Incomplete log row cannot carry a published boundary'
                 }
                 if ($state.state -ceq 'failed') { return New-WdWakePublisherResult $run 'failed' $null $state.error }
                 if ($state.state -ceq 'stopped') { return New-WdWakePublisherResult $run 'stopped' }

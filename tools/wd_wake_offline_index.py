@@ -96,6 +96,10 @@ class CoverageUnknown(ValueError):
     """The indexed evidence cannot prove what was in the requested capture."""
 
 
+class IncompleteFinalRow(CoverageUnknown):
+    """The verified frozen EOF ends in a row still missing its LF terminator."""
+
+
 @dataclass(frozen=True)
 class LogBoundary:
     file_identity: str
@@ -394,16 +398,25 @@ def publish(
                 raise CoverageUnknown("previously verified prefix was rewritten")
             rows = 0
             conflicting_rows = 0
+            incomplete_tail = False
             while offset < end:
                 raw = stream.readline(min(MAX_ROW_BYTES + 1, end - offset))
-                conflicting_rows += _index_row(db, offset, raw)
                 digest.update(raw)
+                if (0 < len(raw) < MAX_ROW_BYTES and offset + len(raw) == end
+                        and not raw.endswith(b"\n")):
+                    # Only this row reached the frozen EOF with room for its LF.
+                    # Recheck the frozen bytes and identity before allowing a retry.
+                    incomplete_tail = True
+                    break
+                conflicting_rows += _index_row(db, offset, raw)
                 offset += len(raw)
                 rows += 1
             log_boundary = LogBoundary(identity, generation, end, digest.hexdigest())
             if _digest_prefix(stream, end).hexdigest() != log_boundary.prefix_sha256:
                 raise CoverageUnknown("frozen prefix changed during publication")
         _require_same_log(log, generation_path, log_boundary)
+        if incomplete_tail:
+            raise IncompleteFinalRow("partial canonical row at frozen EOF")
         publication = db.execute(
             "INSERT INTO boundaries VALUES (NULL, ?, ?, ?, ?, ?)",
             (identity, generation, end, log_boundary.prefix_sha256, int(accepted is not None)),

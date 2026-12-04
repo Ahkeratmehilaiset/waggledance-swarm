@@ -164,6 +164,29 @@ Assert-Refused { Start-WdWakePublisher @parameters } 'fresh run directory'
     assert json.loads((run / "wake-index/state.json").read_text())["state"] == "stopped"
 
 
+def test_partial_row_stays_pending_until_completed(host, fleet):
+    log = Path(fleet["WD_FIXTURE_LOG"])
+    log.write_bytes(b'{"type":"fixture"')
+    invoke(host, fleet, r"""
+$session = Start-WdWakePublisher @parameters
+try {
+    $path = Join-Path $env:WD_FIXTURE_RUN 'wake-index/state.json'
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 50
+        if ($clock.ElapsedMilliseconds -gt 10000) { throw 'No partial-row observation' }
+    } until ((Test-Path -LiteralPath $path) -and (Read-WdWakePublisherJson $path 4096).state -ceq 'awaiting_append')
+    $observed = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 100
+    if ($observed.State -cne 'pending' -or $observed.Boundary) { throw "Partial row reported $($observed.State)" }
+    [IO.File]::AppendAllText($env:WD_FIXTURE_LOG, "}`n")
+    $complete = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 10000
+    if ($complete.State -cne 'ready' -or $complete.Boundary.log.offset -ne (Get-Item $env:WD_FIXTURE_LOG).Length) {
+        throw 'Completed row did not produce the covering boundary'
+    }
+} finally { Stop-WdWakePublisher -Session $session -TimeoutMilliseconds 7000 }
+""")
+
+
 def test_can_request_stop_during_cold_setup(host, fleet):
     fleet["WD_FIXTURE_MODE"] = "cold"
     invoke(host, fleet, r"""

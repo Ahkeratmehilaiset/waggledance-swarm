@@ -161,6 +161,9 @@ try {
     Put $building
     $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 1)
     Expect $got 'publication running' unavailable $true 0 'deadline reached: an index publication is running'
+    $building.state = 'awaiting_append'; Put $building
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 1)
+    Expect $got 'incomplete final row' unavailable $true 0 'deadline reached: waiting for the end of the last log row'
     foreach ($word in 'failed', 'stopped', 'Other Word') {
         $building.state = $word; Put $building
         $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 30)
@@ -172,6 +175,7 @@ try {
         'other schema' = { Variant @{schema='wd.wake-index-state.v2'} }
         'state as a number' = { Variant @{state=7} }
         'no boundary' = { Variant @{boundary=$null} }
+        'partial row with a boundary' = { Variant @{state='awaiting_append'} }
         'offset as text' = { $copy = $ready | ConvertFrom-Json; $copy.boundary.log.offset = 'x'; Put $copy }
         'not JSON' = { Put '{' }
         'a list' = { Put '[1]' }

@@ -256,6 +256,10 @@ function Get-WdWakeIndexView {
     if ($field.state -ceq 'building') {
         return [pscustomobject]@{Kind='transient'; Reason='an index publication is running'}
     }
+    if ($field.state -ceq 'awaiting_append') {
+        if ($state.PSObject.Properties['boundary']) { throw 'Unreadable wake index state: incomplete row has a boundary' }
+        return [pscustomobject]@{Kind='transient'; Reason='waiting for the end of the last log row'}
+    }
     if ($field.state -cne 'ready') {
         $word = if ($field.state -cmatch '\A[a-z_]{1,32}\z') { $field.state } else { 'not recognized' }
         return [pscustomobject]@{Kind='final'; Reason="wake index state is $word"}

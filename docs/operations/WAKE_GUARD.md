@@ -178,7 +178,7 @@ The window reads two records and writes nothing:
 
 | Record | Written by | Content |
 | --- | --- | --- |
-| fleet record, `wd.wake-fleet.v1`, at most 64 KiB | the coordinating launcher, once per fleet start | `fleet_run_id` (1 to 128 printable characters without blanks), `boot_started_utc`, `lanes` (1 to 32 entries of `agent` and `folder`), optionally `closed_on_purpose` (agent names) |
+| fleet record, `wd.wake-fleet.v1`, at most 64 KiB | the coordinating launcher, once per fleet start | `fleet_run_id` (1 to 128 printable characters without blanks), `boot_started_utc`, `lanes` (1 to 32 entries of `agent` and `folder`), optionally `closed_on_purpose` (agent names) and `index_publication` (see the index part below) |
 | work record, `wd.wake-work.v1`, at most 256 KiB | the shared wake state machine, replaced atomically | `written_utc` and `by_agent`: agent name to `open_count`, `oldest_open_utc`, `turn_begun_utc`, `turn_completed_utc`, `turn_records_complete` |
 
 A fleet record that is missing, too large, malformed or of another schema gives the one row
@@ -199,6 +199,76 @@ look, a guard that is missing, changed by one byte, replaced, not listed or list
 hash, an anchor that is absent, malformed or of another manifest, a manifest rewritten to list
 a replaced guard, a guard and a manifest over their size caps, explicit paths inside and outside
 the bundle, and a source tree with and without a git checkout.
+
+## The index part of the row
+
+Status: on the wake integration branch, exercised with staged bundles and private fixtures
+only. Nothing here says that a fleet runs with it, that a lane was woken through it, or that
+a reply was written through it.
+
+A lane's waiter verifies a request through the wake index, and the index covers the log only
+up to a published point. So the row first says whether that point exists for this fleet
+start. The part is shown only when the fleet record carries
+`"index_publication": "wd.wake-index-state.v1"`; a fleet record without the member gives the
+row exactly as described above.
+
+**Run and generation.** The launcher's private folder for one fleet start is named with the
+`fleet_run_id` and holds three things the window reads:
+
+| File | Written by | Content |
+| --- | --- | --- |
+| `wake-fleet.json` | the launcher | the fleet record above |
+| `wake-log-generation.json` | the launcher, new for every fleet start | `generation`, 32 hex characters. It lives here and not beside the canonical log, where a generation file would make the Mind reads refuse. |
+| `wake-index/state.json` | the publisher (`tools/wd_wake_first_publication.py`), replaced atomically | schema `wd.wake-index-state.v1`: `fleet_run_id`, `generation`, `publisher_pid`, `state`, and with `ready` a `boundary` |
+
+A state record counts only when its schema, its `fleet_run_id` and its `generation` are those
+of this folder. A record of another run or generation, a record that is missing, too large
+(64 KiB) or not readable, or an advertised schema the window does not know is shown as not
+known, never as ready.
+
+**The committed boundary.** `boundary` is `snapshot_id` plus `log`: `file_identity`,
+`generation`, `offset` and `prefix_sha256`. It says: the rows in the first `offset` bytes of
+that log file, whose bytes have that hash, are in the index as one committed snapshot. A read
+at that boundary answers for requests whose rows lie before `offset`; a request written after
+it reads as coverage unknown until a later boundary covers it. The boundary says nothing
+about rows after it and nothing about whether a publisher is running.
+
+| Row starts with | Colour | When |
+| --- | --- | --- |
+| `first index published` | none | `state` is `ready` and the boundary carries this run's generation. A snapshot: it does not say that later rows are indexed. |
+| `index building, wake not ready yet` | yellow | `state` is `building` and a process with the recorded `publisher_pid` is alive and did not start later than the record was written (2 s allowed). An observation, not proof that this process is the publisher. |
+| `INDEX FAILED, lanes cannot be woken through it` | red | `state` is `failed` |
+| `index state not known` | yellow | everything else, including `building` with no such process, a state word the window does not know (the publisher's `stopped` is one), and any identity that does not match |
+
+The index part can only make the row's colour graver; the lanes' own alerts stay. A plain
+stream prints the row again when the index state changes. The window draws no conclusion from
+the age of a record or from a publisher that has ended.
+
+**One publication per fleet start, for now.** The launcher calls the publisher once, after
+the window can open and before it starts any lane, and goes on with a warning when that
+fails. Until the call returns the row says not known (the wrapper checks the package first)
+and then building; on private copies of a log of about 229 MB that took one to two and a half
+minutes. After it the boundary does not move: `first index published` stays, and requests
+written after the fleet start are not covered.
+
+**Follow mode, offline only.** The publisher has a `--follow` option that no launcher uses
+yet. With it one process per run publishes again whenever the log file changes and ends when
+the run's end marker appears: an empty file `wake-stop-<SHA-256 of the fleet_run_id, upper
+case hex>` in the run folder, created by `Request-WdWakeWaiterStop` in
+`tools/wd_wake_waiter_lease.ps1`. It then writes `stopped` and exits with code 0. While a
+publication runs the record says `building` and carries no boundary, and a publication that
+meets a half-written row writes `failed` and tries again at the next change. The four texts
+above were written for the single publication: with a following publisher the row would turn
+yellow at every append and red on such a retry, and `first index published` would be shown
+for a boundary that moves. The texts will be changed together with the launcher change that
+turns follow mode on.
+
+Tested in the same file on both PowerShell versions: 28 state records (each state; a boundary
+of another generation or none; no such process, an ended publisher, a process number given to
+a later process, a number as text or absent; an unknown state word; another run, generation
+or schema; not JSON, a list, oversized, absent; a local generation that differs, is malformed
+or absent; a lane alert together with `ready` and with `building`), the row without the
+member, and the row printed again on a plain stream when the state changes.
 
 ## What is tested
 

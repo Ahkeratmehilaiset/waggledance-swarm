@@ -1,0 +1,364 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The interactive lane monitor with the opt-in indexed route, in a private rig.
+
+The monitor is the installed copy inside a temporary bundle with its own manifest and anchor.
+The lease, the index, its publication and the dispatch reader are the real ones behind a test
+wrapper. The log is a temporary file; no live bridge row is read or written.
+"""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import pytest
+
+from test_wd_reboot_bundle import LANE_TEST_SHELLS, ROOT
+
+pytestmark = pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed lane monitor')
+
+AGENT = 'fable-5'
+GENERATION = 'd' * 32
+PINNED = ('tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1',
+          'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1',
+          'tools-bootstrap/.agent-bridge/bin/BridgeEventClassifier.ps1',
+          'tools-bootstrap/.agent-bridge/bin/BridgeRequestContract.ps1',
+          'tools-bootstrap/tools/wd_wake_waiter_lease.ps1',
+          'tools-bootstrap/tools/wd_wake_guard.ps1',
+          'Invoke-WdBridgePython.ps1')
+REQUEST = {
+    'agent': 'operator', 'agent_uuid': 'operator-uuid', 'session_id': 'operator-s',
+    'run_id': 'operator-r', 'to': AGENT, 'type': 'message', 'status': 'requested',
+    'task_id': 'fixture/indexed-monitor', 'request_id': 'request-exact', 'request_digest': 'a' * 64,
+    'payload': {'task_revision': 0, 'nonce': 'fixture'},
+    'expected_responders': {AGENT: {'agent_uuid': 'uuid', 'session_id': 's', 'run_id': 'r'}},
+    'ts_utc': '2026-12-04T11:00:00Z',
+}
+# A control row: addressed to the lane, not a request, and never suppressed as a notice.
+CONTROL = {
+    'agent': 'operator', 'to': AGENT, 'type': 'decision', 'status': 'veto',
+    'task_id': 'fixture/indexed-monitor', 'message': '', 'ts_utc': '2026-12-04T11:00:01Z',
+    'payload': {'notification': 'informational'},
+}
+
+
+class Rig:
+    def __init__(self, tmp_path):
+        from tools.wd_wake_first_publication import publish_first
+
+        self.bundle = tmp_path / ('1' * 40)
+        code = self.bundle / 'tools-bootstrap'
+        shutil.copytree(ROOT / '.agent-bridge/bin', code / '.agent-bridge/bin')
+        (code / 'tools').mkdir()
+        for name in ('wd_wake_waiter_lease.ps1', 'wd_wake_guard.ps1'):
+            shutil.copyfile(ROOT / 'tools' / name, code / 'tools' / name)
+        self.wrapper = self.bundle / 'Invoke-WdBridgePython.ps1'
+        self.wrapper.write_text(
+            "if ($args[0] -cne 'tools/wd_wake_dispatch_read.py') { throw 'Unexpected test tool' }\n"
+            "$dispatch = @($args | Select-Object -Skip 1)\n"
+            "[IO.File]::AppendAllText($env:FIXTURE_READS, \"read`n\")\n"
+            "$wire = & $env:FIXTURE_PYTHON -B $env:FIXTURE_DISPATCH @dispatch\n"
+            "if ($env:FIXTURE_ROW_OFFSET -and $LASTEXITCODE -eq 0) {\n"
+            "    $options = @{}\n"
+            "    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $options.DateKind = 'String' }\n"
+            "    $reply = ConvertFrom-Json -InputObject $wire @options\n"
+            "    $reply.result.request.offset = [long]$env:FIXTURE_ROW_OFFSET\n"
+            "    $reply | ConvertTo-Json -Depth 32 -Compress\n"
+            "} elseif ($env:FIXTURE_OTHER_NONCE -and $LASTEXITCODE -eq 0) {\n"
+            "    $wire.Replace('fixture', 'another')\n"
+            "} else { $wire }\n",
+            encoding='ascii',
+        )
+        self.monitor = self.bundle / PINNED[0]
+        self.manifest = self.bundle / 'deployment-manifest.json'
+        pins = {name: hashlib.sha256((self.bundle / name).read_bytes()).hexdigest() for name in PINNED}
+        self.manifest.write_text(json.dumps({'schema_version': 1, 'files': pins}), encoding='ascii')
+
+        self.runtime = tmp_path / 'runtime'
+        self.log = self.runtime / 'shared/events.jsonl'
+        self.log.parent.mkdir(parents=True)
+        self.log.write_bytes(b'{"type":"fixture"}\n')
+        self.fleet, self.lane = tmp_path / 'run-1', tmp_path / 'lane'
+        self.fleet.mkdir()
+        self.lane.mkdir()
+        (self.fleet / 'wake-log-generation.json').write_text(json.dumps({'generation': GENERATION}), encoding='ascii')
+        (self.fleet / 'wake-fleet.json').write_text(json.dumps({
+            'schema': 'wd.wake-fleet.v1', 'fleet_run_id': self.fleet.name,
+            'lanes': [{'agent': AGENT, 'folder': str(self.lane)}],
+        }), encoding='utf-8')
+        # The first publication covers the log as it is now; rows appended later are not covered.
+        publish_first(self.fleet, self.log)
+        self.cursor = tmp_path / 'monitor-cursor.json'
+        self.reads = tmp_path / 'reads.txt'
+        self.environment = {key: value for key, value in os.environ.items()
+                            if not key.upper().startswith(('WD_BRIDGE_', 'AGENT_BRIDGE_', 'CLAUDE_CODE_'))
+                            and key.upper() != 'PSMODULEPATH'}
+        self.environment.update(
+            WD_BRIDGE_BUNDLE_ROOT=str(self.bundle),
+            WD_BRIDGE_PYTHON_WRAPPER=str(self.wrapper),
+            WD_REBOOT_EXPECTED_MANIFEST_HASH=hashlib.sha256(self.manifest.read_bytes()).hexdigest(),
+            FIXTURE_PYTHON=sys.executable,
+            FIXTURE_DISPATCH=str(ROOT / 'tools/wd_wake_dispatch_read.py'),
+            FIXTURE_READS=str(self.reads),
+        )
+        self.inbox = ['-NoProfile', '-NonInteractive', '-File', str(self.monitor), '-Agent', AGENT,
+                      '-RuntimeRoot', str(self.runtime), '-TargetedOnly', '-IncludeWakeRequests', '-Json',
+                      '-ReplayExisting', '-PollIntervalMs', '50', '-StatePath', str(self.cursor)]
+        self.indexed = ['-WakeFleetDirectory', str(self.fleet), '-WakeLaneDirectory', str(self.lane),
+                        '-WakeFleetRunId', self.fleet.name, '-WakeLogGeneration', GENERATION,
+                        '-WakeSessionGeneration', 'session-1']
+
+    def append(self, *events):
+        with self.log.open('ab') as stream:
+            for event in events:
+                stream.write(json.dumps(event).encode('ascii') + b'\n')
+
+    def cover(self):
+        """Publish the index over the whole log, as the following publisher does."""
+        from tools.wd_wake_offline_index import publish
+
+        publication = publish(self.fleet / 'wake-index/index.sqlite', self.log, self.fleet / 'wake-log-generation.json')
+        state = {
+            'schema': 'wd.wake-index-state.v1', 'fleet_run_id': self.fleet.name,
+            'generation': publication.boundary.log.generation,
+            'publisher_pid': os.getpid(), 'state': 'ready', 'boundary': asdict(publication.boundary),
+        }
+        pending = self.fleet / 'wake-index/fixture-state.tmp'
+        pending.write_text(json.dumps(state), encoding='ascii')
+        pending.replace(self.fleet / 'wake-index/state.json')
+
+    def end_run(self):
+        (self.fleet / ('wake-stop-' + hashlib.sha256(self.fleet.name.encode()).hexdigest().upper())).touch()
+
+    def lease(self):
+        path = self.lane / 'wake-waiter-lease.json'
+        try:
+            return json.loads(path.read_text(encoding='utf-8'))['state']
+        except (OSError, ValueError):
+            return None
+
+    def read_count(self):
+        return len(self.reads.read_text().split()) if self.reads.exists() else 0
+
+    def run(self, ps, *extra, indexed=True, timeout=40):
+        options = [ps, *self.inbox, *(self.indexed if indexed else []), *extra]
+        result = subprocess.run(options, env=self.environment, capture_output=True, text=True, timeout=timeout)
+        return result.returncode, [json.loads(line) for line in result.stdout.splitlines() if line.strip()], result.stderr
+
+
+class Running:
+    """A monitor that stays up, with its printed rows collected as they come."""
+
+    def __init__(self, rig, ps, *extra):
+        self.rig = rig
+        self.process = subprocess.Popen(
+            [ps, *rig.inbox, *rig.indexed, *extra], env=rig.environment,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.rows, self.errors = [], []
+        self.threads = [threading.Thread(target=self._rows, daemon=True),
+                        threading.Thread(target=lambda: self.errors.append(self.process.stderr.read()), daemon=True)]
+        for thread in self.threads:
+            thread.start()
+
+    def _rows(self):
+        for line in self.process.stdout:
+            if line.strip():
+                self.rows.append((time.monotonic(), json.loads(line)))
+
+    def wait(self, condition, seconds=20):
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            if condition():
+                return True
+            if self.process.poll() is not None:
+                return condition()
+            time.sleep(0.02)
+        return False
+
+    def end(self):
+        try:
+            self.rig.end_run()
+            code = self.process.wait(timeout=20)
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.wait(timeout=5)
+        for thread in self.threads:
+            thread.join(timeout=5)
+        return code, [row for _, row in self.rows], ''.join(self.errors)
+
+
+@pytest.fixture
+def rig(tmp_path):
+    return Rig(tmp_path)
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_without_the_wake_names_the_monitor_is_the_ordinary_one(ps, rig):
+    rig.append(REQUEST, CONTROL)
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1', indexed=False)
+    assert code == 0, errors
+    # Log order, at once, with an index that does not cover either row, and no lease.
+    assert rows == [REQUEST, CONTROL]
+    assert rig.cursor.exists() and rig.read_count() == 0
+    assert not list(rig.lane.iterdir())
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_a_bound_request_is_printed_once_the_index_covers_it(ps, rig):
+    rig.append(REQUEST)
+    canonical = rig.log.read_bytes()
+    running = Running(rig, ps)
+    try:
+        assert running.wait(lambda: rig.lease() == 'waiting')
+        time.sleep(1.0)
+        # Not covered yet: nothing printed, nothing consumed, and no reader call was made.
+        assert running.rows == [] and not rig.cursor.exists() and rig.read_count() == 0
+        covered_at = time.monotonic()
+        rig.cover()
+        assert running.wait(lambda: running.rows and rig.cursor.exists())
+        printed_at = running.rows[0][0]
+    finally:
+        code, rows, errors = running.end()
+    assert code == 0, errors
+    assert rows == [REQUEST]
+    assert rig.read_count() == 1
+    assert rig.lease() == 'ended'
+    assert rig.log.read_bytes() == canonical
+    print(f'covered to printed: {printed_at - covered_at:.2f} s')
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_a_request_the_index_reports_closed_is_not_printed(ps, rig):
+    reply = {
+        'agent': AGENT, **REQUEST['expected_responders'][AGENT], 'to': REQUEST['agent'],
+        'type': 'message', 'status': 'answered', 'task_id': REQUEST['task_id'],
+        'ts_utc': '2026-12-04T11:01:00Z', 'in_reply_to_request_id': REQUEST['request_id'],
+        'in_reply_to_request_digest': REQUEST['request_digest'],
+        'in_reply_to_requester': {key: REQUEST[key] for key in ('agent', 'agent_uuid', 'session_id', 'run_id')},
+        'payload': REQUEST['payload'],
+    }
+    rig.append(REQUEST, reply, CONTROL)
+    rig.cover()
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1')
+    assert code == 0, errors
+    # The answered request is settled and consumed; the control row beside it is still printed.
+    assert rows == [CONTROL]
+    assert rig.cursor.exists() and rig.read_count() == 1
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_a_control_row_never_waits_for_the_index(ps, rig):
+    rig.append(REQUEST, CONTROL)
+    running = Running(rig, ps)
+    try:
+        started = time.monotonic()
+        assert running.wait(lambda: running.rows, seconds=10)
+        control_at = running.rows[0][0]
+        time.sleep(0.6)
+        # The control came alone; the request of the same page is still held and unconsumed.
+        assert [row for _, row in running.rows] == [CONTROL] and not rig.cursor.exists()
+        rig.cover()
+        assert running.wait(lambda: len(running.rows) == 2 and rig.cursor.exists())
+        time.sleep(0.4)
+    finally:
+        code, rows, errors = running.end()
+    assert code == 0, errors
+    # Each row once: the control is not printed again when its page is read again.
+    assert rows == [CONTROL, REQUEST]
+    print(f'monitor start to control: {control_at - started:.2f} s')
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_an_uncovered_page_stays_unconsumed_and_is_delivered_by_the_next_monitor(ps, rig):
+    rig.append(REQUEST, CONTROL)
+    canonical = rig.log.read_bytes()
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1', '-WakeReadBudgetMilliseconds', '200',
+                                 '-WakeHoldLimitMilliseconds', '0')
+    assert code != 0 and 'indexed request unavailable: deadline reached' in errors, errors
+    assert rows == [CONTROL]
+    assert not rig.cursor.exists() and rig.lease() == 'ended' and rig.log.read_bytes() == canonical
+
+    # The hold limit bounds how long one page may wait before the monitor ends by itself.
+    began = time.monotonic()
+    code, rows, errors = rig.run(ps, '-WakeReadBudgetMilliseconds', '200', '-WakeHoldLimitMilliseconds', '900')
+    waited = time.monotonic() - began
+    assert code != 0 and 'indexed request unavailable: deadline reached' in errors, errors
+    assert rows == [CONTROL] and not rig.cursor.exists() and waited >= 0.9
+
+    # The next monitor starts from the same saved position: nothing was lost with the page.
+    rig.cover()
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1')
+    assert code == 0, errors
+    assert rows == [CONTROL, REQUEST] and rig.cursor.exists()
+    assert rig.read_count() == 1
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('case,error', [
+    ('generation', 'indexed log generation mismatch'),
+    ('wrapper-pin', 'pin mismatch for Invoke-WdBridgePython.ps1'),
+    ('contract-pin', 'pin mismatch for tools-bootstrap/.agent-bridge/bin/BridgeRequestContract.ps1'),
+    ('anchor', 'manifest anchor mismatch'),
+    ('past-cover', 'indexed request is outside the observed log prefix'),
+    ('other-event', 'referenced canonical row changed'),
+    ('other-evidence', 'evidence conflicts with the canonical request observation'),
+    ('dashboard', 'needs the agent inbox'),
+])
+def test_what_the_index_cannot_stand_behind_ends_the_monitor(ps, rig, case, error):
+    rig.append(REQUEST)
+    options = ['-MaxIterations', '1']
+    if case == 'generation':
+        rig.indexed[rig.indexed.index('-WakeLogGeneration') + 1] = 'e' * 32
+    elif case == 'wrapper-pin':
+        with rig.wrapper.open('a', encoding='ascii') as stream:
+            stream.write('# changed\n')
+    elif case == 'contract-pin':
+        with (rig.bundle / PINNED[3]).open('a', encoding='ascii') as stream:
+            stream.write('# changed\n')
+    elif case == 'anchor':
+        rig.environment['WD_REBOOT_EXPECTED_MANIFEST_HASH'] = '0' * 64
+    elif case == 'past-cover':
+        rig.cover()
+        rig.environment['FIXTURE_ROW_OFFSET'] = str(rig.log.stat().st_size)
+    elif case == 'other-event':
+        # The index knows a request with this id and revision, but the log row is another event.
+        rig.cover()
+        changed = dict(REQUEST, payload=dict(REQUEST['payload'], nonce='another'))
+        rig.log.write_bytes(b'{"type":"fixture"}\n' + json.dumps(changed).encode('ascii') + b'\n')
+    elif case == 'other-evidence':
+        # A reader answer about the same id whose event is not the row this monitor read.
+        rig.cover()
+        rig.environment['FIXTURE_OTHER_NONCE'] = '1'
+    elif case == 'dashboard':
+        rig.inbox.remove('-TargetedOnly')
+    canonical = rig.log.read_bytes()
+    code, rows, errors = rig.run(ps, *options)
+    assert code != 0 and error in errors, (rows, errors)
+    assert rows == [] and not rig.cursor.exists()
+    assert rig.log.read_bytes() == canonical
+    assert rig.lease() in (None, 'ended')
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_one_waiter_per_lane_and_a_fleet_end_ends_a_waiting_monitor(ps, rig):
+    rig.append(REQUEST)
+    running = Running(rig, ps)
+    try:
+        assert running.wait(lambda: rig.lease() == 'waiting')
+        code, rows, errors = rig.run(ps, '-MaxIterations', '1')
+        assert code != 0 and 'already has a waiter' in errors, errors
+        assert rows == [] and rig.lease() == 'waiting'
+    finally:
+        # The run ends while the first monitor waits inside a read for coverage.
+        code, rows, errors = running.end()
+    assert code == 0, errors
+    assert rows == [] and not rig.cursor.exists() and rig.lease() == 'ended'
+    # A monitor of an ended run does not start.
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1')
+    assert code != 0 and rows == [] and not rig.cursor.exists(), errors

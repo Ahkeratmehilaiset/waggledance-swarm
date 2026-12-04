@@ -17,7 +17,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-from typing import Any, BinaryIO, Iterator, Mapping
+from typing import Any, BinaryIO, Iterator, Mapping, TypeGuard
 
 from tools.bridge_next_action import (
     _addressed_to,
@@ -163,7 +163,7 @@ def _revision(value: Any) -> str:
     return key
 
 
-def _valid_key(value: Any) -> bool:
+def _valid_key(value: Any) -> TypeGuard[str]:
     return isinstance(value, str) and 0 < len(value) <= 512
 
 
@@ -178,22 +178,16 @@ def _index_key(
 ) -> tuple[str | None, bool]:
     """Return a usable key and whether this row carries ambiguity."""
     value = field(event, name)
+    if value is _CONFLICT:
+        # Keep valid spellings solely for scoping the ambiguous evidence.
+        candidates = (event[name], event["payload"][name])
+        conflicts.update(candidate for candidate in candidates if _valid_key(candidate))
+        return None, True
     if value is None:
         return None, False
-    try:
-        if value is _CONFLICT:
-            # Keep identifiable candidates without turning either into a target.
-            conflicts.add(_key(event[name]))
-            nested = event["payload"][name]
-            if _valid_key(nested):
-                conflicts.add(nested)
-            return None, True
-        if event.get(name) is None and not _valid_key(value):
-            # Legacy payload data is not a canonical top-level correlation key.
-            return None, True
-        return _key(value), False
-    except CoverageUnknown as exc:
-        raise CoverageUnknown(f"invalid canonical {name}: {exc}") from exc
+    if not _valid_key(value):
+        return None, True
+    return value, False
 
 
 def _is_control(event: Mapping[str, Any]) -> bool:
@@ -284,11 +278,31 @@ def _index_row(db: sqlite3.Connection, offset: int, raw: bytes) -> bool:
     pr = _pr_closure_key_for_event(event)
     control = _is_control(event)
     request_like = _is_request_like(event)
+    targets: list[tuple[str, str, str, int]] = []
+    if not ambiguous and request_id is not None and request_like:
+        try:
+            if not isinstance(event.get("to"), str):
+                raise CoverageUnknown("invalid request recipient metadata")
+            revision = _revision(field(event, "task_revision"))
+            targets = [
+                (request_id, revision, _key(lane), offset)
+                for lane in set(_event_recipients(event))
+            ]
+        except CoverageUnknown:
+            ambiguous = True
+
     # Keep every kind of row consumed by the canonical closure classifier, at every offset.
     decision_evidence = bool(
         ambiguous or control or request_like or _is_answer_like(event) or _is_correlated_bound_message(event)
     )
+    # Extra correlation evidence below must not widen a refusal to global scope.
     global_control = int(not task and not pr and bool(control or conflicts))
+    if ambiguous:
+        # Identifiable correlation keys scope the refusal but cannot act as
+        # request, reply or replacement evidence for this row.
+        conflicts.update(key for key in (request_id, reply_id, replaces_id) if key is not None)
+        request_id = reply_id = replaces_id = None
+
     db.execute(
         "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (offset, len(raw), hashlib.sha256(raw).hexdigest(),
@@ -298,13 +312,8 @@ def _index_row(db: sqlite3.Connection, offset: int, raw: bytes) -> bool:
     if conflicts:
         db.executemany("INSERT INTO conflict_keys VALUES (?, ?)",
                        ((key, offset) for key in sorted(conflicts)))
-    if not ambiguous and request_id is not None and request_like:
-        revision = _revision(field(event, "task_revision"))
-        db.executemany(
-            "INSERT INTO targets VALUES (?, ?, ?, ?)",
-            ((request_id, revision, _key(lane), offset)
-             for lane in set(_event_recipients(event))),
-        )
+    if targets:
+        db.executemany("INSERT INTO targets VALUES (?, ?, ?, ?)", targets)
     return ambiguous
 
 

@@ -249,14 +249,16 @@ def test_historical_id_conflict_is_counted_and_scoped(tmp_path, event_type, stat
 
     with log.open("ab") as stream:
         stream.write(_wire((dict(conflict, request_id={"invalid": "shape"}, payload={}),)))
-    with pytest.raises(index.CoverageUnknown, match="invalid canonical request_id"):
-        index.publish(*paths)
+    appended = index.publish(*paths)
+    assert appended.indexed_rows == appended.conflicting_rows == 1
+    assert _lookup(paths, appended.boundary, unrelated).request.event == unrelated
     assert _lookup(paths, publication.boundary, unrelated).request.event == unrelated
 
 
+@pytest.mark.parametrize("location", ["direct", "payload"])
 @pytest.mark.parametrize("name", ["request_id", "in_reply_to_request_id", "replaces"])
 @pytest.mark.parametrize("value", [[1, 2, 3], 7, {"legacy": "metadata"}, "", "x" * 513])
-def test_legacy_payload_key_shapes_are_preserved_with_scoped_ambiguity(tmp_path, name, value):
+def test_legacy_key_shapes_are_preserved_with_scoped_ambiguity(tmp_path, location, name, value):
     paths = _paths(tmp_path)
     database, log, _ = paths
     related = _request(LANES[1])
@@ -266,8 +268,12 @@ def test_legacy_payload_key_shapes_are_preserved_with_scoped_ambiguity(tmp_path,
     earlier = index.publish(*paths)
     legacy = dict(
         agent="operator", type="message", status="requested", to=related["to"],
-        task_id=related["task_id"], ts_utc="2026-12-03T11:00:10Z", payload={name: value},
+        task_id=related["task_id"], ts_utc="2026-12-03T11:00:10Z",
     )
+    if location == "direct":
+        legacy[name] = value
+    else:
+        legacy["payload"] = {name: value}
     row = _wire((legacy,))
     with log.open("ab") as stream:
         stream.write(row)
@@ -286,14 +292,17 @@ def test_legacy_payload_key_shapes_are_preserved_with_scoped_ambiguity(tmp_path,
     assert index.publish(*paths).conflicting_rows == 0
 
 
-def test_bad_payload_alias_preserves_the_direct_key_as_ambiguity_evidence(tmp_path):
+@pytest.mark.parametrize("direct_valid", [True, False])
+def test_bad_alias_preserves_the_valid_key_as_ambiguity_evidence(tmp_path, direct_valid):
     paths = _paths(tmp_path)
     _, log, _ = paths
     affected = _request(LANES[1])
     unrelated = _request(LANES[2])
+    key = affected["request_id"]
+    legacy = ["legacy"]
     alias = dict(
         agent="operator", type="message", status="notice", task_id="fixture/legacy",
-        replaces=affected["request_id"], payload={"replaces": ["legacy"]},
+        replaces=key if direct_valid else legacy, payload={"replaces": legacy if direct_valid else key},
     )
     log.write_bytes(_wire((affected, unrelated, alias)))
     current = index.publish(*paths)
@@ -321,6 +330,42 @@ def test_unscoped_payload_shape_does_not_override_control_scope(tmp_path, event_
             _lookup(paths, publication.boundary, request)
     else:
         assert _lookup(paths, publication.boundary, request).request.event == request
+
+@pytest.mark.parametrize("metadata", [
+    {"payload": {"task_revision": ["legacy"]}},
+    {"payload": {"task_revision": {"legacy": "metadata"}}},
+    {"payload": {"task_revision": "x" * 1025}},
+    {"task_revision": 1, "payload": {"task_revision": "1"}},
+    {"to": f"{LANES[1]},{'x' * 513}"},
+    {"to": [LANES[1], LANES[2]]},
+], ids=["list-revision", "object-revision", "oversized-revision", "conflicting-revision",
+        "oversized-recipient", "non-string-recipient"])
+def test_invalid_target_metadata_keeps_the_row_without_registering_partial_targets(tmp_path, metadata):
+    paths = _paths(tmp_path)
+    database, log, _ = paths
+    affected = _request(LANES[1])
+    unrelated = _request(LANES[2])
+    original = _wire((affected, unrelated))
+    log.write_bytes(original)
+    before = index.publish(*paths)
+    legacy = dict(affected, **metadata, ts_utc="2026-12-03T11:00:10Z")
+    raw = _wire((legacy,))
+    with log.open("ab") as stream:
+        stream.write(raw)
+
+    after = index.publish(*paths)
+    assert after.indexed_rows == after.conflicting_rows == 1
+    assert log.read_bytes() == original + raw
+    with sqlite3.connect(database) as db:
+        assert db.execute(
+            "SELECT request_id, reply_id, replaces_id, decision_evidence, key_conflict "
+            "FROM events WHERE offset = ?", (len(original),)
+        ).fetchone() == (None, None, None, 1, 1)
+        assert not db.execute("SELECT 1 FROM targets WHERE offset = ?", (len(original),)).fetchall()
+    with pytest.raises(index.CoverageUnknown, match="conflicting canonical key"):
+        _lookup(paths, after.boundary, affected)
+    assert _lookup(paths, after.boundary, unrelated).request.event == unrelated
+    assert _lookup(paths, before.boundary, affected).closed is False
 
 def test_long_task_skips_only_rows_irrelevant_to_its_decision(tmp_path, monkeypatch):
     paths = _paths(tmp_path)

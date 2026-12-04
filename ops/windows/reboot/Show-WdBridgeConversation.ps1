@@ -12,11 +12,17 @@
     viewers for the same normalized runtime path in this Windows session.
     A FOR YOU strip above the stream lists what waits for the operator, computed
     only from structured decision payloads (pr, head, class, ci, merge_commit) of
-    lanes whose agent_uuid matches the pinned identity registry: each PR head whose
-    RCO passes are complete with no open objection, with the Lead and Tools build
-    votes and the CI a reviewer reported; and every open objection, which outranks
-    a pass and stays until the same reviewer passes again (an unproven objection
-    still shows, marked). A newer head drops the votes of the older one; a merge
+    lanes whose agent_uuid matches the pinned identity registry. It counts only what
+    needs the operator's own act: a class a PR head with both RCO passes and no open
+    objection, and a PR head that Lead or Tools referred to him (decision row with
+    status operator_decision_required and that payload boolean true; it states that
+    a decision is needed, never an approval). Each is shown with the Lead and Tools
+    build votes and the CI a reviewer reported. A class b head with a pass is named
+    as lane-owned, and a head with both passes but no single stated class is named
+    as classification needed; neither is counted. Every open objection is shown: it
+    outranks a pass and stays until the same reviewer passes again (an unproven
+    objection still shows, marked). A newer head drops the votes, the class and the
+    referral of the older one; a merge
     commit named by a verified lane clears the PR; a complete PR with no row for 12h
     of bridge time folds to maybe merged. Agent and type filters never hide it.
     This script never starts processes, consumes queues, or writes runtime files.
@@ -70,6 +76,15 @@ function Get-WdConversationSuppression {
 # The FOR YOU strip: what waits for the operator, computed only from structured decisions
 # (payload pr/head, never message text) of lanes whose agent_uuid matches the pinned identity
 # registry. Lane names are matched exactly.
+# It counts only what needs his own act: a class a pull request with both reviewer passes at
+# the current head, and a pull request that Lead or Tools referred to him with a decision row
+# of status operator_decision_required whose payload carries operator_decision_required true,
+# the pull request and the exact head (for example when the gate refused the consensus merge).
+# Such a row says that a decision is needed and why; it never says that he approved anything
+# or that the merge checks passed. The same writer takes it back with the boolean false.
+# A class b pull request with a pass is the lanes' own and is named as such, not counted.
+# Two passes whose rows state no class, or state two different classes, are named as
+# "classification needed": never hidden and never counted, because the item may be his.
 function Get-WdConversationReviewer {
     param([string] $Agent)
     if ($Agent -ceq 'claude-rco-1') { return 'RCO1' }
@@ -132,6 +147,19 @@ function Get-WdConversationPayloadField {
     return ''
 }
 
+function Get-WdConversationOperatorReferral {
+    # 'true', 'false' or '' from payload.operator_decision_required. Only a real JSON boolean
+    # counts: a text such as "true" or any other value is no referral and no withdrawal.
+    param($Event)
+    if ($null -eq $Event -or $null -eq $Event.PSObject.Properties['payload']) { return '' }
+    $payload = $Event.PSObject.Properties['payload'].Value
+    if ($null -eq $payload -or $payload -is [string] -or $payload -is [ValueType]) { return '' }
+    $property = $payload.PSObject.Properties['operator_decision_required']
+    if ($null -eq $property -or $property.Value -isnot [bool]) { return '' }
+    if ($property.Value) { return 'true' }
+    return 'false'
+}
+
 function Get-WdConversationResultField {
     # A field of payload.result, the place where a bound reply written with a result object
     # carries its pr and head. Read for the reply verdict of the action log only: formal
@@ -179,15 +207,17 @@ function Test-WdConversationIdentity {
 }
 
 function Remove-WdConversationForYouOverflow {
-    # Merged PRs go first, then the oldest without an open objection: an objection is never
-    # pushed out by newer PRs below the hard bound.
+    # Merged PRs go first, then the oldest without an open objection or a referral to the
+    # operator: neither is ever pushed out by newer PRs below the hard bound.
     param($Tracker)
     while ($Tracker.Items.Count -gt 8) {
         $victim = $null
         foreach ($key in @($Tracker.Items.Keys)) { if ($Tracker.Items[$key].Merged) { $victim = $key; break } }
         if ($null -eq $victim) {
             foreach ($key in @($Tracker.Items.Keys)) {
-                if ($Tracker.Items[$key].Objections.Count -eq 0) { $victim = $key; break }
+                if ($Tracker.Items[$key].Objections.Count -eq 0 -and $Tracker.Items[$key].Handovers.Count -eq 0) {
+                    $victim = $key; break
+                }
             }
         }
         if ($null -eq $victim) {
@@ -200,6 +230,15 @@ function Remove-WdConversationForYouOverflow {
 }
 
 function Update-WdConversationForYou {
+    # The bounds are applied only after the row has been taken in full, so that the row's own
+    # protection (an objection, a referral to the operator) is in place before anything is
+    # pushed out: a new protected pull request is never the one that goes.
+    param($Tracker, $Event)
+    Update-WdConversationForYouItem $Tracker $Event
+    Remove-WdConversationForYouOverflow $Tracker
+}
+
+function Update-WdConversationForYouItem {
     param($Tracker, $Event)
     $at = Get-WdConversationUtc $Event
     if ($null -ne $at -and ($null -eq $Tracker.LastAt -or $at -gt $Tracker.LastAt)) { $Tracker.LastAt = $at }
@@ -224,8 +263,12 @@ function Update-WdConversationForYou {
     # a wider match can only block more, never hide an objection.
     $isObjection = $objector -and ($kind -eq 'finding' -or $status -in @('changes_requested', 'rco_reject', 'rco_fail', 'review_failed'))
     $isMerge = $merged -cmatch '^[0-9a-f]{40}$'
+    # The gate's own writers refer a pull request to the operator with a decision row of
+    # status operator_decision_required and the boolean true, and take it back with false.
+    $handover = if ($builder -and $kind -ceq 'decision') { Get-WdConversationOperatorReferral $Event } else { '' }
+    if ($handover -ceq 'true' -and $status -cne 'operator_decision_required') { $handover = '' }
     if (-not ($isPass -or $isBuild -or $isObjection -or $isMerge -or $head)) { return }
-    if (($isPass -or $isBuild) -and -not $head) { return }
+    if (($isPass -or $isBuild -or $handover) -and -not $head) { return }
     $verified = Test-WdConversationIdentity $Tracker $Event $agent
     if (-not $verified -and -not $isObjection) {
         # A claimed pass, build vote, head or merge whose identity is not proven changes nothing.
@@ -234,14 +277,14 @@ function Update-WdConversationForYou {
     }
     $item = $Tracker.Items[$pr]
     if ($null -eq $item) {
-        if (-not ($isPass -or $isBuild -or $isObjection)) { return }
+        if (-not ($isPass -or $isBuild -or $isObjection -or $handover -ceq 'true')) { return }
         $item = [pscustomobject]@{ Pr = $pr; Head = $head; Heads = @{}; Passes = @{}; Builds = @{}
-            Ci = ''; CiBy = ''; CiAt = $null; Objections = [ordered]@{}; Merged = $false; LastAt = $at; Class = '' }
+            Ci = ''; CiBy = ''; CiAt = $null; Objections = [ordered]@{}; Merged = $false; LastAt = $at
+            Classes = @{}; Handovers = [ordered]@{} }
         if ($head) { $item.Heads[$head] = $true }
         $Tracker.Items[$pr] = $item
     }
     if ($verified -and $task) { $Tracker.Tasks[$task] = $pr }
-    Remove-WdConversationForYouOverflow $Tracker
     if ($null -ne $at -and ($null -eq $item.LastAt -or $at -gt $item.LastAt)) { $item.LastAt = $at }
     if ($isMerge -and $verified) {
         $item.Merged = $true
@@ -254,12 +297,15 @@ function Update-WdConversationForYou {
             # A late row about an older head: it neither moves the head back nor counts.
             if (-not $isObjection) { return }
         } else {
-            # A new head: the passes, build votes and CI of the old head no longer apply.
+            # A new head: the passes, build votes and CI of the old head no longer apply, and
+            # neither do its class (the paths can differ) and a handover to the operator.
             $item.Heads[$head] = $true
             $item.Head = $head
             $item.Passes = @{}
             $item.Builds = @{}
             $item.Ci = ''; $item.CiBy = ''; $item.CiAt = $null
+            $item.Classes = @{}
+            $item.Handovers.Clear()
             $item.Merged = $false
         }
     }
@@ -267,10 +313,15 @@ function Update-WdConversationForYou {
         # An objection outranks a pass and stays until the same reviewer passes again. One
         # whose identity is not proven still shows, marked, and still blocks.
         $item.Passes.Remove($objector)
+        $item.Classes.Remove($objector)
         $item.Objections[$objector] = [pscustomobject]@{ Head = $head; At = $at; Verified = $verified
             Kind = ConvertTo-WdConversationText "$kind/$status" 60 }
         return
     }
+    if ($handover -ceq 'true') {
+        $item.Handovers[$builder] = [pscustomobject]@{ At = $at
+            Reason = ConvertTo-WdConversationText (Get-WdConversationPayloadField $Event @('reason')) 60 }
+    } elseif ($handover -ceq 'false') { $item.Handovers.Remove($builder) }   # only its own writer takes it back
     if ($isBuild) {
         $item.Builds[$builder] = $at
         return
@@ -283,14 +334,30 @@ function Update-WdConversationForYou {
     # The backup reviewer's pass only retires its own objection; it never fills a pass slot.
     if (-not $reviewer) { return }
     $item.Passes[$reviewer] = $at
+    # The class each reviewer stated last at this head; a pass row without one keeps it.
     $class = Get-WdConversationPayloadField $Event @('class')
-    if ($class -cin @('a', 'b')) { $item.Class = $class }
+    if ($class -cin @('a', 'b')) { $item.Classes[$reviewer] = $class }
     $ci = Get-WdConversationPayloadField $Event @('ci')
     if ($ci) {
         $item.Ci = ConvertTo-WdConversationText $ci 24
         $item.CiBy = $reviewer
         $item.CiAt = $at
     }
+}
+
+function Get-WdConversationItemClass {
+    # 'a' or 'b' when every reviewer that stated a class at this head stated the same one;
+    # '' when none did or when two reviewers stated different ones (the class is unresolved).
+    param($Item)
+    $stated = @($Item.Classes.Values | Sort-Object -Unique)
+    if ($stated.Count -eq 1) { return [string]$stated[0] }
+    return ''
+}
+
+function Format-WdConversationPrList {
+    param([string[]] $Names)
+    if ($Names.Count -le 4) { return $Names -join ' ' }
+    return (($Names | Select-Object -First 4) -join ' ') + " +$($Names.Count - 4) more"
 }
 
 function Format-WdConversationClock {
@@ -313,6 +380,8 @@ function Get-WdConversationForYouLines {
     param($Tracker, [DateTime] $Now = [DateTime]::MinValue)
     $ready = [Collections.Generic.List[object]]::new()
     $stale = [Collections.Generic.List[string]]::new()
+    $lanes = [Collections.Generic.List[string]]::new()
+    $noClass = [Collections.Generic.List[string]]::new()
     $objections = [Collections.Generic.List[string]]::new()
     foreach ($item in @($Tracker.Items.Values)) {
         if ($item.Merged) { continue }
@@ -324,20 +393,28 @@ function Get-WdConversationForYouLines {
             $objections.Add($text.TrimEnd())
         }
         if ($item.Objections.Count -gt 0) { continue }
-        $need = if ($item.Class -ceq 'b') { 1 } else { 2 }
-        if ($item.Passes.Count -lt $need) { continue }
-        if ($null -ne $Tracker.LastAt -and $null -ne $item.LastAt -and
+        $both = $item.Passes.ContainsKey('RCO1') -and $item.Passes.ContainsKey('RCO2')
+        $class = Get-WdConversationItemClass $item
+        $referred = $item.Handovers.Count -gt 0
+        $his = $referred -or ($class -ceq 'a' -and $both)
+        $theirs = -not $his -and $class -ceq 'b' -and $item.Passes.Count -ge 1
+        $unstated = -not $his -and -not $class -and $both
+        if (-not ($his -or $theirs -or $unstated)) { continue }
+        # A referral stays until its writer takes it back, the head moves or the PR merges.
+        if (-not $referred -and $null -ne $Tracker.LastAt -and $null -ne $item.LastAt -and
             ($Tracker.LastAt - $item.LastAt).TotalHours -ge 12) {
             $stale.Add("#$($item.Pr)")
             continue
         }
-        $ready.Add($item)
+        if ($his) { $ready.Add($item) }
+        elseif ($theirs) { $lanes.Add("#$($item.Pr)") }
+        else { $noClass.Add("#$($item.Pr)@$($item.Head.Substring(0, 8))") }
     }
-    # The oldest wait: the item whose last needed pass came earliest.
+    # The oldest wait: the item whose last needed pass, or handover, came earliest.
     $oldest = $null
     foreach ($item in $ready) {
         $latest = $null
-        foreach ($at in @($item.Passes.Values)) {
+        foreach ($at in @(@($item.Passes.Values) + @($item.Handovers.Values | ForEach-Object { $_.At }))) {
             if ($null -ne $at -and ($null -eq $latest -or $at -gt $latest)) { $latest = $at }
         }
         if ($null -ne $latest -and ($null -eq $oldest -or $latest -lt $oldest)) { $oldest = $latest }
@@ -347,12 +424,14 @@ function Get-WdConversationForYouLines {
     } else { "FOR YOU $($ready.Count)" }
     $age = Format-WdConversationAge $oldest $Now
     if ($ready.Count -gt 0 -and $age) { $header += " | oldest $age" }
+    if ($noClass.Count -gt 0) { $header += " | classification needed: $(Format-WdConversationPrList $noClass.ToArray())" }
+    if ($lanes.Count -gt 0) { $header += " | lane-owned: $(Format-WdConversationPrList $lanes.ToArray())" }
     if ($objections.Count -gt 0) { $header += " | open objections $($objections.Count)" }
     if ($stale.Count -gt 0) { $header += " | maybe merged $($stale.Count)" }
     if ($Tracker.Historical -gt 0) { $header += " | historical objections $($Tracker.Historical)" }
     if ($Tracker.Unverified -gt 0) { $header += " | unverified rows $($Tracker.Unverified)" }
-    $header += ' | from reviewer decisions only'
-    $color = if ($objections.Count -gt 0) { 'Red' } elseif ($ready.Count -gt 0) { 'Yellow' } else { 'DarkGray' }
+    $header += ' | from decision rows only'
+    $color = if ($objections.Count -gt 0) { 'Red' } elseif ($ready.Count -gt 0 -or $noClass.Count -gt 0) { 'Yellow' } else { 'DarkGray' }
     $lines = [Collections.Generic.List[object]]::new()
     $lines.Add([pscustomobject]@{ Text = $header; Color = $color })
     foreach ($text in @($objections | Select-Object -First 2)) {
@@ -369,7 +448,11 @@ function Get-WdConversationForYouLines {
             if ($item.Builds.ContainsKey($name)) { "$name build $(Format-WdConversationClock $item.Builds[$name])" } else { "$name no build row" }
         }
         $ci = if ($item.Ci) { "CI reported $($item.Ci) by $($item.CiBy) $(Format-WdConversationClock $item.CiAt)" } else { 'CI ?' }
-        $passes = if ($item.Class -ceq 'b') { 'RCO passes 1/1 class b' } else { 'RCO passes 2/2' }
+        $passes = if ($item.Handovers.Count -gt 0) {
+            $writer = @($item.Handovers.Keys)[0]
+            $why = if ($item.Handovers[$writer].Reason) { ": $($item.Handovers[$writer].Reason)" } else { '' }
+            "decision needed$why, referred by $writer $(Format-WdConversationClock $item.Handovers[$writer].At)"
+        } else { 'RCO passes 2/2 class a' }
         $lines.Add([pscustomobject]@{ Color = 'White'
             Text = "#$($item.Pr) @$($item.Head.Substring(0, 8)) | $($marks -join ' ') | $($builds -join ' ') | $ci | $passes" })
     }
@@ -933,7 +1016,7 @@ function New-WdConversationView {
         # A plain stream prints the strip only once something waits.
         ForYou = New-WdConversationForYou $registry
         ActionLog = New-WdConversationActionLog $registry; ShowActions = $true
-        ForYouText = 'FOR YOU 0 | from reviewer decisions only'
+        ForYouText = 'FOR YOU 0 | from decision rows only'
     }
 }
 

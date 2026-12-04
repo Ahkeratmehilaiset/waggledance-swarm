@@ -65,9 +65,18 @@ def run_ps(host: str, tmp_path: Path, text: str, timeout: int = 120):
     return done.stdout
 
 
-def functions(host: str, tmp_path: Path, body: str, *, fleet_path='', work_path='', guard=True, script=SCRIPT) -> dict:
+ANCHOR = 'WD_REBOOT_EXPECTED_MANIFEST_HASH'
+
+
+def anchored(anchor) -> str:
+    """The launcher's manifest anchor as the window's process would inherit it (run_ps strips WD_ names)."""
+    return f"$env:{ANCHOR} = '{anchor}'\n" if anchor is not None else ''
+
+
+def functions(host: str, tmp_path: Path, body: str, *, fleet_path='', work_path='', guard=True, script=SCRIPT,
+              anchor=None) -> dict:
     """Load the window's functions (and the guard), run the body, return its $Report."""
-    load = f". '{script}' -RuntimeRoot '{runtime(tmp_path)}' -PlainText"
+    load = anchored(anchor) + f". '{script}' -RuntimeRoot '{runtime(tmp_path)}' -PlainText"
     if fleet_path:
         load += f" -WakeFleetPath '{fleet_path}'"
     if work_path:
@@ -86,9 +95,9 @@ def functions(host: str, tmp_path: Path, body: str, *, fleet_path='', work_path=
     return json.loads(run_ps(host, tmp_path, text).strip().splitlines()[-1])
 
 
-def whole(host: str, tmp_path: Path, extra: str, iterations: int = 3, script=SCRIPT):
+def whole(host: str, tmp_path: Path, extra: str, iterations: int = 3, script=SCRIPT, anchor=None):
     """Run the whole window as a plain stream with writes and process starts turned into errors."""
-    text = ("function Write-Host { param($Object, $ForegroundColor, [switch]$NoNewline)\n"
+    text = (anchored(anchor) + "function Write-Host { param($Object, $ForegroundColor, [switch]$NoNewline)\n"
             "    [Console]::WriteLine((@{text=[string]$Object; color=[string]$ForegroundColor} | ConvertTo-Json -Compress)) }\n"
             "function Start-Sleep { param($Milliseconds) }\n"
             "function Start-Process { throw 'viewer attempted process start' }\n"
@@ -336,6 +345,10 @@ def bundle(tmp_path: Path, *, guard: bytes | None, listed: str | None, manifest:
     return folder
 
 
+def anchor_of(folder: Path) -> str:
+    return hashlib.sha256((folder / 'deployment-manifest.json').read_bytes()).hexdigest().upper()
+
+
 RESOLVE = r"""
 function Resolve-Kind($requested) {
     $found = Resolve-WdConversationWakeGuard $requested
@@ -378,7 +391,8 @@ def test_an_installed_window_loads_only_the_guard_bytes_its_manifest_lists(host,
             'explicit_real_source': GUARD,
         }
         table = '$paths = [ordered]@{ ' + '; '.join(f"{key} = '{value}'" for key, value in paths.items()) + ' }\n'
-        seen[name] = functions(host, tmp_path / name, table + RESOLVE, guard=False, script=folder / SCRIPT.name)
+        seen[name] = functions(host, tmp_path / name, table + RESOLVE, guard=False, script=folder / SCRIPT.name,
+                               anchor=anchor_of(folder) if manifest else 'A' * 64)
     for name in ('listed_upper', 'listed_lower'):
         assert seen[name] == {'default': 'verified bytes', 'explicit_bundled': 'verified bytes', 'explicit_unlisted_inside': 'none',
                               'explicit_outside': 'none', 'explicit_walk_up': 'none', 'explicit_real_source': 'none',
@@ -392,17 +406,60 @@ def test_an_installed_window_never_runs_a_file_from_above_its_bundle(host, tmp_p
     (tmp_path / 'lane-a').mkdir()
     path = fleet(tmp_path, ['lane-a'], closed_on_purpose=['lane-a'], boot_started_utc='2026-12-04T10:00:00Z')
     good = bundle(tmp_path / 'good', guard=real, listed=hashlib.sha256(real).hexdigest().upper())
-    lines = whole(host, tmp_path, f"-WakeFleetPath '{path}'", script=good / SCRIPT.name)
+    lines = whole(host, tmp_path, f"-WakeFleetPath '{path}'", script=good / SCRIPT.name, anchor=anchor_of(good))
     assert [line['text'] for line in lines if line['text'].startswith('WAKE')] == [
         'WAKE 0/1 listening | lane-a: closed on purpose, open work not known']
     for name, guard in (('missing', None), ('changed', DECOY.encode())):
         bad = bundle(tmp_path / name, guard=guard, listed=hashlib.sha256(real).hexdigest().upper())
         for extra in ('', f" -WakeGuardPath '{tmp_path / name / 'tools' / 'wd_wake_guard.ps1'}'"):
-            lines = whole(host, tmp_path, f"-WakeFleetPath '{path}'" + extra, script=bad / SCRIPT.name)
+            lines = whole(host, tmp_path, f"-WakeFleetPath '{path}'" + extra, script=bad / SCRIPT.name, anchor=anchor_of(bad))
             texts = [line['text'] for line in lines]
             assert [text for text in texts if text.startswith('WAKE')] == ['WAKE cannot tell, wake guard not loaded'], (name, extra)
             assert not any('DECOY' in text for text in texts)
             assert any('ordinary discussion' in text for text in texts)
+    # The same good bundle, opened by hand: no anchor from a launcher, so no guard.
+    lines = whole(host, tmp_path, f"-WakeFleetPath '{path}'", script=good / SCRIPT.name)
+    assert [line['text'] for line in lines if line['text'].startswith('WAKE')] == ['WAKE cannot tell, wake guard not loaded']
+
+
+def test_an_installed_window_trusts_only_the_manifest_its_launcher_vouched_for(host, tmp_path):
+    real = GUARD.read_bytes()
+    digest = hashlib.sha256(real).hexdigest().upper()
+    body = "$paths = [ordered]@{ explicit_bundled = '%s' }\n" + RESOLVE
+    seen = {}
+
+    def resolve(name, folder, anchor):
+        seen[name] = functions(host, tmp_path / name, body % (folder / 'tools-bootstrap' / 'tools' / 'wd_wake_guard.ps1'),
+                               guard=False, script=folder / SCRIPT.name, anchor=anchor)
+
+    for name, change in (('upper', str.upper), ('lower', str.lower)):
+        folder = bundle(tmp_path / name, guard=real, listed=digest)
+        resolve(name, folder, change(anchor_of(folder)))
+    for name, anchor in (('absent', None), ('empty', ''), ('not_hex', 'Z' * 64), ('short', 'A' * 63),
+                         ('other_manifest', hashlib.sha256(b'another manifest').hexdigest().upper())):
+        resolve(name, bundle(tmp_path / name, guard=real, listed=digest), anchor)
+    # A manifest rewritten after the launcher took its anchor, to vouch for a replaced guard.
+    folder = bundle(tmp_path / 'rewritten', guard=real, listed=digest)
+    before = anchor_of(folder)
+    bundle(tmp_path / 'rewritten', guard=DECOY.encode(), listed=hashlib.sha256(DECOY.encode()).hexdigest().upper())
+    assert anchor_of(folder) != before
+    resolve('rewritten', folder, before)
+    # Size caps hold even when every hash agrees.
+    large = real + b'#' * (1048577 - len(real))
+    folder = bundle(tmp_path / 'large_guard', guard=large, listed=hashlib.sha256(large).hexdigest().upper())
+    resolve('large_guard', folder, anchor_of(folder))
+    folder = bundle(tmp_path / 'large_manifest', guard=real, listed=digest)
+    manifest = folder / 'deployment-manifest.json'
+    record = json.loads(manifest.read_text(encoding='utf-8'))
+    record['pad'] = 'x' * 4194304
+    manifest.write_text(json.dumps(record), encoding='utf-8')
+    resolve('large_manifest', folder, anchor_of(folder))
+
+    refused = 'refused: conversation reader is unavailable; supply -ReaderPath'
+    for name in ('upper', 'lower'):
+        assert seen[name] == {'default': 'verified bytes', 'explicit_bundled': 'verified bytes', 'reader': refused}, name
+    for name in set(seen) - {'upper', 'lower'}:
+        assert seen[name] == {'default': 'none', 'explicit_bundled': 'none', 'reader': refused}, (name, seen[name])
 
 
 def test_a_source_tree_window_takes_the_guard_only_from_its_own_git_checkout(host, tmp_path):

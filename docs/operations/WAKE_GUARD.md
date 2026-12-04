@@ -156,10 +156,15 @@ The window makes one pass over the lanes at most every five seconds.
 The guard runs inside the operator's window, so the window loads it only from a place it can
 vouch for, and an explicit `-WakeGuardPath` is held to the same rule:
 
-* **Installed bundle** (a `deployment-manifest.json` beside the window's script): the file must
-  lie inside the bundle folder, by default at `tools-bootstrap/tools/wd_wake_guard.ps1`, and its
-  SHA-256 must be the one the manifest lists for that path. The bytes that were hashed are the
-  bytes that are loaded. A guard that is missing, changed or not listed is not loaded.
+* **Installed bundle** (a `deployment-manifest.json` beside the window's script): the manifest's
+  own bytes must have the SHA-256 that the launcher handed down in
+  `WD_REBOOT_EXPECTED_MANIFEST_HASH`; the file must lie inside the bundle folder, by default at
+  `tools-bootstrap/tools/wd_wake_guard.ps1`; and its SHA-256 must be the one that manifest lists
+  for the path. Manifest (at most 4 MiB) and guard (at most 1 MiB) are each read once, with the
+  size checked first, and the bytes that were hashed are the bytes that are loaded. A guard
+  that is missing, changed or not listed is not loaded, and neither is any guard when the
+  anchor is absent or does not match: a window started by hand from a bundle folder shows
+  `wake guard not loaded`.
 * **Source tree** (the script at `ops/windows/reboot` of a git checkout): the file must lie
   inside that checkout, by default at `tools/wd_wake_guard.ps1`.
 * Anywhere else nothing is loaded. In particular an installed window never looks three folders
@@ -191,8 +196,9 @@ broken; a missing and a failing guard; outside text in a lane name; the whole wi
 stream with writes and process starts turned into errors; the row's place in the frame; and the
 lookup of the guard: an installed layout with decoy files where a walk above the bundle would
 look, a guard that is missing, changed by one byte, replaced, not listed or listed without a
-hash, explicit paths inside and outside the bundle, and a source tree with and without a git
-checkout.
+hash, an anchor that is absent, malformed or of another manifest, a manifest rewritten to list
+a replaced guard, a guard and a manifest over their size caps, explicit paths inside and outside
+the bundle, and a source tree with and without a git checkout.
 
 ## What is tested
 

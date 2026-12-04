@@ -32,7 +32,9 @@
     -WakeWorkPath optionally names the open-work record of the shared wake state
     machine. Whatever cannot be read is shown as "cannot tell", never as listening.
     The guard is loaded only from inside the installed bundle with the SHA-256 that the
-    deployment manifest lists for it, or in a source tree from inside the git checkout.
+    deployment manifest lists for it, and only when that manifest is the one the launcher
+    vouched for (WD_REBOOT_EXPECTED_MANIFEST_HASH); or in a source tree from inside the git
+    checkout.
     Without -WakeFleetPath there is no row and nothing of this is read.
     This script never starts processes, consumes queues, or writes runtime files.
 #>
@@ -1033,9 +1035,13 @@ function Get-WdConversationSourceRoot {
 function Resolve-WdConversationWakeGuard {
     # The guard runs inside the operator's window, so only a file this window can vouch for is
     # taken, and that holds for an explicit -WakeGuardPath as well:
-    #   installed bundle (a deployment-manifest.json beside this script): the file lies inside the
-    #     bundle folder and its SHA-256 is the one the manifest lists for that path. The verified
-    #     bytes themselves are returned as a script block, so what was checked is what is loaded;
+    #   installed bundle (a deployment-manifest.json beside this script): the manifest's own bytes
+    #     have the SHA-256 the launcher handed down in WD_REBOOT_EXPECTED_MANIFEST_HASH, the file
+    #     lies inside the bundle folder and its SHA-256 is the one that manifest lists for the
+    #     path. Manifest and guard are each read once, within a size cap that is checked before
+    #     any buffer is made, and the verified guard bytes themselves are returned as a script
+    #     block, so what was checked is what is loaded. A window without the launcher's anchor
+    #     (started by hand from a bundle folder) loads no guard;
     #   source tree (this script at <root>/ops/windows/reboot of a git checkout): the file lies
     #     inside <root>; its path is returned.
     # Everything else returns $null and the row says that the guard is not loaded.
@@ -1057,15 +1063,15 @@ function Resolve-WdConversationWakeGuard {
         if (-not $candidate.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $null }
         if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $null }
         if (-not $installed) { return $candidate }
-        $files = Get-WdConversationWakeField (Read-WdConversationWakeJson $manifestPath 4194304) 'files'
+        $anchor = [string]$env:WD_REBOOT_EXPECTED_MANIFEST_HASH
+        if ($anchor -cnotmatch '\A[0-9A-Fa-f]{64}\z') { return $null }
+        $manifestBytes = Read-WdConversationWakeBytes $manifestPath 2 4194304
+        if ($null -eq $manifestBytes -or (Get-WdConversationWakeSha256 $manifestBytes) -ine $anchor) { return $null }
+        $files = Get-WdConversationWakeField (ConvertFrom-WdConversationWakeJsonBytes $manifestBytes) 'files'
         $listed = Get-WdConversationWakeField $files ($candidate.Substring($prefix.Length).Replace('\', '/'))
         if ($listed -isnot [string] -or $listed -cnotmatch '\A[0-9A-Fa-f]{64}\z') { return $null }
-        $bytes = [IO.File]::ReadAllBytes($candidate)
-        if ($bytes.Length -lt 1 -or $bytes.Length -gt 1048576) { return $null }
-        $hasher = [Security.Cryptography.SHA256]::Create()
-        try { $actual = [BitConverter]::ToString($hasher.ComputeHash($bytes)).Replace('-', '') }
-        finally { $hasher.Dispose() }
-        if ($actual -ine $listed) { return $null }
+        $bytes = Read-WdConversationWakeBytes $candidate 1 1048576
+        if ($null -eq $bytes -or (Get-WdConversationWakeSha256 $bytes) -ine $listed) { return $null }
         $start = 0
         if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3 }
         $text = (New-Object Text.UTF8Encoding($false, $true)).GetString($bytes, $start, $bytes.Length - $start)
@@ -1073,15 +1079,22 @@ function Resolve-WdConversationWakeGuard {
     } catch { return $null }
 }
 
-function Read-WdConversationWakeJson {
-    # One small JSON object, read whole within a byte cap and shared with its writer.
-    # $null for a missing, empty, oversized or malformed file and for anything that is not an object.
-    param([string] $Path, [int] $MaxBytes = 65536)
+function Get-WdConversationWakeSha256 {
+    param([byte[]] $Bytes)
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($hasher.ComputeHash($Bytes)).Replace('-', '') }
+    finally { $hasher.Dispose() }
+}
+
+function Read-WdConversationWakeBytes {
+    # A whole file, read once and shared with its writer, or $null for a file that is missing or
+    # outside the size range. The length is checked before the buffer is made.
+    param([string] $Path, [int] $MinBytes, [int] $MaxBytes)
     try {
         $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
         $stream = [IO.File]::Open([IO.Path]::GetFullPath($Path), [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
         try {
-            if ($stream.Length -lt 2 -or $stream.Length -gt $MaxBytes) { return $null }
+            if ($stream.Length -lt $MinBytes -or $stream.Length -gt $MaxBytes) { return $null }
             $bytes = New-Object byte[] ([int]$stream.Length)
             $done = 0
             while ($done -lt $bytes.Length) {
@@ -1090,13 +1103,29 @@ function Read-WdConversationWakeJson {
                 $done += $read
             }
         } finally { $stream.Dispose() }
+        return , $bytes
+    } catch { return $null }
+}
+
+function ConvertFrom-WdConversationWakeJsonBytes {
+    # Strict UTF-8 JSON; $null for anything malformed and for anything that is not an object.
+    param([byte[]] $Bytes)
+    try {
+        if ($null -eq $Bytes) { return $null }
         $start = 0
-        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3 }
-        $text = (New-Object Text.UTF8Encoding($false, $true)).GetString($bytes, $start, $bytes.Length - $start)
+        if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) { $start = 3 }
+        $text = (New-Object Text.UTF8Encoding($false, $true)).GetString($Bytes, $start, $Bytes.Length - $start)
         $parsed = ConvertFrom-Json -InputObject $text
         if ($parsed -is [Management.Automation.PSCustomObject]) { return $parsed }
         return $null
     } catch { return $null }
+}
+
+function Read-WdConversationWakeJson {
+    # One small JSON object, read whole within a byte cap and shared with its writer.
+    # $null for a missing, empty, oversized or malformed file and for anything that is not an object.
+    param([string] $Path, [int] $MaxBytes = 65536)
+    return ConvertFrom-WdConversationWakeJsonBytes (Read-WdConversationWakeBytes $Path 2 $MaxBytes)
 }
 
 function Get-WdConversationWakeField {

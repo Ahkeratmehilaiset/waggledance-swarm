@@ -31,6 +31,8 @@
     start, lanes with their waiter folders) and from each lane's waiter lock and lease;
     -WakeWorkPath optionally names the open-work record of the shared wake state
     machine. Whatever cannot be read is shown as "cannot tell", never as listening.
+    The guard is loaded only from inside the installed bundle with the SHA-256 that the
+    deployment manifest lists for it, or in a source tree from inside the git checkout.
     Without -WakeFleetPath there is no row and nothing of this is read.
     This script never starts processes, consumes queues, or writes runtime files.
 #>
@@ -1010,17 +1012,65 @@ function Write-WdConversationEvent {
 # launcher passes -WakeFleetPath. The decision is the wake guard's (tools/wd_wake_guard.ps1); this
 # file only finds the guard, reads the two small records and shows the row. Every failure here
 # is a visible "cannot tell" on the row and never reaches the conversation loop.
+function Get-WdConversationOwnFolder {
+    param([string] $Path)
+    $full = [IO.Path]::GetFullPath($Path)
+    # A drive root keeps its separator: "C:" alone would mean the current folder of that drive.
+    if ($full.Length -gt 3) { $full = $full.TrimEnd([char[]]@('\', '/')) }
+    return $full
+}
+
+function Get-WdConversationSourceRoot {
+    # The repository root, and only when this script really sits at <root>/ops/windows/reboot.
+    # An installed bundle sits elsewhere, and three folders above it is nobody's source tree:
+    # there the answer is '' and no fallback file is taken from above the bundle.
+    $here = Get-WdConversationOwnFolder $PSScriptRoot
+    $root = Get-WdConversationOwnFolder (Join-Path $here '../../..')
+    if ((Get-WdConversationOwnFolder (Join-Path $root 'ops/windows/reboot')) -ine $here) { return '' }
+    return $root
+}
+
 function Resolve-WdConversationWakeGuard {
+    # The guard runs inside the operator's window, so only a file this window can vouch for is
+    # taken, and that holds for an explicit -WakeGuardPath as well:
+    #   installed bundle (a deployment-manifest.json beside this script): the file lies inside the
+    #     bundle folder and its SHA-256 is the one the manifest lists for that path. The verified
+    #     bytes themselves are returned as a script block, so what was checked is what is loaded;
+    #   source tree (this script at <root>/ops/windows/reboot of a git checkout): the file lies
+    #     inside <root>; its path is returned.
+    # Everything else returns $null and the row says that the guard is not loaded.
     param([string] $Requested)
-    $candidates = if ($Requested) { @([IO.Path]::GetFullPath($Requested)) } else {
-        $sourceRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-        @((Join-Path $PSScriptRoot 'tools-bootstrap/tools/wd_wake_guard.ps1'),
-          (Join-Path $sourceRoot 'tools/wd_wake_guard.ps1'))
-    }
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
-    }
-    return ''
+    try {
+        $here = Get-WdConversationOwnFolder $PSScriptRoot
+        $manifestPath = Join-Path $here 'deployment-manifest.json'
+        $installed = Test-Path -LiteralPath $manifestPath -PathType Leaf
+        if ($installed) {
+            $root = $here
+            $default = Join-Path $here 'tools-bootstrap/tools/wd_wake_guard.ps1'
+        } else {
+            $root = Get-WdConversationSourceRoot
+            if (-not $root -or -not (Test-Path -LiteralPath (Join-Path $root '.git'))) { return $null }
+            $default = Join-Path $root 'tools/wd_wake_guard.ps1'
+        }
+        $candidate = if ($Requested) { [IO.Path]::GetFullPath($Requested) } else { [IO.Path]::GetFullPath($default) }
+        $prefix = $root.TrimEnd([char[]]@('\', '/')) + [IO.Path]::DirectorySeparatorChar
+        if (-not $candidate.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $null }
+        if (-not $installed) { return $candidate }
+        $files = Get-WdConversationWakeField (Read-WdConversationWakeJson $manifestPath 4194304) 'files'
+        $listed = Get-WdConversationWakeField $files ($candidate.Substring($prefix.Length).Replace('\', '/'))
+        if ($listed -isnot [string] -or $listed -cnotmatch '\A[0-9A-Fa-f]{64}\z') { return $null }
+        $bytes = [IO.File]::ReadAllBytes($candidate)
+        if ($bytes.Length -lt 1 -or $bytes.Length -gt 1048576) { return $null }
+        $hasher = [Security.Cryptography.SHA256]::Create()
+        try { $actual = [BitConverter]::ToString($hasher.ComputeHash($bytes)).Replace('-', '') }
+        finally { $hasher.Dispose() }
+        if ($actual -ine $listed) { return $null }
+        $start = 0
+        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3 }
+        $text = (New-Object Text.UTF8Encoding($false, $true)).GetString($bytes, $start, $bytes.Length - $start)
+        return [scriptblock]::Create($text)
+    } catch { return $null }
 }
 
 function Read-WdConversationWakeJson {
@@ -1413,11 +1463,12 @@ function Resolve-WdConversationReader {
         }
         return $candidate
     }
-    $sourceRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-    foreach ($candidate in @(
-        (Join-Path $PSScriptRoot 'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1'),
-        (Join-Path $sourceRoot '.agent-bridge/bin/BridgeIncrementalReader.ps1')
-    )) {
+    # The source copy is a fallback only in a source tree; from an installed bundle three folders
+    # up is outside the bundle, and a reader found there is not ours.
+    $candidates = @((Join-Path $PSScriptRoot 'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1'))
+    $sourceRoot = Get-WdConversationSourceRoot
+    if ($sourceRoot) { $candidates += (Join-Path $sourceRoot '.agent-bridge/bin/BridgeIncrementalReader.ps1') }
+    foreach ($candidate in $candidates) {
         if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
     }
     throw 'conversation reader is unavailable; supply -ReaderPath'
@@ -1589,9 +1640,10 @@ function Start-WdBridgeConversation {
         $resolvedReader = Resolve-WdConversationReader $ReaderPath
         . $resolvedReader
         if ($WakeFleetPath) {
-            # A missing guard is not an error of the window: the row then says so.
+            # A guard that is missing or that this window cannot vouch for is not an error of
+            # the window: the row then says that the guard is not loaded.
             $resolvedGuard = Resolve-WdConversationWakeGuard $WakeGuardPath
-            if ($resolvedGuard) { . $resolvedGuard }
+            if ($null -ne $resolvedGuard) { . $resolvedGuard }
         }
         Invoke-WdConversationLoop -EventsPath (Join-Path $normalizedRoot 'shared/events.jsonl') `
             -Tail $InitialTail -PollMs $PollIntervalMs -Iterations $MaxIterations

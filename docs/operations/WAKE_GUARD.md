@@ -151,9 +151,23 @@ point: the stored values stay as they were read.
 `Show-WdBridgeConversation.ps1 -WakeFleetPath <file> [-WakeWorkPath <file>] [-WakeGuardPath <file>]`
 shows the row below the FOR YOU strip, in red when a lane has an alert, yellow for a warning.
 A plain stream prints the row when a lane's state or grade changes, not when only the ages move.
-The window makes one pass over the lanes at most every five seconds. It finds this file beside
-itself in an installed bundle (`tools-bootstrap/tools/wd_wake_guard.ps1`), else in the source
-tree, or where `-WakeGuardPath` says.
+The window makes one pass over the lanes at most every five seconds.
+
+The guard runs inside the operator's window, so the window loads it only from a place it can
+vouch for, and an explicit `-WakeGuardPath` is held to the same rule:
+
+* **Installed bundle** (a `deployment-manifest.json` beside the window's script): the file must
+  lie inside the bundle folder, by default at `tools-bootstrap/tools/wd_wake_guard.ps1`, and its
+  SHA-256 must be the one the manifest lists for that path. The bytes that were hashed are the
+  bytes that are loaded. A guard that is missing, changed or not listed is not loaded.
+* **Source tree** (the script at `ops/windows/reboot` of a git checkout): the file must lie
+  inside that checkout, by default at `tools/wd_wake_guard.ps1`.
+* Anywhere else nothing is loaded. In particular an installed window never looks three folders
+  above its bundle, where a source tree would have its root; the same now holds for the
+  window's reader fallback.
+
+So the bundle definition must carry `tools/wd_wake_guard.ps1` as a hashed component, or the row
+will say `wake guard not loaded`.
 
 The window reads two records and writes nothing:
 
@@ -174,7 +188,11 @@ Tested in `tests/tools/test_wd_bridge_conversation_wake_row.py` on both PowerShe
 parameter means no row and no guard; the row from a real lock and lease; fifteen fleet records
 that cannot be used; work records that are fresh, stale, from the future, of another schema or
 broken; a missing and a failing guard; outside text in a lane name; the whole window as a plain
-stream with writes and process starts turned into errors; and the row's place in the frame.
+stream with writes and process starts turned into errors; the row's place in the frame; and the
+lookup of the guard: an installed layout with decoy files where a walk above the bundle would
+look, a guard that is missing, changed by one byte, replaced, not listed or listed without a
+hash, explicit paths inside and outside the bundle, and a source tree with and without a git
+checkout.
 
 ## What is tested
 

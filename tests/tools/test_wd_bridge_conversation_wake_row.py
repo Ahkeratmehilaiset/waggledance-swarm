@@ -8,6 +8,7 @@ waiter, and no case starts a lane. Every case runs on Windows PowerShell 5.1 and
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -64,9 +65,9 @@ def run_ps(host: str, tmp_path: Path, text: str, timeout: int = 120):
     return done.stdout
 
 
-def functions(host: str, tmp_path: Path, body: str, *, fleet_path='', work_path='', guard=True) -> dict:
+def functions(host: str, tmp_path: Path, body: str, *, fleet_path='', work_path='', guard=True, script=SCRIPT) -> dict:
     """Load the window's functions (and the guard), run the body, return its $Report."""
-    load = f". '{SCRIPT}' -RuntimeRoot '{runtime(tmp_path)}' -PlainText"
+    load = f". '{script}' -RuntimeRoot '{runtime(tmp_path)}' -PlainText"
     if fleet_path:
         load += f" -WakeFleetPath '{fleet_path}'"
     if work_path:
@@ -85,7 +86,7 @@ def functions(host: str, tmp_path: Path, body: str, *, fleet_path='', work_path=
     return json.loads(run_ps(host, tmp_path, text).strip().splitlines()[-1])
 
 
-def whole(host: str, tmp_path: Path, extra: str, iterations: int = 3):
+def whole(host: str, tmp_path: Path, extra: str, iterations: int = 3, script=SCRIPT):
     """Run the whole window as a plain stream with writes and process starts turned into errors."""
     text = ("function Write-Host { param($Object, $ForegroundColor, [switch]$NoNewline)\n"
             "    [Console]::WriteLine((@{text=[string]$Object; color=[string]$ForegroundColor} | ConvertTo-Json -Compress)) }\n"
@@ -93,7 +94,7 @@ def whole(host: str, tmp_path: Path, extra: str, iterations: int = 3):
             "function Start-Process { throw 'viewer attempted process start' }\n"
             "function Set-Content { throw 'viewer attempted write' }\n"
             "function Out-File { throw 'viewer attempted write' }\n"
-            f"& '{SCRIPT}' -RuntimeRoot '{runtime(tmp_path)}' -ReaderPath '{READER}' -MaxIterations {iterations}"
+            f"& '{script}' -RuntimeRoot '{runtime(tmp_path)}' -ReaderPath '{READER}' -MaxIterations {iterations}"
             f" -PollIntervalMs 100 -PlainText {extra}\n")
     return [json.loads(line) for line in run_ps(host, tmp_path, text).splitlines() if line.strip().startswith('{')]
 
@@ -250,7 +251,7 @@ $Report.failed = @{ text = $wake.Text; color = $wake.Color }
 """ % (path, path, GUARD, hostile, path), guard=False)
     assert report['not_loaded'] == {'text': 'WAKE cannot tell, wake guard not loaded', 'color': 'Yellow'}
     assert Path(report['default_guard']).resolve() == GUARD.resolve()
-    assert report['missing_guard'] == ''
+    assert report['missing_guard'] is None
     assert report['hostile'].startswith('WAKE 0/4 listening, 4 need attention | ')
     assert report['hostile'].count('cannot tell, lane name or folder not valid') == 4
     assert report['hostile_codes_ok'] is True
@@ -272,7 +273,7 @@ def test_the_whole_window_prints_the_row_once_and_writes_nothing(host, tmp_path)
     assert any('ordinary discussion' in line['text'] for line in lines)
     assert before == snapshot(tmp_path / 'lane-a') | snapshot(tmp_path / 'lane-b') | {str(path): (path.read_bytes(), path.stat().st_mtime_ns)}
     # A guard that is not there leaves a window that still shows the conversation.
-    lines = whole(host, tmp_path, f"-WakeFleetPath '{path}' -WakeGuardPath '{tmp_path / 'no-such-guard.ps1'}'")
+    lines = whole(host, tmp_path, f"-WakeFleetPath '{path}' -WakeGuardPath '{ROOT / 'tools' / 'no-such-guard.ps1'}'")
     assert [line['text'] for line in lines if line['text'].startswith('WAKE')] == ['WAKE cannot tell, wake guard not loaded']
     assert any('ordinary discussion' in line['text'] for line in lines)
 
@@ -306,3 +307,129 @@ $Report.short = Show-Frame 6 $true
     # Six rows: four head rows, the strip and one row for the conversation; the WAKE row gives way.
     assert not any(text.startswith('WAKE') for text in report['short'])
     assert 'ordinary visible discussion' in report['short']
+
+
+DECOY = "[Console]::WriteLine('DECOY RAN')\nfunction Get-WdWakeGuardSnapshot { throw 'decoy' }\n"
+BUNDLED = 'tools-bootstrap/tools/wd_wake_guard.ps1'
+
+
+def bundle(tmp_path: Path, *, guard: bytes | None, listed: str | None, manifest: bool = True) -> Path:
+    """An installed layout three folders below tmp_path, with decoys where a walk above the bundle would look."""
+    folder = tmp_path / 'store' / 'bundles' / 'commit'
+    (folder / 'tools-bootstrap' / 'tools').mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(SCRIPT, folder / SCRIPT.name)
+    for decoy in (tmp_path / 'tools' / 'wd_wake_guard.ps1', tmp_path / '.agent-bridge' / 'bin' / 'BridgeIncrementalReader.ps1'):
+        decoy.parent.mkdir(parents=True, exist_ok=True)
+        decoy.write_text(DECOY, encoding='utf-8')
+    target = folder / 'tools-bootstrap' / 'tools' / 'wd_wake_guard.ps1'
+    if guard is None:
+        target.unlink(missing_ok=True)
+    else:
+        target.write_bytes(guard)
+    files = {SCRIPT.name: hashlib.sha256((folder / SCRIPT.name).read_bytes()).hexdigest().upper()}
+    if listed is not None:
+        files[BUNDLED] = listed
+    if manifest:
+        (folder / 'deployment-manifest.json').write_text(json.dumps(dict(schema_version='1', files=files), indent=1), encoding='utf-8')
+    else:
+        (folder / 'deployment-manifest.json').unlink(missing_ok=True)
+    return folder
+
+
+RESOLVE = r"""
+function Resolve-Kind($requested) {
+    $found = Resolve-WdConversationWakeGuard $requested
+    if ($null -eq $found) { return 'none' }
+    if ($found -is [scriptblock]) {
+        . $found
+        if ($null -ne (Get-Command New-WdWakeGuardTracker -CommandType Function -ErrorAction SilentlyContinue)) { return 'verified bytes' }
+        return 'script block without the guard'
+    }
+    return 'path ' + [string]$found
+}
+$Report.default = Resolve-Kind ''
+foreach ($entry in $paths.GetEnumerator()) { $Report[$entry.Key] = Resolve-Kind $entry.Value }
+$Report.reader = try { [string](Resolve-WdConversationReader '') } catch { 'refused: ' + $_.Exception.Message }
+"""
+
+
+def test_an_installed_window_loads_only_the_guard_bytes_its_manifest_lists(host, tmp_path):
+    real = GUARD.read_bytes()
+    digest = hashlib.sha256(real).hexdigest()
+    cases = {
+        'listed_upper': (real, digest.upper(), True),
+        'listed_lower': (real, digest, True),
+        'not_bundled': (None, digest.upper(), True),
+        'one_byte_changed': (real + b' ', digest.upper(), True),
+        'decoy_bundled': (DECOY.encode(), digest.upper(), True),
+        'not_listed': (real, None, True),
+        'listed_is_not_a_hash': (real, 'yes', True),
+        'no_manifest': (real, digest.upper(), False),
+    }
+    seen = {}
+    for name, (guard, listed, manifest) in cases.items():
+        folder = bundle(tmp_path / name, guard=guard, listed=listed, manifest=manifest)
+        (folder / 'other.ps1').write_text(DECOY, encoding='utf-8')
+        paths = {
+            'explicit_bundled': folder / 'tools-bootstrap' / 'tools' / 'wd_wake_guard.ps1',
+            'explicit_unlisted_inside': folder / 'other.ps1',
+            'explicit_outside': tmp_path / name / 'tools' / 'wd_wake_guard.ps1',
+            'explicit_walk_up': folder / '..' / '..' / '..' / 'tools' / 'wd_wake_guard.ps1',
+            'explicit_real_source': GUARD,
+        }
+        table = '$paths = [ordered]@{ ' + '; '.join(f"{key} = '{value}'" for key, value in paths.items()) + ' }\n'
+        seen[name] = functions(host, tmp_path / name, table + RESOLVE, guard=False, script=folder / SCRIPT.name)
+    for name in ('listed_upper', 'listed_lower'):
+        assert seen[name] == {'default': 'verified bytes', 'explicit_bundled': 'verified bytes', 'explicit_unlisted_inside': 'none',
+                              'explicit_outside': 'none', 'explicit_walk_up': 'none', 'explicit_real_source': 'none',
+                              'reader': 'refused: conversation reader is unavailable; supply -ReaderPath'}, name
+    for name in set(cases) - {'listed_upper', 'listed_lower'}:
+        assert set(seen[name].values()) == {'none', 'refused: conversation reader is unavailable; supply -ReaderPath'}, (name, seen[name])
+
+
+def test_an_installed_window_never_runs_a_file_from_above_its_bundle(host, tmp_path):
+    real = GUARD.read_bytes()
+    (tmp_path / 'lane-a').mkdir()
+    path = fleet(tmp_path, ['lane-a'], closed_on_purpose=['lane-a'], boot_started_utc='2026-12-04T10:00:00Z')
+    good = bundle(tmp_path / 'good', guard=real, listed=hashlib.sha256(real).hexdigest().upper())
+    lines = whole(host, tmp_path, f"-WakeFleetPath '{path}'", script=good / SCRIPT.name)
+    assert [line['text'] for line in lines if line['text'].startswith('WAKE')] == [
+        'WAKE 0/1 listening | lane-a: closed on purpose, open work not known']
+    for name, guard in (('missing', None), ('changed', DECOY.encode())):
+        bad = bundle(tmp_path / name, guard=guard, listed=hashlib.sha256(real).hexdigest().upper())
+        for extra in ('', f" -WakeGuardPath '{tmp_path / name / 'tools' / 'wd_wake_guard.ps1'}'"):
+            lines = whole(host, tmp_path, f"-WakeFleetPath '{path}'" + extra, script=bad / SCRIPT.name)
+            texts = [line['text'] for line in lines]
+            assert [text for text in texts if text.startswith('WAKE')] == ['WAKE cannot tell, wake guard not loaded'], (name, extra)
+            assert not any('DECOY' in text for text in texts)
+            assert any('ordinary discussion' in text for text in texts)
+
+
+def test_a_source_tree_window_takes_the_guard_only_from_its_own_git_checkout(host, tmp_path):
+    source = tmp_path / 'src'
+    (source / 'ops' / 'windows' / 'reboot').mkdir(parents=True)
+    (source / 'tools').mkdir()
+    script = source / 'ops' / 'windows' / 'reboot' / SCRIPT.name
+    shutil.copyfile(SCRIPT, script)
+    shutil.copyfile(GUARD, source / 'tools' / 'wd_wake_guard.ps1')
+    (tmp_path / 'elsewhere.ps1').write_text(DECOY, encoding='utf-8')
+    table = "$paths = [ordered]@{ inside = '%s'; outside = '%s'; missing = '%s' }\n" % (
+        source / 'tools' / 'wd_wake_guard.ps1', tmp_path / 'elsewhere.ps1', source / 'tools' / 'none.ps1')
+    plain = functions(host, tmp_path, table + RESOLVE, guard=False, script=script)
+    assert {plain['default'], plain['inside'], plain['outside'], plain['missing']} == {'none'}  # no .git: not a checkout
+    (source / '.git').write_text('gitdir: elsewhere\n', encoding='utf-8')
+    checkout = functions(host, tmp_path, table + RESOLVE, guard=False, script=script)
+    assert Path(checkout['default'].removeprefix('path ')).resolve() == (source / 'tools' / 'wd_wake_guard.ps1').resolve()
+    assert checkout['inside'] == checkout['default']
+    assert checkout['outside'] == 'none' and checkout['missing'] == 'none'
+    # A script that is three folders deep but not at ops/windows/reboot has no source root at all.
+    odd = tmp_path / 'x' / 'y' / 'z'
+    odd.mkdir(parents=True)
+    shutil.copyfile(SCRIPT, odd / SCRIPT.name)
+    (tmp_path / '.git').write_text('gitdir: elsewhere\n', encoding='utf-8')
+    (tmp_path / 'tools').mkdir()
+    (tmp_path / 'tools' / 'wd_wake_guard.ps1').write_text(DECOY, encoding='utf-8')
+    (tmp_path / '.agent-bridge' / 'bin').mkdir(parents=True)
+    (tmp_path / '.agent-bridge' / 'bin' / 'BridgeIncrementalReader.ps1').write_text(DECOY, encoding='utf-8')
+    stray = functions(host, tmp_path, "$paths = [ordered]@{}\n" + RESOLVE, guard=False, script=odd / SCRIPT.name)
+    assert stray == {'default': 'none', 'reader': 'refused: conversation reader is unavailable; supply -ReaderPath'}

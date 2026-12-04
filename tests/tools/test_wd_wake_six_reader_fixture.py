@@ -82,6 +82,34 @@ def test_fixture_refuses_single_conflict_before_creating_other_files(tmp_path, n
     }
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "swapped.jsonl",
+        "index_recovered.sqlite",
+        "index_recovered.sqlite-journal",
+        "index_recovered.sqlite-shm",
+        "index_recovered.sqlite-wal",
+    ],
+)
+def test_control_suite_refuses_existing_scenario_scratch(tmp_path, monkeypatch, name):
+    scenario = tmp_path / "replaced_log"
+    scenario.mkdir()
+    existing = scenario / name
+    existing.write_bytes(b"existing scenario file")
+
+    def unexpected_publication(*args, **kwargs):
+        pytest.fail("published a scenario before claiming all scratch directories")
+
+    monkeypatch.setattr(offline_index, "publish", unexpected_publication)
+    with pytest.raises(FileExistsError, match="fixture path already exists"):
+        fixture.run_control_and_failure_suite(tmp_path)
+
+    assert list(tmp_path.iterdir()) == [scenario]
+    assert list(scenario.iterdir()) == [existing]
+    assert existing.read_bytes() == b"existing scenario file"
+
+
 def test_ordinary_closed_database_start_accounts_for_all_six_reader_outcomes(tmp_path):
     """Ordinary closed-database cold start returns six matching results."""
     report = fixture.run_six_reader_benchmark(

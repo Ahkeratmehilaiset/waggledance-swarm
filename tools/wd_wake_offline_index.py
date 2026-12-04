@@ -42,6 +42,7 @@ from waggledance.core.bridge_request_contract import _CONFLICT, field, request_c
 
 
 MAX_LOG_BYTES = 256 * 1024**2
+SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 MAX_ROW_BYTES = 2 * 1024**2
 MAX_EVIDENCE_ROWS = 1024
 MAX_EVIDENCE_BYTES = 8 * 1024**2
@@ -339,12 +340,17 @@ def publish(
     Conflicting text keys are recorded separately and counted among newly indexed rows.
     """
     resolved = index.resolve()
-    for operand in (log, generation_path):
-        if resolved == operand.resolve() or (
-            index.exists() and operand.exists() and index.samefile(operand)
-        ):
-            raise CoverageUnknown("index aliases a canonical input")
-    with _connect(index, writer=True) as db:
+    # Use the database name SQLite will open, including its derived side paths.
+    sqlite_paths = (resolved, *(Path(f"{resolved}{suffix}") for suffix in SQLITE_SIDECAR_SUFFIXES))
+    canonical_inputs = (log.resolve(), generation_path.resolve())
+    for path in sqlite_paths:
+        owned = path.resolve()
+        for operand in canonical_inputs:
+            if owned == operand or (
+                owned.exists() and operand.exists() and owned.samefile(operand)
+            ):
+                raise CoverageUnknown("index or its sidecar aliases a canonical input")
+    with _connect(resolved, writer=True) as db:
         _begin_publication(db)
         previous = db.execute("SELECT * FROM boundaries ORDER BY snapshot_id DESC LIMIT 1").fetchone()
         generation = _read_generation(generation_path)

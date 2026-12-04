@@ -82,6 +82,39 @@ def _is_closed(rows, request):
                    for row in _open_requests_for_agent(agent=request["to"], events=rows))
 
 
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+@pytest.mark.parametrize("operand", ["log", "generation"])
+@pytest.mark.parametrize("hardlink", [False, True], ids=["path", "hardlink"])
+def test_publish_refuses_inputs_owned_by_sqlite(tmp_path, monkeypatch, suffix, operand, hardlink):
+    database = tmp_path / "capture"
+    sidecar = database.with_name(database.name + suffix)
+    canonical = tmp_path / "events.jsonl" if operand == "log" else tmp_path / "generation.json"
+    sentinel = b"original capture bytes"
+    sidecar.write_bytes(sentinel)
+    if hardlink:
+        try:
+            canonical.hardlink_to(sidecar)
+        except (NotImplementedError, OSError) as exc:
+            pytest.skip(f"hard links unavailable: {exc}")
+    else:
+        canonical = sidecar
+
+    other = tmp_path / "other-input"
+    other.write_bytes(b"other input bytes")
+    log, generation = (canonical, other) if operand == "log" else (other, canonical)
+
+    def unexpected_connection(*args, **kwargs):
+        pytest.fail("opened a writable connection before rejecting the input alias")
+
+    monkeypatch.setattr(index, "_connect", unexpected_connection)
+    with pytest.raises(index.CoverageUnknown, match="aliases a canonical input"):
+        index.publish(database, log, generation)
+
+    assert canonical.read_bytes() == sidecar.read_bytes() == sentinel
+    assert other.read_bytes() == b"other input bytes"
+    assert not database.exists()
+
+
 def test_lookup_waits_for_short_wal_startup_lock(tmp_path, monkeypatch):
     paths = _paths(tmp_path)
     request = _request(LANES[0])

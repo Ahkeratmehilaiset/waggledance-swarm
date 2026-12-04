@@ -32,13 +32,16 @@
 #   never      the record says reserved and the run has neither the lifecycle helper's
 #              owner file nor an index folder nor a bootstrap receipt: process creation was
 #              never reached, and the marker now refuses that run for good
-#   not_invoked  the run has the lifecycle helper's owner file, no index folder, and its
-#              child's own bootstrap receipt for exactly this run and generation: that child
-#              ended before it invoked the wrapper, so the run never had a publisher. With
-#              an active record the receipt must name the recorded child. In both cases no
-#              live process has the child number and start time the receipt names. A
-#              receipt that cannot be read whole, names another run, generation or child,
-#              or lies beside an index folder is no proof; neither is a nonzero exit.
+#   not_invoked  the record says active, the run has the lifecycle helper's owner file, no
+#              index folder, and its child's own bootstrap receipt for exactly this run and
+#              generation: that child ended before it invoked the wrapper, so the run never
+#              had a publisher. The receipt must name the child number and start time that
+#              the launcher recorded from the process it started, and no live process may
+#              have that identity. A receipt describes its own writer, so without a recorded
+#              child to match it against it proves nothing: a reserved run with a receipt
+#              stays pending. A receipt that cannot be read whole, names another run,
+#              generation or child, or lies beside an index folder is no proof; neither is
+#              a nonzero exit.
 #   gone       the record says active, no live process has the recorded child number with
 #              the recorded start time, the run has an index state record, and no live
 #              process that could have written that record has the publisher number in it.
@@ -47,8 +50,8 @@
 #   recorded   the record says retired
 # Without one of them inside the bound nothing is started, and the answer stays
 # retirement_pending for as long as none appears. A reserved run with an owner file and no
-# recorded child and no receipt is such a case; so is a child that reached the wrapper line
-# and ended before its publisher wrote a record.
+# recorded child is such a case, with or without a receipt; so is a child that reached the
+# wrapper line and ended before its publisher wrote a record.
 #
 # The caller passes the owner it observed (Get-WdWakePublisherOwner) before it decided to
 # start. Under the lock the record must still name that run, or nothing is done: a launcher
@@ -209,8 +212,12 @@ function Get-WdWakeRetirementProof {
         $end = $null
         try { $end = Get-WdWakePublisherBootstrapEnd $Directory $Record.fleet_run_id $Record.generation } catch { $end = $null }
         if ($null -eq $end) { $receiptDetail = 'the previous bootstrap receipt cannot be used' }
-        elseif ($Record.state -ceq 'active' -and ($null -eq $Record.child_pid -or $end.child_pid -ne $Record.child_pid -or
-            $end.child_start_ticks -cne [string]$Record.child_start_ticks)) {
+        elseif ($Record.state -cne 'active') {
+            # The launcher never recorded which child it started, so the identity in the
+            # receipt is only the writer's own description of itself.
+            $receiptDetail = 'the previous run was reserved and its bootstrap receipt has no recorded child to match'
+        } elseif ($null -eq $Record.child_pid -or $end.child_pid -ne $Record.child_pid -or
+            $end.child_start_ticks -cne [string]$Record.child_start_ticks) {
             $receiptDetail = 'the previous bootstrap receipt is not of the recorded child'
         } else {
             $ended = Test-WdWakeRetiredProcess $end.child_pid ([DateTime]::new([long]$end.child_start_ticks, [DateTimeKind]::Utc)) -Exact

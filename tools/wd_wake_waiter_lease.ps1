@@ -114,6 +114,7 @@ function Open-WdWakeWaiterLease {
     $laneDirectory = Get-WdWakeDirectory $Directory
     $generationPath = $null
     $generation = $null
+    $awaitingFirstPublication = $false
     if ($PSCmdlet.ParameterSetName -eq 'Fleet') {
         $StopDirectory = Get-WdWakeDirectory $FleetDirectory
         $fleet = Read-WdWakeFleetJson (Join-Path $StopDirectory 'wake-fleet.json') 65536
@@ -123,6 +124,9 @@ function Open-WdWakeWaiterLease {
             $fleet.lanes -isnot [array] -or $fleet.lanes.Count -gt 32) {
             throw 'Unexpected fleet record'
         }
+        $publication = $fleet.PSObject.Properties['index_publication']
+        $awaitingFirstPublication = $null -ne $publication -and $publication.Value -is [string] -and
+            $publication.Value -ceq 'wd.wake-index-state.v1'
         $mine = @($fleet.lanes | Where-Object { $_.agent -is [string] -and $_.agent -ceq $Agent })
         if ($mine.Count -ne 1 -or $mine[0].folder -isnot [string] -or
             ![string]::Equals($mine[0].folder, $laneDirectory, [StringComparison]::OrdinalIgnoreCase)) {
@@ -147,6 +151,7 @@ function Open-WdWakeWaiterLease {
         Lock = $lock
         StopPath = $stopPath
         GenerationPath = $generationPath
+        AwaitingFirstPublication = $awaitingFirstPublication
         LogGeneration = $generation
         Agent = $Agent
         FleetRunId = $FleetRunId
@@ -225,6 +230,7 @@ function Get-WdWakeIndexView {
     param([Parameter(Mandatory)]$Session)
     $state = $null
     $directory = $null
+    $firstPublication = $Session.PSObject.Properties['AwaitingFirstPublication']
     try {
         $directory = Get-WdWakeDirectory (Join-Path (Split-Path -Parent $Session.GenerationPath) 'wake-index')
         $state = Read-WdWakeFleetJson (Join-Path $directory 'state.json') 4096
@@ -232,6 +238,9 @@ function Get-WdWakeIndexView {
         $base = $_.Exception.GetBaseException()
         if ($base -is [IO.FileNotFoundException] -or $base -is [IO.DirectoryNotFoundException] -or
             $base -is [Management.Automation.ItemNotFoundException]) {
+            if ($null -ne $firstPublication -and $firstPublication.Value) {
+                return [pscustomobject]@{Kind='transient'; Reason='waiting for the first index publication'}
+            }
             return [pscustomobject]@{Kind='final'; Reason='no wake index state record for this fleet run'}
         }
         # The publisher replaces the record atomically; an open can meet the replacement itself.
@@ -253,6 +262,7 @@ function Get-WdWakeIndexView {
         $field.state -isnot [string]) {
         throw 'Wake index state does not belong to this fleet run'
     }
+    if ($null -ne $firstPublication) { $firstPublication.Value = $false }
     if ($field.state -ceq 'building') {
         return [pscustomobject]@{Kind='transient'; Reason='an index publication is running'}
     }

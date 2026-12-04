@@ -98,6 +98,12 @@ try {
     $wait = @{Session=$session; LogPath=$env:WD_TEST_LOG}
     $first = (Get-Item -LiteralPath $env:WD_TEST_LOG).Length
 
+    $initialState = [IO.File]::ReadAllText($statePath)
+    [IO.File]::Delete($statePath)
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId fixture -Revision '1' -CoverOffset $first -DeadlineTimestamp (Deadline 1)
+    Expect $got 'declared publisher starting' unavailable $true 0 'deadline reached: waiting for the first index publication'
+    [IO.File]::WriteAllText($statePath, $initialState)
+
     # A row the first publication already covers: one read, no waiting on the state record.
     $got = Wait-WdWakeWaiterRequest @wait -RequestId fixture -Revision '1' -CoverOffset $first -DeadlineTimestamp (Deadline 30)
     Expect $got 'covered at once' known $false 1 '\A\z'
@@ -233,6 +239,7 @@ def test_fleet_waiter_waits_for_an_appended_request_inside_one_deadline(host, tm
     agent = "test-lane"
     (run / "wake-fleet.json").write_text(json.dumps({
         "schema": "wd.wake-fleet.v1", "fleet_run_id": run.name,
+        "index_publication": "wd.wake-index-state.v1",
         "lanes": [{"agent": agent, "folder": str(lane)}],
     }))
     (run / "wake-log-generation.json").write_text(json.dumps({"generation": "d" * 32}))
@@ -323,6 +330,7 @@ $session = Open-WdWakeWaiterLease @open
 try {
     if ($session.GenerationPath -ne (Join-Path $env:WD_RUN 'wake-log-generation.json') -or
         $session.LogGeneration -cne ('d' * 32)) {throw 'private generation missing'}
+    if ((Get-WdWakeIndexView $session).Kind -cne 'final') {throw 'waited for an undeclared publisher'}
     Request-WdWakeWaiterStop -Directory $env:WD_RUN -FleetRunId 'run-1'
     if (!(Test-WdWakeWaiterStop $session)) {throw 'fleet stop not shared'}
 } finally { $session.Lock.Dispose() }

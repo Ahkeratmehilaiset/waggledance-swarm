@@ -1,0 +1,166 @@
+# Wake guard
+
+`tools/wd_wake_guard.ps1` answers one question per lane for the operator's monitor window:
+**can this lane be woken right now, and if not, why?** It is step 4 of the wake watch
+("heratysvahti") plan, final v4 of 2026-12-03.
+
+Status: a library with tests. **It is not wired into any installed program.** Showing its row
+in the monitor window is a change to `ops/windows/reboot/Show-WdBridgeConversation.ps1` and
+belongs to the later integration change, with its own review.
+
+## What it does and does not do
+
+- It reads two small files per lane that the lane's own waiter writes, and takes the lane's
+  open work and turn records as an input.
+- It runs no model, makes no network call, reads no Mind data, writes no bridge event, and
+  never starts, ends, opens or closes anything. It only reports.
+- It keeps no rule of its own for what counts as open work. The caller passes that in from
+  the shared wake state machine (plan step 1), so the row and the waiter cannot disagree.
+- Anything it cannot read is shown as "cannot tell". It never turns a failed read into
+  "no waiter" or into "listening".
+
+## The two files
+
+Both are in one folder per lane, passed in by the caller. For the pilot that is `.codex-audit`
+in the lane's worktree.
+
+| File | Written by | Content |
+| --- | --- | --- |
+| `wake-waiter.lock` | the lane's waiter | A persistent file of 31 bytes. The waiter opens it with read and write sharing, takes a byte range lock on byte 0, makes sure byte 0 is there, writes its **owner record** into bytes 1 to 30 and keeps the lock for its whole life. Nobody truncates, replaces or deletes it. Windows frees the lock when the process ends, however it ends. |
+| `wake-waiter-lease.json` | the lane's waiter | UTF-8, replaced atomically, schema `wd.wake-waiter-lease.v1`. |
+
+Lease fields the guard uses: `schema`, `agent`, `pid`, `process_start_utc`, `fleet_run_id`,
+`waiter_started_utc`, `state` (`waiting`, `printing`, `quota_wait`, `ended`),
+`quota_hold_until_utc`, `last_turn_error` (`null` or `{utc, reason}`). `cursor` and `printed`
+belong to the waiter and are not read. A lease that fails any check is unreadable as a whole.
+
+The guard probes the lock by opening the existing file read-only with read and write sharing
+and reading byte 0. It takes no lock and never asks for exclusive access, so a waiter that
+starts at the same moment is not disturbed (tested).
+
+| Probe result | Meaning |
+| --- | --- |
+| lock violation (Win32 error 33) | `held`: a live process has the lock |
+| one byte read | `free`: nobody had the lock at that moment |
+| the folder is there, no lock file in it | `absent` |
+| no such folder, empty file, access denied, any other error | `unknown` |
+
+`New-WdWakeWaiterLock` in the same file is the reference for the waiter side of the lock.
+
+The byte probe cannot see **who** has the lock, and a live process named in a lease proves
+nothing about the lock either: at a hand-over the old waiter can give the lock away and stay
+alive while a new waiter takes it. The link between the two files is the owner record:
+
+```
+byte 0        the locked byte
+bytes 1-30    pid as 10 digits, one blank, process start time as 19 digits of UTC ticks
+```
+
+A waiter writes the record right after it took the lock, and nobody else writes it, so with
+a taken lock it names the process that has the lock. The lease the waiter writes next
+carries the same `pid` and `process_start_utc`. Beside a taken lock the guard reads the
+record (`Read-WdWakeWaiterLockOwner`, beside the locked byte, no lock taken) and compares
+it with the lease (`Test-WdWakeLockOwnerIsLease`, same pid, start time within 2 s). A lease
+that says `ended`, that the record does not name, or a lock file without a readable record
+is not shown to belong to the lock's owner: for 30 s that is `between_waiters`, after that
+"cannot tell", never `listening`. The guard opens no process and asks the system nothing.
+
+What stays unproven: a process that took the lock and stalled before it wrote its record is
+read as the previous owner until it writes.
+
+`never_came_up` needs something to stand on: a lock file that is there and free, with no
+lease of this fleet run. A lane folder with no waiter files at all may be a first start or
+a wrong folder, so after the first 5 min it is "cannot tell", not an alert.
+
+## Inputs from the caller
+
+| Input | Source | When it is missing |
+| --- | --- | --- |
+| `FleetRunId`, `BootStartedUtc` | the coordinating launcher, passed explicitly | every row is "cannot tell" |
+| lanes (`agent`, `folder`) | the verified rosters, resolved by the caller | an entry with a bad name or no folder gets a "cannot tell" row; with no lanes at all the row says "cannot tell, no lanes given" |
+| `WorkByAgent`: `open_count`, `oldest_open_utc`, `turn_begun_utc`, `turn_completed_utc`, `turn_records_complete` | the shared wake state machine and the turn records | the row says "open work not known", and a missing waiter is a warning instead of an alert |
+| `ClosedOnPurpose` | the operator's own record that a lane is away | the lane is judged like any other |
+
+`turn_records_complete` is the producer's word that a missing turn time means "no turn was
+observed", not "the turn feed was unavailable". Only `true` counts. Without it the open
+count is still shown and a given turn time is still used, but a missing waiter and a missing
+turn are warnings with "turn records not complete" in the text, never alerts.
+
+The guard never guesses the fleet run or the boot time from a file name, a process or a
+worker session. A lease counts only when its `fleet_run_id` equals the one passed in.
+
+`fleet_run_id` is the **coordinating launcher's** id for this fleet start, the same value
+for every lane. It is not a lane's own session or run id. A waiter that copies its lane's
+own run id into the lease would be read as `never_came_up`; the launcher has to hand the
+fleet's id to every waiter, including the Tools, Grok and Gemini lanes whose sessions carry
+run ids of their own.
+
+Turn records from before `BootStartedUtc` are ignored: a turn that a shutdown cut has no
+recorded end and must not pass for a running turn after the restart. Open work from before
+the boot still counts, and the row shows its real age, but the time limits for it count from
+the boot start, so the first minutes after a restart do not raise an alarm for work that
+waited over the shutdown.
+
+## States
+
+A waiter ends when it wakes its lane. A lane may start its next waiter first thing in the
+turn (plan v4) or only when the turn ends; both read correctly. With a lock the lane is
+listening or working; without one, a running turn is `working`, and only a lane with no lock
+and no running turn is `no_waiter`. A turn is taken as running when one began and no later
+end is recorded; a turn with no recorded end is believed for one hour.
+
+| State | Grade | When |
+| --- | --- | --- |
+| `listening` | ok | lock held, no open work |
+| `waking` | info | lock held, open work younger than 5 min, no turn yet |
+| `working` | info | a turn is running, or a turn that took the request ended less than 5 min ago |
+| `between_waiters` | info | no lock and no turn for less than 2 min |
+| `starting` | info | less than 5 min since the fleet start and no lease of this run yet |
+| `quota_wait` | info / warn | the waiter says it waits for quota (warn when it gives no end time, or the end time passed 2 min ago) |
+| `closed_on_purpose` | info | the caller says the lane is away on purpose |
+| `turn_begun_no_answer` | warn | open work for 15 min while a turn runs, or a turn that took the request ended 5 min ago with the request still open |
+| `request_unanswered` | warn | a request has been open for 45 min, whatever the turns do (a lane that keeps taking other turns must not look calm) |
+| `cannot_tell` | warn | the lock or the lease cannot be read, they do not add up (for example a taken lock beside a lease that says `ended` or that the owner record does not name, for 30 s), the lane folder holds no waiter files, or the fleet run is not given |
+| `waiter_alive_no_turn` | alert (warn when turn records are not complete) | lock held, open work for 5 min, no turn began |
+| `no_waiter` | alert (warn when turn records are not complete) | no lock and no turn for 2 min; the lane cannot be woken |
+| `turn_failed` | alert | no lock, and the waiter recorded a failed turn that no later turn followed |
+| `never_came_up` | alert | 5 min after the fleet start the lock file is there and free, and there is still no lease of this run |
+
+All limits are parameters of `Get-WdWakeGuardState`. The defaults are the working values for
+the shadow run and can be changed there.
+
+`Get-WdWakeGuardSnapshot` does one pass over the lanes and marks each row with `changed` when
+its state or its grade differs from the previous pass, so a caller can report changes only
+and still sees a row that goes from info to warn within one state. `Get-WdWakeGuardLine` builds the one row, for example:
+
+```
+WAKE 4/6 listening, 1 need attention | lane-c: NO WAITER for 5 min, 2 waiting, oldest 9 min | lane-b: waits for quota until 15:16Z
+```
+
+The head counts the lanes with a warning or an alert, so a row that is cut at the window
+width cannot hide how many there are.
+
+Lanes that need the operator come first, in full words; lanes that are fine are only counted.
+Text that comes from a lease is shown as printable ASCII with a length cap, and only at that
+point: the stored values stay as they were read.
+
+## What is tested
+
+`tests/tools/test_wd_wake_guard.py`, on Windows PowerShell 5.1 and PowerShell 7, in strict
+mode, with files only under the test's temporary folder:
+
+- the decision table (66 cases);
+- the lock with a real holder in a second process: held, free after a clean end, free after
+  the holder is ended from outside, a second waiter refused, a waiter starting beside an open
+  probe, an empty file, a missing folder, a file the guard may not read; the owner record
+  of this process and of the holder, a one-byte file and a garbled record; and a hand-over
+  where the old waiter gives the lock away and stays alive while a new waiter takes it and
+  writes no lease (two live processes: `between_waiters`, then "cannot tell");
+- the lease reader with 20 files, including oversized, cut-off, wrong lane and wrong types;
+- one pass over several lanes, the change marks and the row text, including a taken lock
+  beside a lease that the owner record does not name, and a lane with no folder;
+- a lock held by an elevated process, probed with an ordinary user token (runs only when the
+  test run is elevated).
+
+Not measured here: the real waiter (plan step 2 is another lane's work), a real fleet start,
+and how often a real lane shows `between_waiters` for longer than the 2 min limit.

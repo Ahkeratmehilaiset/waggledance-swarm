@@ -83,15 +83,57 @@ function Test-WdWakeWaiterStop {
     catch [IO.FileNotFoundException] { return $false }
 }
 
+function Read-WdWakeFleetJson {
+    param([string]$Path, [int]$MaxBytes)
+    if ([IO.File]::GetAttributes($Path) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
+        throw 'Expected a plain fleet record'
+    }
+    $stream = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
+    try {
+        if ($stream.Length -lt 1 -or $stream.Length -gt $MaxBytes) { throw 'Fleet record size invalid' }
+        $reader = [IO.BinaryReader]::new($stream)
+        try {
+            $bytes = $reader.ReadBytes([int]$stream.Length)
+            if ($bytes.Length -ne $stream.Length) { throw 'Incomplete fleet record' }
+            return [Text.UTF8Encoding]::new($false, $true).GetString($bytes) | ConvertFrom-Json -ErrorAction Stop
+        } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 function Open-WdWakeWaiterLease {
+    [CmdletBinding(DefaultParameterSetName='Independent')]
     param(
         [Parameter(Mandatory)][string]$Directory,
         [Parameter(Mandatory)][ValidateScript({ $_ -cmatch '\A[a-z][a-z0-9_-]{1,32}\z' })][string]$Agent,
         [Parameter(Mandatory)][ValidateLength(1,128)][string]$FleetRunId,
         [Parameter(Mandatory)][ValidateLength(1,128)][string]$SessionGeneration,
-        [string]$StopDirectory
+        [Parameter(ParameterSetName='Independent')][string]$StopDirectory,
+        [Parameter(ParameterSetName='Fleet',Mandatory)][string]$FleetDirectory
     )
-    $lockPath = Join-Path (Get-WdWakeDirectory $Directory) 'wake-waiter.lock'
+    $laneDirectory = Get-WdWakeDirectory $Directory
+    $generationPath = $null
+    $generation = $null
+    if ($PSCmdlet.ParameterSetName -eq 'Fleet') {
+        $StopDirectory = Get-WdWakeDirectory $FleetDirectory
+        $fleet = Read-WdWakeFleetJson (Join-Path $StopDirectory 'wake-fleet.json') 65536
+        if ($fleet -isnot [pscustomobject] -or $fleet.schema -isnot [string] -or
+            $fleet.schema -cne 'wd.wake-fleet.v1' -or $fleet.fleet_run_id -isnot [string] -or
+            $fleet.fleet_run_id -cne $FleetRunId -or [IO.Path]::GetFileName($StopDirectory) -cne $FleetRunId -or
+            $fleet.lanes -isnot [array] -or $fleet.lanes.Count -gt 32) {
+            throw 'Unexpected fleet record'
+        }
+        $mine = @($fleet.lanes | Where-Object { $_.agent -is [string] -and $_.agent -ceq $Agent })
+        if ($mine.Count -ne 1 -or $mine[0].folder -isnot [string] -or
+            ![string]::Equals($mine[0].folder, $laneDirectory, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Waiter lane directory does not match the fleet record'
+        }
+        $generationPath = Join-Path $StopDirectory 'wake-log-generation.json'
+        $generation = (Read-WdWakeFleetJson $generationPath 4096).generation
+        if ($generation -isnot [string] -or $generation -cnotmatch '\A[0-9a-f]{32}\z') {
+            throw 'Invalid fleet log generation'
+        }
+    }
+    $lockPath = Join-Path $laneDirectory 'wake-waiter.lock'
     $stopPath = if ($StopDirectory) { Get-WdWakeWaiterStopPath $StopDirectory $FleetRunId }
     if ([IO.File]::Exists($lockPath) -and ([IO.File]::GetAttributes($lockPath) -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'Reparse point at waiter lock'
@@ -103,6 +145,8 @@ function Open-WdWakeWaiterLease {
     $session = [pscustomobject]@{
         Lock = $lock
         StopPath = $stopPath
+        GenerationPath = $generationPath
+        LogGeneration = $generation
         Agent = $Agent
         FleetRunId = $FleetRunId
         SessionGeneration = $SessionGeneration

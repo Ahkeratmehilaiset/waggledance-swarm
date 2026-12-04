@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify the waiter publishes a complete lease that the existing guard can read."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +11,55 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows waiter lock")
+@pytest.mark.parametrize("host", ["powershell", "pwsh"])
+def test_fleet_waiter_opens_only_for_its_recorded_directory(host, tmp_path):
+    executable = shutil.which(host)
+    if not executable:
+        pytest.skip(f"{host} unavailable")
+    lane, run = tmp_path / "lane", tmp_path / "run-1"
+    lane.mkdir()
+    run.mkdir()
+    (run / "wake-fleet.json").write_text(json.dumps({
+        "schema": "wd.wake-fleet.v1", "fleet_run_id": run.name,
+        "lanes": [{"agent": "test-lane", "folder": str(lane)}],
+    }))
+    (run / "wake-log-generation.json").write_text(json.dumps({"generation": "d" * 32}))
+    script = r"""
+$ErrorActionPreference = 'Stop'
+. ./tools/wd_wake_waiter_lease.ps1
+$open = @{Directory=$env:WD_LANE; FleetDirectory=$env:WD_RUN; FleetRunId='run-1'; Agent='test-lane'; SessionGeneration='s1'}
+foreach ($change in @{Agent='other-lane'}, @{FleetRunId='old-run'}, @{Directory=$env:WD_RUN}) {
+    $argsForOpen = $open.Clone()
+    foreach ($key in $change.Keys) { $argsForOpen[$key] = $change[$key] }
+    $failed = $false
+    try { $bad = Open-WdWakeWaiterLease @argsForOpen } catch { $failed = $true }
+    if (!$failed) { throw 'unmatched fleet waiter accepted' }
+}
+$token = Join-Path $env:WD_RUN 'wake-log-generation.json'
+$original = [IO.File]::ReadAllText($token)
+foreach ($invalid in '{}', '{"generation":["bad"]}', ('a' * 4097)) {
+    [IO.File]::WriteAllText($token, $invalid)
+    $failed = $false
+    try { $bad = Open-WdWakeWaiterLease @open } catch { $failed = $true }
+    if (!$failed) {throw 'bad private token accepted'}
+}
+[IO.File]::WriteAllText($token, $original)
+if (Test-Path (Join-Path $env:WD_LANE 'wake-waiter.lock')) {throw 'invalid input created a lane lock'}
+$session = Open-WdWakeWaiterLease @open
+try {
+    if ($session.GenerationPath -ne (Join-Path $env:WD_RUN 'wake-log-generation.json') -or
+        $session.LogGeneration -cne ('d' * 32)) {throw 'private generation missing'}
+    Request-WdWakeWaiterStop -Directory $env:WD_RUN -FleetRunId 'run-1'
+    if (!(Test-WdWakeWaiterStop $session)) {throw 'fleet stop not shared'}
+} finally { $session.Lock.Dispose() }
+"""
+    proc = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script],
+                          cwd=ROOT, env={**os.environ, "WD_LANE": str(lane), "WD_RUN": str(run)},
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows launcher")

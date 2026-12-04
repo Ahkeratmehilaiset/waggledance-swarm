@@ -310,6 +310,38 @@ def test_a_control_row_never_waits_for_the_index(ps, rig):
     print(f'monitor start to control: {control_at - started:.2f} s')
 
 
+# Controls that carry their own request ID, as reviewers and requesters write them.
+BOUND_CONTROLS = {
+    'changes-requested': {'type': 'decision', 'status': 'changes_requested_review'},
+    'veto': {'type': 'decision', 'status': 'veto'},
+    'blocked': {'type': 'decision', 'status': 'blocked'},
+    'finding': {'type': 'finding', 'status': 'open'},
+    'hold': {'type': 'hold', 'status': 'active'},
+    'superseded': {'type': 'message', 'status': 'superseded'},
+    'replaces': {'type': 'message', 'status': 'requested', 'replaces': 'request-older'},
+}
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('shape', sorted(BOUND_CONTROLS))
+def test_a_control_with_its_own_request_id_never_waits_for_the_index(ps, rig, shape):
+    control = dict(REQUEST, request_id='request-control', request_digest='c' * 64, ts_utc='2026-12-04T11:00:02Z',
+                   **BOUND_CONTROLS[shape])
+    rig.append(REQUEST, control)
+    running = Running(rig, ps, '-WakeHoldLimitMilliseconds', '600000')
+    try:
+        assert running.wait(lambda: running.rows, seconds=10)
+        time.sleep(0.6)
+        # The control came alone and at once; the request of the same page still waits.
+        assert [row for _, row in running.rows] == [control] and not rig.cursor.exists()
+        rig.cover()
+        assert running.wait(lambda: len(running.rows) == 2 and rig.cursor.exists())
+    finally:
+        code, rows, errors = running.end()
+    assert code == 0, errors
+    assert rows == [control, REQUEST] and FALLBACK not in errors
+
+
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
 def test_an_uncovered_page_stays_unconsumed_and_is_delivered_by_the_next_monitor(ps, rig):
     rig.append(REQUEST, CONTROL)

@@ -327,9 +327,26 @@ function Get-VerifiedMonitorWaiterPath {
     return Join-Path $bundle $lease
 }
 
+# A row that waits for the index: a bound request. A control can carry its own request ID
+# (a review decision answering a request, a finding, a hold, a closeout); it must reach the
+# lane at once, even when a request of the same page waits for the publisher. The rule is the
+# one Watch-Bridge uses; a shared classifier function replaces this copy once it exists.
 function Test-MonitorBoundRequest {
     param([Parameter(Mandatory)] [object] $Event)
-    return ($null -ne (Get-BridgeContractField $Event 'request_id') -and (Test-BridgeRequestLikeEvent $Event))
+    if (Get-Command Test-BridgeWakeNeedsIndex -CommandType Function -ErrorAction SilentlyContinue) {
+        return [bool](Test-BridgeWakeNeedsIndex $Event)
+    }
+    if ($null -eq (Get-BridgeContractField $Event 'request_id')) { return $false }
+    $kind = $Event.PSObject.Properties['type']
+    if (($kind -and $kind.Value -in 'finding','hold','cancel') -or (Get-BridgeContractField $Event 'replaces')) { return $false }
+    foreach ($name in 'status','decision_status') {
+        $property = $Event.PSObject.Properties[$name]
+        if ($null -eq $property) { continue }
+        $status = [string]$property.Value
+        if ($status -match '^(hold|held|unhold|cancelled|canceled|replaced|superseded|withdrawn|closed|changes_requested|rco_fail|rco_reject|review_failed|finding_retracted|veto)($|_)' -or
+            ($kind -and $kind.Value -eq 'decision' -and $status -match '^blocked($|_)')) { return $false }
+    }
+    return (Test-BridgeRequestLikeEvent $Event)
 }
 
 # One bound request against the index: 'deliver', 'closed', or 'held' when the

@@ -136,6 +136,8 @@ function Test-BridgeRequestLikeEvent {
     $type = [string]$Event.type
     $status = [string]$Event.status
 
+    if ($type -eq 'wake_request' -and ([string]$Event.task_id).StartsWith(
+        'bridge-follow-nudge-', [StringComparison]::OrdinalIgnoreCase)) { return $false }
     if ($type -eq 'message' -and (Test-BridgeMessageAnswerStatus -Status $status)) {
         return $false
     }

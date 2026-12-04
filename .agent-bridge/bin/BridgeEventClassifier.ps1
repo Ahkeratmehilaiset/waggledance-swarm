@@ -124,6 +124,20 @@ function Test-BridgeRequesterClosureEvent {
     return (Test-BridgeRequesterClosureStatus -Status $status)
 }
 
+function Test-BridgeResponseOnlyStatus {
+    param([AllowEmptyString()] [string] $Status)
+
+    # Match the routing tokens in bridge_next_action.py. An acknowledgement
+    # is always a receipt. Other result words can qualify an open request.
+    $tokens = $Status.ToLowerInvariant() -csplit '[^a-z0-9]+'
+    if ($tokens -cmatch '^(ack|acknowledged|received|seen)$') { return $true }
+    if ($tokens -cmatch '^(not|required|needed|missing)$') { return $false }
+    if ($tokens -cmatch '^(accepted|answered|approved|closed|done|merged|observed|reported|resolved|superseded|validated|verified)$') {
+        return $true
+    }
+    return ($tokens -ccontains 'pass' -and -not ($tokens -cmatch '^(request|requested)$'))
+}
+
 function Test-BridgeRequestLikeEvent {
     param([Parameter(Mandatory)] [object] $Event)
     Set-StrictMode -Version Latest
@@ -138,9 +152,7 @@ function Test-BridgeRequestLikeEvent {
 
     if ($type -eq 'wake_request' -and ([string]$Event.task_id).StartsWith(
         'bridge-follow-nudge-', [StringComparison]::OrdinalIgnoreCase)) { return $false }
-    if ($type -eq 'message' -and (Test-BridgeMessageAnswerStatus -Status $status)) {
-        return $false
-    }
+    if (Test-BridgeResponseOnlyStatus $status) { return $false }
     if (Test-BridgeRequesterClosureEvent -Event $Event) { return $false }
     if ($Event.PSObject.Properties['request_id'] -and $Event.request_id) {
         if (Test-BridgeRequesterClosureStatus $status) { return $false }

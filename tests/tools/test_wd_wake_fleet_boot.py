@@ -19,6 +19,7 @@ def test_fleet_generation_precedes_consumers_and_follows_dry_run():
     publish = source.index("  Initialize-WdFleetWakeGeneration -BundleRoot")
     assert source.index("DRY RUN: no updates") < source.index("$mutexAcquired = Enter-WdFleetRebootMutex") < publish
     assert publish < source.index("$conversationProcess = Start-WdBridgeConversationWindow")
+    assert "-WakeFleetPath (Join-Path $handshakeDirectory 'wake-fleet.json')" in source[publish:]
     assert publish < source.index("foreach ($state in $laneStates)", publish)
 
 
@@ -119,3 +120,43 @@ foreach ($name in $guard,$lease,$worker) {
         for lane in lanes:
             expected.append({"agent": lane["agent"], "folder": str(Path(lane["worktree"]) / ".codex-audit")})
     assert fleet["lanes"] == expected
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows viewer launcher")
+@pytest.mark.parametrize("host", ["powershell", "pwsh"])
+def test_viewer_child_receives_fleet_path_and_manifest_anchor(host, tmp_path):
+    executable = shutil.which(host)
+    if not executable:
+        pytest.skip(f"{host} unavailable")
+    fixture = tmp_path / "fleet with spaces"
+    fixture.mkdir()
+    viewer = fixture / "viewer.ps1"
+    viewer.write_text(r"""
+param([string]$RuntimeRoot, [string]$ReaderPath, [string]$WakeFleetPath)
+$observation = @{fleet=$WakeFleetPath; anchor=$env:WD_REBOOT_EXPECTED_MANIFEST_HASH}
+[IO.File]::WriteAllText((Join-Path $RuntimeRoot 'seen.json'), ($observation | ConvertTo-Json))
+""")
+    (fixture / "reader.ps1").touch()
+    roster = fixture / "wake-fleet.json"
+    roster.touch()
+    anchor = "A8" * 32
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$tree = [Management.Automation.Language.Parser]::ParseFile($env:WD_LAUNCHER,[ref]$null,[ref]$null)
+$fn = $tree.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -ceq 'Start-WdBridgeConversationWindow'},$true)
+. ([scriptblock]::Create($fn.Extent.Text))
+function Start-Process($FilePath, $ArgumentList, $WindowStyle, [switch]$PassThru) {
+    Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle Hidden -PassThru
+}
+$d = $env:WD_FIXTURE
+$proc = Start-WdBridgeConversationWindow -HostExecutable $env:WD_CHILD_HOST -ViewerPath (Join-Path $d 'viewer.ps1') `
+    -ReaderPath (Join-Path $d 'reader.ps1') -RuntimeRoot $d -WakeFleetPath (Join-Path $d 'wake-fleet.json')
+if (!$proc.WaitForExit(15000) -or $proc.ExitCode -ne 0) {throw 'fixture viewer failed'}
+"""
+    env = {**os.environ, "WD_FIXTURE": str(fixture), "WD_LAUNCHER": str(LAUNCHER),
+           "WD_CHILD_HOST": executable, "WD_REBOOT_EXPECTED_MANIFEST_HASH": anchor}
+    proc = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script],
+                          env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads((fixture / "seen.json").read_bytes()) == {"fleet": str(roster), "anchor": anchor}

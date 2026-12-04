@@ -59,7 +59,8 @@ function Start-WdBridgeConversationWindow {
     [Parameter(Mandatory)] [string] $HostExecutable,
     [Parameter(Mandatory)] [string] $ViewerPath,
     [Parameter(Mandatory)] [string] $ReaderPath,
-    [Parameter(Mandatory)] [string] $RuntimeRoot
+    [Parameter(Mandatory)] [string] $RuntimeRoot,
+    [string] $WakeFleetPath
   )
   foreach ($path in @($HostExecutable, $ViewerPath, $ReaderPath)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -76,8 +77,11 @@ function Start-WdBridgeConversationWindow {
     ('"{0}"' -f [IO.Path]::GetFullPath($ViewerPath)),
     '-RuntimeRoot', ('"{0}"' -f $runtime),
     '-ReaderPath', ('"{0}"' -f [IO.Path]::GetFullPath($ReaderPath))
-  ) -join ' '
-  Start-Process -FilePath $HostExecutable -ArgumentList $arguments `
+  )
+  if ($WakeFleetPath) {
+    $arguments += '-WakeFleetPath', ('"{0}"' -f [IO.Path]::GetFullPath($WakeFleetPath))
+  }
+  Start-Process -FilePath $HostExecutable -ArgumentList ($arguments -join ' ') `
     -WindowStyle Normal -PassThru
 }
 
@@ -3795,7 +3799,8 @@ try {
         -HostExecutable (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') `
         -ViewerPath (Join-Path $PSScriptRoot 'Show-WdBridgeConversation.ps1') `
         -ReaderPath (Join-Path $PSScriptRoot 'tools-bootstrap\.agent-bridge\bin\BridgeIncrementalReader.ps1') `
-        -RuntimeRoot ([string]$manifest.runtime_root)
+        -RuntimeRoot ([string]$manifest.runtime_root) `
+        -WakeFleetPath (Join-Path $handshakeDirectory 'wake-fleet.json')
       Write-Host ("  Bridge conversation window: viewer requested PID {0}; read-only, restore still in progress" -f $conversationProcess.Id)
     } catch {
       Write-Warning ("Conversation window could not open; restore is not yet verified: {0}" -f $_.Exception.Message)

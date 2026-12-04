@@ -56,6 +56,18 @@ def test_fleet_publishes_only_from_pinned_bundle(host, workers_enabled, tmp_path
             data = json.dumps(config).encode()
         (bundle / name).write_bytes(data)
         pins[name] = hashlib.sha256(data).hexdigest().upper()
+    # Capture the digest at the transport boundary; the real pipe is exercised by
+    # test_wd_wake_restore_channel with separate PowerShell processes.
+    stub = b"""
+function Send-WdWakeRestoreContext($Name, $ParentProcessId, $ContextSha256, $TimeoutMilliseconds) {
+    if ($Name -cne 'fixture-channel' -or $ParentProcessId -ne 1729 -or $TimeoutMilliseconds -ne 10000) {
+        throw 'Incorrect restore channel'
+    }
+    [IO.File]::WriteAllText((Join-Path $env:WD_FIXTURE 'sent.sha256'), $ContextSha256)
+}
+"""
+    (bundle / "WdWakeRestoreChannel.ps1").write_bytes(stub)
+    pins["WdWakeRestoreChannel.ps1"] = hashlib.sha256(stub).hexdigest()
     manifest = json.dumps({"files": pins}).encode()
     env["WD_WORKER_PIN"] = pins["WdWorkerLanes.ps1"]
     (bundle / "deployment-manifest.json").write_bytes(manifest)
@@ -76,7 +88,7 @@ $pins = [pscustomobject]@{$guard=$env:WD_GUARD; $lease=$env:WD_LEASE}
 $worker = 'WdWorkerLanes.ps1'
 $pins | Add-Member -NotePropertyName $worker -NotePropertyValue $env:WD_WORKER_PIN
 $manifest = Get-Content -Raw (Join-Path $bundle 'deployment-manifest.json') | ConvertFrom-Json
-foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1') {
+foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1', 'WdWakeRestoreChannel.ps1') {
     $pins | Add-Member -NotePropertyName $lib -NotePropertyValue $manifest.files.$lib
 }
 $boot = @{BundleRoot=$bundle; FilePins=$pins; HandshakeDirectory=(Join-Path $env:WD_FIXTURE 'run-one'); LogDirectory=(Join-Path $env:WD_FIXTURE 'log')}
@@ -124,7 +136,12 @@ $failed = $false
 try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $_ -like '*unique attested launcher*' }
 if (!$failed -or (Test-Path $boot.HandshakeDirectory)) {throw 'Bad retained evidence produced a run'}
 $fixtureAttested = $true
-foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1') {
+$boot.RestoreChannel = @{RunId='another-run'; Name='fixture-channel'; ParentProcessId=1729; TimeoutMilliseconds=10000}
+$failed = $false
+try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $_ -like '*matching paired fleet run*' }
+if (!$failed -or (Test-Path $boot.HandshakeDirectory)) {throw 'Accepted mismatched restore channel'}
+$boot.RestoreChannel.RunId = 'paired'
+foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1', 'WdWakeRestoreChannel.ps1') {
     $pins.$lib = '0' * 64
     $failed = $false
     try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $_ -like '*hash mismatch*' }
@@ -153,7 +170,9 @@ Initialize-WdFleetWakeGeneration @boot
             expected.append({"agent": lane["agent"], "folder": str(Path(lane["worktree"]) / ".codex-audit")})
     assert fleet["lanes"] == expected
     assert not (tmp_path / "run-one/wake-supervised-watchers.json").exists()
-    context = json.loads((tmp_path / "paired/wake-supervised-watchers.json").read_bytes())
+    context_bytes = (tmp_path / "paired/wake-supervised-watchers.json").read_bytes()
+    assert (tmp_path / "sent.sha256").read_text() == hashlib.sha256(context_bytes).hexdigest().upper()
+    context = json.loads(context_bytes)
     generation = json.loads((tmp_path / "paired/wake-log-generation.json").read_bytes())["generation"]
     assert context["fleet_run_id"] == "paired" and context["log_generation"] == generation
     reservation = hashlib.sha256(f"wd-watcher-codex-tools-1.v1/paired/{generation}".encode()).hexdigest()

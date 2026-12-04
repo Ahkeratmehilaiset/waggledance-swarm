@@ -41,7 +41,16 @@ $fleetBootStartedUtc = [datetime]::UtcNow
 # dry run. Consume it before starting any lanes. Child processes never inherit it.
 $wdPairedRun = Get-Variable -Name WdLimitedPublisherRunId -Scope Global -ErrorAction SilentlyContinue
 $wdLimitedOwnsPublisher = $Apply -and $RunId -and $null -ne $wdPairedRun -and $wdPairedRun.Value -ceq $RunId
-if ($wdLimitedOwnsPublisher) { Remove-Variable -Name WdLimitedPublisherRunId -Scope Global }
+$wdRestoreChannel = $null
+if ($wdLimitedOwnsPublisher) {
+  Remove-Variable -Name WdLimitedPublisherRunId -Scope Global
+  $pairedChannel = Get-Variable -Name WdLimitedRestoreChannel -Scope Global -ErrorAction SilentlyContinue
+  if ($pairedChannel) {
+    $wdRestoreChannel = $pairedChannel.Value
+    Remove-Variable -Name WdLimitedRestoreChannel -Scope Global
+    if ($wdRestoreChannel.RunId -cne $RunId) { throw 'Restore channel belongs to another run' }
+  }
+}
 
 function Join-WdTerminalArguments {
   param([Parameter(Mandatory)] [string[]] $Arguments)
@@ -99,7 +108,8 @@ function Initialize-WdFleetWakeGeneration {
     [Parameter(Mandatory)] [string] $HandshakeDirectory,
     [Parameter(Mandatory)] [string] $LogDirectory,
     [object[]] $SupervisedLaneStates,
-    [hashtable] $AttestationPaths
+    [hashtable] $AttestationPaths,
+    [hashtable] $RestoreChannel
   )
 
   # The waiter library imports the guard next to it. Keep both verified files
@@ -112,6 +122,12 @@ function Initialize-WdFleetWakeGeneration {
     $prepareWatchers = $PSBoundParameters.ContainsKey('SupervisedLaneStates')
     if ($prepareWatchers) {
       $libraries += 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1'
+    }
+    if ($RestoreChannel) {
+      if (!$prepareWatchers -or $RestoreChannel.RunId -cne [IO.Path]::GetFileName($HandshakeDirectory)) {
+        throw 'Restore channel requires the matching paired fleet run'
+      }
+      $libraries += 'WdWakeRestoreChannel.ps1'
     }
     foreach ($relative in $libraries) {
       $pin = $FilePins.PSObject.Properties[$relative]
@@ -188,9 +204,14 @@ function Initialize-WdFleetWakeGeneration {
     } finally { [IO.File]::Delete($temp) }
     if ($prepareWatchers) {
       $fleetHash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
-      [void](New-WdSupervisedWatcherContext -EnableIndexedWake -FleetDirectory $HandshakeDirectory `
+      $context = New-WdSupervisedWatcherContext -EnableIndexedWake -FleetDirectory $HandshakeDirectory `
         -FleetRunId $fleetRecord.fleet_run_id -FleetRecordSha256 $fleetHash -LogGeneration $generation `
-        -WatcherSessions $reservations)
+        -WatcherSessions $reservations
+      if ($RestoreChannel) {
+        . (Join-Path $BundleRoot 'WdWakeRestoreChannel.ps1')
+        Send-WdWakeRestoreContext -Name $RestoreChannel.Name -ParentProcessId $RestoreChannel.ParentProcessId `
+          -ContextSha256 $context.WakeWatcherContextSha256 -TimeoutMilliseconds $RestoreChannel.TimeoutMilliseconds
+      }
     }
   } finally {
     foreach ($stream in $streams) { $stream.Dispose() }
@@ -3845,6 +3866,7 @@ try {
   $watcherPlan = @{}
   if ($wdLimitedOwnsPublisher) {
     $watcherPlan = @{SupervisedLaneStates=$laneStates; AttestationPaths=$laneAttestationPaths}
+    if ($wdRestoreChannel) { $watcherPlan.RestoreChannel = $wdRestoreChannel }
   }
   Initialize-WdFleetWakeGeneration -BundleRoot $PSScriptRoot -FilePins $deploymentAnchor.files `
     -ExpectedManifestHash $bundleManifestAnchor -BootStartedUtc $fleetBootStartedUtc `

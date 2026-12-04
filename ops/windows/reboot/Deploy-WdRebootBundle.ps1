@@ -2003,6 +2003,7 @@ foreach ($required in @(
         'WdBridgeLimitedBootstrap.ps1',
         'WdSupervisedWatcherReservations.ps1',
         'WdWakePublisherLifecycle.ps1',
+        'WdWakeRestoreChannel.ps1',
         'WdWakePublisherRetirement.ps1',
         'WdWorkerLanes.ps1',
         'start-wd-worker-lane.ps1',

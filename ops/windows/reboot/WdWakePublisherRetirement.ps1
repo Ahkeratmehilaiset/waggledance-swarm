@@ -1,0 +1,386 @@
+#requires -Version 5.1
+# Cooperative retirement of the previous fleet run's wake publisher.
+#
+# A fleet start gets a new run directory and a new publisher, but the publisher of the
+# previous start can still be running: its launcher is gone and only that launcher held its
+# process handle. This helper keeps one owner record under the pinned handshake root, takes
+# one lock for the whole change of owner, asks exactly the recorded previous publisher to end
+# through its own run's stop marker, and starts the new publisher only when the previous one
+# is proven over inside the caller's bound.
+#
+# It never ends a process, never picks a run by listing directories, and never treats a
+# process number alone as an identity. The stop marker is the only signal it sends.
+#
+# Load WdWakePublisherLifecycle.ps1 first; this file calls its functions and loads nothing.
+#
+# Under the handshake root, fixed names:
+#   wake-publisher-owner.lock   opened without sharing for the whole transition. Windows
+#                               frees it when a launcher dies.
+#   wake-publisher-owner.json   wd.wake-publisher-owner.v1, at most 4096 bytes, replaced
+#                               atomically and only under the lock.
+#
+# Record states:
+#   reserved   written before Start-WdWakePublisher is called for the run. It stays when that
+#              call throws: a throw alone does not prove that no child exists.
+#   active     written after it returned, with the child's process number and start time
+#   retired    the launcher that owned the child saw it end in order
+#              (Close-WdWakePublisherOwner)
+#
+# Proofs that a recorded previous publisher is over, after its stop marker is written:
+#   stopped    its run's own index state record, of that run and generation, says stopped
+#   never      the record says reserved and the run has neither the lifecycle helper's
+#              owner file nor an index folder: process creation was never reached, and the
+#              marker now refuses that run for good
+#   gone       the record says active, no live process has the recorded child number with
+#              the recorded start time, the run has an index state record, and no live
+#              process that could have written that record has the publisher number in it.
+#              A child that is gone proves nothing about the publisher it started, so
+#              without a state record there is no such proof.
+#   recorded   the record says retired
+# Without one of them inside the bound nothing is started, and the answer stays
+# retirement_pending for as long as none appears. A reserved run with an owner file and no
+# recorded child is such a case; so is a child that ended before its publisher wrote a record.
+#
+# The caller passes the owner it observed (Get-WdWakePublisherOwner) before it decided to
+# start. Under the lock the record must still name that run, or nothing is done: a launcher
+# that was delayed cannot retire an owner that came after its observation.
+
+function Assert-WdWakeRetirementHelper {
+    foreach ($name in 'Get-WdWakePublisherPath', 'Read-WdWakePublisherJson', 'Get-WdWakePublisherPin',
+        'Get-WdWakePublisherGeneration', 'Invoke-WdWakePublisherStopMarker', 'Get-WdWakePublisherOwnedRun',
+        'Start-WdWakePublisher', 'Stop-WdWakePublisher') {
+        if (-not (Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue)) {
+            throw 'Load the wake publisher lifecycle helper before the retirement helper'
+        }
+    }
+}
+
+function Get-WdWakeOwnerField {
+    param($Record, [string]$Name)
+    if ($Record -isnot [pscustomobject]) { return $null }
+    $property = $Record.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+# A run directory is the root plus the recorded name, nothing else. The name must be one
+# plain path segment that Windows keeps as written.
+function Get-WdWakeOwnerRunDirectory {
+    param([string]$Root, [string]$RunId)
+    if (!$RunId -or $RunId.Length -gt 128 -or $RunId -in '.', '..' -or
+        $RunId.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) { throw 'Invalid recorded fleet run name' }
+    $directory = Get-WdWakePublisherPath (Join-Path $Root $RunId) -Directory
+    if ([IO.Path]::GetDirectoryName($directory) -ine $Root -or [IO.Path]::GetFileName($directory) -ine $RunId) {
+        throw 'Recorded fleet run is not a directory directly under the handshake root'
+    }
+    return $directory
+}
+
+function Open-WdWakeOwnerLock {
+    param([string]$Root, [int]$TimeoutMilliseconds)
+    $path = Join-Path $Root 'wake-publisher-owner.lock'
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        if ([IO.Directory]::Exists($path) -or ([IO.File]::Exists($path) -and
+            ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint))) {
+            throw 'Expected a plain publisher owner lock'
+        }
+        try { return [IO.File]::Open($path, 'OpenOrCreate', 'ReadWrite', 'None') }
+        catch [IO.IOException] {
+            if (($_.Exception.GetBaseException().HResult -band 65535) -notin 32, 33) { throw }
+        }
+        if ($clock.ElapsedMilliseconds -ge $TimeoutMilliseconds) { return $null }
+        Start-Sleep -Milliseconds 25
+    }
+}
+
+function Read-WdWakeOwnerRecord {
+    param([string]$Root)
+    $path = Join-Path $Root 'wake-publisher-owner.json'
+    if ([IO.Directory]::Exists($path)) { throw 'Expected a plain publisher owner record' }
+    if (![IO.File]::Exists($path)) { return $null }
+    $raw = Read-WdWakePublisherJson $path 4096
+    $record = [ordered]@{}
+    foreach ($name in 'schema', 'fleet_run_id', 'generation', 'state', 'child_pid', 'child_start_ticks', 'written_utc') {
+        $record[$name] = Get-WdWakeOwnerField $raw $name
+    }
+    $ticks = $record.child_start_ticks
+    if ($record.schema -isnot [string] -or $record.schema -cne 'wd.wake-publisher-owner.v1' -or
+        $record.fleet_run_id -isnot [string] -or
+        $record.generation -isnot [string] -or $record.generation -cnotmatch '\A[0-9a-f]{32}\z' -or
+        $record.state -isnot [string] -or $record.state -cnotin @('reserved', 'active', 'retired') -or
+        ($null -eq $record.child_pid) -ne ($null -eq $ticks) -or
+        ($null -ne $record.child_pid -and ((($record.child_pid -isnot [int]) -and ($record.child_pid -isnot [long])) -or
+            $record.child_pid -lt 1 -or $record.child_pid -gt [int]::MaxValue -or
+            $ticks -isnot [string] -or $ticks -cnotmatch '\A[0-9]{1,18}\z'))) {
+        throw 'Invalid publisher owner record'
+    }
+    return [pscustomobject]$record
+}
+
+function Write-WdWakeOwnerRecord {
+    param([string]$Root, [string]$RunId, [string]$Generation, [string]$State, $ChildPid, $ChildStartTicks)
+    $record = [ordered]@{
+        schema = 'wd.wake-publisher-owner.v1'
+        fleet_run_id = $RunId
+        generation = $Generation
+        state = $State
+        child_pid = $ChildPid
+        child_start_ticks = $ChildStartTicks
+        written_utc = [DateTime]::UtcNow.ToString('o')
+    }
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($record | ConvertTo-Json -Compress -ErrorAction Stop))
+    if ($bytes.Length -gt 4096) { throw 'Publisher owner record exceeds its read limit' }
+    $path = Join-Path $Root 'wake-publisher-owner.json'
+    $temp = Join-Path $Root ('wake-publisher-owner.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+    try {
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        if ([IO.File]::Exists($path)) {
+            if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse point at publisher owner record' }
+            [IO.File]::Replace($temp, $path, [System.Management.Automation.Language.NullString]::Value)
+        } else {
+            [IO.File]::Move($temp, $path)
+        }
+    } finally { [IO.File]::Delete($temp) }
+}
+
+# 'gone', 'present' or 'unknown' for one process number together with a start time. The
+# child is matched on the recorded start time; the writer of a state record on having started
+# no later than the record was written. Two seconds are allowed in the direction of 'present'.
+function Test-WdWakeRetiredProcess {
+    param([long]$ProcessId, [DateTime]$Utc, [switch]$Exact)
+    $process = $null
+    try { $process = [Diagnostics.Process]::GetProcessById([int]$ProcessId) }
+    catch [ArgumentException] { return 'gone' }
+    catch { return 'unknown' }
+    try {
+        if ($process.HasExited) { return 'gone' }
+        $start = $process.StartTime.ToUniversalTime()
+        if ($Exact) {
+            if ([Math]::Abs(($start - $Utc).TotalSeconds) -le 2) { return 'present' }
+        } elseif ($start -le $Utc.AddSeconds(2)) { return 'present' }
+        return 'gone'
+    } catch { return 'unknown' }
+    finally { $process.Dispose() }
+}
+
+function Get-WdWakeRetirementProof {
+    param([string]$Directory, $Record)
+    if ($Record.state -ceq 'retired') { return [pscustomobject]@{Proof='recorded'; Detail=''} }
+    $index = Join-Path $Directory 'wake-index'
+    $statePath = Join-Path $index 'state.json'
+    $state = $null
+    $written = $null
+    if ([IO.File]::Exists($statePath)) {
+        try {
+            $state = Read-WdWakePublisherJson $statePath 4096
+            $written = [IO.File]::GetLastWriteTimeUtc($statePath)
+        } catch { return [pscustomobject]@{Proof=$null; Detail='the previous index state record cannot be read'} }
+        $word = Get-WdWakeOwnerField $state 'state'
+        if ((Get-WdWakeOwnerField $state 'schema') -cne 'wd.wake-index-state.v1' -or
+            (Get-WdWakeOwnerField $state 'fleet_run_id') -cne $Record.fleet_run_id -or
+            (Get-WdWakeOwnerField $state 'generation') -cne $Record.generation -or $word -isnot [string]) {
+            return [pscustomobject]@{Proof=$null; Detail='the previous index state record is not of the recorded run'}
+        }
+        if ($word -ceq 'stopped') { return [pscustomobject]@{Proof='stopped'; Detail=''} }
+    }
+    if ($Record.state -ceq 'reserved') {
+        if (![IO.File]::Exists((Join-Path $Directory 'wake-publisher.owner')) -and ![IO.Directory]::Exists($index) -and
+            ![IO.File]::Exists($index)) { return [pscustomobject]@{Proof='never'; Detail=''} }
+        return [pscustomobject]@{Proof=$null; Detail='the previous run was reserved and its start was not recorded'}
+    }
+    if ($null -eq $Record.child_pid) {
+        return [pscustomobject]@{Proof=$null; Detail='the previous publisher has no recorded child identity'}
+    }
+    $child = Test-WdWakeRetiredProcess $Record.child_pid ([DateTime]::new([long]$Record.child_start_ticks, [DateTimeKind]::Utc)) -Exact
+    if ($child -cne 'gone') { return [pscustomobject]@{Proof=$null; Detail="the previous publisher child is $child"} }
+    if ($null -eq $state) {
+        return [pscustomobject]@{Proof=$null; Detail='the previous child is gone and its publisher left no index state record'}
+    }
+    $writer = Get-WdWakeOwnerField $state 'publisher_pid'
+    if (($writer -isnot [int] -and $writer -isnot [long]) -or $writer -lt 1 -or $writer -gt [int]::MaxValue) {
+        return [pscustomobject]@{Proof=$null; Detail='the previous index state record names no publisher'}
+    }
+    $publisher = Test-WdWakeRetiredProcess $writer $written
+    if ($publisher -cne 'gone') { return [pscustomobject]@{Proof=$null; Detail="the previous publisher process is $publisher"} }
+    return [pscustomobject]@{Proof='gone'; Detail=''}
+}
+
+function New-WdWakeRetirementResult {
+    param([string]$State, $Session, [string]$Detail, [string]$PreviousRunId, [string]$Proof)
+    return [pscustomobject]@{State=$State; Session=$Session; Detail=$Detail; PreviousRunId=$PreviousRunId; Proof=$Proof}
+}
+
+function Test-WdWakeSameOwner {
+    param($Left, $Right)
+    if ($null -eq $Left -or $null -eq $Right) { return ($null -eq $Left -and $null -eq $Right) }
+    $a = Get-WdWakeOwnerField $Left 'fleet_run_id'
+    $b = Get-WdWakeOwnerField $Right 'fleet_run_id'
+    $c = Get-WdWakeOwnerField $Left 'generation'
+    $d = Get-WdWakeOwnerField $Right 'generation'
+    return ($a -is [string] -and $b -is [string] -and $c -is [string] -and $d -is [string] -and $a -ceq $b -and $c -ceq $d)
+}
+
+# Start this run's publisher after the recorded previous one is proven over.
+# -ObservedOwner is what Get-WdWakePublisherOwner returned when the caller decided to start,
+# $null when it returned nothing.
+# State: started (Session is the lifecycle helper's session), retirement_pending (the stop
+# marker is written, no proof inside the bound; call again later), busy (another launcher is
+# in its transition) or refused (the owner is not the observed one, or the record or the
+# previous run is not what it should be). Only 'started' has started anything. An error of
+# Start-WdWakePublisher itself is thrown and the run stays reserved.
+function Start-WdWakePublisherAfterRetirement {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$HandshakeRoot,
+        [Parameter(Mandatory)][string]$BundleRoot,
+        [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$ExpectedManifestHash,
+        [Parameter(Mandatory)][string]$FleetDirectory,
+        [Parameter(Mandatory)][string]$LogPath,
+        [Parameter(Mandatory)][AllowNull()]$ObservedOwner,
+        [Parameter(Mandatory)][ValidateRange(0,600000)][int]$RetireTimeoutMilliseconds,
+        [Parameter(Mandatory)][ValidateRange(0,600000)][int]$LockTimeoutMilliseconds
+    )
+    Assert-WdWakeRetirementHelper
+    $root = Get-WdWakePublisherPath $HandshakeRoot -Directory
+    $bundle = Get-WdWakePublisherPath $BundleRoot -Directory
+    $directory = Get-WdWakePublisherPath $FleetDirectory -Directory
+    $runId = [IO.Path]::GetFileName($directory)
+    if (!$runId -or [IO.Path]::GetDirectoryName($directory) -ine $root) {
+        throw 'Expected the fleet directory directly under the handshake root'
+    }
+    $generation = Get-WdWakePublisherGeneration $directory $runId
+    $start = @{BundleRoot=$bundle; ExpectedManifestHash=$ExpectedManifestHash; FleetDirectory=$directory; LogPath=$LogPath}
+    $lock = Open-WdWakeOwnerLock $root $LockTimeoutMilliseconds
+    if ($null -eq $lock) { return New-WdWakeRetirementResult 'busy' $null 'another launcher is changing the publisher owner' }
+    try {
+        $record = $null
+        try { $record = Read-WdWakeOwnerRecord $root }
+        catch { return New-WdWakeRetirementResult 'refused' $null ('owner record: ' + $_.Exception.Message) }
+        if (!(Test-WdWakeSameOwner $record $ObservedOwner)) {
+            return New-WdWakeRetirementResult 'refused' $null 'the publisher owner is not the one this launcher observed'
+        }
+        $previous = ''
+        $proof = ''
+        if ($null -ne $record -and $record.fleet_run_id -ieq $runId) {
+            # The same run again. A launcher that still owns the child gets its session back
+            # from the lifecycle helper; nothing else is ever adopted.
+            if ($record.generation -cne $generation) {
+                return New-WdWakeRetirementResult 'refused' $null 'the owner record names this run with another generation'
+            }
+            if ($record.state -ceq 'active') {
+                try { $session = Start-WdWakePublisher @start }
+                catch { return New-WdWakeRetirementResult 'refused' $null 'this run already has a registered publisher; supply a fresh run' }
+                return New-WdWakeRetirementResult 'started' $session 'already started by this launcher'
+            }
+            if ($record.state -cne 'reserved' -or (Get-WdWakeRetirementProof $directory $record).Proof -cne 'never') {
+                return New-WdWakeRetirementResult 'refused' $null 'this run was used before; supply a fresh run'
+            }
+        } elseif ($null -ne $record) {
+            $previous = $record.fleet_run_id
+            $old = $null
+            try {
+                $old = Get-WdWakeOwnerRunDirectory $root $previous
+                if ((Get-WdWakePublisherGeneration $old $previous) -cne $record.generation) {
+                    throw 'its generation is not the recorded one'
+                }
+            } catch { return New-WdWakeRetirementResult 'refused' $null ('previous run: ' + $_.Exception.Message) $previous }
+            if ($record.state -cne 'retired') {
+                # The marker first, whatever the proof will be: a previous publisher that is
+                # still to look at its run directory then ends by itself.
+                try {
+                    $manifest = Read-WdWakePublisherJson (Join-Path $bundle 'deployment-manifest.json') 4194304 $ExpectedManifestHash
+                    $null = Invoke-WdWakePublisherStopMarker @{
+                        Bundle = $bundle
+                        LeaseHash = Get-WdWakePublisherPin $manifest 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1'
+                        GuardHash = Get-WdWakePublisherPin $manifest 'tools-bootstrap/tools/wd_wake_guard.ps1'
+                        Directory = $old
+                        RunId = $previous
+                        Generation = $record.generation
+                    } -Request
+                } catch { return New-WdWakeRetirementResult 'refused' $null ('previous run stop marker: ' + $_.Exception.Message) $previous }
+            }
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            while ($true) {
+                $seen = Get-WdWakeRetirementProof $old $record
+                if ($seen.Proof) { $proof = $seen.Proof; break }
+                $left = $RetireTimeoutMilliseconds - $clock.ElapsedMilliseconds
+                if ($left -le 0) { return New-WdWakeRetirementResult 'retirement_pending' $null $seen.Detail $previous }
+                Start-Sleep -Milliseconds ([Math]::Min(50, $left))
+            }
+        }
+        # Nothing writes the record without the lock. Look once more before the handoff and
+        # leave everything as it is when the owner is no longer the one read above.
+        $again = $null
+        try { $again = Read-WdWakeOwnerRecord $root }
+        catch { return New-WdWakeRetirementResult 'refused' $null ('owner record: ' + $_.Exception.Message) $previous }
+        if (!(Test-WdWakeSameOwner $again $record) -or
+            ($null -ne $again -and ($again.state -cne $record.state -or $again.written_utc -cne $record.written_utc))) {
+            return New-WdWakeRetirementResult 'refused' $null 'the publisher owner changed during the handoff' $previous
+        }
+        Write-WdWakeOwnerRecord $root $runId $generation 'reserved' $null $null
+        # A throw leaves the run reserved. Whether a child exists is then decided by the
+        # proofs above at the next start, never assumed here.
+        $session = Start-WdWakePublisher @start
+        try {
+            $process = (Get-WdWakePublisherOwnedRun $session).Process
+            $ticks = $null
+            $id = $null
+            try { $ticks = [string]$process.StartTime.ToUniversalTime().Ticks; $id = $process.Id } catch { $ticks = $null; $id = $null }
+            Write-WdWakeOwnerRecord $root $runId $generation 'active' $id $ticks
+        } catch {
+            # The child runs and the record does not name it. Ask it to end before reporting.
+            try { $null = Stop-WdWakePublisher -Session $session -TimeoutMilliseconds 0 } catch { }
+            throw
+        }
+        return New-WdWakeRetirementResult 'started' $session '' $previous $proof
+    } finally { $lock.Dispose() }
+}
+
+# End the publisher this launcher owns and, when the lifecycle helper reports that its child
+# ended in order (exit code 0 with the stop marker set, so the publisher it ran has returned),
+# record the run as retired so that the next fleet start has nothing to wait for. Any other
+# end is left for the proofs at the next start.
+function Close-WdWakePublisherOwner {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$HandshakeRoot,
+        [Parameter(Mandatory)]$Session,
+        [Parameter(Mandatory)][ValidateRange(0,600000)][int]$TimeoutMilliseconds,
+        [Parameter(Mandatory)][ValidateRange(0,600000)][int]$LockTimeoutMilliseconds
+    )
+    Assert-WdWakeRetirementHelper
+    $root = Get-WdWakePublisherPath $HandshakeRoot -Directory
+    $run = Get-WdWakePublisherOwnedRun $Session
+    $result = Stop-WdWakePublisher -Session $Session -TimeoutMilliseconds $TimeoutMilliseconds
+    $recorded = $false
+    if ($result.State -ceq 'stopped') {
+        $lock = Open-WdWakeOwnerLock $root $LockTimeoutMilliseconds
+        if ($null -ne $lock) {
+            try {
+                $record = Read-WdWakeOwnerRecord $root
+                if ($null -ne $record -and $record.fleet_run_id -ieq $run.RunId -and $record.generation -ceq $run.Generation -and
+                    $record.state -cin @('active', 'retired')) {
+                    if ($record.state -cne 'retired') {
+                        Write-WdWakeOwnerRecord $root $record.fleet_run_id $record.generation 'retired' $record.child_pid $record.child_start_ticks
+                    }
+                    $recorded = $true
+                }
+            } catch { $recorded = $false }
+            finally { $lock.Dispose() }
+        }
+    }
+    return [pscustomobject]@{State=$result.State; ExitCode=$result.ExitCode; Recorded=$recorded; Publisher=$result}
+}
+
+# The owner record as it is read, or nothing when there is none. Throws when it cannot be used.
+function Get-WdWakePublisherOwner {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$HandshakeRoot)
+    Assert-WdWakeRetirementHelper
+    return Read-WdWakeOwnerRecord (Get-WdWakePublisherPath $HandshakeRoot -Directory)
+}

@@ -1093,10 +1093,15 @@ function Get-WdConversationWakeSha256 {
 function Read-WdConversationWakeBytes {
     # A whole file, read once and shared with its writer, or $null for a file that is missing or
     # outside the size range. The length is checked before the buffer is made.
-    param([string] $Path, [int] $MinBytes, [int] $MaxBytes)
+    param([string] $Path, [int] $MinBytes, [int] $MaxBytes, [ref] $WriteTimeUtc)
     try {
+        $fullPath = [IO.Path]::GetFullPath($Path)
         $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
-        $stream = [IO.File]::Open([IO.Path]::GetFullPath($Path), [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+        if ($null -ne $WriteTimeUtc) {
+            # Keep the name and bytes stable while taking the timestamp.
+            $share = [IO.FileShare]::Read
+        }
+        $stream = [IO.File]::Open($fullPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
         try {
             if ($stream.Length -lt $MinBytes -or $stream.Length -gt $MaxBytes) { return $null }
             $bytes = New-Object byte[] ([int]$stream.Length)
@@ -1106,6 +1111,7 @@ function Read-WdConversationWakeBytes {
                 if ($read -le 0) { return $null }
                 $done += $read
             }
+            if ($null -ne $WriteTimeUtc) { $WriteTimeUtc.Value = [IO.File]::GetLastWriteTimeUtc($fullPath) }
         } finally { $stream.Dispose() }
         return , $bytes
     } catch { return $null }
@@ -1180,14 +1186,14 @@ function Test-WdConversationWakePublisher {
     # Is the process that the index state record names alive, and is it the process that wrote
     # the record? A process that started after the record was last written got its number later
     # and is somebody else. Anything that cannot be observed counts as not alive.
-    param($ProcessId, [DateTime] $RecordWrittenUtc)
+    param($ProcessId, [DateTime] $RecordWrittenUtc, [int] $ClockSlackSeconds = 2)
     if ($ProcessId -isnot [int] -and $ProcessId -isnot [long]) { return $false }
     if ($ProcessId -lt 1 -or $ProcessId -gt [int]::MaxValue) { return $false }
     $process = $null
     try {
         $process = [Diagnostics.Process]::GetProcessById([int]$ProcessId)
         if ($process.HasExited) { return $false }
-        return ($process.StartTime.ToUniversalTime() -le $RecordWrittenUtc.AddSeconds(2))
+        return ($process.StartTime.ToUniversalTime() -le $RecordWrittenUtc.AddSeconds($ClockSlackSeconds))
     } catch { return $false }
     finally { if ($null -ne $process) { $process.Dispose() } }
 }
@@ -1211,7 +1217,8 @@ function Get-WdConversationWakeIndex {
         $local = Get-WdConversationWakeField (Read-WdConversationWakeJson (Join-Path $parent 'wake-log-generation.json') 4096) 'generation'
         if ($local -isnot [string] -or $local -cnotmatch '\A[A-Za-z0-9._:-]{1,128}\z') { return $unknown }
         $statePath = Join-Path $parent 'wake-index\state.json'
-        $record = Read-WdConversationWakeJson $statePath 65536
+        $written = [DateTime]::MinValue
+        $record = ConvertFrom-WdConversationWakeJsonBytes (Read-WdConversationWakeBytes $statePath 2 65536 -WriteTimeUtc ([ref]$written))
         if ($null -eq $record) { return $unknown }
         $schema = Get-WdConversationWakeField $record 'schema'
         if ($schema -isnot [string] -or $schema -cne 'wd.wake-index-state.v1') { return $unknown }
@@ -1230,8 +1237,8 @@ function Get-WdConversationWakeIndex {
             return [pscustomobject]@{ State = 'failed'; Text = 'INDEX FAILED, lanes cannot be woken through it'; Color = 'Red' }
         }
         if ($state -cin @('building', 'awaiting_append')) {
-            $written = [IO.File]::GetLastWriteTimeUtc($statePath)
-            if (-not (Test-WdConversationWakePublisher (Get-WdConversationWakeField $record 'publisher_pid') $written)) { return $unknown }
+            $slack = if ($state -ceq 'building') { 2 } else { 0 }
+            if (-not (Test-WdConversationWakePublisher (Get-WdConversationWakeField $record 'publisher_pid') $written $slack)) { return $unknown }
             if ($state -ceq 'awaiting_append') {
                 if ($null -ne $record.PSObject.Properties['boundary']) { return $unknown }
                 return [pscustomobject]@{ State = 'awaiting_append'; Text = 'last row incomplete, index coverage pending'; Color = 'Yellow' }

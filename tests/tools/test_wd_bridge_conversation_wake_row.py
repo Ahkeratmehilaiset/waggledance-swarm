@@ -535,6 +535,12 @@ Set-State @{ state = 'building' } ([DateTime]::UtcNow.AddDays(-2));   Add-Row 'b
 Set-State @{ state = 'building'; publisher_pid = "$PID" } $null;      Add-Row 'building_pid_as_text'
 Set-State @{ state = 'building'; publisher_pid = $null } $null;       Add-Row 'building_without_pid'
 Set-Awaiting @{} $null;                                              Add-Row 'awaiting_append'
+$older = (Get-Process -Id $PID).StartTime.ToUniversalTime().AddMilliseconds(-500)
+Set-State @{ state = 'building'; boundary = $null } $older;           Add-Row 'building_with_clock_slack'
+Set-Awaiting @{} $older;                                             Add-Row 'awaiting_recently_reused_pid'
+Set-Awaiting @{} $null
+$writer = [IO.File]::Open($statePath, 'Open', 'Write', [IO.FileShare]::ReadWrite)
+try { Add-Row 'awaiting_open_for_write' } finally { $writer.Dispose() }
 Set-Awaiting @{ publisher_pid = $ended.Id } $null;                   Add-Row 'awaiting_publisher_ended'
 Set-Awaiting @{} ([DateTime]::UtcNow.AddDays(-2));                    Add-Row 'awaiting_pid_reused'
 Set-Awaiting @{ publisher_pid = "$PID" } $null;                      Add-Row 'awaiting_pid_as_text'
@@ -597,6 +603,9 @@ def test_the_row_starts_with_the_index_state_a_newer_launcher_advertises(host, t
     assert report.pop('ready_needs_no_publisher') == dict(gray, text='WAKE first index published | ' + LANE_PART)
     assert report.pop('building') == dict(text='WAKE index building, wake not ready yet | ' + LANE_PART, color='Yellow',
                                           mark='index:building,lane-a:closed_on_purpose/info')
+    assert report.pop('building_with_clock_slack') == dict(
+        text='WAKE index building, wake not ready yet | ' + LANE_PART, color='Yellow',
+        mark='index:building,lane-a:closed_on_purpose/info')
     waiting_label = 'WAKE last row incomplete, index coverage pending | '
     assert report.pop('awaiting_append') == dict(text=waiting_label + LANE_PART, color='Yellow',
                                                  mark='index:awaiting_append,lane-a:closed_on_purpose/info')
@@ -617,6 +626,7 @@ def test_the_row_starts_with_the_index_state_a_newer_launcher_advertises(host, t
     assert awaiting['mark'] == 'index:awaiting_append,lane-b:never_came_up/alert'
     assert set(report) == {
         'awaiting_publisher_ended', 'awaiting_pid_reused', 'awaiting_pid_as_text', 'awaiting_other_run',
+        'awaiting_recently_reused_pid', 'awaiting_open_for_write',
         'awaiting_other_generation', 'awaiting_schema_is_list', 'awaiting_state_is_list', 'awaiting_with_boundary',
         'ready_boundary_of_other_generation', 'ready_without_boundary', 'building_no_such_process', 'building_publisher_ended',
         'building_number_given_to_a_later_process', 'building_pid_as_text', 'building_without_pid', 'state_word_not_known',

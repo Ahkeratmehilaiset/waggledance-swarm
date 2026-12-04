@@ -80,6 +80,44 @@ function Start-WdBridgeConversationWindow {
     -WindowStyle Normal -PassThru
 }
 
+function Initialize-WdFleetWakeGeneration {
+  param(
+    [Parameter(Mandatory)] [string] $BundleRoot,
+    [Parameter(Mandatory)] $FilePins,
+    [Parameter(Mandatory)] [string] $HandshakeDirectory,
+    [Parameter(Mandatory)] [string] $LogDirectory
+  )
+
+  # The waiter library imports the guard next to it. Keep both verified files
+  # open without write or delete sharing until the publication is complete.
+  $streams = [Collections.Generic.List[IO.FileStream]]::new()
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    foreach ($name in 'wd_wake_guard.ps1', 'wd_wake_waiter_lease.ps1') {
+      $relative = 'tools-bootstrap/tools/' + $name
+      $pin = $FilePins.PSObject.Properties[$relative]
+      if ($null -eq $pin -or [string]$pin.Value -cnotmatch '^[0-9A-Fa-f]{64}$') {
+        throw "Missing deployment hash for $relative"
+      }
+      $path = Join-Path $BundleRoot $relative
+      [void](Assert-WdFleetPathWithoutReparse -Path $path -TrustedRoot $BundleRoot -ExpectedType Leaf)
+      $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+      $streams.Add($stream)
+      $digest = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+      if ($digest -ine $pin.Value) { throw "Deployment hash mismatch for $relative" }
+    }
+    . (Join-Path $BundleRoot 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1')
+    [void](Assert-WdFleetPathWithoutReparse -Path $HandshakeDirectory `
+      -TrustedRoot ([IO.Path]::GetPathRoot($HandshakeDirectory)) -ExpectedType Directory -AllowMissing)
+    [void](New-Item -ItemType Directory -Path $HandshakeDirectory -ErrorAction Stop)
+    [void](Initialize-WdWakeLogGeneration -Directory $HandshakeDirectory `
+      -LogDirectory $LogDirectory -Generation ([guid]::NewGuid().ToString('N')))
+  } finally {
+    foreach ($stream in $streams) { $stream.Dispose() }
+    $sha.Dispose()
+  }
+}
+
 function Set-WdFleetWindowsPowerShellModulePath {
   if ($PSVersionTable.PSEdition -cne 'Desktop') { return }
   $roots = [Collections.Generic.List[string]]::new()
@@ -3724,6 +3762,8 @@ try {
     }
   }
 
+  Initialize-WdFleetWakeGeneration -BundleRoot $PSScriptRoot -FilePins $deploymentAnchor.files `
+    -HandshakeDirectory $handshakeDirectory -LogDirectory (Split-Path -Parent $bridgeSafetyBaseline.canonical.path)
   if (-not $NoBridgeConversation) {
     try {
       $conversationProcess = Start-WdBridgeConversationWindow `
@@ -3962,7 +4002,6 @@ try {
     Write-Host '  Grok model: unavailable (Grok is optional; the native lanes still launch)'
   }
 
-  [void](New-Item -ItemType Directory -Path $handshakeDirectory -Force)
   $launchStartedUtc = [DateTimeOffset]::UtcNow
   $launched = @()
   foreach ($state in $laneStates) {

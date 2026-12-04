@@ -4,9 +4,11 @@
 **can this lane be woken right now, and if not, why?** It is step 4 of the wake watch
 ("heratysvahti") plan, final v4 of 2026-12-03.
 
-Status: a library with tests. **It is not wired into any installed program.** Showing its row
-in the monitor window is a change to `ops/windows/reboot/Show-WdBridgeConversation.ps1` and
-belongs to the later integration change, with its own review.
+Status: a library with tests, and one caller. The monitor window
+(`ops/windows/reboot/Show-WdBridgeConversation.ps1`) shows its row **only when it is started with
+`-WakeFleetPath`**; without that parameter the window loads no guard and reads none of the files
+below. Passing the parameter is the coordinating launcher's part of the wake integration, and so
+are the waiter that writes the two files and the bundling of this file with the window.
 
 ## What it does and does not do
 
@@ -143,6 +145,36 @@ width cannot hide how many there are.
 Lanes that need the operator come first, in full words; lanes that are fine are only counted.
 Text that comes from a lease is shown as printable ASCII with a length cap, and only at that
 point: the stored values stay as they were read.
+
+## The row in the monitor window
+
+`Show-WdBridgeConversation.ps1 -WakeFleetPath <file> [-WakeWorkPath <file>] [-WakeGuardPath <file>]`
+shows the row below the FOR YOU strip, in red when a lane has an alert, yellow for a warning.
+A plain stream prints the row when a lane's state or grade changes, not when only the ages move.
+The window makes one pass over the lanes at most every five seconds. It finds this file beside
+itself in an installed bundle (`tools-bootstrap/tools/wd_wake_guard.ps1`), else in the source
+tree, or where `-WakeGuardPath` says.
+
+The window reads two records and writes nothing:
+
+| Record | Written by | Content |
+| --- | --- | --- |
+| fleet record, `wd.wake-fleet.v1`, at most 64 KiB | the coordinating launcher, once per fleet start | `fleet_run_id` (1 to 128 printable characters without blanks), `boot_started_utc`, `lanes` (1 to 32 entries of `agent` and `folder`), optionally `closed_on_purpose` (agent names) |
+| work record, `wd.wake-work.v1`, at most 256 KiB | the shared wake state machine, replaced atomically | `written_utc` and `by_agent`: agent name to `open_count`, `oldest_open_utc`, `turn_begun_utc`, `turn_completed_utc`, `turn_records_complete` |
+
+A fleet record that is missing, too large, malformed or of another schema gives the one row
+`WAKE cannot tell, <reason>`. A lane entry with a bad name or folder is passed on and gets the
+guard's own "cannot tell" row. A work record that is not given, not readable, older than 120 s
+or dated more than 60 s ahead counts as not given: every row then says "open work not known",
+and a missing waiter is a warning instead of an alert. A guard file that is not found, or a
+guard that throws, is shown as `WAKE cannot tell, wake guard not loaded` or `... wake guard
+failed`; the conversation below the row goes on.
+
+Tested in `tests/tools/test_wd_bridge_conversation_wake_row.py` on both PowerShell versions: no
+parameter means no row and no guard; the row from a real lock and lease; fifteen fleet records
+that cannot be used; work records that are fresh, stale, from the future, of another schema or
+broken; a missing and a failing guard; outside text in a lane name; the whole window as a plain
+stream with writes and process starts turned into errors; and the row's place in the frame.
 
 ## What is tested
 

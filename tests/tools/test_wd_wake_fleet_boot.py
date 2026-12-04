@@ -148,7 +148,8 @@ foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstra
     if (!$failed -or (Test-Path $boot.HandshakeDirectory)) {throw 'Unverified paired helper accepted'}
     $pins.$lib = $manifest.files.$lib
 }
-Initialize-WdFleetWakeGeneration @boot
+$nativePins = Initialize-WdFleetWakeGeneration @boot
+[IO.File]::WriteAllText((Join-Path $env:WD_FIXTURE 'native-pins.json'), ($nativePins | ConvertTo-Json -Compress))
 """
     proc = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script],
                           env=env, capture_output=True, text=True, timeout=40)
@@ -174,6 +175,10 @@ Initialize-WdFleetWakeGeneration @boot
     assert (tmp_path / "sent.sha256").read_text() == hashlib.sha256(context_bytes).hexdigest().upper()
     context = json.loads(context_bytes)
     generation = json.loads((tmp_path / "paired/wake-log-generation.json").read_bytes())["generation"]
+    assert json.loads((tmp_path / "native-pins.json").read_bytes()) == {
+        "FleetRecordSha256": hashlib.sha256((tmp_path / "paired/wake-fleet.json").read_bytes()).hexdigest().upper(),
+        "LogGeneration": generation,
+    }
     assert context["fleet_run_id"] == "paired" and context["log_generation"] == generation
     reservation = hashlib.sha256(f"wd-watcher-codex-tools-1.v1/paired/{generation}".encode()).hexdigest()
     assert {row["agent"]: row["session_generation"] for row in context["lanes"]} == {
@@ -220,3 +225,43 @@ if (!$proc.WaitForExit(15000) -or $proc.ExitCode -ne 0) {throw 'fixture viewer f
                           env=env, capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert json.loads((fixture / "seen.json").read_bytes()) == {"fleet": str(roster), "anchor": anchor}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows fleet launcher")
+@pytest.mark.parametrize("host", ["powershell", "pwsh"])
+def test_terminal_passes_original_pins_only_to_new_native_lead(host):
+    executable = shutil.which(host)
+    if not executable:
+        pytest.skip(f"{host} unavailable")
+    source = LAUNCHER.read_text(encoding="utf-8-sig")
+    start = source.index("  $launched = @()", source.index("  $launchStartedUtc ="))
+    loop = source[start:source.index("  if ($launched.Count -gt 0)", start)]
+    script = r"""
+$ErrorActionPreference='Stop'
+function Write-Host { }
+function Join-WdTerminalArguments($Arguments) { return $Arguments -join ' ' }
+function Start-Process($FilePath,$ArgumentList,[switch]$PassThru) { $script:commands += $ArgumentList }
+$ExternalSessionsPath=''
+$pins=@{FleetRecordSha256='F'*64; LogGeneration='a'*32}
+$laneStates=@(
+    [pscustomobject]@{native_lead=$true; lane=@{agent='codex-lead-1';worktree='C:\lead'}; live=@()}
+    [pscustomobject]@{native_lead=$false; lane=@{agent='fable-5';worktree='C:\fable'}; live=@()}
+)
+foreach ($paired in $true,$false) {
+    $script:commands=@()
+    $nativeLeadWakePins=if ($paired) {$pins}
+    __LOOP__
+    if ($commands.Count -ne 2 -or $commands[1].Contains('-Wake') -or
+        $commands[0].Contains(('-WakeFleetRecordSha256 '+$pins.FleetRecordSha256+' -WakeLogGeneration '+$pins.LogGeneration)) -ne $paired) {
+        throw 'Terminal passed unexpected wake arguments'
+    }
+}
+$laneStates[0].live=@('retained')
+$nativeLeadWakePins=$pins
+$script:commands=@()
+__LOOP__
+if ($commands.Count -ne 1 -or $commands[0].Contains('-Wake')) {throw 'Retained Lead was relaunched'}
+"""
+    proc = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script.replace("__LOOP__", loop)],
+                          text=True, capture_output=True, timeout=15)
+    assert proc.returncode == 0, proc.stderr

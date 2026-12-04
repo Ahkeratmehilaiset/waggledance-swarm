@@ -211,6 +211,7 @@ function Initialize-WdFleetWakeGeneration {
         . (Join-Path $BundleRoot 'WdWakeRestoreChannel.ps1')
         Send-WdWakeRestoreContext -Name $RestoreChannel.Name -ParentProcessId $RestoreChannel.ParentProcessId `
           -ContextSha256 $context.WakeWatcherContextSha256 -TimeoutMilliseconds $RestoreChannel.TimeoutMilliseconds
+        return @{FleetRecordSha256=$fleetHash; LogGeneration=$generation}
       }
     }
   } finally {
@@ -3223,6 +3224,8 @@ foreach ($lane in @($manifest.lanes)) {
     lane = $lane
     live = $live
     pin_state = $pinState
+    native_lead = ($lane.agent -ceq 'codex-lead-1' -and $laneTurnMode -ceq 'interactive' -and
+      (!$lane.PSObject.Properties['conversation_surface'] -or $lane.conversation_surface -ceq 'none'))
     actual_branch = $actualBranch
     actual_head = $actualHead
   }
@@ -3868,9 +3871,10 @@ try {
     $watcherPlan = @{SupervisedLaneStates=$laneStates; AttestationPaths=$laneAttestationPaths}
     if ($wdRestoreChannel) { $watcherPlan.RestoreChannel = $wdRestoreChannel }
   }
-  Initialize-WdFleetWakeGeneration -BundleRoot $PSScriptRoot -FilePins $deploymentAnchor.files `
-    -ExpectedManifestHash $bundleManifestAnchor -BootStartedUtc $fleetBootStartedUtc `
-    -HandshakeDirectory $handshakeDirectory -LogDirectory (Split-Path -Parent $bridgeSafetyBaseline.canonical.path) @watcherPlan
+  $nativeLeadWakePins =
+    Initialize-WdFleetWakeGeneration -BundleRoot $PSScriptRoot -FilePins $deploymentAnchor.files `
+      -ExpectedManifestHash $bundleManifestAnchor -BootStartedUtc $fleetBootStartedUtc `
+      -HandshakeDirectory $handshakeDirectory -LogDirectory (Split-Path -Parent $bridgeSafetyBaseline.canonical.path) @watcherPlan
   if (-not $NoBridgeConversation) {
     try {
       $conversationProcess = Start-WdBridgeConversationWindow `
@@ -4163,6 +4167,10 @@ try {
       '-ExpectedManifestHash', $bundleManifestAnchor
     )
     Write-Host ("Launching {0}..." -f $state.lane.agent) -ForegroundColor Cyan
+    if ($nativeLeadWakePins -and $state.native_lead) {
+      $wtArguments += @('-WakeFleetRecordSha256', $nativeLeadWakePins.FleetRecordSha256,
+        '-WakeLogGeneration', $nativeLeadWakePins.LogGeneration)
+    }
     if ($ExternalSessionsPath) {
       $wtArguments += @('-ExternalSessionsPath', $ExternalSessionsPath,
         '-ExternalSessionsHash', $ExternalSessionsHash)

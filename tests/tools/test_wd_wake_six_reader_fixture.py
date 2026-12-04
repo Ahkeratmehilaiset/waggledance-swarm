@@ -16,6 +16,30 @@ from tools import wd_wake_offline_index as offline_index
 from tools import wd_wake_six_reader_fixture as fixture
 
 
+def test_first_publication_only_becomes_ready_after_commit(tmp_path):
+    paths = fixture.make_fixture_paths(tmp_path)
+    paths.log.write_bytes(b'{"type":"liveness"}\n')
+    publication = offline_index.publish(paths.index, paths.log, paths.generation)
+    assert fixture.confirm_published_boundary(paths, publication.boundary) == publication.boundary
+
+    with sqlite3.connect(paths.index) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        cursor = writer.execute(
+            "INSERT INTO boundaries (file_identity, generation, offset, prefix_sha256, accepted_known) "
+            "SELECT file_identity, generation, offset, prefix_sha256, accepted_known FROM boundaries "
+            "WHERE snapshot_id=?", (publication.boundary.snapshot_id,),
+        )
+        pending = offline_index.Boundary(cursor.lastrowid, publication.boundary.log)
+        with pytest.raises(offline_index.CoverageUnknown):
+            fixture.confirm_published_boundary(paths, pending)
+        assert fixture.confirm_published_boundary(paths, publication.boundary) == publication.boundary
+        writer.commit()
+    assert fixture.confirm_published_boundary(paths, pending) == pending
+    paths.generation.write_text('{"generation":"next-run"}')
+    with pytest.raises(offline_index.CoverageUnknown):
+        fixture.confirm_published_boundary(paths, pending)
+
+
 @contextmanager
 def _hold_readonly_wal_shm(index_path: Path):
     """Hold a read-only SQLite connection so `-shm` stays mapped across the barrier.
@@ -213,6 +237,7 @@ def test_open_readonly_shm_connection_is_explicitly_labeled_and_verifies_full_sc
     build = report["index_construction"]
     assert build["initial_indexed_rows"] == 1_506
     assert build["initial_build_ms"] >= 0.0
+    assert build["initial_read_ready_ms"] >= build["initial_build_ms"]
     assert build["queue_publish_ms"] >= 0.0
     assert build["concurrent_append"]["enabled"] is True
     assert build["concurrent_append"]["indexed_rows"] == 6

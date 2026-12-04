@@ -1660,6 +1660,8 @@ $bridgeCodeSourceFiles = @(
 if ($bridgeCodeSourceFiles.Count -lt 1) {
     throw 'bridge code package definition lists no python files'
 }
+$wakeGuardRelative = 'tools/wd_wake_guard.ps1'
+$bridgeCodeSourceFiles += $wakeGuardRelative
 $statusProbe = Invoke-GitCapture @gitOptions `
     -Worktree $gitRoot `
     -ArgumentList (@(
@@ -1807,6 +1809,10 @@ $sourceHashes[$checkedResultRelative] = (Get-FileHash -LiteralPath $checkedResul
 $sourcePaths[$checkedResultRelative] = $checkedResultSource
 $sourceHashes['CheckedPowerShellResult.ps1'] = $sourceHashes[$checkedResultRelative]
 $sourcePaths['CheckedPowerShellResult.ps1'] = $checkedResultSource
+$wakeGuardSource = Join-Path $archiveRoot $wakeGuardRelative
+$wakeGuardBundlePath = 'tools-bootstrap/tools/wd_wake_guard.ps1'
+$sourceHashes[$wakeGuardBundlePath] = (Get-FileHash -LiteralPath $wakeGuardSource -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant()
+$sourcePaths[$wakeGuardBundlePath] = $wakeGuardSource
 $identityRegistryRelative = 'tools-bootstrap/configs/bridge_identity_registry.json'
 $sourceHashes[$identityRegistryRelative] = (
     Get-FileHash -LiteralPath $identityRegistrySource -Algorithm SHA256

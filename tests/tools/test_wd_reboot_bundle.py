@@ -7128,6 +7128,8 @@ def test_deployer_requires_clean_pushed_commit_before_machine_writes() -> None:
         in text
     )
     assert "'tools-bootstrap/configs/bridge_identity_registry.json'" in text
+    assert "'tools/wd_wake_guard.ps1'" in text
+    assert "'tools-bootstrap/tools/wd_wake_guard.ps1'" in text
     assert "'archive'," in text
     assert "'--format=zip'," in text
     assert "$materializedRebootRoot" in text

@@ -63,6 +63,14 @@ def test_fleet_publishes_only_from_pinned_bundle(host, workers_enabled, tmp_path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
         pins[relative] = hashlib.sha256(data).hexdigest().upper()
+    monitor = "tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1"
+    parameters = ["WakeFleetDirectory", "WakeLaneDirectory", "WakeFleetRunId",
+                  "WakeLogGeneration", "WakeSessionGeneration"]
+    if workers_enabled:
+        parameters.append("WakeFleetRecordSha256")
+    data = ("param(" + ",".join("[string]$" + p for p in parameters) + ")\nthrow 'unexpected execution'").encode()
+    (bundle / monitor).write_bytes(data)
+    pins[monitor] = hashlib.sha256(data).hexdigest()
     # Capture the digest at the transport boundary; the real pipe is exercised by
     # test_wd_wake_restore_channel with separate PowerShell processes.
     stub = b"""
@@ -98,7 +106,8 @@ $worker = 'WdWorkerLanes.ps1'
 $pins | Add-Member -NotePropertyName $worker -NotePropertyValue $env:WD_WORKER_PIN
 $manifest = Get-Content -Raw (Join-Path $bundle 'deployment-manifest.json') | ConvertFrom-Json
 foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1', 'WdWakeRestoreChannel.ps1',
-    'tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1','tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1') {
+    'tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1','tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1',
+    'tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1') {
     $pins | Add-Member -NotePropertyName $lib -NotePropertyValue $manifest.files.$lib
 }
 $boot = @{BundleRoot=$bundle; FilePins=$pins; HandshakeDirectory=(Join-Path $env:WD_FIXTURE 'run-one'); LogDirectory=(Join-Path $env:WD_FIXTURE 'log')}
@@ -151,7 +160,8 @@ $failed = $false
 try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $_ -like '*matching paired fleet run*' }
 if (!$failed -or (Test-Path $boot.HandshakeDirectory)) {throw 'Accepted mismatched restore channel'}
 $boot.RestoreChannel.RunId = 'paired'
-foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1', 'WdWakeRestoreChannel.ps1') {
+foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1', 'WdWakeRestoreChannel.ps1',
+    'tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1') {
     $pins.$lib = '0' * 64
     $failed = $false
     try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $_ -like '*hash mismatch*' }
@@ -188,7 +198,13 @@ $nativePins = Initialize-WdFleetWakeGeneration @boot
     assert (tmp_path / "sent.sha256").read_text() == hashlib.sha256(context_bytes).hexdigest().upper()
     context = json.loads(context_bytes)
     generation = json.loads((tmp_path / "paired/wake-log-generation.json").read_bytes())["generation"]
-    assert json.loads((tmp_path / "native-pins.json").read_bytes()) == {
+    expected_owners = ["claude-rco-1", "claude-rco-2"] if workers_enabled else []
+    assert {row["agent"]: row["wake_owner"] for row in paired["lanes"] if "wake_owner" in row} == {
+        agent: "native_monitor" for agent in expected_owners
+    }
+    native_pins = json.loads((tmp_path / "native-pins.json").read_bytes())
+    assert sorted(native_pins.pop("NativeMonitorAgents")) == expected_owners
+    assert native_pins == {
         "FleetRecordSha256": hashlib.sha256((tmp_path / "paired/wake-fleet.json").read_bytes()).hexdigest().upper(),
         "LogGeneration": generation,
     }
@@ -243,7 +259,7 @@ if (!$proc.WaitForExit(15000) -or $proc.ExitCode -ne 0) {throw 'fixture viewer f
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows fleet launcher")
 @pytest.mark.parametrize("host", ["powershell", "pwsh"])
-def test_terminal_passes_original_pins_only_to_new_native_lead(host):
+def test_terminal_passes_original_pins_only_to_new_native_owners(host):
     executable = shutil.which(host)
     if not executable:
         pytest.skip(f"{host} unavailable")
@@ -256,25 +272,30 @@ function Write-Host { }
 function Join-WdTerminalArguments($Arguments) { return $Arguments -join ' ' }
 function Start-Process($FilePath,$ArgumentList,[switch]$PassThru) { $script:commands += $ArgumentList }
 $ExternalSessionsPath=''
-$pins=@{FleetRecordSha256='F'*64; LogGeneration='a'*32}
+$pins=@{FleetRecordSha256='F'*64; LogGeneration='a'*32; NativeMonitorAgents=@('fable-5')}
 $laneStates=@(
     [pscustomobject]@{native_lead=$true; lane=@{agent='codex-lead-1';worktree='C:\lead'}; live=@()}
     [pscustomobject]@{native_lead=$false; lane=@{agent='fable-5';worktree='C:\fable'}; live=@()}
+    [pscustomobject]@{native_lead=$false; lane=@{agent='gemini-build-1';worktree='C:\gemini'}; live=@()}
 )
 foreach ($paired in $true,$false) {
     $script:commands=@()
-    $nativeLeadWakePins=if ($paired) {$pins}
+    $nativeWakePins=if ($paired) {$pins}
     __LOOP__
-    if ($commands.Count -ne 2 -or $commands[1].Contains('-Wake') -or
-        $commands[0].Contains(('-WakeFleetRecordSha256 '+$pins.FleetRecordSha256+' -WakeLogGeneration '+$pins.LogGeneration)) -ne $paired) {
+    $expected='-WakeFleetRecordSha256 '+$pins.FleetRecordSha256+' -WakeLogGeneration '+$pins.LogGeneration
+    if ($commands.Count -ne 3 -or $commands[2].Contains('-Wake') -or
+        $commands[0].Contains($expected) -ne $paired -or $commands[1].Contains($expected) -ne $paired) {
         throw 'Terminal passed unexpected wake arguments'
     }
 }
 $laneStates[0].live=@('retained')
-$nativeLeadWakePins=$pins
+$laneStates[1].live=@('retained')
+$nativeWakePins=$pins
 $script:commands=@()
 __LOOP__
-if ($commands.Count -ne 1 -or $commands[0].Contains('-Wake')) {throw 'Retained Lead was relaunched'}
+if ($commands.Count -ne 1 -or !$commands[0].Contains('gemini-build-1') -or $commands[0].Contains('-Wake')) {
+    throw 'Retained native lane was relaunched'
+}
 """
     proc = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script.replace("__LOOP__", loop)],
                           text=True, capture_output=True, timeout=15)

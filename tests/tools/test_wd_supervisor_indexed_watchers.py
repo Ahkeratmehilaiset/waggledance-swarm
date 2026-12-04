@@ -289,3 +289,62 @@ def test_private_limited_supervisor_watchers(ps, private_fleet, case):
         ]
         assert actual['arguments'][-4] == '-ReadyPath'
         assert actual['arguments'][-2:] == ['-WakeFleetRecordSha256', context['fleet_record_sha256']]
+
+@pytest.mark.skipif(os.name != 'nt', reason='Requires the Windows supervisor boundary')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_paired_native_monitor_ownership(ps, private_fleet):
+    driver, _, context, env = private_fleet
+    fleet_file = Path(context['fleet_directory']) / 'wake-fleet.json'
+    record = json.loads(fleet_file.read_bytes())
+    log = Path(env['FIXTURE_RUNTIME']) / 'shared/events.jsonl'
+    boundary = publish_first(fleet_file.parent, log)['boundary']['log']
+    record['startup_cursor'] = {'offset': boundary['offset'], 'file_identity': boundary['file_identity'], 'generation': None}
+    record['index_publication'] = 'wd.wake-index-state.v1'
+    context['lanes'][1]['session_generation'] = context['fleet_run_id']
+    record['lanes'][1]['wake_owner'] = 'native_monitor'
+    fleet_file.write_text(json.dumps(record), encoding='ascii')
+    context['fleet_record_sha256'] = hashlib.sha256(fleet_file.read_bytes()).hexdigest()
+    context_path = driver.parent / 'owner.json'
+    context_path.write_text(json.dumps(context), encoding='ascii')
+    probe = driver.parent / 'ownership.ps1'
+    setup = PRIVATE_SUPERVISOR[PRIVATE_SUPERVISOR.index('$ast ='):PRIVATE_SUPERVISOR.index('$watcher =')]
+    probe.write_text("$ErrorActionPreference='Stop'\n" + setup + r"""
+$native = @($agents | Where-Object { $indexed[$_].NativeMonitorOwner })
+$indexedWatchers = $indexed
+$watcherConflictRoot = $env:FIXTURE_FLEET
+$guards = @($ast.FindAll({
+    param($node)
+    $node -is [Management.Automation.Language.IfStatementAst] -and
+    $node.Clauses[0].Item1.Extent.Text -eq '$indexedWatchers.ContainsKey($agent) -and $indexedWatchers[$agent].NativeMonitorOwner'
+}, $true))
+if ($guards.Count -ne 2) { throw 'Expected both planning and verification ownership checks' }
+foreach ($guard in $guards) {
+    $checkGuard = [scriptblock]::Create('foreach ($agent in $native) {' + $guard.Extent.Text +
+        '; throw "Supervisor continued past native Monitor reservation" }')
+    $allAgentWatchers = $allVerifiedAgentWatchers = @()
+    & $checkGuard
+    $allAgentWatchers = $allVerifiedAgentWatchers = @(100)
+    try { & $checkGuard; throw 'Missing watcher conflict' }
+    catch { if ($_.Exception.Message -notmatch 'Cannot hand|conflict after') { throw } }
+}
+@{native=$native; tools=$indexed['codex-tools-1'].NativeMonitorOwner} | ConvertTo-Json -Compress
+""", encoding='ascii')
+
+    def check():
+        env['WD_SUPERVISED_WAKE_CONTEXT_PATH'] = str(context_path)
+        env['WD_SUPERVISED_WAKE_CONTEXT_SHA256'] = hashlib.sha256(context_path.read_bytes()).hexdigest()
+        return subprocess.run([ps, '-NoProfile', '-NonInteractive', '-File', str(probe)],
+                              env=env, text=True, capture_output=True, timeout=20)
+
+    result = check()
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {'native': ['claude-rco-1'], 'tools': False}
+    context['lanes'][1]['session_generation'] = 'retained-session'
+    context_path.write_text(json.dumps(context), encoding='ascii')
+    result = check()
+    assert result.returncode != 0 and 'native Monitor reservation' in result.stderr
+    context['lanes'][1]['session_generation'] = context['fleet_run_id']
+    del context['fleet_record_sha256']
+    context_path.write_text(json.dumps(context), encoding='ascii')
+    result = check()
+    assert result.returncode != 0 and 'native Monitor reservation' in result.stderr

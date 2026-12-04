@@ -127,8 +127,9 @@ function Initialize-WdFleetWakeGeneration {
       if (!$prepareWatchers -or $RestoreChannel.RunId -cne [IO.Path]::GetFileName($HandshakeDirectory)) {
         throw 'Restore channel requires the matching paired fleet run'
       }
+      $monitorRelative = 'tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1'
       $libraries += 'WdWakeRestoreChannel.ps1', 'tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1',
-        'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1'
+        'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1', $monitorRelative
     }
     foreach ($relative in $libraries) {
       $pin = $FilePins.PSObject.Properties[$relative]
@@ -210,6 +211,23 @@ function Initialize-WdFleetWakeGeneration {
       })
       $reservations = @(Get-WdSupervisedWatcherReservations -FleetRunId $fleetRecord.fleet_run_id `
         -LogGeneration $generation -InteractivePlans $plans -RetainedEvidence $retained)
+      if ($RestoreChannel) {
+        $nativeMonitorAgents = @()
+        $monitor = Get-Command -Name (Join-Path $BundleRoot $monitorRelative) -CommandType ExternalScript -ErrorAction Stop
+        $wakeParameters = 'WakeFleetDirectory','WakeLaneDirectory','WakeFleetRunId',
+          'WakeLogGeneration','WakeSessionGeneration','WakeFleetRecordSha256'
+        if (@($wakeParameters | Where-Object { !$monitor.Parameters.ContainsKey($_) }).Count -eq 0) {
+          foreach ($plan in $plans) {
+            if ($plan.mode -cne 'planned') { continue }
+            $registered = @($fleetRecord.lanes | Where-Object { $_.agent -ceq $plan.agent })
+            if ($registered.Count -ne 1) { throw "Missing native Monitor registration for $($plan.agent)" }
+            $registered[0]['wake_owner'] = 'native_monitor'
+            $nativeMonitorAgents += $plan.agent
+          }
+        } else {
+          Write-Warning 'Packaged Monitor lacks pinned cursor support. Claude lanes retain supervised watchers.'
+        }
+      }
     }
     [void](Assert-WdFleetPathWithoutReparse -Path $HandshakeDirectory `
       -TrustedRoot ([IO.Path]::GetPathRoot($HandshakeDirectory)) -ExpectedType Directory -AllowMissing)
@@ -231,7 +249,7 @@ function Initialize-WdFleetWakeGeneration {
         . (Join-Path $BundleRoot 'WdWakeRestoreChannel.ps1')
         Send-WdWakeRestoreContext -Name $RestoreChannel.Name -ParentProcessId $RestoreChannel.ParentProcessId `
           -ContextSha256 $context.WakeWatcherContextSha256 -TimeoutMilliseconds $RestoreChannel.TimeoutMilliseconds
-        return @{FleetRecordSha256=$fleetHash; LogGeneration=$generation}
+        return @{FleetRecordSha256=$fleetHash; LogGeneration=$generation; NativeMonitorAgents=$nativeMonitorAgents}
       }
     }
   } finally {
@@ -3891,7 +3909,7 @@ try {
     $watcherPlan = @{SupervisedLaneStates=$laneStates; AttestationPaths=$laneAttestationPaths}
     if ($wdRestoreChannel) { $watcherPlan.RestoreChannel = $wdRestoreChannel }
   }
-  $nativeLeadWakePins =
+  $nativeWakePins =
     Initialize-WdFleetWakeGeneration -BundleRoot $PSScriptRoot -FilePins $deploymentAnchor.files `
       -ExpectedManifestHash $bundleManifestAnchor -BootStartedUtc $fleetBootStartedUtc `
       -HandshakeDirectory $handshakeDirectory -LogDirectory (Split-Path -Parent $bridgeSafetyBaseline.canonical.path) @watcherPlan
@@ -4187,9 +4205,9 @@ try {
       '-ExpectedManifestHash', $bundleManifestAnchor
     )
     Write-Host ("Launching {0}..." -f $state.lane.agent) -ForegroundColor Cyan
-    if ($nativeLeadWakePins -and $state.native_lead) {
-      $wtArguments += @('-WakeFleetRecordSha256', $nativeLeadWakePins.FleetRecordSha256,
-        '-WakeLogGeneration', $nativeLeadWakePins.LogGeneration)
+    if ($nativeWakePins -and ($state.native_lead -or $nativeWakePins.NativeMonitorAgents -ccontains $state.lane.agent)) {
+      $wtArguments += @('-WakeFleetRecordSha256', $nativeWakePins.FleetRecordSha256,
+        '-WakeLogGeneration', $nativeWakePins.LogGeneration)
     }
     if ($ExternalSessionsPath) {
       $wtArguments += @('-ExternalSessionsPath', $ExternalSessionsPath,

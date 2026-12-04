@@ -202,7 +202,7 @@ function Test-IndexedWakeRequest {
         ($row.length -isnot [int] -and $row.length -isnot [long]) -or $row.length -lt 1 -or
         $row.length -gt $Cursor.offset -or $row.offset -gt ($Cursor.offset - $row.length) -or
         (ConvertTo-BridgeContractJson $wire.query.revision) -cne (ConvertTo-BridgeContractJson $revision) -or
-        (ConvertTo-BridgeContractJson $wire.result.request.event) -cne (ConvertTo-BridgeContractJson $Event) -or
+        -not (Test-BridgeSameIndexedRequest -IndexedRequest $row.event -ObservedRequest $Event) -or
         $wire.result.closed -isnot [bool]) {
         throw 'Indexed wake evidence conflicts with the canonical request observation'
     }

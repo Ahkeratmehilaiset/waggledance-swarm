@@ -31,7 +31,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     $Launcher, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
 foreach ($name in @('Assert-LanePathWithoutReparse', 'Read-Utf8LaneSnapshot',
-                    'Get-WdNativeLeadWakeSessionArguments')) {
+                    'Get-WdIndexedLaneWakeArguments', 'Get-WdClaudeMonitorInboxArguments')) {
     $function = $ast.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -42,6 +42,8 @@ foreach ($name in @('Assert-LanePathWithoutReparse', 'Read-Utf8LaneSnapshot',
 
 $indexedWakeRequested = $Case -cne 'standalone'
 $nativeLead = $Case -cne 'non-native'
+$Agent = 'codex-lead-1'
+$nativeMonitor = $false
 $sourceTreeMode = $Case -ceq 'source-tree'
 $handshakeDirectoryFull = Join-Path $handshakeRootFull $RunId
 if ($Case -ceq 'wrong-directory') {
@@ -146,11 +148,11 @@ def _private_runtime(tmp_path):
         ("wrong-hash", "fleet record SHA-256 mismatch"),
         ("wrong-run", "fleet record belongs to another run or schema"),
         ("wrong-generation", "log generation mismatch"),
-        ("wrong-lane", "exact registered Lead worktree directory"),
-        ("duplicate-lane", "exact registered Lead worktree directory"),
+        ("wrong-lane", "exact registered lane worktree directory"),
+        ("duplicate-lane", "exact registered lane worktree directory"),
         ("wrong-directory", "handshake directory belongs to another run"),
-        ("non-native", "requires the deployed native Lead lane"),
-        ("source-tree", "requires the deployed native Lead lane"),
+        ("non-native", "requires a deployed native Lead or Claude Monitor lane"),
+        ("source-tree", "requires a deployed native Lead or Claude Monitor lane"),
     ],
 )
 def test_native_lead_launch_passes_indexed_arguments_to_real_session(ps, tmp_path, case, error):
@@ -230,10 +232,10 @@ def test_native_lead_launch_passes_indexed_arguments_to_real_session(ps, tmp_pat
 @pytest.mark.parametrize(
     ("agent", "missing", "switch", "error"),
     [
-        ("fable-5", None, None, "only for native Lead"),
+        ("codex-tools-1", None, None, "Unsupported indexed wake lane"),
         ("codex-lead-1", "-WakeLogGeneration", None, "requires explicit RunId"),
         ("codex-lead-1", "-ExpectedManifestHash", None, "requires explicit RunId"),
-        ("codex-lead-1", None, "-RecoverInteractive", "requires a normal native Lead startup"),
+        ("codex-lead-1", None, "-RecoverInteractive", "requires a normal interactive startup"),
     ],
 )
 def test_paired_opt_in_refuses_invalid_invocation_before_bootstrap(
@@ -259,3 +261,53 @@ def test_paired_opt_in_refuses_invalid_invocation_before_bootstrap(
     assert process.returncode != 0
     assert error in process.stderr
     assert not (tmp_path / RUN).exists()
+
+
+@pytest.mark.parametrize('agent', ['fable-5', 'claude-rco-1', 'claude-rco-2'])
+def test_claude_monitor_receives_pinned_lane_arguments(ps, tmp_path, agent):
+    run = tmp_path / RUN
+    run.mkdir()
+    repo = tmp_path / "lane's worktree"
+    audit = repo / '.codex-audit'
+    audit.mkdir(parents=True)
+    fleet = run / 'wake-fleet.json'
+    record = {'schema': 'wd.wake-fleet.v1', 'fleet_run_id': RUN,
+              'index_publication': 'wd.wake-index-state.v1',
+              'startup_cursor': {'offset': 0, 'file_identity': 'fixture', 'generation': None},
+              'lanes': [{'agent': agent, 'folder': str(audit), 'wake_owner': 'native_monitor'}]}
+    (run / 'wake-log-generation.json').write_text(json.dumps({'generation': GENERATION}))
+    probe = tmp_path / 'probe.ps1'
+    source = DRIVER[DRIVER.index('$tokens ='):DRIVER.index('$indexedWakeRequested')]
+    probe.write_text(
+        "param($Launcher,$root,$repo,$agent,$pin,$gen,$monitor)\n$ErrorActionPreference='Stop'\n"
+        + source
+        + r"""
+$options = Get-WdIndexedLaneWakeArguments -Requested -Agent $agent -NativeMonitor -AnchoredDeployment -RunId 'fleet-1' -HandshakeRoot $root -HandshakeDirectory (Join-Path $root 'fleet-1') -Worktree $repo -FleetRecordSha256 $pin -LogGeneration $gen
+$argsText = Get-WdClaudeMonitorInboxArguments -Agent $agent -WakeOptions $options -MonitorPath $monitor
+& ([scriptblock]::Create('& $monitor ' + $argsText))
+""", encoding='ascii')
+    monitor = tmp_path / 'Monitor-AgentBridge.ps1'
+    monitor.write_text(
+        'param($Agent,[switch]$TargetedOnly,[switch]$IncludeWakeRequests,[switch]$Json,$PollIntervalMs,'
+        '$WakeFleetDirectory,$WakeLaneDirectory,$WakeFleetRunId,$WakeSessionGeneration,$WakeLogGeneration,'
+        '$WakeFleetRecordSha256)\n$PSBoundParameters|ConvertTo-Json -Compress', encoding='ascii')
+
+    def invoke():
+        fleet.write_text(json.dumps(record))
+        pin = hashlib.sha256(fleet.read_bytes()).hexdigest()
+        return subprocess.run(_ps_command(ps, probe, LAUNCHER, tmp_path, repo, agent, pin, GENERATION, monitor),
+                              capture_output=True, text=True, timeout=15)
+
+    result = invoke()
+    assert result.returncode == 0, result.stderr
+    options = json.loads(result.stdout)
+    assert options['Agent'] == agent and options['WakeLaneDirectory'] == str(audit)
+    assert options['WakeFleetDirectory'] == str(run) and options['WakeSessionGeneration'] == RUN
+    assert options['WakeFleetRunId'] == RUN and options['WakeLogGeneration'] == GENERATION
+    assert options['WakeFleetRecordSha256'] == hashlib.sha256(fleet.read_bytes()).hexdigest().upper()
+    monitor.write_text('param($Agent)\nthrow "unexpected invocation"', encoding='ascii')
+    result = invoke()
+    assert result.returncode != 0 and 'startup cursor parameter' in result.stderr
+    del record['lanes'][0]['wake_owner']
+    result = invoke()
+    assert result.returncode != 0 and 'native Monitor owner' in result.stderr

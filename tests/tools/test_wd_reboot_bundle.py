@@ -1264,11 +1264,15 @@ $missingParent=Test-Available
 @pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).stem)
 def test_pacing_prompt_supersedes_only_legacy_self_pacing(mode: str, ps: str) -> None:
     launcher = (REBOOT / "start-wd-agent.ps1").read_text(encoding="utf-8")
-    start = launcher.index("if ($cliName -ieq 'claude.cmd' -and $turnMode -ceq 'interactive')")
+    start = launcher.index("if ($nativeMonitor) {\n  $inboxArguments")
     end = launcher.index("$startupPrompt += (\n  ' Grok", start)
+    helper = launcher[launcher.index("function Get-WdClaudeMonitorInboxArguments "):launcher.index("function Read-NonEmptyFile ")]
     result = _run_powershell(
-        "$startupPrompt=''; $cliName='claude.cmd'; $Agent='fable-5'; "
-        f"$turnMode='{mode}';\n" + launcher[start:end] + "\n$startupPrompt | ConvertTo-Json -Compress",
+        helper + "$startupPrompt=''; $cliName='claude.cmd'; $Agent='fable-5'; "
+        "$indexedWakeSessionArgs=@{}; $bootstrapRoot=$PWD.Path; "
+        f"$turnMode='{mode}';\n"
+        + next(line for line in launcher.splitlines() if line.startswith("$nativeMonitor ="))
+        + "\n" + launcher[start:end] + "\n$startupPrompt | ConvertTo-Json -Compress",
         executable=ps,
     )
     prompt = json.loads(result.stdout)
@@ -1279,6 +1283,7 @@ def test_pacing_prompt_supersedes_only_legacy_self_pacing(mode: str, ps: str) ->
         assert "Do not invoke /loop" in prompt
         assert "Do not create CronCreate or ScheduleWakeup jobs" in prompt
     else:
+        assert "-Agent fable-5 -TargetedOnly -IncludeWakeRequests -Json -PollIntervalMs 1000." in prompt
         assert "CronList" in prompt
         assert "preserve an existing pending dynamic one-shot" in prompt
         assert "CLAUDE_CODE_DISABLE_CRON=1" in prompt
@@ -1306,7 +1311,7 @@ def test_managed_lane_launch_is_after_dry_run_and_carries_initial_image() -> Non
     assert "if ($backend -ceq 'claude')" in launcher[invocation:]
     assert "$managedTurnParameters['ClaudePermissionPosture'] = 'existing_interactive'" in launcher[invocation:]
     assert "Forever = $true" in launcher[invocation:]
-    assert "if ($cliName -ieq 'claude.cmd' -and $turnMode -ceq 'interactive')" in launcher
+    assert "$nativeMonitor = $cliName -ieq 'claude.cmd' -and $turnMode -ceq 'interactive'" in launcher
     assert "Do not create CronCreate or ScheduleWakeup jobs" in launcher
     assert "lane turn runner bundle hash mismatch" in launcher
 

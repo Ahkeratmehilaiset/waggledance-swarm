@@ -270,6 +270,59 @@ def test_pinned_watcher_starts_with_an_incomplete_first_request(ps, indexed_watc
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_indexed_request_compares_binding_outside_canonical_payload(ps):
+    source = ROOT / '.agent-bridge/bin/BridgeRequestContract.ps1'
+    script = r"""
+$ErrorActionPreference = 'Stop'
+. $env:FIXTURE_CONTRACT
+$json = '{"request_id":"r","request_digest":"abc","nonce":"01","task_revision":1,"payload":{}}'
+$indexed = $json | ConvertFrom-Json
+foreach ($change in @(@{nonce=1}, @{task_revision='1'}, @{request_digest='ABC'}, @{request_id='R'},
+                      @{request_binding_conflict=$true}, @{payload=@{nonce='02'}})) {
+    $seen = $json | ConvertFrom-Json
+    foreach ($key in $change.Keys) {
+        $seen | Add-Member -Force NoteProperty $key $change[$key]
+    }
+    if (Test-BridgeSameIndexedRequest $indexed $seen) { throw "Accepted binding change: $($change.Keys)" }
+}
+$retry = $json | ConvertFrom-Json
+$retry | Add-Member NoteProperty pid 999
+if (!(Test-BridgeSameIndexedRequest $indexed $retry)) { throw 'Transport-only retry rejected' }
+"""
+    proc = subprocess.run([ps, '-NoProfile', '-NonInteractive', '-Command', script],
+                          env=dict(os.environ, FIXTURE_CONTRACT=str(source)), capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('case', ['repost', 'follow-nudge', 'changed-nonce', 'changed-message'])
+def test_indexed_watcher_request_identity(ps, indexed_watcher, case):
+    options, environment, log, fleet, _, _, marker = indexed_watcher
+    original = json.loads(log.read_bytes().splitlines()[-1])
+    event = {**original, 'ts_utc': '2026-12-03T11:00:01Z'}
+    if case == 'follow-nudge':
+        event.update(type='wake_request', task_id='bridge-follow-nudge-fixture', status='open',
+                     request_id='reminder', request_digest='b' * 64)
+    elif case == 'changed-nonce':
+        event['payload'] = {**original['payload'], 'nonce': 'other'}
+    elif case == 'changed-message':
+        event['message'] = 'another instruction'
+    with log.open('ab') as stream:
+        stream.write(json.dumps(event).encode('ascii') + b'\n')
+    _advance_indexed_watcher(fleet, log)
+    observed = subprocess.run([ps, *options], env=environment, capture_output=True, text=True, timeout=35)
+    if case in {'changed-nonce', 'changed-message'}:
+        assert observed.returncode != 0 and 'canonical request ID is ambiguous' in observed.stderr
+        assert not marker.exists()
+    else:
+        assert observed.returncode == 0, observed.stderr
+        requests = json.loads(marker.read_text(encoding='utf-8-sig'))['requests']
+        assert original['request_id'] in [item['request_id'] for item in requests]
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
 def test_indexed_watcher_delivers_after_covering_publication(ps, indexed_watcher):
     options, environment, log, fleet, lane, ready, marker = indexed_watcher
     process = subprocess.Popen(

@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 from dataclasses import asdict
 
 import pytest
@@ -77,6 +78,197 @@ try {
                           "WD_RUN": str(run), "WD_TEST_BOUNDARY": json.dumps(asdict(boundary)),
                           "WD_TEST_DB": str(db), "WD_TEST_LOG": str(log)}, capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+WAIT_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+. ./tools/wd_wake_waiter_lease.ps1
+function Deadline([double]$seconds) {
+    [Diagnostics.Stopwatch]::GetTimestamp() + [long]($seconds * [Diagnostics.Stopwatch]::Frequency)
+}
+function Expect($got, [string]$name, [string]$status, [bool]$expired, [int]$reads, [string]$reason) {
+    $line = "$name -> $($got.Status) expired=$($got.Expired) reads=$($got.Reads) ms=$($got.WaitedMilliseconds) offset=$($got.BoundaryOffset) reason=$($got.Reason)"
+    [Console]::Out.WriteLine($line)
+    if ($got.Status -cne $status -or $got.Expired -ne $expired -or $got.Reads -ne $reads -or $got.Reason -notmatch $reason) { throw "unexpected: $line" }
+}
+$statePath = Join-Path $env:WD_RUN 'wake-index\state.json'
+$session = Open-WdWakeWaiterLease -Directory $env:WD_LANE -FleetDirectory $env:WD_RUN -FleetRunId run-1 -Agent test-lane -SessionGeneration s
+try {
+    $wait = @{Session=$session; LogPath=$env:WD_TEST_LOG}
+    $first = (Get-Item -LiteralPath $env:WD_TEST_LOG).Length
+
+    # A row the first publication already covers: one read, no waiting on the state record.
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId fixture -Revision '1' -CoverOffset $first -DeadlineTimestamp (Deadline 30)
+    Expect $got 'covered at once' known $false 1 '\A\z'
+    if (($got.Wire | ConvertFrom-Json).result.request.event.request_id -cne 'fixture') { throw 'wrong request' }
+
+    # A row appended now: the following publisher commits a later boundary, then one read.
+    $bytes = [Text.Encoding]::UTF8.GetBytes($env:WD_TEST_ROW + "`n")
+    $stream = [IO.File]::Open($env:WD_TEST_LOG, 'Append', 'Write', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    $second = $first + $bytes.Length
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 30)
+    Expect $got 'appended, then covered' known $false 1 '\A\z'
+    if ($got.BoundaryOffset -ne $second -or ($got.Wire | ConvertFrom-Json).result.request.event.request_id -cne 'later') { throw 'wrong boundary or request' }
+    # The single read is as it was.
+    if ((Read-WdWakeWaiterRequest -Session $session -LogPath $env:WD_TEST_LOG -RequestId later -Revision '1' | ConvertFrom-Json).coverage -cne 'known') { throw 'single read changed' }
+
+    # A row no boundary reaches: unavailable when the deadline comes, and no read was made.
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset ($second + 1) -DeadlineTimestamp (Deadline 1)
+    Expect $got 'never covered' unavailable $true 0 'deadline reached: the committed boundary at \d+ has not reached the row at \d+'
+    if ($got.WaitedMilliseconds -lt 900 -or $got.WaitedMilliseconds -gt 2500) { throw 'deadline not kept' }
+    # A deadline that has already passed starts no read.
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline -1)
+    Expect $got 'deadline already passed' unavailable $true 0 'no time left to start the read'
+
+    # A covered row that does not bind (the revision as a number): the reader's answer, at once, not tried again.
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision 1 -CoverOffset $second -DeadlineTimestamp (Deadline 30)
+    Expect $got 'does not bind' unavailable $false 1 'absent'
+    if (($got.Wire | ConvertFrom-Json).coverage -cne 'unknown' -or $got.WaitedMilliseconds -gt 15000) { throw 'bind failure waited or lost its answer' }
+
+    # A slow wrapper call: the deadline ends the wait, the read is left to finish, and no second read starts beside it.
+    $env:WD_TEST_DELAY_MS = '4000'
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 1)
+    Expect $got 'slow wrapper' unavailable $true 1 'the read at the committed boundary has not returned'
+    if ($got.WaitedMilliseconds -gt 2500) { throw 'slow wrapper call outlived the deadline' }
+    $env:WD_TEST_DELAY_MS = ''
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 0.5)
+    Expect $got 'earlier read still out' unavailable $true 0 'an earlier read has not returned'
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 30)
+    Expect $got 'after the slow read returned' known $false 1 '\A\z'
+
+    # State records. The publisher writes only when the log changes, so these stay as written.
+    $ready = [IO.File]::ReadAllText($statePath)
+    $record = $ready | ConvertFrom-Json
+    function Put($value) { [IO.File]::WriteAllText($statePath, $(if ($value -is [string]) { $value } else { $value | ConvertTo-Json -Compress -Depth 8 })) }
+    function Variant([hashtable]$change) {
+        $copy = $ready | ConvertFrom-Json
+        foreach ($key in $change.Keys) { $copy.$key = $change[$key] }
+        Put $copy
+    }
+    # A boundary the index no longer has: the answer stands while the record still names it,
+    # and when the record has moved on the read is made once more, at the boundary it names now.
+    $copy = $ready | ConvertFrom-Json; $copy.boundary.snapshot_id = 999; Put $copy
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 30)
+    Expect $got 'boundary gone, record unchanged' unavailable $false 1 'pinned index boundary is unavailable'
+    $spare = Join-Path $env:WD_RUN 'ready-copy.json'
+    [IO.File]::WriteAllText($spare, $ready)
+    $env:WD_TEST_STATE = $statePath; $env:WD_TEST_RESTORE = $spare
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 30)
+    Expect $got 'boundary gone, record moved on' known $false 2 '\A\z'
+    $building = [ordered]@{schema=$record.schema; fleet_run_id=$record.fleet_run_id; generation=$record.generation; publisher_pid=$record.publisher_pid; state='building'}
+    Put $building
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 1)
+    Expect $got 'publication running' unavailable $true 0 'deadline reached: an index publication is running'
+    foreach ($word in 'failed', 'stopped', 'Other Word') {
+        $building.state = $word; Put $building
+        $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 30)
+        Expect $got "state $word" unavailable $false 0 $(if ($word -ceq 'Other Word') { 'wake index state is not recognized' } else { "wake index state is $word" })
+    }
+    $refusals = [ordered]@{
+        'other run' = { Variant @{fleet_run_id='run-0'} }
+        'other generation' = { Variant @{generation=('e' * 32)} }
+        'other schema' = { Variant @{schema='wd.wake-index-state.v2'} }
+        'state as a number' = { Variant @{state=7} }
+        'no boundary' = { Variant @{boundary=$null} }
+        'offset as text' = { $copy = $ready | ConvertFrom-Json; $copy.boundary.log.offset = 'x'; Put $copy }
+        'not JSON' = { Put '{' }
+        'a list' = { Put '[1]' }
+        'too large' = { Put ('{"pad":"' + ('a' * 5000) + '"}') }
+        'boundary of another generation' = { $copy = $ready | ConvertFrom-Json; $copy.boundary.log.generation = 'e' * 32; Put $copy }
+    }
+    foreach ($name in $refusals.Keys) {
+        & $refusals[$name]
+        $thrown = ''
+        try { [void](Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 30)) } catch { $thrown = $_.Exception.Message }
+        [Console]::Out.WriteLine("$name -> threw: $thrown")
+        if ($thrown -notmatch 'does not belong to this fleet run|Unreadable wake index state|generation mismatch') { throw "accepted: $name" }
+    }
+    [IO.File]::Delete($statePath)
+    $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 30)
+    Expect $got 'no record' unavailable $false 0 'no wake index state record'
+    # A record held open without sharing, as during its replacement: waited for, then read.
+    Put $ready
+    $held = [IO.File]::Open($statePath, 'Open', 'Read', 'None')
+    try {
+        $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 1)
+        Expect $got 'record being replaced' unavailable $true 0 'deadline reached: the index state record is being replaced'
+    } finally { $held.Dispose() }
+
+    # The fleet stop: raised while the read is out, and before any wait.
+    $env:WD_TEST_STOP_PATH = $session.StopPath
+    try { [void](Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 30)); throw 'stop during the read ignored' }
+    catch [OperationCanceledException] { [Console]::Out.WriteLine('stop during the read -> cancelled') }
+    try { [void](Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset ($second + 1) -DeadlineTimestamp (Deadline 30)); throw 'stop before the wait ignored' }
+    catch [OperationCanceledException] { [Console]::Out.WriteLine('stop before the wait -> cancelled') }
+} finally { $session.Lock.Dispose() }
+"""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows fleet waiter")
+@pytest.mark.parametrize("host", ["powershell", "pwsh"])
+def test_fleet_waiter_waits_for_an_appended_request_inside_one_deadline(host, tmp_path):
+    from tools.wd_wake_first_publication import publish_first
+
+    executable = shutil.which(host)
+    if not executable:
+        pytest.skip(f"{host} unavailable")
+    lane, run = tmp_path / "lane", tmp_path / "run-1"
+    lane.mkdir()
+    run.mkdir()
+    agent = "test-lane"
+    (run / "wake-fleet.json").write_text(json.dumps({
+        "schema": "wd.wake-fleet.v1", "fleet_run_id": run.name,
+        "lanes": [{"agent": agent, "folder": str(lane)}],
+    }))
+    (run / "wake-log-generation.json").write_text(json.dumps({"generation": "d" * 32}))
+
+    def row(request_id):
+        return json.dumps({
+            "agent": "operator", "to": agent, "type": "message", "status": "requested",
+            "task_id": "test/read", "request_id": request_id, "request_digest": "a" * 64,
+            "expected_responders": {agent: {"agent_uuid": "uuid", "session_id": "s", "run_id": "r"}},
+            "ts_utc": "2026-12-03T11:00:00Z", "payload": {"task_revision": "1"},
+        })
+
+    log = tmp_path / "events.jsonl"
+    log.write_bytes((row("fixture") + "\n").encode())
+    wrapper = tmp_path / "wrapper.ps1"
+    wrapper.write_text("""
+if ($args[0] -cne 'tools/wd_wake_dispatch_read.py') { throw 'Unexpected entry point' }
+if ($env:WD_TEST_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:WD_TEST_DELAY_MS) }
+& $env:WD_TEST_PYTHON @args
+if ($env:WD_TEST_STOP_PATH) { [IO.File]::WriteAllBytes($env:WD_TEST_STOP_PATH, [byte[]]@()) }
+if ($env:WD_TEST_RESTORE) { [IO.File]::Copy($env:WD_TEST_RESTORE, $env:WD_TEST_STATE, $true); $env:WD_TEST_RESTORE = '' }
+""")
+    # The run's own publisher, following the log as the offline follow mode does.
+    outcome = {}
+    publisher = threading.Thread(
+        target=lambda: outcome.update(state=publish_first(run, log, follow=True)), daemon=True)
+    publisher.start()
+    stop = run / ("wake-stop-" + hashlib.sha256(run.name.encode()).hexdigest().upper())
+    try:
+        state = run / "wake-index" / "state.json"
+        for _ in range(400):
+            if state.exists() and json.loads(state.read_text()).get("state") == "ready":
+                break
+            threading.Event().wait(0.05)
+        else:
+            pytest.fail("first publication did not become ready")
+        proc = subprocess.run(
+            [executable, "-NoProfile", "-NonInteractive", "-Command", WAIT_SCRIPT], cwd=ROOT,
+            env={**os.environ, "WD_BRIDGE_PYTHON_WRAPPER": str(wrapper),
+                 "WD_REBOOT_EXPECTED_MANIFEST_HASH": "b" * 64, "WD_TEST_PYTHON": sys.executable,
+                 "WD_TEST_DELAY_MS": "", "WD_TEST_STOP_PATH": "", "WD_TEST_RESTORE": "", "WD_TEST_STATE": "", "WD_LANE": str(lane), "WD_RUN": str(run),
+                 "WD_TEST_LOG": str(log), "WD_TEST_ROW": row("later")},
+            capture_output=True, text=True, timeout=240)
+    finally:
+        stop.touch()
+        publisher.join(30)
+    print(proc.stdout)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not publisher.is_alive() and outcome["state"]["state"] == "stopped"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows waiter lock")

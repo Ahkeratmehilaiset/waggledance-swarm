@@ -11,6 +11,10 @@
   reboot bundle. The local handshake proves that bridge bootstrap and the
   target-state event completed before the CLI was invoked; it does not claim
   that the model completed any work.
+
+  The paired fleet launcher can opt native Lead into indexed wake with
+  WakeFleetRecordSha256 and WakeLogGeneration. Supply the same explicit
+  RunId, HandshakeDirectory, and ExpectedManifestHash as the paired fleet run.
 #>
 [CmdletBinding()]
 param(
@@ -33,11 +37,27 @@ param(
   [string] $RetirementReason = '',
   [switch] $FreshSession,
   [string] $SupersededThreadId = '',
-  [string] $FreshSessionReason = ''
+  [string] $FreshSessionReason = '',
+  [string] $WakeFleetRecordSha256 = '',
+  [string] $WakeLogGeneration = ''
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+$indexedWakeRequested = $PSBoundParameters.ContainsKey('WakeFleetRecordSha256') -or
+  $PSBoundParameters.ContainsKey('WakeLogGeneration')
+if ($indexedWakeRequested) {
+  if ($Agent -cne 'codex-lead-1') { throw 'Indexed wake is available only for native Lead' }
+  if ($CheckManagedAdmission -or $RecoverInteractive -or $RetireManagedAttempt) {
+    throw 'Indexed wake requires a normal native Lead startup'
+  }
+  if (-not $RunId -or $HandshakeDirectory -notmatch '\A[A-Za-z]:[\\/]' -or
+      $ExpectedManifestHash -notmatch '\A[0-9a-f]{64}\z' -or
+      -not $WakeFleetRecordSha256 -or -not $WakeLogGeneration) {
+    throw 'Paired indexed wake requires explicit RunId, HandshakeDirectory, ExpectedManifestHash, WakeFleetRecordSha256, and WakeLogGeneration'
+  }
+}
 
 # A previous session's Mind context is never a new startup read.
 foreach ($mindName in @([Environment]::GetEnvironmentVariables('Process').Keys)) {
@@ -177,9 +197,22 @@ function Assert-LanePathWithoutReparse {
 }
 
 function Read-Utf8LaneSnapshot {
-  param([Parameter(Mandatory)] [string] $Path)
+  param([Parameter(Mandatory)] [string] $Path, [ValidateRange(0, 1048576)] [int] $MaxBytes = 0)
 
-  $bytes = [IO.File]::ReadAllBytes($Path)
+  if ($MaxBytes -eq 0) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+  } else {
+    $stream = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
+    try {
+      $length = $stream.Length
+      if ($length -lt 1 -or $length -gt $MaxBytes) { throw "Invalid lane snapshot length: $Path" }
+      $reader = [IO.BinaryReader]::new($stream)
+      try {
+        $bytes = $reader.ReadBytes([int]$length)
+        if ($bytes.Length -ne $length) { throw "Incomplete lane snapshot: $Path" }
+      } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+  }
   $sha = [Security.Cryptography.SHA256]::Create()
   try {
     $hash = [BitConverter]::ToString(
@@ -193,6 +226,68 @@ function Read-Utf8LaneSnapshot {
     $text = $text.Substring(1)
   }
   return [pscustomobject]@{ Hash = $hash; Text = $text }
+}
+
+function Get-WdNativeLeadWakeSessionArguments {
+  param(
+    [switch] $Requested,
+    [switch] $NativeLead,
+    [switch] $AnchoredDeployment,
+    [string] $RunId,
+    [string] $HandshakeRoot,
+    [string] $HandshakeDirectory,
+    [string] $Worktree,
+    [string] $FleetRecordSha256,
+    [string] $LogGeneration
+  )
+
+  if (-not $Requested) { return @{} }
+  if (-not $NativeLead -or -not $AnchoredDeployment) {
+    throw 'Indexed wake requires the deployed native Lead lane'
+  }
+  if ($FleetRecordSha256 -notmatch '\A[0-9a-f]{64}\z' -or
+      $LogGeneration -cnotmatch '\A[0-9a-f]{32}\z') {
+    throw 'Indexed wake requires the fleet record SHA-256 and exact log generation'
+  }
+  $expectedDirectory = Join-Path $HandshakeRoot $RunId
+  if ($HandshakeDirectory -ine $expectedDirectory) { throw 'Indexed wake handshake directory belongs to another run' }
+  $fleetDirectory = Assert-LanePathWithoutReparse -Path $HandshakeDirectory `
+    -TrustedRoot ([IO.Path]::GetPathRoot($HandshakeDirectory)) -ExpectedType Directory
+  $fleetPath = Assert-LanePathWithoutReparse -Path (Join-Path $fleetDirectory 'wake-fleet.json') `
+    -TrustedRoot $fleetDirectory -ExpectedType Leaf
+  $snapshot = Read-Utf8LaneSnapshot -Path $fleetPath -MaxBytes 65536
+  if ($snapshot.Hash -ine $FleetRecordSha256) { throw 'Indexed wake fleet record SHA-256 mismatch' }
+  $fleet = ConvertFrom-Json -InputObject $snapshot.Text -ErrorAction Stop
+  if ($fleet.schema -isnot [string] -or $fleet.schema -cne 'wd.wake-fleet.v1' -or
+      $fleet.fleet_run_id -isnot [string] -or $fleet.fleet_run_id -cne $RunId -or
+      [IO.Path]::GetFileName($fleetDirectory) -cne $RunId -or
+      $fleet.lanes -isnot [array] -or $fleet.lanes.Count -gt 32) {
+    throw 'Indexed wake fleet record belongs to another run or schema'
+  }
+
+  $laneDirectory = Assert-LanePathWithoutReparse -Path (Join-Path $Worktree '.codex-audit') `
+    -TrustedRoot ([IO.Path]::GetPathRoot($Worktree)) -ExpectedType Directory
+  $owner = @($fleet.lanes | Where-Object { $_.agent -is [string] -and $_.agent -ceq 'codex-lead-1' })
+  if ($owner.Count -ne 1 -or $owner[0].folder -isnot [string] -or $owner[0].folder -ine $laneDirectory) {
+    throw 'Indexed wake requires the exact registered Lead worktree directory'
+  }
+  $generationPath = Assert-LanePathWithoutReparse -Path (Join-Path $fleetDirectory 'wake-log-generation.json') `
+    -TrustedRoot $fleetDirectory -ExpectedType Leaf
+  $generation = Read-Utf8LaneSnapshot -Path $generationPath -MaxBytes 4096
+  $epoch = ConvertFrom-Json -InputObject $generation.Text -ErrorAction Stop
+  if ($epoch.generation -isnot [string] -or $epoch.generation -cne $LogGeneration) {
+    throw 'Indexed wake log generation mismatch'
+  }
+
+  $options = @{
+    WakeFleetDirectory = $fleetDirectory
+    WakeLaneDirectory = $laneDirectory
+    WakeFleetRunId = $RunId
+    WakeLogGeneration = $LogGeneration
+    WakeSessionGeneration = $RunId
+  }
+  if ($fleet.PSObject.Properties['startup_cursor']) { $options.WakeFleetRecordSha256 = $snapshot.Hash }
+  return $options
 }
 
 function Read-NonEmptyFile {
@@ -2558,6 +2653,10 @@ if (-not (
   )) {
   throw "handshake directory escapes the configured root: $handshakeDirectoryFull"
 }
+$indexedWakeSessionArgs = Get-WdNativeLeadWakeSessionArguments `
+  -Requested:$indexedWakeRequested -NativeLead:$nativeLead -AnchoredDeployment:(-not $sourceTreeMode) `
+  -RunId $RunId -HandshakeRoot $handshakeRootFull -HandshakeDirectory $handshakeDirectoryFull `
+  -Worktree $worktree -FleetRecordSha256 $WakeFleetRecordSha256 -LogGeneration $WakeLogGeneration
 
 Write-Host ''
 Write-Host ("WD lane: {0}" -f $Agent) -ForegroundColor Cyan
@@ -2708,6 +2807,9 @@ $sessionArgs = @{
 }
 if ([bool]$lane.require_dedicated_worktree) {
   $sessionArgs.RequireDedicatedWorktree = $true
+}
+foreach ($key in $indexedWakeSessionArgs.Keys) {
+  $sessionArgs[$key] = $indexedWakeSessionArgs[$key]
 }
 
 Set-Location -LiteralPath $worktree

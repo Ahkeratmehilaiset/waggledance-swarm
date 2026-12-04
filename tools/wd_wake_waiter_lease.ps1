@@ -84,7 +84,7 @@ function Test-WdWakeWaiterStop {
 }
 
 function Read-WdWakeFleetJson {
-    param([string]$Path, [int]$MaxBytes)
+    param([string]$Path, [int]$MaxBytes, [string]$ExpectedSha256)
     if ([IO.File]::GetAttributes($Path) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
         throw 'Expected a plain fleet record'
     }
@@ -96,6 +96,12 @@ function Read-WdWakeFleetJson {
         try {
             $bytes = $reader.ReadBytes([int]$stream.Length)
             if ($bytes.Length -ne $stream.Length) { throw 'Incomplete fleet record' }
+            if ($ExpectedSha256) {
+                $sha = [Security.Cryptography.SHA256]::Create()
+                try { $actual = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') }
+                finally { $sha.Dispose() }
+                if ($actual -ine $ExpectedSha256) { throw 'Fleet record SHA-256 mismatch' }
+            }
             return [Text.UTF8Encoding]::new($false, $true).GetString($bytes) | ConvertFrom-Json -ErrorAction Stop
         } finally { $reader.Dispose() }
     } finally { $stream.Dispose() }
@@ -109,20 +115,35 @@ function Open-WdWakeWaiterLease {
         [Parameter(Mandatory)][ValidateLength(1,128)][string]$FleetRunId,
         [Parameter(Mandatory)][ValidateLength(1,128)][string]$SessionGeneration,
         [Parameter(ParameterSetName='Independent')][string]$StopDirectory,
+        [Parameter(ParameterSetName='Fleet')][ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string]$FleetRecordSha256,
+        [Parameter(ParameterSetName='Fleet')][switch]$RequirePinnedStartupCursor,
         [Parameter(ParameterSetName='Fleet',Mandatory)][string]$FleetDirectory
     )
     $laneDirectory = Get-WdWakeDirectory $Directory
     $generationPath = $null
     $generation = $null
+    $awaitingFirstPublication = $false
+    $startupCursor = $null
     if ($PSCmdlet.ParameterSetName -eq 'Fleet') {
         $StopDirectory = Get-WdWakeDirectory $FleetDirectory
-        $fleet = Read-WdWakeFleetJson (Join-Path $StopDirectory 'wake-fleet.json') 65536
+        $fleet = Read-WdWakeFleetJson (Join-Path $StopDirectory 'wake-fleet.json') 65536 $FleetRecordSha256
+        if ($RequirePinnedStartupCursor -and $fleet.PSObject.Properties['startup_cursor'] -and !$FleetRecordSha256) {
+            throw 'The startup cursor requires a pinned fleet record'
+        }
+        if ($FleetRecordSha256) {
+            $startupCursor = $fleet.startup_cursor
+            if ($null -eq $startupCursor) { throw 'Pinned fleet record has no startup cursor' }
+        }
         if ($fleet -isnot [pscustomobject] -or $fleet.schema -isnot [string] -or
             $fleet.schema -cne 'wd.wake-fleet.v1' -or $fleet.fleet_run_id -isnot [string] -or
             $fleet.fleet_run_id -cne $FleetRunId -or [IO.Path]::GetFileName($StopDirectory) -cne $FleetRunId -or
             $fleet.lanes -isnot [array] -or $fleet.lanes.Count -gt 32) {
             throw 'Unexpected fleet record'
         }
+        $publication = $fleet.PSObject.Properties['index_publication']
+        $awaitingFirstPublication = $null -ne $publication -and $publication.Value -is [string] -and
+            $publication.Value -ceq 'wd.wake-index-state.v1'
+        if ($FleetRecordSha256 -and !$awaitingFirstPublication) { throw 'Pinned startup cursor requires the index publication contract' }
         $mine = @($fleet.lanes | Where-Object { $_.agent -is [string] -and $_.agent -ceq $Agent })
         if ($mine.Count -ne 1 -or $mine[0].folder -isnot [string] -or
             ![string]::Equals($mine[0].folder, $laneDirectory, [StringComparison]::OrdinalIgnoreCase)) {
@@ -147,6 +168,8 @@ function Open-WdWakeWaiterLease {
         Lock = $lock
         StopPath = $stopPath
         GenerationPath = $generationPath
+        AwaitingFirstPublication = $awaitingFirstPublication
+        StartupCursor = $startupCursor
         LogGeneration = $generation
         Agent = $Agent
         FleetRunId = $FleetRunId
@@ -225,6 +248,7 @@ function Get-WdWakeIndexView {
     param([Parameter(Mandatory)]$Session)
     $state = $null
     $directory = $null
+    $firstPublication = $Session.PSObject.Properties['AwaitingFirstPublication']
     try {
         $directory = Get-WdWakeDirectory (Join-Path (Split-Path -Parent $Session.GenerationPath) 'wake-index')
         $state = Read-WdWakeFleetJson (Join-Path $directory 'state.json') 4096
@@ -232,6 +256,9 @@ function Get-WdWakeIndexView {
         $base = $_.Exception.GetBaseException()
         if ($base -is [IO.FileNotFoundException] -or $base -is [IO.DirectoryNotFoundException] -or
             $base -is [Management.Automation.ItemNotFoundException]) {
+            if ($null -ne $firstPublication -and $firstPublication.Value) {
+                return [pscustomobject]@{Kind='transient'; Reason='waiting for the first index publication'}
+            }
             return [pscustomobject]@{Kind='final'; Reason='no wake index state record for this fleet run'}
         }
         # The publisher replaces the record atomically; an open can meet the replacement itself.
@@ -253,6 +280,7 @@ function Get-WdWakeIndexView {
         $field.state -isnot [string]) {
         throw 'Wake index state does not belong to this fleet run'
     }
+    if ($null -ne $firstPublication) { $firstPublication.Value = $false }
     if ($field.state -ceq 'building') {
         return [pscustomobject]@{Kind='transient'; Reason='an index publication is running'}
     }

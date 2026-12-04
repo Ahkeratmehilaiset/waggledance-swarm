@@ -12,6 +12,9 @@
     remain available to Claude Code or Codex after the script returns:
 
       . .\.agent-bridge\bin\Start-AgentBridgeSession.ps1 -Agent codex
+
+    An indexed watcher takes all five Wake parameters. Bootstrap waits for
+    its startup marker and fails if the job exits or the marker times out.
 #>
 [CmdletBinding()]
 param(
@@ -32,11 +35,37 @@ param(
     [switch] $SkipWakeWatcher,
     [switch] $SkipHeartbeatJob,
     [switch] $RequireDedicatedWorktree,
-    [string] $PrimaryRepoRoot = 'C:\Python\project2-master'
+    [string] $PrimaryRepoRoot = 'C:\Python\project2-master',
+
+    [string] $WakeFleetDirectory,
+    [string] $WakeLaneDirectory,
+    [string] $WakeFleetRunId,
+    [string] $WakeLogGeneration,
+    [string] $WakeSessionGeneration,
+    [ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string] $WakeFleetRecordSha256
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+$wakeEnabled = $env:WAGGLE_BRIDGE_WAKE_ENABLED -ne '0'
+$watchOptions = @{}
+if (-not $SkipWakeWatcher -and $wakeEnabled) {
+    $wakeNames = @('WakeFleetDirectory', 'WakeLaneDirectory', 'WakeFleetRunId',
+        'WakeLogGeneration', 'WakeSessionGeneration')
+    foreach ($name in $wakeNames) {
+        if ($PSBoundParameters.ContainsKey($name)) { $watchOptions[$name] = $PSBoundParameters[$name] }
+    }
+    if ($watchOptions.Count -gt 0 -and ($watchOptions.Count -ne $wakeNames.Count -or
+        @($watchOptions.Values | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count -gt 0)) {
+        throw 'Indexed wake watcher requires all five Wake parameters'
+    }
+    if ($PSBoundParameters.ContainsKey('WakeFleetRecordSha256')) {
+        if (!$watchOptions.Count) { throw 'Fleet record hash requires indexed wake parameters' }
+        $watchOptions.WakeFleetRecordSha256 = $WakeFleetRecordSha256
+    }
+}
+$indexedWake = $watchOptions.Count -gt 0
 
 $sessionIdentity = Join-Path $PSScriptRoot 'AgentBridgeSessionIdentity.ps1'
 . $sessionIdentity
@@ -223,22 +252,53 @@ function Stop-AgentBridgeExistingJob {
 # (Watch-Bridge.ps1 short-circuits on that). The job is recorded in
 # $env:AGENT_BRIDGE_WAKE_JOB so the agent shell can stop it on exit.
 $wakeJobId = ''
-$wakeEnabled = $env:WAGGLE_BRIDGE_WAKE_ENABLED -ne '0'
+$wakeReady = $null
 if ((-not $SkipWakeWatcher) -and $wakeEnabled) {
     $watchScript = Join-Path $PSScriptRoot 'Watch-Bridge.ps1'
-    if (Test-Path -LiteralPath $watchScript) {
+    if (Test-Path -LiteralPath $watchScript -PathType Leaf) {
+        $wakeJob = $null
+        $wakeReadyPath = $null
         try {
             $wakeJobName = "agent-bridge-watcher-$Agent"
             Stop-AgentBridgeExistingJob -Name $wakeJobName -EnvName 'AGENT_BRIDGE_WAKE_JOB'
-            $job = Start-Job -Name $wakeJobName -ScriptBlock {
-                param($scriptPath, $agentArg, $runtimeArg)
-                & $scriptPath -Agent $agentArg -RuntimeRoot $runtimeArg
-            } -ArgumentList $watchScript, $Agent, $runtimeFull
-            $wakeJobId = $job.Id
+            if ($indexedWake) {
+                $wakeReadyCandidate = Join-Path $runtimeFull ("wake-watcher-ready-" + [guid]::NewGuid().ToString('N'))
+                if (Test-Path -LiteralPath $wakeReadyCandidate) { throw 'Watcher readiness path already exists' }
+                $wakeReadyPath = $wakeReadyCandidate
+                $watchOptions.ReadyPath = $wakeReadyPath
+            }
+            $wakeStartup = [Diagnostics.Stopwatch]::StartNew()
+            $wakeJob = Start-Job -Name $wakeJobName -ScriptBlock {
+                param($scriptPath, $agentArg, $runtimeArg, [hashtable]$optionsArg)
+                & $scriptPath -Agent $agentArg -RuntimeRoot $runtimeArg @optionsArg
+            } -ArgumentList $watchScript, $Agent, $runtimeFull, $watchOptions
+            if ($indexedWake) {
+                while ($true) {
+                    if ($wakeJob.State -notin @('NotStarted', 'Running')) {
+                        Receive-Job -Job $wakeJob -Keep -ErrorAction Stop | Out-Null
+                        throw "Watcher exited before reporting readiness ($($wakeJob.State))"
+                    }
+                    if ($wakeStartup.ElapsedMilliseconds -ge 10000) { throw 'Watcher readiness timed out' }
+                    if ([IO.File]::Exists($wakeReadyPath) -and $wakeJob.State -eq 'Running') {
+                        $wakeReady = $true
+                        break
+                    }
+                    Start-Sleep -Milliseconds 50
+                }
+            }
+            $wakeJobId = $wakeJob.Id
             $env:AGENT_BRIDGE_WAKE_JOB = [string]$wakeJobId
         } catch {
+            if ($indexedWake) {
+                if ($null -ne $wakeJob) { Remove-Job -Job $wakeJob -Force -ErrorAction SilentlyContinue }
+                throw "Start-AgentBridgeSession: indexed wake watcher startup failed: $($_.Exception.Message)"
+            }
             Write-Warning "Start-AgentBridgeSession: could not start wake watcher: $($_.Exception.Message)"
+        } finally {
+            if ($wakeReadyPath) { Remove-Item -LiteralPath $wakeReadyPath -ErrorAction SilentlyContinue }
         }
+    } elseif ($indexedWake) {
+        throw "Start-AgentBridgeSession: indexed wake watcher startup failed: watcher script is missing"
     }
 }
 
@@ -343,6 +403,7 @@ if (-not $cleanupAlreadyRegistered) {
     git_branch     = $gitBranch
     wake_job_id    = $wakeJobId
     wake_enabled   = $wakeEnabled
+    wake_ready     = $wakeReady
     heartbeat_job_id = $heartbeatJobId
     heartbeat_enabled = $heartbeatEnabled
     note           = 'Dot-source this script so env vars persist in the agent shell.'

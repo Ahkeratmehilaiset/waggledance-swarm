@@ -1202,13 +1202,121 @@ function Assert-WdToolsLauncherGeneration {
     }
 }
 
+function Get-WdSupervisorIndexedWatchers {
+    param([string]$ContextPath, [string]$ContextSha256, [string[]]$Agents)
+
+    if ($ContextPath -notmatch '\A[A-Za-z]:[\\/]' -or $ContextSha256 -notmatch '\A[0-9a-f]{64}\z') {
+        throw 'Indexed supervisor wake requires an absolute context path and SHA-256'
+    }
+    $contextFile = Assert-WdSupervisorPathWithoutReparse -Path $ContextPath -ExpectedType Leaf
+    if ((Get-Item -LiteralPath $contextFile).Length -gt 65536) { throw 'Indexed watcher context is too large' }
+    $snapshot = Read-Utf8SupervisorSnapshot -Path $contextFile
+    if ($snapshot.Hash -ine $ContextSha256) { throw 'Indexed watcher context hash mismatch' }
+    $context = ConvertFrom-Json -InputObject $snapshot.Text -ErrorAction Stop
+    if ($context.schema -cne 'wd.supervised-wake.v1' -or
+        $context.fleet_directory -isnot [string] -or $context.fleet_directory -notmatch '\A[A-Za-z]:[\\/]' -or
+        $context.fleet_run_id -isnot [string] -or $context.fleet_run_id.Length -gt 128 -or
+        $context.log_generation -isnot [string] -or $context.log_generation -cnotmatch '\A[0-9a-f]{32}\z' -or
+        $context.lanes -isnot [array] -or $context.lanes.Count -ne $Agents.Count) {
+        throw 'Invalid indexed watcher context'
+    }
+    $fleetDirectory = Assert-WdSupervisorPathWithoutReparse -Path $context.fleet_directory -ExpectedType Directory
+    $fleetPin = $context.PSObject.Properties['fleet_record_sha256']
+    $pinOptions = @{}
+    if ($fleetPin) {
+        if ($fleetPin.Value -isnot [string] -or $fleetPin.Value -notmatch '\A[0-9a-f]{64}\z') { throw 'Invalid fleet record hash' }
+        $pinOptions.ExpectedSha256 = $fleetPin.Value
+    }
+    $fleet = Read-WdWakeFleetJson (Join-Path $fleetDirectory 'wake-fleet.json') 65536 @pinOptions
+    $log = Read-WdWakeFleetJson (Join-Path $fleetDirectory 'wake-log-generation.json') 4096
+    if ($fleet.schema -cne 'wd.wake-fleet.v1' -or $fleet.fleet_run_id -cne $context.fleet_run_id -or
+        [IO.Path]::GetFileName($fleetDirectory) -cne $context.fleet_run_id -or
+        $log.generation -cne $context.log_generation) {
+        throw 'Indexed watcher context does not match the fleet run and log generation'
+    }
+
+    $indexed = @{}
+    $directories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($lane in $context.lanes) {
+        $agent = $lane.agent
+        if ($agent -isnot [string] -or $agent -cnotin $Agents -or $indexed.ContainsKey($agent) -or
+            $lane.lane_directory -isnot [string] -or $lane.lane_directory -notmatch '\A[A-Za-z]:[\\/]' -or
+            $lane.session_generation -isnot [string] -or $lane.session_generation -cnotmatch '\A[a-zA-Z0-9._-]{1,128}\z') {
+            throw 'Invalid or duplicate indexed watcher lane'
+        }
+        $laneDirectory = Assert-WdSupervisorPathWithoutReparse -Path $lane.lane_directory -ExpectedType Directory
+        $registered = @($fleet.lanes | Where-Object { $_.agent -ceq $agent })
+        if ($registered.Count -ne 1 -or $registered[0].folder -ine $laneDirectory -or
+            -not $directories.Add($laneDirectory)) {
+            throw "Indexed watcher lane directory is not unique and registered: $agent"
+        }
+        $readyPath = Join-Path $fleetDirectory ("watcher-$agent-$($lane.session_generation).ready")
+        $indexed[$agent] = [pscustomobject]@{
+            Arguments = @('-WakeFleetDirectory', $fleetDirectory, '-WakeLaneDirectory', $laneDirectory,
+                '-WakeFleetRunId', $context.fleet_run_id, '-WakeLogGeneration', $context.log_generation,
+                '-WakeSessionGeneration', $lane.session_generation, '-ReadyPath', $readyPath)
+            LaneDirectory = $laneDirectory
+            FleetRunId = $context.fleet_run_id
+            ReadyPath = $readyPath
+        }
+        if ($fleetPin) { $indexed[$agent].Arguments += @('-WakeFleetRecordSha256', $fleetPin.Value) }
+    }
+    return $indexed
+}
+
+function Test-WdSupervisorIndexedWatcherReady {
+    param([int]$ProcessId, [string]$Agent, [Parameter(Mandatory)]$Indexed)
+
+    $process = $null
+    try {
+        $leasePath = Assert-WdSupervisorPathWithoutReparse -Path (Join-Path $Indexed.LaneDirectory 'wake-waiter-lease.json') -ExpectedType Leaf
+        $lockPath = Assert-WdSupervisorPathWithoutReparse -Path (Join-Path $Indexed.LaneDirectory 'wake-waiter.lock') -ExpectedType Leaf
+        $readyPath = Assert-WdSupervisorPathWithoutReparse -Path $Indexed.ReadyPath -ExpectedType Leaf
+        $read = Read-WdWakeWaiterLease -LeasePath $leasePath -Agent $Agent
+        if ($read.status -cne 'ok' -or $read.lease.pid -ne $ProcessId -or
+            $read.lease.fleet_run_id -cne $Indexed.FleetRunId -or $read.lease.state -cne 'waiting' -or
+            (Test-WdWakeWaiterLock -LockPath $lockPath) -cne 'held' -or
+            (Test-WdWakeLockOwnerIsLease -Owner (Read-WdWakeWaiterLockOwner -LockPath $lockPath) -Lease $read.lease -ToleranceSeconds 0) -cne 'match' -or
+            (Get-Item -LiteralPath $readyPath).Length -gt 128) {
+            return $false
+        }
+        $ready = ConvertTo-WdWakeGuardUtc ([IO.File]::ReadAllText($readyPath))
+        if ($null -eq $ready -or $ready -le $read.lease.waiter_started_utc -or $ready -gt [datetime]::UtcNow) {
+            return $false
+        }
+        $process = Get-Process -Id $ProcessId -ErrorAction Stop
+        return (-not $process.HasExited -and $process.StartTime.ToUniversalTime() -eq $read.lease.process_start_utc)
+    } catch { return $false }
+    finally { if ($null -ne $process) { $process.Dispose() } }
+}
+
+function Start-WdSupervisorWatcherProcess {
+    param([string]$HostPath, [string]$ScriptPath, [string]$Agent, [string]$RuntimeRoot, [string]$BundleRoot, $Indexed)
+
+    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath,
+        '-Agent', $Agent, '-RuntimeRoot', $RuntimeRoot)
+    $launch = @{HostPath = $HostPath; ArgumentList = $arguments; Name = "watcher:$Agent"}
+    if ($null -ne $Indexed) {
+        if (Get-Item -LiteralPath $Indexed.ReadyPath -Force -ErrorAction SilentlyContinue) {
+            [void](Assert-WdSupervisorPathWithoutReparse -Path $Indexed.ReadyPath -ExpectedType Leaf)
+        }
+        $launch.ArgumentList += $Indexed.Arguments
+        $launch.EnvironmentOverrides = @{
+            WD_BRIDGE_BUNDLE_ROOT = $BundleRoot
+            WD_BRIDGE_PYTHON_WRAPPER = Join-Path $BundleRoot 'Invoke-WdBridgePython.ps1'
+        }
+    }
+    Invoke-WithChildIdentity $Agent $RuntimeRoot { Start-OutOfTaskJobPowerShell @launch }
+}
+
 function Test-WdCanonicalWatcherProcess {
     param(
         [Parameter(Mandatory)] $Process,
         [Parameter(Mandatory)] [string] $ExpectedExecutable,
         [Parameter(Mandatory)] [string] $ScriptPath,
         [Parameter(Mandatory)] [string] $Agent,
-        [Parameter(Mandatory)] [string] $RuntimeRoot
+        [Parameter(Mandatory)] [string] $RuntimeRoot,
+        $Indexed
     )
 
     try {
@@ -1240,7 +1348,12 @@ function Test-WdCanonicalWatcherProcess {
         -HostKind $hostKind
     if ($null -eq $invocation) { return $false }
     $arguments = @($invocation.arguments)
-    if ($arguments.Count -ne 10) { return $false }
+    $extra = @()
+    if ($null -ne $Indexed) { $extra = $Indexed.Arguments }
+    if ($arguments.Count -ne (10 + $extra.Count)) { return $false }
+    for ($i = 0; $i -lt $extra.Count; $i++) {
+        if ([string]$arguments[10 + $i] -cne [string]$extra[$i]) { return $false }
+    }
     return (
         [string]$arguments[1] -ceq '-NoProfile' -and
         [string]$arguments[2] -ceq '-ExecutionPolicy' -and
@@ -2166,7 +2279,8 @@ function Start-OutOfTaskJobPowerShell {
         [Parameter(Mandatory)] [string] $HostPath,
         [Parameter(Mandatory)] [string[]] $ArgumentList,
         [Parameter(Mandatory)] [string] $Name,
-        [switch] $VisibleTerminal
+        [switch] $VisibleTerminal,
+        [hashtable] $EnvironmentOverrides = @{}
     )
 
     # A direct Start-Process child remains in Task Scheduler's job and can be
@@ -2194,6 +2308,9 @@ function Start-OutOfTaskJobPowerShell {
     $commandLine = $commandParts -join ' '
     $environment = New-Object 'System.Collections.Generic.List[string]'
     $processEnvironment = [Environment]::GetEnvironmentVariables('Process')
+    foreach ($name in $EnvironmentOverrides.Keys) {
+        $processEnvironment[$name] = $EnvironmentOverrides[$name]
+    }
     foreach ($environmentKey in @($processEnvironment.Keys | Sort-Object)) {
         $environmentName = [string]$environmentKey
         $environmentValue = [string]$processEnvironment[$environmentKey]
@@ -3254,6 +3371,20 @@ else {
     if ($null -eq $configuration.driver_containment) {
         throw 'supervisor configuration has no driver_containment object'
     }
+    $indexedWatchers = @{}
+    if ($env:WD_SUPERVISED_WAKE_CONTEXT_PATH -or $env:WD_SUPERVISED_WAKE_CONTEXT_SHA256) {
+        if (-not $BridgeWorkersOnly -or $sourceRehearsal) {
+            throw 'Indexed supervisor wake requires the deployed Limited bootstrap'
+        }
+        foreach ($relative in 'Invoke-WdBridgePython.ps1', 'tools-bootstrap/tools/wd_wake_guard.ps1',
+            'tools-bootstrap/tools/wd_wake_waiter_lease.ps1') {
+            Assert-SupervisorBundleFileIntegrity -RelativePath $relative
+        }
+        . (Join-Path $PSScriptRoot 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1')
+        $indexedWatchers = Get-WdSupervisorIndexedWatchers `
+            -ContextPath $env:WD_SUPERVISED_WAKE_CONTEXT_PATH `
+            -ContextSha256 $env:WD_SUPERVISED_WAKE_CONTEXT_SHA256 -Agents $watcherAgents
+    }
     $driver = $configuration.driver_containment
     Invoke-WdReconciliationUnderDriverHold `
         -Driver $driver `
@@ -3298,13 +3429,13 @@ else {
                                 -ExpectedExecutable $powerShellHost `
                                 -ScriptPath $watcherScript `
                                 -Agent $agent `
-                                -RuntimeRoot $runtimeRoot
+                                -RuntimeRoot $runtimeRoot -Indexed $indexedWatchers[$agent]
                         }
                 )
                 $replaceableAgentWatchers = @(
                     $allAgentWatchers |
                         Where-Object {
-                            Test-WdReplaceableStaleWatcherProcess `
+                            -not $indexedWatchers.ContainsKey($agent) -and (Test-WdReplaceableStaleWatcherProcess `
                                 -Process $_ `
                                 -ExpectedExecutable $powerShellHost `
                                 -CurrentScriptPath $watcherScript `
@@ -3312,7 +3443,7 @@ else {
                                 -RuntimeRoot $runtimeRoot `
                                 -BundleParent $watcherBundleParent `
                                 -SourceRepositoryRoot $watcherSourceRepository `
-                                -GitExecutable $watcherGitExecutable
+                                -GitExecutable $watcherGitExecutable)
                         }
                 )
                 $watcherConflictPath = Join-Path `
@@ -3350,6 +3481,12 @@ else {
                     }
                 }
                 if ($watcherDisposition -ceq 'current') {
+                    if (-not $Apply -and $indexedWatchers.ContainsKey($agent) -and
+                        -not (Test-WdSupervisorIndexedWatcherReady -ProcessId $exactAgentWatchers[0].ProcessId `
+                            -Agent $agent -Indexed $indexedWatchers[$agent])) {
+                        $watcherConflictMessages.Add("watcher:$agent indexed readiness unavailable")
+                        continue
+                    }
                     $watcherPlans.Add([pscustomobject]@{
                         agent = $agent
                         action = 'current'
@@ -3472,30 +3609,21 @@ else {
                 } `
                 -LaunchAction {
                     param($plan)
-                    $watcherArguments = @(
-                        '-NoProfile',
-                        '-ExecutionPolicy', 'Bypass',
-                        '-File', $watcherScript,
-                        '-Agent', ([string]$plan.agent),
-                        '-RuntimeRoot', $runtimeRoot
-                    )
                     Assert-SupervisorBundleFileIntegrity `
                         -RelativePath $watcherRelative
                     foreach ($watcherDependency in $watcherDependencies) {
                         Assert-SupervisorBundleFileIntegrity `
                             -RelativePath $watcherDependency
                     }
-                    Invoke-WithChildIdentity ([string]$plan.agent) $runtimeRoot {
-                        Start-OutOfTaskJobPowerShell `
-                            $powerShellHost `
-                            $watcherArguments `
-                            "watcher:$($plan.agent)"
-                    }
+                    Start-WdSupervisorWatcherProcess -HostPath $powerShellHost -ScriptPath $watcherScript `
+                        -Agent $plan.agent -RuntimeRoot $runtimeRoot -BundleRoot $PSScriptRoot `
+                        -Indexed $indexedWatchers[$plan.agent]
                 }
             if (-not $watcherPlanExecuted) {
                 return
             }
             if ($Apply) {
+                $watcherStartup = [Diagnostics.Stopwatch]::StartNew()
                 Start-Sleep -Milliseconds 500
                 $verifiedWatcherProcesses = @(
                     Get-CimInstance Win32_Process -ErrorAction Stop |
@@ -3521,7 +3649,7 @@ else {
                                     -ExpectedExecutable $powerShellHost `
                                     -ScriptPath $watcherScript `
                                     -Agent $agent `
-                                    -RuntimeRoot $runtimeRoot
+                                    -RuntimeRoot $runtimeRoot -Indexed $indexedWatchers[$agent]
                             }
                     )
                     if ($agent -ceq 'codex-lead-1') {
@@ -3553,6 +3681,22 @@ else {
                             "$($allVerifiedAgentWatchers.Count) exact=" +
                             "$($exactVerifiedAgentWatchers.Count) pids=$ids"
                         )
+                    }
+                    elseif ($indexedWatchers.ContainsKey($agent)) {
+                        $watcherPid = [int]$exactVerifiedAgentWatchers[0].ProcessId
+                        $ready = $false
+                        do {
+                            $ready = Test-WdSupervisorIndexedWatcherReady -ProcessId $watcherPid `
+                                -Agent $agent -Indexed $indexedWatchers[$agent]
+                            if (-not $ready -and $watcherStartup.ElapsedMilliseconds -lt 10000) {
+                                Start-Sleep -Milliseconds 50
+                            }
+                        } while (-not $ready -and $watcherStartup.ElapsedMilliseconds -lt 10000)
+                        if ($ready) {
+                            $actions.Add("VERIFIED indexed watcher:$agent pid=$watcherPid")
+                        } else {
+                            $watcherConflictMessages.Add("watcher:$agent pid=$watcherPid indexed readiness unavailable")
+                        }
                     }
                     else {
                         $actions.Add(

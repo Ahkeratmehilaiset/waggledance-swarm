@@ -63,6 +63,7 @@ def indexed_watcher(tmp_path):
         "if ($args[0] -cne 'tools/wd_wake_dispatch_read.py') { throw 'Unexpected test tool' }\n"
         "$dispatch = @($args | Select-Object -Skip 1)\n"
         "$wire = & $env:FIXTURE_PYTHON -B $env:FIXTURE_DISPATCH @dispatch\n"
+        "if ($env:FIXTURE_STOP_AFTER_READ -and $LASTEXITCODE -eq 0) { [IO.File]::WriteAllText($env:FIXTURE_STOP_AFTER_READ, '') }\n"
         "if ($env:FIXTURE_ROW_OFFSET -and $LASTEXITCODE -eq 0) {\n"
         "    $options = @{}\n"
         "    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $options.DateKind = 'String' }\n"
@@ -127,6 +128,7 @@ def indexed_watcher(tmp_path):
 
 
 def _advance_indexed_watcher(fleet, log):
+    from tools.wd_wake_first_publication import _write_state
     from tools.wd_wake_offline_index import publish
 
     publication = publish(fleet / 'wake-index/index.sqlite', log, fleet / 'wake-log-generation.json')
@@ -135,9 +137,135 @@ def _advance_indexed_watcher(fleet, log):
         'generation': publication.boundary.log.generation,
         'publisher_pid': os.getpid(), 'state': 'ready', 'boundary': asdict(publication.boundary),
     }
-    pending = fleet / 'wake-index/fixture-state.tmp'
-    pending.write_text(json.dumps(state), encoding='ascii')
-    pending.replace(fleet / 'wake-index/state.json')
+    _write_state(fleet / 'wake-index', state)
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('change_generation', [False, True])
+def test_cold_watcher_retains_baseline_until_first_publication(ps, indexed_watcher, change_generation):
+    from tools.wd_wake_first_publication import _write_state
+
+    options, environment, log, fleet, lane, ready, marker = indexed_watcher
+    options = list(options)
+    start_arg = options.index('-StartLineCount')
+    del options[start_arg:start_arg + 2]
+    first_row, request = log.read_bytes().splitlines(keepends=True)
+    log.write_bytes(first_row)
+    fleet_path = fleet / 'wake-fleet.json'
+    record = json.loads(fleet_path.read_bytes())
+    record['index_publication'] = 'wd.wake-index-state.v1'
+    fleet_path.write_text(json.dumps(record), encoding='utf-8')
+    index = fleet / 'wake-index'
+    state = json.loads((index / 'state.json').read_bytes())
+    state.pop('boundary')
+    state['state'] = 'building'
+    _write_state(index, state)
+    with subprocess.Popen([ps, *options], env=environment, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as process:
+        try:
+            lease = lane / 'wake-waiter-lease.json'
+            until = time.monotonic() + 10
+            while not lease.exists() and process.poll() is None and time.monotonic() < until:
+                time.sleep(0.02)
+            assert lease.exists() and not ready.exists()
+            baseline = json.loads(lease.read_bytes())['cursor']
+            assert baseline and baseline['offset'] == len(first_row)
+            with log.open('ab') as stream:
+                stream.write(request)
+            if change_generation:
+                generation = fleet / 'wake-log-generation.json'
+                generation.write_text(json.dumps({'generation': 'e' * 32}), encoding='ascii')
+                state['generation'] = 'e' * 32
+                _write_state(index, state)
+            else:
+                _advance_indexed_watcher(fleet, log)
+            stdout, stderr = process.communicate(timeout=15)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+    if change_generation:
+        assert process.returncode != 0 and 'does not belong to this fleet run' in (stdout + stderr)
+        assert not ready.exists() and not marker.exists()
+    else:
+        assert process.returncode == 0, stdout + stderr
+        assert ready.exists()
+        observed = json.loads(marker.read_text(encoding='utf-8-sig'))
+        assert observed['correlation_complete']
+        assert [row['request_id'] for row in observed['requests']] == ['request-exact']
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize("case", ["append", "rotation", "wrong-pin", "missing-pin", "truncated"])
+def test_indexed_watcher_reads_request_between_publication_and_start(ps, indexed_watcher, case):
+    options, environment, log, fleet, _, ready, marker = indexed_watcher
+    start = options.index('-StartLineCount')
+    del options[start:start + 2]
+    first = json.loads((fleet / 'wake-index/state.json').read_bytes())['boundary']['log']
+    path = fleet / 'wake-fleet.json'
+    record = json.loads(path.read_bytes())
+    record['index_publication'] = 'wd.wake-index-state.v1'
+    record['startup_cursor'] = {'offset': first['offset'], 'file_identity': first['file_identity'], 'generation': None}
+    path.write_text(json.dumps(record), encoding='ascii')
+    if case != "missing-pin":
+        options += ["-WakeFleetRecordSha256", hashlib.sha256(path.read_bytes()).hexdigest()]
+    _advance_indexed_watcher(fleet, log)
+    if case == "rotation":
+        log.rename(log.with_suffix(".old"))
+        log.write_bytes(log.with_suffix(".old").read_bytes())
+    elif case == "truncated":
+        log.write_bytes(b"")
+    elif case == "wrong-pin":
+        path.write_bytes(path.read_bytes() + b" ")
+    proc = subprocess.run([ps, *options], env=environment, capture_output=True, text=True, timeout=20)
+    if case != "append":
+        error = {"wrong-pin": "SHA-256 mismatch", "missing-pin": "requires a pinned fleet record"}.get(
+            case, "does not match the canonical log"
+        )
+        assert proc.returncode != 0 and error in proc.stderr
+        assert not ready.exists() and not marker.exists()
+        return
+    assert proc.returncode == 0, proc.stderr
+    assert ready.exists() and marker.exists()
+    assert json.loads(marker.read_text(encoding='utf-8-sig'))['requests'][0]['request_id'] == 'request-exact'
+    ready.unlink()
+    marker.unlink()
+    proc = subprocess.run([ps, *options], env=environment, capture_output=True, text=True, timeout=20)
+    assert proc.returncode == 0, proc.stderr
+    assert ready.exists() and not marker.exists()
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_pinned_watcher_starts_with_an_incomplete_first_request(ps, indexed_watcher):
+    from tools.wd_wake_first_publication import publish_first
+
+    options, environment, log, fleet, lane, ready, marker = indexed_watcher
+    start = options.index('-StartLineCount')
+    del options[start:start + 2]
+    request = log.read_bytes().splitlines()[-1]
+    (fleet / 'wake-index').rename(fleet / 'previous-fixture-index')
+    log.write_bytes(b'')
+    boundary = publish_first(fleet, log)['boundary']['log']
+    fleet_file = fleet / 'wake-fleet.json'
+    record = json.loads(fleet_file.read_bytes())
+    record['index_publication'] = 'wd.wake-index-state.v1'
+    record['startup_cursor'] = {'offset': 0, 'file_identity': boundary['file_identity'], 'generation': None}
+    fleet_file.write_text(json.dumps(record), encoding='ascii')
+    options += ['-WakeFleetRecordSha256', hashlib.sha256(fleet_file.read_bytes()).hexdigest()]
+    log.write_bytes(request)
+    result = subprocess.run([ps, *options], env=environment, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert ready.exists() and not marker.exists()
+    assert json.loads((lane / 'wake-waiter-lease.json').read_bytes())['cursor']['offset'] == 0
+    with log.open('ab') as stream:
+        stream.write(b'\n')
+    _advance_indexed_watcher(fleet, log)
+    result = subprocess.run([ps, *options], env=environment, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(marker.read_text(encoding='utf-8-sig'))['requests'][0]['request_id'] == 'request-exact'
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
@@ -195,6 +323,21 @@ def test_indexed_watcher_holds_unverified_requests(ps, indexed_watcher, case, er
     assert result.returncode != 0 and error in result.stderr, result.stdout + result.stderr
     assert not marker.exists()
     assert log.read_bytes() == canonical
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_indexed_watcher_retires_when_fleet_stops_during_read(ps, indexed_watcher):
+    options, environment, log, fleet, lane, _, marker = indexed_watcher
+    _advance_indexed_watcher(fleet, log)
+    stop = fleet / ('wake-stop-' + hashlib.sha256(fleet.name.encode()).hexdigest().upper())
+    environment['FIXTURE_STOP_AFTER_READ'] = str(stop)
+    result = subprocess.run([ps, *options, '-WakeReadBudgetMilliseconds', '8000'],
+                            env=environment, capture_output=True, text=True, timeout=15)
+    assert stop.exists()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not marker.exists()
+    assert json.loads((lane / 'wake-waiter-lease.json').read_text())['state'] == 'ended'
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')

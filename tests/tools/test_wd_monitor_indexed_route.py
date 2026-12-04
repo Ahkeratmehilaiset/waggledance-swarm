@@ -120,6 +120,7 @@ class Rig:
 
     def cover(self):
         """Publish the index over the whole log, as the following publisher does."""
+        from tools.wd_wake_first_publication import _write_state
         from tools.wd_wake_offline_index import publish
 
         publication = publish(self.fleet / 'wake-index/index.sqlite', self.log, self.fleet / 'wake-log-generation.json')
@@ -128,9 +129,7 @@ class Rig:
             'generation': publication.boundary.log.generation,
             'publisher_pid': os.getpid(), 'state': 'ready', 'boundary': asdict(publication.boundary),
         }
-        pending = self.fleet / 'wake-index/fixture-state.tmp'
-        pending.write_text(json.dumps(state), encoding='ascii')
-        pending.replace(self.fleet / 'wake-index/state.json')
+        _write_state(self.fleet / 'wake-index', state)
 
     def end_run(self):
         (self.fleet / ('wake-stop-' + hashlib.sha256(self.fleet.name.encode()).hexdigest().upper())).touch()

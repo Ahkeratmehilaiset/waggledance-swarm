@@ -355,6 +355,8 @@ def _stage_machine(ps, root, env):
     readers.mkdir(parents=True)
     for name in ("BridgeLogReader.ps1", "BridgeIncrementalReader.ps1"):
         shutil.copyfile(ROOT / ".agent-bridge/bin" / name, readers / name)
+    # This fixture exercises the supervised fallback with a pre-cursor Monitor.
+    (readers / "Monitor-AgentBridge.ps1").write_text("param([string]$Agent)\n", encoding="utf-8")
 
     workers = _read(REBOOT / "wd-worker-lanes.json")
     workers["enabled"] = False
@@ -458,7 +460,7 @@ def test_generated_limited_auto_pairs_real_restore_peer_before_reconcile(ps, tmp
     assert report["error"] is None, (report, result.stdout, result.stderr)
     assert report["child_exit"] == 0
     assert _read(machine / "child-native-pins.json") == {
-        "FleetRecordSha256": sent["fleet_sha256"], "LogGeneration": generation,
+        "FleetRecordSha256": sent["fleet_sha256"], "LogGeneration": generation, "NativeMonitorAgents": [],
     }
     ack = _read(machine / "child-ack.json")
     apply = _read(machine / "reconcile-APPLY.json")

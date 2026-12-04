@@ -340,12 +340,13 @@ function Get-FixtureCacheHashes {
 # after_call returns; $FixtureHook.replace answers every page from replace_from on instead of the reader.
 DELTA_WRAPPER = _Code(r"""
 function Read-BridgeEventDelta {
-    param([AllowNull()][AllowEmptyString()][string]$Path,[AllowNull()]$Cursor=$null,[int64]$MaxBytes=4194304,[int]$MaxRows=10000)
+    param([AllowNull()][AllowEmptyString()][string]$Path,[AllowNull()]$Cursor=$null,[int64]$MaxBytes=4194304,
+        [int]$MaxRows=10000,[switch]$RequireGeneration)
     $FixtureHook.calls++
     if ($FixtureHook.ContainsKey('replace') -and $FixtureHook.calls -ge $FixtureHook.replace_from) {
         return (& $FixtureHook.replace $Path $Cursor)
     }
-    $page=& $FixtureOriginalDelta -Path $Path -Cursor $Cursor -MaxBytes $MaxBytes -MaxRows $MaxRows
+    $page=& $FixtureOriginalDelta -Path $Path -Cursor $Cursor -MaxBytes $MaxBytes -MaxRows $MaxRows -RequireGeneration:$RequireGeneration
     if ($FixtureHook.ContainsKey('after') -and $FixtureHook.calls -eq $FixtureHook.after_call) { [void](& $FixtureHook.after) }
     return $page
 }
@@ -356,8 +357,9 @@ def _small_pages(rows, page_bytes=67108864):
     # Read-BridgeReplyIndex has no page-size parameter; this case-scoped wrapper forces small real pages.
     return _Code(r"""
 function Read-BridgeReplyIndexPages {
-    param([string]$Path,$Cursor=$null,[int64]$MaxBytes=268435456,[int]$PageBytes=67108864,[int]$PageRows=100000)
-    & $FixtureOriginalPages -Path $Path -Cursor $Cursor -MaxBytes $MaxBytes -PageBytes %d -PageRows %d
+    param([string]$Path,$Cursor=$null,[int64]$MaxBytes=(Get-BridgeReplySnapshotMaxBytes),[int]$PageBytes=67108864,
+        [int]$PageRows=100000,[switch]$RequireGeneration)
+    & $FixtureOriginalPages -Path $Path -Cursor $Cursor -MaxBytes $MaxBytes -PageBytes %d -PageRows %d -RequireGeneration:$RequireGeneration
 }
 """ % (page_bytes, rows))
 
@@ -581,6 +583,37 @@ $FixtureHook=@{calls=0;after_call=1;after={ Remove-FixtureFile %%GEN%% }}
 $pages=Read-BridgeReplyIndexPages -Path %%LOG%% -PageRows 3
 [ordered]@{pages=(ConvertTo-FixtureSummary $pages)}
 """,
+    'generation_required': r"""
+$legacy=Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%CACHE%%
+$strictMissing=Invoke-FixtureIndex { Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%CACHE%% -RequireGeneration }
+Set-FixtureGeneration %%GEN%% 'gen-a'
+$strict=Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%CACHE%% -RequireGeneration
+$FixtureHook=@{calls=0;after_call=1;after={ Remove-FixtureFile %%GEN%% }}
+%%DELTA_WRAPPER%%
+$removed=Read-BridgeReplyIndexPages -Path %%LOG%% -PageRows 3 -RequireGeneration
+[ordered]@{legacy=(ConvertTo-FixtureSummary $legacy);missing=$strictMissing;
+    strict=(ConvertTo-FixtureSummary $strict);removed=(ConvertTo-FixtureSummary $removed)}
+""",
+    'canonical_byte_ceiling': r"""
+$FixtureHook=@{calls=0;replace_from=1;replace={
+    $cursor=[pscustomobject]@{offset=$FixtureLength;file_identity='fixture';generation=$null}
+    [pscustomobject]@{status='OK';reason='fixture';rows=@();candidate_cursor=$cursor;snapshot_length=$FixtureLength}
+}}
+%%DELTA_WRAPPER%%
+$FixtureLength=256MB+1L
+$aboveOld=Read-BridgeReplyIndexPages -Path %%LOG%%
+$FixtureLength=1GB+1L
+$aboveNew=Read-BridgeReplyIndexPages -Path %%LOG%%
+$stream=[IO.MemoryStream]::new([byte[]]@(1))
+try {
+    try { $null=Get-BridgeReplyStreamPrefixHash -Stream $stream -Length (256MB+1L) }
+    catch { $oldPrefix=$_.Exception.Message }
+    try { $null=Get-BridgeReplyStreamPrefixHash -Stream $stream -Length (1GB+1L) }
+    catch { $newPrefix=$_.Exception.Message }
+} finally { $stream.Dispose() }
+[ordered]@{above_old=(ConvertTo-FixtureSummary $aboveOld);above_new=(ConvertTo-FixtureSummary $aboveNew);
+    old_prefix=$oldPrefix;new_prefix=$newPrefix;cache_max=Get-BridgeReplyCacheMaxBytes}
+""",
     'generation_changed_on_warm_cache': r"""
 %%PAGES2%%
 $first=Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%CACHE%%
@@ -668,6 +701,8 @@ def small(ps, tmp_path_factory):
             base, 1, None, {'ROTATED': (base + _jsonl([_filler(seq) for seq in range(10, 16)])).decode('ascii')}),
         'generation_changed_between_pages': (base, 2, 'gen-a', {}),
         'generation_removed_between_pages': (base, 1, 'gen-a', {}),
+        'generation_required': (base, 1, None, {}),
+        'canonical_byte_ceiling': (base, 1, None, {}),
         'generation_changed_on_warm_cache': (base, 1, 'gen-a', {}),
         'no_progress': (base, 1, None, {}),
         'null_cursor_after_first_page': (base, 1, None, {}),
@@ -884,6 +919,28 @@ def test_changed_generation_is_refused(small, case):
         second = _completed(value['second'])
         assert (second['cache_status'], second['generation']) == ('rebuilt', 'gen-b')
         assert _keys(second) == _keys(value['reference']) == BASE
+
+
+def test_required_generation_refuses_missing_or_removed_sidecar(small):
+    value = _value(small, 'generation_required')
+    assert _keys(value['legacy']) == BASE
+    assert value['legacy']['generation'] is None
+    assert value['missing']['threw']
+    assert 'generation_required' in value['missing']['error']
+    assert _keys(value['strict']) == BASE
+    assert (value['strict']['cache_status'], value['strict']['generation']) == ('rebuilt', 'gen-a')
+    assert (value['removed']['status'], value['removed']['reason']) == ('BLOCKED', 'generation_required')
+    assert not _keys(value['removed'])
+
+
+def test_snapshot_and_stream_hash_admit_past_the_old_byte_limit(small):
+    value = _value(small, 'canonical_byte_ceiling')
+    assert value['above_old']['status'] == 'OK'
+    assert value['above_old']['offset'] == 256 * 1024**2 + 1
+    assert (value['above_new']['status'], value['above_new']['reason']) == ('BLOCKED', 'snapshot_exceeds_bounds')
+    assert value['old_prefix'] == 'Canonical prefix truncated during index verification'
+    assert value['new_prefix'] == 'Reply index prefix exceeds bounds'
+    assert value['cache_max'] == 128 * 1024**2
 
 
 def test_page_without_progress_is_blocked_and_the_index_throws(small):

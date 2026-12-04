@@ -3,7 +3,7 @@
 
 The index is derived. A single writer validates and indexes an append-only
 capture; readers seek only the selected evidence in the canonical capture.
-The capture needs a matching generation record and must be at most 256 MiB.
+The capture needs a matching generation record and must be at most 1 GiB.
 The index and its queue capture provide evidence only. They authorize no
 wake or reply.
 """
@@ -41,7 +41,7 @@ from waggledance.core.bridge_log_reader import (
 from waggledance.core.bridge_request_contract import _CONFLICT, field, request_content
 
 
-MAX_LOG_BYTES = 256 * 1024**2
+MAX_LOG_BYTES = 1024**3
 SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 MAX_ROW_BYTES = 2 * 1024**2
 MAX_EVIDENCE_ROWS = 1024

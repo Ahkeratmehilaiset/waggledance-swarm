@@ -7,6 +7,7 @@ wrapper. The log is a temporary file; no live bridge row is read or written.
 """
 import hashlib
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -23,6 +24,7 @@ from test_wd_reboot_bundle import LANE_TEST_SHELLS, ROOT
 pytestmark = pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed lane monitor')
 
 AGENT = 'fable-5'
+FALLBACK = 'indexed route fallback, ordinary delivery'
 GENERATION = 'd' * 32
 PINNED = ('tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1',
           'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1',
@@ -45,6 +47,14 @@ CONTROL = {
     'task_id': 'fixture/indexed-monitor', 'message': '', 'ts_utc': '2026-12-04T11:00:01Z',
     'payload': {'notification': 'informational'},
 }
+
+
+
+def said(errors, text):
+    """The host wraps and colours long error lines; compare without white space and colour codes."""
+    plain = re.sub(r'\x1b\[[0-9;]*m', '', errors)
+    plain = re.sub(r'\|', '', plain)
+    return re.sub(r'\s+', '', text) in re.sub(r'\s+', '', plain)
 
 
 class Rig:
@@ -130,6 +140,25 @@ class Rig:
             'publisher_pid': os.getpid(), 'state': 'ready', 'boundary': asdict(publication.boundary),
         }
         _write_state(self.fleet / 'wake-index', state)
+
+    def pin_startup(self, ps, change=None):
+        """Write a fleet record with the startup cursor at the log's current end; return its SHA-256."""
+        reader = self.bundle / 'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1'
+        script = (f". '{reader}'; (Read-BridgeEventTail -Path '{self.log}' -MaxLines 1).candidate_cursor"
+                  " | ConvertTo-Json -Compress")
+        done = subprocess.run([ps, '-NoProfile', '-NonInteractive', '-Command', script],
+                              capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        cursor = json.loads(done.stdout)
+        if change:
+            change(cursor)
+        data = json.dumps({
+            'schema': 'wd.wake-fleet.v1', 'fleet_run_id': self.fleet.name,
+            'index_publication': 'wd.wake-index-state.v1', 'startup_cursor': cursor,
+            'lanes': [{'agent': AGENT, 'folder': str(self.lane)}],
+        }).encode('utf-8')
+        (self.fleet / 'wake-fleet.json').write_bytes(data)
+        return hashlib.sha256(data).hexdigest()
 
     def end_run(self):
         (self.fleet / ('wake-stop-' + hashlib.sha256(self.fleet.name.encode()).hexdigest().upper())).touch()
@@ -278,17 +307,10 @@ def test_an_uncovered_page_stays_unconsumed_and_is_delivered_by_the_next_monitor
     rig.append(REQUEST, CONTROL)
     canonical = rig.log.read_bytes()
     code, rows, errors = rig.run(ps, '-MaxIterations', '1', '-WakeReadBudgetMilliseconds', '200',
-                                 '-WakeHoldLimitMilliseconds', '0')
-    assert code != 0 and 'indexed request unavailable: deadline reached' in errors, errors
-    assert rows == [CONTROL]
+                                 '-WakeHoldLimitMilliseconds', '60000')
+    assert code == 0, errors
+    assert rows == [CONTROL] and FALLBACK not in errors
     assert not rig.cursor.exists() and rig.lease() == 'ended' and rig.log.read_bytes() == canonical
-
-    # The hold limit bounds how long one page may wait before the monitor ends by itself.
-    began = time.monotonic()
-    code, rows, errors = rig.run(ps, '-WakeReadBudgetMilliseconds', '200', '-WakeHoldLimitMilliseconds', '900')
-    waited = time.monotonic() - began
-    assert code != 0 and 'indexed request unavailable: deadline reached' in errors, errors
-    assert rows == [CONTROL] and not rig.cursor.exists() and waited >= 0.9
 
     # The next monitor starts from the same saved position: nothing was lost with the page.
     rig.cover()
@@ -299,19 +321,62 @@ def test_an_uncovered_page_stays_unconsumed_and_is_delivered_by_the_next_monitor
 
 
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_a_request_the_index_does_not_cover_in_time_is_printed_the_ordinary_way(ps, rig):
+    rig.append(REQUEST, CONTROL)
+    running = Running(rig, ps, '-WakeReadBudgetMilliseconds', '200', '-WakeHoldLimitMilliseconds', '900')
+    try:
+        assert running.wait(lambda: len(running.rows) >= 2)
+        waited = running.rows[1][0] - running.rows[0][0]
+    finally:
+        code, rows, errors = running.end()
+    assert code == 0, errors
+    assert rows == [CONTROL, REQUEST] and rig.cursor.exists()
+    assert waited >= 0.5, waited
+    assert FALLBACK + ': request request-exact: the index did not cover it within 900 ms' in errors, errors
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('case,error', [
+    ('past-cover', 'indexed request is outside the observed log prefix'),
+    ('other-event', 'referenced canonical row changed'),
+    ('other-evidence', 'evidence conflicts with the canonical request observation'),
+])
+def test_what_the_index_cannot_stand_behind_is_printed_the_ordinary_way(ps, rig, case, error):
+    rig.append(REQUEST)
+    expected = REQUEST
+    options = ['-MaxIterations', '1']
+    if case == 'past-cover':
+        rig.cover()
+        rig.environment['FIXTURE_ROW_OFFSET'] = str(rig.log.stat().st_size)
+    elif case == 'other-event':
+        # The index knows a request with this id and revision, but the log row is another event.
+        rig.cover()
+        changed = dict(REQUEST, payload=dict(REQUEST['payload'], nonce='another'))
+        rig.log.write_bytes(b'{"type":"fixture"}\n' + json.dumps(changed).encode('ascii') + b'\n')
+        expected = changed
+    elif case == 'other-evidence':
+        # A reader answer about the same id whose event is not the row this monitor read.
+        rig.cover()
+        rig.environment['FIXTURE_OTHER_NONCE'] = '1'
+    canonical = rig.log.read_bytes()
+    code, rows, errors = rig.run(ps, *options)
+    assert code == 0, errors
+    assert FALLBACK in errors and error in errors, errors
+    assert rows == [expected] and rig.cursor.exists()
+    assert rig.log.read_bytes() == canonical
+    assert rig.lease() in (None, 'ended')
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
 @pytest.mark.parametrize('case,error', [
     ('generation', 'indexed log generation mismatch'),
     ('wrapper-pin', 'pin mismatch for Invoke-WdBridgePython.ps1'),
     ('contract-pin', 'pin mismatch for tools-bootstrap/.agent-bridge/bin/BridgeRequestContract.ps1'),
     ('anchor', 'manifest anchor mismatch'),
-    ('past-cover', 'indexed request is outside the observed log prefix'),
-    ('other-event', 'referenced canonical row changed'),
-    ('other-evidence', 'evidence conflicts with the canonical request observation'),
-    ('dashboard', 'needs the agent inbox'),
+    ('unpinned-startup', 'The startup cursor requires a pinned fleet record'),
 ])
-def test_what_the_index_cannot_stand_behind_ends_the_monitor(ps, rig, case, error):
+def test_inputs_that_cannot_be_trusted_keep_the_route_from_starting(ps, rig, case, error):
     rig.append(REQUEST)
-    options = ['-MaxIterations', '1']
     if case == 'generation':
         rig.indexed[rig.indexed.index('-WakeLogGeneration') + 1] = 'e' * 32
     elif case == 'wrapper-pin':
@@ -322,45 +387,115 @@ def test_what_the_index_cannot_stand_behind_ends_the_monitor(ps, rig, case, erro
             stream.write('# changed\n')
     elif case == 'anchor':
         rig.environment['WD_REBOOT_EXPECTED_MANIFEST_HASH'] = '0' * 64
-    elif case == 'past-cover':
-        rig.cover()
-        rig.environment['FIXTURE_ROW_OFFSET'] = str(rig.log.stat().st_size)
-    elif case == 'other-event':
-        # The index knows a request with this id and revision, but the log row is another event.
-        rig.cover()
-        changed = dict(REQUEST, payload=dict(REQUEST['payload'], nonce='another'))
-        rig.log.write_bytes(b'{"type":"fixture"}\n' + json.dumps(changed).encode('ascii') + b'\n')
-    elif case == 'other-evidence':
-        # A reader answer about the same id whose event is not the row this monitor read.
-        rig.cover()
-        rig.environment['FIXTURE_OTHER_NONCE'] = '1'
-    elif case == 'dashboard':
-        rig.inbox.remove('-TargetedOnly')
-    canonical = rig.log.read_bytes()
-    code, rows, errors = rig.run(ps, *options)
-    assert code != 0 and error in errors, (rows, errors)
-    assert rows == [] and not rig.cursor.exists()
-    assert rig.log.read_bytes() == canonical
+    elif case == 'unpinned-startup':
+        # A fleet record with a startup cursor, but no hash passed to bind it.
+        rig.pin_startup(ps)
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1')
+    assert code != 0 and said(errors, 'indexed route cannot start') and said(errors, error), errors
+    assert rows == [] and not rig.cursor.exists() and FALLBACK not in errors
     assert rig.lease() in (None, 'ended')
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_three_uncovered_requests_in_a_row_set_the_index_aside(ps, rig):
+    first, second, third, fourth = (dict(REQUEST, request_id=f'request-{n}', request_digest=str(n) * 64)
+                                    for n in range(1, 5))
+    rig.append(first)
+    running = Running(rig, ps, '-WakeReadBudgetMilliseconds', '100', '-WakeHoldLimitMilliseconds', '300')
+    try:
+        for count, event in ((1, second), (2, third), (3, fourth)):
+            assert running.wait(lambda: len(running.rows) >= count)
+            rig.append(event)
+        assert running.wait(lambda: len(running.rows) >= 4)
+    finally:
+        code, rows, errors = running.end()
+    assert code == 0, errors
+    assert rows == [first, second, third, fourth]
+    assert errors.count('the index did not cover it within 300 ms') == 3, errors
+    assert 'index set aside for this monitor after 3 requests in a row' in errors
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_the_indexed_route_needs_the_agent_inbox(ps, rig):
+    rig.append(REQUEST)
+    rig.inbox.remove('-TargetedOnly')
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1')
+    assert code != 0 and 'needs the agent inbox' in errors, errors
+    assert rows == [] and not rig.cursor.exists()
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_a_pinned_startup_cursor_delivers_what_came_before_the_monitor(ps, rig):
+    early = dict(CONTROL, message='before the fleet start')
+    rig.append(early)
+    sha = rig.pin_startup(ps)
+    second = dict(REQUEST, request_id='request-second', request_digest='b' * 64)
+    rig.append(REQUEST, second)
+    rig.cover()
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1', '-WakeFleetRecordSha256', sha)
+    assert code == 0, errors
+    assert rows == [REQUEST, second] and FALLBACK not in errors
+    # Saved progress on the same log after the startup cursor is kept.
+    third = dict(REQUEST, request_id='request-third', request_digest='c' * 64)
+    rig.append(third)
+    rig.cover()
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1', '-WakeFleetRecordSha256', sha)
+    assert code == 0, errors
+    assert rows == [third]
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+def test_progress_saved_before_the_fleet_start_gives_way_to_the_startup_cursor(ps, rig):
+    early = dict(CONTROL, message='seen by an earlier monitor')
+    rig.append(early)
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1', indexed=False)
+    assert code == 0 and rows == [early] and rig.cursor.exists(), errors
+    rig.append(dict(CONTROL, message='before the fleet start'))
+    sha = rig.pin_startup(ps)
+    rig.append(REQUEST)
+    rig.cover()
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1', '-WakeFleetRecordSha256', sha)
+    assert code == 0, errors
+    assert rows == [REQUEST] and FALLBACK not in errors
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('case,error', [
+    ('hash', 'Fleet record SHA-256 mismatch'),
+    ('past-end', 'pinned startup cursor does not match the canonical log'),
+    ('inside-row', 'pinned startup cursor does not match the canonical log: cursor_not_lf_boundary'),
+])
+def test_a_startup_cursor_that_cannot_be_bound_keeps_the_route_from_starting(ps, rig, case, error):
+    moves = {'past-end': 10 ** 6, 'inside-row': 5}
+    change = (lambda cursor: cursor.update(offset=cursor['offset'] + moves[case])) if case in moves else None
+    sha = rig.pin_startup(ps, change)
+    rig.append(REQUEST)
+    rig.cover()
+    if case == 'hash':
+        sha = '0' * 64
+    code, rows, errors = rig.run(ps, '-MaxIterations', '1', '-WakeFleetRecordSha256', sha)
+    assert code != 0 and said(errors, 'indexed route cannot start') and said(errors, error), errors
+    assert rows == [] and not rig.cursor.exists() and rig.lease() in (None, 'ended')
 
 
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
 def test_one_waiter_per_lane_and_a_fleet_end_ends_a_waiting_monitor(ps, rig):
     rig.append(REQUEST)
-    running = Running(rig, ps)
+    running = Running(rig, ps, '-WakeHoldLimitMilliseconds', '600000')
     try:
         assert running.wait(lambda: rig.lease() == 'waiting')
+        # A second monitor of the lane is no second owner: it does not start.
         code, rows, errors = rig.run(ps, '-MaxIterations', '1')
-        assert code != 0 and 'already has a waiter' in errors, errors
+        assert code != 0 and 'already has a waiter' in errors and FALLBACK not in errors, errors
         assert rows == [] and rig.lease() == 'waiting'
     finally:
         # The run ends while the first monitor waits inside a read for coverage.
         code, rows, errors = running.end()
     assert code == 0, errors
     assert rows == [] and not rig.cursor.exists() and rig.lease() == 'ended'
-    # A monitor of an ended run does not start.
+    # A monitor of an ended run ends quietly at once.
     code, rows, errors = rig.run(ps, '-MaxIterations', '1')
-    assert code != 0 and rows == [] and not rig.cursor.exists(), errors
+    assert code == 0 and rows == [] and FALLBACK not in errors, errors
 
 
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS)

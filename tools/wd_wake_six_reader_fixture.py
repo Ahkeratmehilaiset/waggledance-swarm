@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -311,15 +312,33 @@ def encode_jsonl_rows(rows: Iterable[Mapping[str, Any]]) -> bytes:
 
 
 def make_fixture_paths(base_dir: Path, generation_id: str = "fixture-six-reader-g1") -> FixturePaths:
-    """Create isolated offline fixture paths without touching runtime roots."""
+    """Reserve new fixture files and refuse any existing fixture path."""
     base_dir.mkdir(parents=True, exist_ok=True)
-    log = base_dir / "events.jsonl"
-    generation = base_dir / "generation.json"
-    generation.write_text(
-        json.dumps({"generation": generation_id}, ensure_ascii=False),
-        encoding="utf-8",
+    paths = FixturePaths(
+        index=base_dir / "index.sqlite",
+        log=base_dir / "events.jsonl",
+        generation=base_dir / "generation.json",
     )
-    return FixturePaths(index=base_dir / "index.sqlite", log=log, generation=generation)
+    owned_paths = (
+        paths.generation, paths.log, paths.index,
+        base_dir / "index.sqlite-journal",
+        base_dir / "index.sqlite-shm",
+        base_dir / "index.sqlite-wal",
+    )
+    for path in owned_paths:
+        if os.path.lexists(path):
+            raise FileExistsError(f"fixture path already exists: {path}")
+
+    # The generation file arbitrates concurrent fixture setup. Reserve the
+    # index exclusively before SQLite opens it. Callers create the log with xb.
+    with ExitStack() as cleanup:
+        with paths.generation.open("x", encoding="utf-8") as stream:
+            cleanup.callback(paths.generation.unlink, missing_ok=True)
+            paths.index.touch(exist_ok=False)
+            cleanup.callback(paths.index.unlink, missing_ok=True)
+            json.dump({"generation": generation_id}, stream, ensure_ascii=False)
+        cleanup.pop_all()
+    return paths
 
 
 def _lane_identity(lane: str) -> dict[str, str]:
@@ -737,7 +756,7 @@ def run_six_reader_benchmark(
         }
         for seq in range(filler_rows)
     ]
-    with paths.log.open("wb") as stream:
+    with paths.log.open("xb") as stream:
         stream.write(encode_jsonl_rows(requests))
         if filler:
             stream.write(encode_jsonl_rows(filler))
@@ -1080,19 +1099,20 @@ def run_control_and_failure_suite(work_dir: Path) -> dict[str, Any]:
         nonce="wrong-nonce-value",
         ts_utc="2026-12-03T12:16:30Z",
     )
-    paths.log.write_bytes(
-        encode_jsonl_rows(
-            (
-                prior_hold,
-                req,
-                repeated_delivery,
-                reminder_delivery,
-                replacement,
-                later_cancel,
-                wrong_nonce_reply,
+    with paths.log.open("xb") as stream:
+        stream.write(
+            encode_jsonl_rows(
+                (
+                    prior_hold,
+                    req,
+                    repeated_delivery,
+                    reminder_delivery,
+                    replacement,
+                    later_cancel,
+                    wrong_nonce_reply,
+                )
             )
         )
-    )
     base_pub = offline_index.publish(paths.index, paths.log, paths.generation)
     accepted_digest = "b" * 64
     queue_cap = offline_index.AcceptedCapture(
@@ -1200,7 +1220,8 @@ def run_control_and_failure_suite(work_dir: Path) -> dict[str, Any]:
     s2_dir = work_dir / "partial_last_row"
     p2 = make_fixture_paths(s2_dir)
     req2 = make_bound_request(DEFAULT_LANES[0], suffix="partial-r1", revision=1)
-    p2.log.write_bytes(encode_jsonl_rows((req2,)))
+    with p2.log.open("xb") as stream:
+        stream.write(encode_jsonl_rows((req2,)))
     pub2 = offline_index.publish(p2.index, p2.log, p2.generation)
     with p2.log.open("ab") as stream:
         stream.write(b'{"truncated": true')
@@ -1240,7 +1261,8 @@ def run_control_and_failure_suite(work_dir: Path) -> dict[str, Any]:
     s3_dir = work_dir / "replaced_log"
     p3 = make_fixture_paths(s3_dir)
     req3 = make_bound_request(DEFAULT_LANES[2], suffix="replace-r1", revision=1)
-    p3.log.write_bytes(encode_jsonl_rows((req3,)))
+    with p3.log.open("xb") as stream:
+        stream.write(encode_jsonl_rows((req3,)))
     pub3 = offline_index.publish(p3.index, p3.log, p3.generation)
     swapped = s3_dir / "swapped.jsonl"
     swapped.write_bytes(p3.log.read_bytes())

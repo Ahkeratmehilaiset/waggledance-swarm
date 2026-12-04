@@ -38,6 +38,50 @@ def _hold_readonly_wal_shm(index_path: Path):
             holder["con"].close()
 
 
+@pytest.mark.parametrize(
+    ("entry_point", "fixture_dir"),
+    [
+        (fixture.run_six_reader_benchmark, "."),
+        (fixture.run_closed_start_series, "closed_trial_0"),
+        (fixture.run_control_and_failure_suite, "controls_and_queue"),
+    ],
+    ids=("benchmark", "series", "controls"),
+)
+def test_fixture_refuses_existing_generation_and_log(tmp_path, monkeypatch, entry_point, fixture_dir):
+    case_dir = tmp_path / fixture_dir
+    case_dir.mkdir(exist_ok=True)
+    sentinels = {
+        "generation.json": b"existing generation",
+        "events.jsonl": b"existing log",
+    }
+    for name, content in sentinels.items():
+        (case_dir / name).write_bytes(content)
+
+    def unexpected_publication(*args, **kwargs):
+        pytest.fail("fixture reached index publication with existing input files")
+
+    monkeypatch.setattr(offline_index, "publish", unexpected_publication)
+    with pytest.raises(FileExistsError, match="fixture path already exists"):
+        entry_point(tmp_path)
+
+    assert {path.name: path.read_bytes() for path in case_dir.iterdir()} == sentinels
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["generation.json", "events.jsonl", "index.sqlite", "index.sqlite-journal", "index.sqlite-shm", "index.sqlite-wal"],
+)
+def test_fixture_refuses_single_conflict_before_creating_other_files(tmp_path, name):
+    (tmp_path / name).write_bytes(b"existing file")
+
+    with pytest.raises(FileExistsError, match="fixture path already exists"):
+        fixture.make_fixture_paths(tmp_path)
+
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == {
+        name: b"existing file"
+    }
+
+
 def test_ordinary_closed_database_start_accounts_for_all_six_reader_outcomes(tmp_path):
     """Ordinary closed-database cold start returns six matching results."""
     report = fixture.run_six_reader_benchmark(

@@ -58,6 +58,31 @@ function Assert-Refused([scriptblock]$Action, [string]$Reason) {
     }
     throw "Expected refusal: $Reason"
 }
+
+# Fault injection for a child that fails before it invokes the wrapper. The launcher checks the
+# pinned wrapper and closes it, then asks for the next pin; at that request, and only inside
+# Start-WdWakePublisher, the wrapper is changed or opened for writing, so the launcher's check
+# has passed and the child's own check of the same file cannot.
+$wrapperPath = Join-Path $env:WD_FIXTURE_BUNDLE 'Invoke-WdBridgePython.ps1'
+$wrapperBytes = [IO.File]::ReadAllBytes($wrapperPath)
+$originalPin = ${function:Get-WdWakePublisherPin}
+$breakWrapper = ''
+$wrapperHandle = $null
+function Get-WdWakePublisherPin {
+    param($Manifest, [string]$RelativePath)
+    $value = & $originalPin $Manifest $RelativePath
+    if ($script:breakWrapper -and $RelativePath -like '*wd_wake_waiter_lease.ps1' -and
+        (Get-PSCallStack)[1].Command -ceq 'Start-WdWakePublisher') {
+        if ($script:breakWrapper -ceq 'locked') { $script:wrapperHandle = [IO.File]::Open($wrapperPath, 'Open', 'ReadWrite', 'ReadWrite') }
+        else { [IO.File]::AppendAllText($wrapperPath, ' ') }
+        $script:breakWrapper = ''
+    }
+    return $value
+}
+function Restore-Wrapper {
+    if ($null -ne $script:wrapperHandle) { $script:wrapperHandle.Dispose(); $script:wrapperHandle = $null }
+    [IO.File]::WriteAllBytes($wrapperPath, $wrapperBytes)
+}
 """
 
 
@@ -214,9 +239,14 @@ if ($result.State -cne 'exited' -or $result.ExitCode -ne 1) { throw 'Expected fa
 if ((Get-Content -LiteralPath $result.StderrPath -Raw) -notlike '*Fixture child*failed*') {
     throw 'Missing setup diagnostics'
 }
+# The wrapper was invoked: the exit code is all there is, and it is no word about a publisher.
+$run = Get-WdWakePublisherOwnedRun $session
+if ($result.Detail -or $null -ne (Get-WdWakePublisherNotInvoked $run) -or
+    $null -ne (Get-WdWakePublisherBootstrapEnd $run.Directory $run.RunId $run.Generation)) { throw 'A failed wrapper left a receipt' }
 Assert-Refused { Start-WdWakePublisher @parameters } 'fresh run directory'
 """)
     run = Path(fleet["WD_FIXTURE_RUN"])
+    assert not list(run.glob("wake-publisher.bootstrap-end*"))
     assert (run / "wake-index").is_dir() == (stage == "partial_failure")
     assert (run / "wake-publisher.owner").is_file()
     assert not list(run.glob("wake-stop-*"))
@@ -233,6 +263,14 @@ $wrapper = Join-Path $env:WD_FIXTURE_BUNDLE 'Invoke-WdBridgePython.ps1'
 Assert-Refused { Start-WdWakePublisher @parameters } 'pin mismatch'
 $updated = [IO.File]::ReadAllText($wrapper).TrimEnd(' ')
 [IO.File]::WriteAllText($wrapper, $updated)
+# A receipt that is there before the start is not this child's: nothing is started over it.
+$receipt = Join-Path $env:WD_FIXTURE_RUN 'wake-publisher.bootstrap-end.json'
+foreach ($stale in $receipt, ($receipt + '.tmp')) {
+    [IO.File]::WriteAllText($stale, '{}')
+    Assert-Refused { Start-WdWakePublisher @parameters } 'fresh run directory'
+    [IO.File]::Delete($stale)
+}
+if (Test-Path -LiteralPath (Join-Path $env:WD_FIXTURE_RUN 'wake-publisher.owner')) { throw 'Reserved over a stale receipt' }
 $owner = Join-Path $env:WD_FIXTURE_RUN 'wake-publisher.owner'
 [IO.File]::WriteAllText($owner, 'previous owner')
 Assert-Refused { Start-WdWakePublisher @parameters } 'Cannot reserve publisher'
@@ -286,5 +324,87 @@ $output = Get-Content -LiteralPath $exited.StdoutPath -Raw | ConvertFrom-Json
 $expected = @('--run-directory', $env:WD_FIXTURE_RUN, '--log', $env:WD_FIXTURE_LOG, '--follow')
 if (($output.args -join '|') -cne ($expected -join '|') -or $output.anchor -cne $env:WD_FIXTURE_ANCHOR) {
     throw 'Pinned interpreter received different paths or manifest anchor'
+}
+""")
+
+
+@pytest.mark.parametrize("fault", ["changed", "locked"])
+def test_child_that_never_reached_the_wrapper_leaves_its_own_receipt(host, fleet, fault):
+    fleet["WD_FIXTURE_FAULT"] = fault
+    invoke(host, fleet, r"""
+$breakWrapper = $env:WD_FIXTURE_FAULT
+$session = Start-WdWakePublisher @parameters
+$run = Get-WdWakePublisherOwnedRun $session
+if (!$run.Process.WaitForExit(20000)) { throw 'Child did not end' }
+$result = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 0
+Restore-Wrapper
+$diagnostic = [IO.File]::ReadAllText($result.StderrPath).TrimEnd()
+if ($env:WD_FIXTURE_FAULT -ceq 'locked') {
+    if (!$diagnostic.Contains($wrapperPath)) { throw 'Missing locked wrapper path in diagnostics' }
+} elseif ($diagnostic -cne 'Publisher wrapper changed before child setup') { throw 'Missing changed wrapper diagnostic' }
+# Stderr retains the full error. The receipt deliberately keeps only its first 300 characters.
+$expected = $diagnostic.Substring(0, [Math]::Min(300, $diagnostic.Length))
+if ($result.State -cne 'exited' -or $result.ExitCode -ne 1 -or
+    $result.Detail -cne ('the child ended before it invoked the wrapper: ' + $expected)) {
+    throw ('Unexpected result: ' + ($result | ConvertTo-Json -Compress))
+}
+$end = Get-WdWakePublisherBootstrapEnd $run.Directory $run.RunId $run.Generation
+if ($null -eq $end -or $end.child_pid -ne $run.Process.Id -or
+    $end.child_start_ticks -cne [string]$run.Process.StartTime.ToUniversalTime().Ticks -or
+    $end.fleet_run_id -cne $run.RunId -or $end.generation -cne ('d' * 32) -or $end.reason -cne $expected) { throw 'Receipt does not name this child' }
+if ($null -eq (Get-WdWakePublisherNotInvoked $run)) { throw 'Launcher does not see its own child receipt' }
+# The same receipt is no evidence for another run or generation.
+Assert-Refused { Get-WdWakePublisherBootstrapEnd $run.Directory 'another run' $run.Generation } 'Invalid publisher bootstrap receipt'
+Assert-Refused { Get-WdWakePublisherBootstrapEnd $run.Directory $run.RunId ('e' * 32) } 'Invalid publisher bootstrap receipt'
+Assert-Refused { Start-WdWakePublisher @parameters } 'Cannot reuse publisher'
+""")
+    run = Path(fleet["WD_FIXTURE_RUN"])
+    receipt = json.loads((run / "wake-publisher.bootstrap-end.json").read_text(encoding="utf-8"))
+    assert sorted(receipt) == ["child_pid", "child_start_ticks", "fleet_run_id", "generation", "outcome", "reason", "schema"]
+    assert receipt["schema"] == "wd.wake-publisher-bootstrap-end.v1" and receipt["outcome"] == "wrapper_not_invoked"
+    # Nothing of a wrapper run exists: its output was never opened and no index was made.
+    assert not (run / "wake-publisher.stdout.log").exists()
+    assert not (run / "wake-index").exists()
+    assert not (run / "wake-publisher.bootstrap-end.json.tmp").exists()
+    assert not list(run.glob("wake-stop-*"))
+
+
+def test_bootstrap_receipt_is_read_only_whole_and_for_its_run(host, fleet):
+    invoke(host, fleet, r"""
+$run = $env:WD_FIXTURE_RUN
+$name = [IO.Path]::GetFileName($run)
+$path = Join-Path $run 'wake-publisher.bootstrap-end.json'
+$generation = 'd' * 32
+if ($null -ne (Get-WdWakePublisherBootstrapEnd $run $name $generation)) { throw 'A receipt without a file' }
+$good = [ordered]@{schema='wd.wake-publisher-bootstrap-end.v1'; fleet_run_id=$name; generation=$generation; child_pid=4321
+    child_start_ticks='639000000000000000'; outcome='wrapper_not_invoked'; reason='fixture'}
+$text = $good | ConvertTo-Json -Compress
+[IO.File]::WriteAllText($path, $text)
+$read = Get-WdWakePublisherBootstrapEnd $run $name $generation
+if ($read.child_pid -ne 4321 -or $read.child_start_ticks -cne '639000000000000000') { throw 'Good receipt not read' }
+$bad = [ordered]@{
+    'half written' = $text.Substring(0, [int]($text.Length / 2))
+    'empty' = ''
+    'a list' = '[' + $text + ']'
+    'too large' = $text.Replace('fixture', 'f' * 5000)
+    'another schema' = { $c = [ordered]@{} + $good; $c.schema = 'wd.wake-publisher-bootstrap-end.v2'; $c }
+    'another outcome' = { $c = [ordered]@{} + $good; $c.outcome = 'wrapper_failed'; $c }
+    'another run' = { $c = [ordered]@{} + $good; $c.fleet_run_id = 'another run'; $c }
+    'run in another case' = { $c = [ordered]@{} + $good; $c.fleet_run_id = $name.ToUpperInvariant(); $c }
+    'another generation' = { $c = [ordered]@{} + $good; $c.generation = 'e' * 32; $c }
+    'child number as text' = { $c = [ordered]@{} + $good; $c.child_pid = '4321'; $c }
+    'child number zero' = { $c = [ordered]@{} + $good; $c.child_pid = 0; $c }
+    'start time as a number' = { $c = [ordered]@{} + $good; $c.child_start_ticks = 639000000000000000; $c }
+    'start time too short' = { $c = [ordered]@{} + $good; $c.child_start_ticks = '63900000000000000'; $c }
+    'no reason' = { $c = [ordered]@{} + $good; $c.Remove('reason'); $c }
+    'one member more' = { $c = [ordered]@{} + $good; $c.invoked = $false; $c }
+    'reason as a number' = { $c = [ordered]@{} + $good; $c.reason = 1; $c }
+}
+foreach ($case in $bad.Keys) {
+    $value = $bad[$case]
+    [IO.File]::WriteAllText($path, $(if ($value -is [string]) { $value } else { (& $value) | ConvertTo-Json -Compress }))
+    $refused = $false
+    try { $null = Get-WdWakePublisherBootstrapEnd $run $name $generation } catch { $refused = $true }
+    if (!$refused) { throw "Receipt accepted: $case" }
 }
 """)

@@ -1,6 +1,14 @@
 #requires -Version 5.1
 # One launcher-owned publisher per private fleet directory. The reservation
 # survives launcher and child exit. A new launcher always uses a new run.
+#
+# A child that fails before it invokes the pinned wrapper leaves its own
+# word in the run directory, wake-publisher.bootstrap-end.json
+# (wd.wake-publisher-bootstrap-end.v1): no publisher was started for this
+# run. It names the run, the log generation and the child itself, is written
+# whole under another name and then renamed, and is never written once the
+# wrapper line was reached. A child that ended any other way leaves nothing,
+# and an exit code alone says nothing about a publisher.
 if (-not (Get-Variable WdWakePublisherRuns -Scope Script -ErrorAction SilentlyContinue)) {
     $script:WdWakePublisherRuns = @{}
 }
@@ -151,10 +159,12 @@ function Start-WdWakePublisher {
         GuardHash = Get-WdWakePublisherPin $manifest 'tools-bootstrap/tools/wd_wake_guard.ps1'
         StdoutPath = Join-Path $directory 'wake-publisher.stdout.log'
         StderrPath = Join-Path $directory 'wake-publisher.stderr.log'
+        ReceiptPath = Join-Path $directory 'wake-publisher.bootstrap-end.json'
     }
     $run.StopPath = Invoke-WdWakePublisherStopMarker $run
     $index = Join-Path $directory 'wake-index'
-    foreach ($path in @($run.StopPath, $index, $run.StdoutPath, $run.StderrPath)) {
+    # A receipt that is already there was not written by the child of this start.
+    foreach ($path in @($run.StopPath, $index, $run.StdoutPath, $run.StderrPath, $run.ReceiptPath, ($run.ReceiptPath + '.tmp'))) {
         if (Test-Path -LiteralPath $path) { throw 'Publisher artifacts already exist. Supply a fresh run directory.' }
     }
 
@@ -173,6 +183,7 @@ function Start-WdWakePublisher {
         $ErrorActionPreference = 'Stop'
         $output = $env:WD_WAKE_PUBLISHER_STDOUT
         $errors = $env:WD_WAKE_PUBLISHER_STDERR
+        $invoking = $false
         try {
             $wrapper = $env:WD_WAKE_PUBLISHER_WRAPPER
             $pin = [IO.File]::Open($wrapper, 'Open', 'Read', 'Read')
@@ -183,11 +194,35 @@ function Start-WdWakePublisher {
                 if ($hash -ine $env:WD_WAKE_PUBLISHER_WRAPPER_HASH) { throw 'Publisher wrapper changed before child setup' }
                 $arguments = @('--run-directory', $env:WD_WAKE_PUBLISHER_RUN, '--log', $env:WD_WAKE_PUBLISHER_LOG, '--follow')
                 $global:LASTEXITCODE = 1
+                # From here on this child can no longer say that nothing was started.
+                $invoking = $true
                 & $wrapper -Tool 'tools/wd_wake_first_publication.py' -VerifyPackage -ToolArguments $arguments > $output 2> $errors
                 exit $LASTEXITCODE
             } finally { $pin.Dispose() }
         } catch {
-            [IO.File]::AppendAllText($errors, $_.Exception.Message + [Environment]::NewLine)
+            $message = [string]$_.Exception.Message
+            if (!$invoking) {
+                # The wrapper line was not reached, so this run has no publisher.
+                # Written whole and then renamed; a failure here leaves no receipt.
+                try {
+                    $self = [Diagnostics.Process]::GetCurrentProcess()
+                    $record = [ordered]@{
+                        schema = 'wd.wake-publisher-bootstrap-end.v1'
+                        fleet_run_id = $env:WD_WAKE_PUBLISHER_RUN_ID
+                        generation = $env:WD_WAKE_PUBLISHER_GENERATION
+                        child_pid = $self.Id
+                        child_start_ticks = [string]$self.StartTime.ToUniversalTime().Ticks
+                        outcome = 'wrapper_not_invoked'
+                        reason = $message.Substring(0, [Math]::Min(300, $message.Length))
+                    }
+                    $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($record | ConvertTo-Json -Compress))
+                    $receipt = $env:WD_WAKE_PUBLISHER_RECEIPT
+                    $stream = [IO.FileStream]::new($receipt + '.tmp', 'CreateNew', 'Write', 'None')
+                    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+                    [IO.File]::Move($receipt + '.tmp', $receipt)
+                } catch { }
+            }
+            try { [IO.File]::AppendAllText($errors, $message + [Environment]::NewLine) } catch { }
             exit 1
         }
     }.ToString()
@@ -213,6 +248,9 @@ function Start-WdWakePublisher {
     $childEnv['WD_WAKE_PUBLISHER_LOG'] = $log
     $childEnv['WD_WAKE_PUBLISHER_STDOUT'] = $run.StdoutPath
     $childEnv['WD_WAKE_PUBLISHER_STDERR'] = $run.StderrPath
+    $childEnv['WD_WAKE_PUBLISHER_RUN_ID'] = $runId
+    $childEnv['WD_WAKE_PUBLISHER_GENERATION'] = $generation
+    $childEnv['WD_WAKE_PUBLISHER_RECEIPT'] = $run.ReceiptPath
 
     try {
         [IO.File]::Open((Join-Path $directory 'wake-publisher.owner'), 'CreateNew', 'Write', 'Read').Dispose()
@@ -234,6 +272,42 @@ function Get-WdWakePublisherOwnedRun {
     throw 'Publisher session is not owned by this launcher'
 }
 
+# The receipt of a child that ended before it invoked the wrapper: the record
+# when the run directory holds a whole one for exactly this run and
+# generation, nothing when there is none. Throws when one is there and
+# cannot be used; a caller then has no evidence.
+function Get-WdWakePublisherBootstrapEnd {
+    param([string]$Directory, [string]$RunId, [string]$Generation)
+    $path = Join-Path $Directory 'wake-publisher.bootstrap-end.json'
+    if (![IO.File]::Exists($path)) { return $null }
+    $record = Read-WdWakePublisherJson $path 4096
+    $fields = @{}
+    foreach ($property in $record.PSObject.Properties) { $fields[$property.Name] = $property.Value }
+    $names = 'schema', 'fleet_run_id', 'generation', 'child_pid', 'child_start_ticks', 'outcome', 'reason'
+    if ($fields.Count -ne $names.Count -or @($names | Where-Object { !$fields.ContainsKey($_) }).Count -gt 0 -or
+        $fields.schema -isnot [string] -or $fields.schema -cne 'wd.wake-publisher-bootstrap-end.v1' -or
+        $fields.outcome -isnot [string] -or $fields.outcome -cne 'wrapper_not_invoked' -or
+        $fields.fleet_run_id -isnot [string] -or $fields.fleet_run_id -cne $RunId -or
+        $fields.generation -isnot [string] -or $fields.generation -cne $Generation -or
+        ($fields.child_pid -isnot [int] -and $fields.child_pid -isnot [long]) -or
+        $fields.child_pid -lt 1 -or $fields.child_pid -gt [int]::MaxValue -or
+        $fields.child_start_ticks -isnot [string] -or $fields.child_start_ticks -cnotmatch '\A[1-9][0-9]{17}\z' -or
+        $fields.reason -isnot [string]) { throw 'Invalid publisher bootstrap receipt' }
+    return $record
+}
+
+# That receipt, when it is of the child this launcher started and still owns.
+function Get-WdWakePublisherNotInvoked {
+    param($Run)
+    try {
+        if (!$Run.Process.HasExited) { return $null }
+        $end = Get-WdWakePublisherBootstrapEnd $Run.Directory $Run.RunId $Run.Generation
+        if ($null -ne $end -and $end.child_pid -eq $Run.Process.Id -and
+            $end.child_start_ticks -ceq [string]$Run.Process.StartTime.ToUniversalTime().Ticks) { return $end }
+    } catch { }
+    return $null
+}
+
 function New-WdWakePublisherResult {
     param($Run, [string]$State, $Boundary, [string]$Detail)
     return [pscustomobject]@{
@@ -250,6 +324,11 @@ function Get-WdWakePublisherExitResult {
     param($Run)
     if ($Run.Process.ExitCode -eq 0 -and (Test-Path -LiteralPath $Run.StopPath)) {
         return New-WdWakePublisherResult $Run 'stopped'
+    }
+    # An exit code says nothing about a publisher. The child's own receipt does.
+    $end = Get-WdWakePublisherNotInvoked $Run
+    if ($null -ne $end) {
+        return New-WdWakePublisherResult $Run 'exited' $null ('the child ended before it invoked the wrapper: ' + $end.reason)
     }
     return New-WdWakePublisherResult $Run 'exited'
 }

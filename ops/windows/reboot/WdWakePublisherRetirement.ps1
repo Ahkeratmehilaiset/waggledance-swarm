@@ -23,14 +23,25 @@
 #   reserved   written before Start-WdWakePublisher is called for the run. It stays when that
 #              call throws: a throw alone does not prove that no child exists.
 #   active     written after it returned, with the child's process number and start time
-#   retired    the launcher that owned the child saw it end in order
+#   retired    the launcher that owned the child saw it end in order, or saw it end with
+#              its own receipt that the wrapper was never invoked
 #              (Close-WdWakePublisherOwner)
 #
 # Proofs that a recorded previous publisher is over, after its stop marker is written:
 #   stopped    its run's own index state record, of that run and generation, says stopped
 #   never      the record says reserved and the run has neither the lifecycle helper's
-#              owner file nor an index folder: process creation was never reached, and the
-#              marker now refuses that run for good
+#              owner file nor an index folder nor a bootstrap receipt: process creation was
+#              never reached, and the marker now refuses that run for good
+#   not_invoked  the record says active, the run has the lifecycle helper's owner file, no
+#              index folder, and its child's own bootstrap receipt for exactly this run and
+#              generation: that child ended before it invoked the wrapper, so the run never
+#              had a publisher. The receipt must name the child number and start time that
+#              the launcher recorded from the process it started, and no live process may
+#              have that identity. A receipt describes its own writer, so without a recorded
+#              child to match it against it proves nothing: a reserved run with a receipt
+#              stays pending. A receipt that cannot be read whole, names another run,
+#              generation or child, or lies beside an index folder is no proof; neither is
+#              a nonzero exit.
 #   gone       the record says active, no live process has the recorded child number with
 #              the recorded start time, the run has an index state record, and no live
 #              process that could have written that record has the publisher number in it.
@@ -39,7 +50,8 @@
 #   recorded   the record says retired
 # Without one of them inside the bound nothing is started, and the answer stays
 # retirement_pending for as long as none appears. A reserved run with an owner file and no
-# recorded child is such a case; so is a child that ended before its publisher wrote a record.
+# recorded child is such a case, with or without a receipt; so is a child that reached the
+# wrapper line and ended before its publisher wrote a record.
 #
 # The caller passes the owner it observed (Get-WdWakePublisherOwner) before it decided to
 # start. Under the lock the record must still name that run, or nothing is done: a launcher
@@ -48,7 +60,8 @@
 function Assert-WdWakeRetirementHelper {
     foreach ($name in 'Get-WdWakePublisherPath', 'Read-WdWakePublisherJson', 'Get-WdWakePublisherPin',
         'Get-WdWakePublisherGeneration', 'Invoke-WdWakePublisherStopMarker', 'Get-WdWakePublisherOwnedRun',
-        'Start-WdWakePublisher', 'Stop-WdWakePublisher') {
+        'Start-WdWakePublisher', 'Stop-WdWakePublisher', 'Get-WdWakePublisherBootstrapEnd',
+        'Get-WdWakePublisherNotInvoked') {
         if (-not (Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue)) {
             throw 'Load the wake publisher lifecycle helper before the retirement helper'
         }
@@ -188,9 +201,33 @@ function Get-WdWakeRetirementProof {
         }
         if ($word -ceq 'stopped') { return [pscustomobject]@{Proof='stopped'; Detail=''} }
     }
+    $launched = [IO.File]::Exists((Join-Path $Directory 'wake-publisher.owner'))
+    $indexed = [IO.Directory]::Exists($index) -or [IO.File]::Exists($index)
+    $receiptPath = Join-Path $Directory 'wake-publisher.bootstrap-end.json'
+    $receipted = [IO.File]::Exists($receiptPath) -or [IO.File]::Exists($receiptPath + '.tmp')
+    # The child's own word that it never invoked the wrapper. It counts only where a child can
+    # have written it and nothing contradicts it: after process creation, with no index folder.
+    $receiptDetail = ''
+    if ($receipted -and $launched -and !$indexed) {
+        $end = $null
+        try { $end = Get-WdWakePublisherBootstrapEnd $Directory $Record.fleet_run_id $Record.generation } catch { $end = $null }
+        if ($null -eq $end) { $receiptDetail = 'the previous bootstrap receipt cannot be used' }
+        elseif ($Record.state -cne 'active') {
+            # The launcher never recorded which child it started, so the identity in the
+            # receipt is only the writer's own description of itself.
+            $receiptDetail = 'the previous run was reserved and its bootstrap receipt has no recorded child to match'
+        } elseif ($null -eq $Record.child_pid -or $end.child_pid -ne $Record.child_pid -or
+            $end.child_start_ticks -cne [string]$Record.child_start_ticks) {
+            $receiptDetail = 'the previous bootstrap receipt is not of the recorded child'
+        } else {
+            $ended = Test-WdWakeRetiredProcess $end.child_pid ([DateTime]::new([long]$end.child_start_ticks, [DateTimeKind]::Utc)) -Exact
+            if ($ended -ceq 'gone') { return [pscustomobject]@{Proof='not_invoked'; Detail=''} }
+            return [pscustomobject]@{Proof=$null; Detail="the previous publisher child is $ended"}
+        }
+    } elseif ($receipted) { $receiptDetail = 'the previous bootstrap receipt contradicts the run directory' }
     if ($Record.state -ceq 'reserved') {
-        if (![IO.File]::Exists((Join-Path $Directory 'wake-publisher.owner')) -and ![IO.Directory]::Exists($index) -and
-            ![IO.File]::Exists($index)) { return [pscustomobject]@{Proof='never'; Detail=''} }
+        if (!$launched -and !$indexed -and !$receipted) { return [pscustomobject]@{Proof='never'; Detail=''} }
+        if ($receiptDetail) { return [pscustomobject]@{Proof=$null; Detail=$receiptDetail} }
         return [pscustomobject]@{Proof=$null; Detail='the previous run was reserved and its start was not recorded'}
     }
     if ($null -eq $Record.child_pid) {
@@ -199,6 +236,7 @@ function Get-WdWakeRetirementProof {
     $child = Test-WdWakeRetiredProcess $Record.child_pid ([DateTime]::new([long]$Record.child_start_ticks, [DateTimeKind]::Utc)) -Exact
     if ($child -cne 'gone') { return [pscustomobject]@{Proof=$null; Detail="the previous publisher child is $child"} }
     if ($null -eq $state) {
+        if ($receiptDetail) { return [pscustomobject]@{Proof=$null; Detail=$receiptDetail} }
         return [pscustomobject]@{Proof=$null; Detail='the previous child is gone and its publisher left no index state record'}
     }
     $writer = Get-WdWakeOwnerField $state 'publisher_pid'
@@ -358,7 +396,10 @@ function Close-WdWakePublisherOwner {
     $run = Get-WdWakePublisherOwnedRun $Session
     $result = Stop-WdWakePublisher -Session $Session -TimeoutMilliseconds $TimeoutMilliseconds
     $recorded = $false
-    if ($result.State -ceq 'stopped') {
+    # Over for certain: the orderly end, or an ended child whose own receipt says that it
+    # never invoked the wrapper. Any other exit leaves the record as it is.
+    if ($result.State -ceq 'stopped' -or
+        ($result.State -ceq 'exited' -and $null -ne (Get-WdWakePublisherNotInvoked $run))) {
         $lock = Open-WdWakeOwnerLock $root $LockTimeoutMilliseconds
         if ($null -ne $lock) {
             try {

@@ -31,6 +31,7 @@ if ($Tool -cne 'tools/wd_wake_first_publication.py' -or !$VerifyPackage -or $Too
     throw 'Fixture wrapper received the wrong invocation'
 }
 $run = $ToolArguments[1]
+if (Test-Path -LiteralPath (Join-Path $run 'fixture-fail')) { throw 'Fixture wrapper failed before the publisher' }
 if (Test-Path -LiteralPath (Join-Path $run 'fixture-wait')) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while (!(Test-Path -LiteralPath (Join-Path $run 'fixture-go'))) {
@@ -52,6 +53,30 @@ function New-Run([string]$Name, [switch]$Gated) {
     [IO.File]::WriteAllText((Join-Path $directory 'wake-fleet.json'), (@{schema='wd.wake-fleet.v1'; fleet_run_id=$Name} | ConvertTo-Json -Compress))
     [IO.File]::WriteAllText((Join-Path $directory 'wake-log-generation.json'), ('{"generation":"' + [guid]::NewGuid().ToString('N') + '"}'))
     if ($Gated) { [IO.File]::WriteAllText((Join-Path $directory 'fixture-wait'), 'x') }
+}
+# Fault injection for a child that fails before it invokes the wrapper. The launcher checks the
+# pinned wrapper and closes it, then asks for the next pin; at that request, and only inside
+# Start-WdWakePublisher, the wrapper is changed or opened for writing, so the launcher's check
+# has passed and the child's own check of the same file cannot.
+$wrapperPath = Join-Path $env:WD_FIXTURE_BUNDLE 'Invoke-WdBridgePython.ps1'
+$wrapperBytes = [IO.File]::ReadAllBytes($wrapperPath)
+$originalPin = ${function:Get-WdWakePublisherPin}
+$breakWrapper = ''
+$wrapperHandle = $null
+function Get-WdWakePublisherPin {
+    param($Manifest, [string]$RelativePath)
+    $value = & $originalPin $Manifest $RelativePath
+    if ($script:breakWrapper -and $RelativePath -like '*wd_wake_waiter_lease.ps1' -and
+        (Get-PSCallStack)[1].Command -ceq 'Start-WdWakePublisher') {
+        if ($script:breakWrapper -ceq 'locked') { $script:wrapperHandle = [IO.File]::Open($wrapperPath, 'Open', 'ReadWrite', 'ReadWrite') }
+        else { [IO.File]::AppendAllText($wrapperPath, ' ') }
+        $script:breakWrapper = ''
+    }
+    return $value
+}
+function Restore-Wrapper {
+    if ($null -ne $script:wrapperHandle) { $script:wrapperHandle.Dispose(); $script:wrapperHandle = $null }
+    [IO.File]::WriteAllBytes($wrapperPath, $wrapperBytes)
 }
 function Start-Run([string]$Name, $Observed, [int]$Retire = 20000, [int]$Lock = 20000) {
     Start-WdWakePublisherAfterRetirement -HandshakeRoot $root -BundleRoot $env:WD_FIXTURE_BUNDLE `
@@ -166,7 +191,8 @@ def invoke(host, rig, script, *, left_as_found=()):
             words = {}
             for run in runs:
                 state = run / "wake-index" / "state.json"
-                if (run / "wake-publisher.owner").exists() and run.name not in left_as_found:
+                if ((run / "wake-publisher.owner").exists() and run.name not in left_as_found
+                        and not run.name.startswith("case ")):
                     try:
                         words[run.name] = json.loads(state.read_text(encoding="utf-8")).get("state")
                     except (OSError, ValueError):
@@ -464,4 +490,151 @@ try {
 # The helper refuses to work without the lifecycle helper's functions.
 Remove-Item -LiteralPath function:Start-WdWakePublisher
 try { $null = Owner; throw 'worked without the lifecycle helper' } catch { if ($_.Exception.Message -notlike '*lifecycle helper*') { throw } }
+""")
+
+
+def test_a_child_that_never_invoked_the_wrapper_does_not_block_later_starts(host, rig):
+    invoke(host, rig, r"""
+function Start-Failing([string]$Name, $Observed) {
+    $script:breakWrapper = 'changed'
+    try {
+        $r = Start-Run $Name $Observed
+        if ($r.State -ceq 'started' -and !(Get-WdWakePublisherOwnedRun $r.Session).Process.WaitForExit(20000)) { throw 'child did not end' }
+        return $r
+    } finally { Restore-Wrapper }
+}
+# The launcher that owns the child sees the end and the receipt, and records it.
+New-Run 'run a'
+$a = Start-Failing 'run a' $null
+Expect $a started ''
+$closed = Close-WdWakePublisherOwner -HandshakeRoot $root -Session $a.Session -TimeoutMilliseconds 0 -LockTimeoutMilliseconds 20000
+[Console]::Out.WriteLine("close after an early end -> $($closed.State) exit=$($closed.ExitCode) recorded=$($closed.Recorded) detail=$($closed.Publisher.Detail)")
+if ($closed.State -cne 'exited' -or $closed.ExitCode -ne 1 -or !$closed.Recorded -or (Owner).state -cne 'retired' -or
+    $closed.Publisher.Detail -notlike 'the child ended before it invoked the wrapper*') { throw 'early end not recorded' }
+New-Run 'run b'
+$b = Start-Run 'run b' (Owner) 0
+Expect $b started recorded
+Ready $b
+
+# A launcher that died after such a start: the next launcher reads the child's receipt itself.
+New-Run 'run c'
+$launcher = Start-Launcher 'c' @'
+$script:breakWrapper = 'changed'
+try {
+    $r = Start-Run 'run c' (Owner)
+    if (!(Get-WdWakePublisherOwnedRun $r.Session).Process.WaitForExit(20000)) { throw 'child did not end' }
+} finally { Restore-Wrapper }
+Result @{state=$r.State; proof=$r.Proof}
+'@
+$first = Wait-Launcher $launcher 'c'
+if ($first.state -cne 'started' -or $first.proof -cne 'stopped') { throw 'launcher c' }
+$owner = Owner
+if ($owner.fleet_run_id -cne 'run c' -or $owner.state -cne 'active' -or (State 'run c')) { throw 'an active record without a publisher expected' }
+New-Run 'run d'
+$d = Start-Run 'run d' $owner 3000
+Expect $d started not_invoked
+Ready $d
+Close-Run $d
+
+# The wrapper was invoked and failed before any publisher record: an exit code proves nothing.
+New-Run 'run g'
+[IO.File]::WriteAllText((Join-Path $root 'run g\\fixture-fail'), 'x')
+$g = Start-Run 'run g' (Owner) 0
+Expect $g started recorded
+if (!(Get-WdWakePublisherOwnedRun $g.Session).Process.WaitForExit(20000)) { throw 'child did not end' }
+$closed = Close-WdWakePublisherOwner -HandshakeRoot $root -Session $g.Session -TimeoutMilliseconds 0 -LockTimeoutMilliseconds 20000
+[Console]::Out.WriteLine("close after a failed wrapper -> $($closed.State) exit=$($closed.ExitCode) recorded=$($closed.Recorded)")
+if ($closed.State -cne 'exited' -or $closed.ExitCode -ne 1 -or $closed.Recorded -or (Owner).state -cne 'active' -or
+    (Test-Path -LiteralPath (Join-Path $root 'run g\\wake-publisher.bootstrap-end.json'))) { throw 'a failed wrapper was taken as over' }
+New-Run 'run h'
+$h = Start-Run 'run h' (Owner) 400
+Expect $h retirement_pending '' 'left no index state record'
+if (Started 'run h') { throw 'started over an unresolved run' }
+
+# A launcher that died between process creation and its record: reserved, owner file, and a
+# real receipt of a real child that is gone. No launcher recorded which child that was, so the
+# receipt has nothing to be matched against and the next publisher is not started.
+New-Run 'run e'
+Write-WdWakeOwnerRecord $root 'run e' (Get-WdWakePublisherGeneration (Join-Path $root 'run e') 'run e') 'reserved' $null $null
+$script:breakWrapper = 'locked'
+try {
+    $session = Start-WdWakePublisher -BundleRoot $env:WD_FIXTURE_BUNDLE -ExpectedManifestHash $env:WD_FIXTURE_ANCHOR -FleetDirectory (Join-Path $root 'run e') -LogPath $env:WD_FIXTURE_LOG
+    $lost = Get-WdWakePublisherOwnedRun $session
+    if (!$lost.Process.WaitForExit(20000)) { throw 'child did not end' }
+} finally { Restore-Wrapper }
+if ($null -eq (Get-WdWakePublisherBootstrapEnd $lost.Directory $lost.RunId $lost.Generation)) { throw 'the reserved run has no receipt' }
+New-Run 'run f'
+foreach ($attempt in 1, 2) {
+    $f = Start-Run 'run f' (Owner) 400
+    Expect $f retirement_pending '' 'no recorded child to match'
+    if ((Started 'run f') -or (Owner).fleet_run_id -cne 'run e' -or (Owner).state -cne 'reserved') { throw 'an unmatched receipt let a publisher start' }
+}
+""", left_as_found=("run a", "run c", "run e", "run g"))
+
+
+def test_a_bootstrap_receipt_is_proof_only_for_its_own_run_and_child(host, rig):
+    invoke(host, rig, r"""
+# An ended process of the rig gives a child number and start time that name nothing alive.
+$ended = Start-Process -FilePath $env:ComSpec -ArgumentList '/c', 'exit' -WindowStyle Hidden -PassThru
+$endedTicks = [string]$ended.StartTime.ToUniversalTime().Ticks
+$endedId = $ended.Id
+$ended.WaitForExit()
+$self = [Diagnostics.Process]::GetCurrentProcess()
+$number = 0
+function Proof([string]$State, [bool]$OwnerFile, $Receipt, [switch]$Index, [switch]$Unfinished, $Child = $endedId, $Ticks = $endedTicks) {
+    $script:number++
+    $name = "case $script:number"
+    New-Run $name
+    $directory = Join-Path $root $name
+    $generation = Get-WdWakePublisherGeneration $directory $name
+    if ($State -ceq 'active') { Write-WdWakeOwnerRecord $root $name $generation 'active' $Child $Ticks }
+    else { Write-WdWakeOwnerRecord $root $name $generation 'reserved' $null $null }
+    if ($OwnerFile) { [IO.File]::WriteAllBytes((Join-Path $directory 'wake-publisher.owner'), [byte[]]@()) }
+    if ($Index) { [void][IO.Directory]::CreateDirectory((Join-Path $directory 'wake-index')) }
+    if ($null -ne $Receipt) {
+        $record = [ordered]@{schema='wd.wake-publisher-bootstrap-end.v1'; fleet_run_id=$name; generation=$generation; child_pid=$Child
+            child_start_ticks=$Ticks; outcome='wrapper_not_invoked'; reason='fixture'}
+        $text = (& $Receipt $record) | ConvertTo-Json -Compress
+        if ($text -is [string] -and $text.StartsWith('"')) { $text = $text | ConvertFrom-Json }
+        $path = Join-Path $directory 'wake-publisher.bootstrap-end.json'
+        [IO.File]::WriteAllText($(if ($Unfinished) { $path + '.tmp' } else { $path }), $text)
+    }
+    return Get-WdWakeRetirementProof $directory (Owner)
+}
+function Check([string]$Case, $Seen, [string]$Proof, [string]$Detail) {
+    [Console]::Out.WriteLine("$Case -> proof=$($Seen.Proof) detail=$($Seen.Detail)")
+    if ([string]$Seen.Proof -cne $Proof -or $Seen.Detail -notmatch $Detail) { throw "unexpected proof: $Case" }
+}
+$same = { param($r) $r }
+Check 'active, receipt of the recorded child' (Proof active $true $same) not_invoked ''
+Check 'reserved after process creation, receipt of a child that is gone' (Proof reserved $true $same) '' 'no recorded child to match'
+Check 'active, receipt names another child number' (Proof active $true { param($r) $r.child_pid = $r.child_pid + 1; $r }) '' 'not of the recorded child'
+Check 'active, receipt names another start time' (Proof active $true { param($r) $r.child_start_ticks = [string]([long]$r.child_start_ticks + 10000000); $r }) '' 'not of the recorded child'
+Check 'receipt of another run' (Proof active $true { param($r) $r.fleet_run_id = 'case 1'; $r }) '' 'cannot be used'
+Check 'receipt of another generation' (Proof reserved $true { param($r) $r.generation = 'f' * 32; $r }) '' 'cannot be used'
+Check 'receipt with another outcome' (Proof active $true { param($r) $r.outcome = 'exited'; $r }) '' 'cannot be used'
+Check 'receipt with one member more' (Proof reserved $true { param($r) $r.exit_code = 1; $r }) '' 'cannot be used'
+Check 'half a receipt' (Proof active $true { param($r) $t = $r | ConvertTo-Json -Compress; $t.Substring(0, [int]($t.Length / 2)) }) '' 'cannot be used'
+Check 'receipt still under its first name' (Proof reserved $true $same -Unfinished) '' 'cannot be used'
+Check 'receipt beside an index folder, reserved' (Proof reserved $true $same -Index) '' 'contradicts the run directory'
+Check 'receipt beside an index folder, active' (Proof active $true $same -Index) '' 'contradicts the run directory'
+Check 'receipt without process creation' (Proof reserved $false $same) '' 'contradicts the run directory'
+Check 'receipt whose child is alive' (Proof active $true $same -Child $self.Id -Ticks ([string]$self.StartTime.ToUniversalTime().Ticks)) '' 'publisher child is present'
+Check 'reserved, receipt whose child is alive' (Proof reserved $true $same -Child $self.Id -Ticks ([string]$self.StartTime.ToUniversalTime().Ticks)) '' 'no recorded child to match'
+Check 'no receipt, active, child gone' (Proof active $true $null) '' 'left no index state record'
+Check 'no receipt, reserved after process creation' (Proof reserved $true $null) '' 'reserved and its start was not recorded'
+Check 'nothing of a launch' (Proof reserved $false $null) never ''
+
+# The same receipt and the same ended child: with the launcher's record of that child it is
+# proof, without that record it is not.
+$matched = Proof active $true $same
+$unmatched = Proof reserved $true $same
+if ($matched.Proof -cne 'not_invoked' -or $unmatched.Proof) { throw 'the recorded child identity did not decide' }
+
+# Through the whole start: a receipt of another child keeps the start pending, nothing is started.
+$seen = Proof active $true { param($r) $r.child_pid = $r.child_pid + 1; $r }
+New-Run 'run n'
+$n = Start-Run 'run n' (Owner) 300
+Expect $n retirement_pending '' 'not of the recorded child'
+if (Started 'run n') { throw 'started over a receipt of another child' }
 """)

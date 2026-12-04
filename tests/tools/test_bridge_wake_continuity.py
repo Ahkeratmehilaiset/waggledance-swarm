@@ -64,11 +64,12 @@ def indexed_watcher(tmp_path):
         "$dispatch = @($args | Select-Object -Skip 1)\n"
         "$wire = & $env:FIXTURE_PYTHON -B $env:FIXTURE_DISPATCH @dispatch\n"
         "if ($env:FIXTURE_STOP_AFTER_READ -and $LASTEXITCODE -eq 0) { [IO.File]::WriteAllText($env:FIXTURE_STOP_AFTER_READ, '') }\n"
-        "if ($env:FIXTURE_ROW_OFFSET -and $LASTEXITCODE -eq 0) {\n"
+        "if (($env:FIXTURE_ROW_OFFSET -or $env:FIXTURE_FALSE_CLOSURE) -and $LASTEXITCODE -eq 0) {\n"
         "    $options = @{}\n"
         "    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $options.DateKind = 'String' }\n"
         "    $reply = ConvertFrom-Json -InputObject $wire @options\n"
-        "    $reply.result.request.offset = [long]$env:FIXTURE_ROW_OFFSET\n"
+        "    if ($env:FIXTURE_ROW_OFFSET) { $reply.result.request.offset = [long]$env:FIXTURE_ROW_OFFSET }\n"
+        "    if ($env:FIXTURE_FALSE_CLOSURE) { $reply.result.closed = $true; $reply.result.request.event.request_digest = 'b' * 64 }\n"
         "    $reply | ConvertTo-Json -Depth 32 -Compress\n"
         "} else { $wire }\n",
         encoding='ascii',
@@ -312,13 +313,12 @@ def test_indexed_watcher_request_identity(ps, indexed_watcher, case):
         stream.write(json.dumps(event).encode('ascii') + b'\n')
     _advance_indexed_watcher(fleet, log)
     observed = subprocess.run([ps, *options], env=environment, capture_output=True, text=True, timeout=35)
+    assert observed.returncode == 0, observed.stderr
+    observation = json.loads(marker.read_text(encoding='utf-8-sig'))
+    assert observation['authority_effect'] == 'none'
+    assert original['request_id'] in [item['request_id'] for item in observation['requests']]
     if case in {'changed-nonce', 'changed-message'}:
-        assert observed.returncode != 0 and 'canonical request ID is ambiguous' in observed.stderr
-        assert not marker.exists()
-    else:
-        assert observed.returncode == 0, observed.stderr
-        requests = json.loads(marker.read_text(encoding='utf-8-sig'))['requests']
-        assert original['request_id'] in [item['request_id'] for item in requests]
+        assert 'canonical request ID is ambiguous' in observed.stdout + observed.stderr
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
@@ -353,7 +353,6 @@ def test_indexed_watcher_delivers_after_covering_publication(ps, indexed_watcher
 @pytest.mark.parametrize('case,error', [
     ('generation', 'log generation mismatch'),
     ('pin', 'pin mismatch'),
-    ('past-cover', 'indexed request is outside the observed log prefix'),
 ])
 def test_indexed_watcher_holds_unverified_requests(ps, indexed_watcher, case, error):
     options, environment, log, fleet, lane, ready, marker = indexed_watcher
@@ -362,9 +361,6 @@ def test_indexed_watcher_holds_unverified_requests(ps, indexed_watcher, case, er
     elif case == 'pin':
         with open(environment['WD_BRIDGE_PYTHON_WRAPPER'], 'a', encoding='ascii') as stream:
             stream.write('# damaged pin\n')
-    elif case == 'past-cover':
-        _advance_indexed_watcher(fleet, log)
-        environment['FIXTURE_ROW_OFFSET'] = str(log.stat().st_size)
 
     canonical = log.read_bytes()
     result = subprocess.run(
@@ -374,6 +370,34 @@ def test_indexed_watcher_holds_unverified_requests(ps, indexed_watcher, case, er
     assert result.returncode != 0 and error in result.stderr, result.stdout + result.stderr
     assert not marker.exists()
     assert log.read_bytes() == canonical
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('case,error', [
+    ('past-cover', 'outside the observed log prefix'),
+    ('negative-offset', 'Invalid indexed request byte span'),
+    ('false-closure', 'conflicts with the canonical request'),
+    ('bad-digest', 'Invalid canonical wake request binding'),
+])
+def test_indexed_watcher_wakes_from_canonical_row_on_lookup_failure(ps, indexed_watcher, case, error):
+    options, environment, log, fleet, _, _, marker = indexed_watcher
+    if case == 'bad-digest':
+        prefix, line = log.read_bytes().splitlines()
+        request = json.loads(line)
+        request['request_digest'] = 'invalid'
+        log.write_bytes(prefix + b'\n' + json.dumps(request).encode('ascii') + b'\n')
+    elif case == 'false-closure':
+        environment['FIXTURE_FALSE_CLOSURE'] = '1'
+    else:
+        environment['FIXTURE_ROW_OFFSET'] = str(log.stat().st_size if case == 'past-cover' else -1)
+    _advance_indexed_watcher(fleet, log)
+    result = subprocess.run([ps, *options], env=environment, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert error in result.stdout + result.stderr
+    observation = json.loads(marker.read_text(encoding='utf-8-sig'))
+    assert observation['authority_effect'] == 'none'
+    assert [row['request_id'] for row in observation['requests']] == ['request-exact']
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')

@@ -191,43 +191,50 @@ function Test-WakeNeedsIndex {
 
 function Test-IndexedWakeRequest {
     param($Session, $Event, $Cursor, [string] $LogPath, [long] $DeadlineTimestamp)
+    if ($null -eq $Cursor -or $Cursor.offset -lt 1 -or $Cursor.file_identity -isnot [string] -or !$Cursor.file_identity) {
+        throw 'Indexed wake requires a canonical complete-prefix cursor'
+    }
     $id = Get-BridgeContractField $Event 'request_id'
     $digest = Get-BridgeContractField $Event 'request_digest'
     $revision = Get-BridgeContractField $Event 'task_revision'
     if ($id -isnot [string] -or !$id -or $digest -isnot [string] -or $digest -cnotmatch '\A[0-9a-f]{64}\z' -or
         ($null -ne $revision -and $revision -isnot [string] -and $revision -isnot [int] -and
             $revision -isnot [long] -and $revision -isnot [bool])) {
-        throw 'Invalid canonical wake request binding'
-    }
-    if ($null -eq $Cursor -or $Cursor.offset -lt 1 -or $Cursor.file_identity -isnot [string] -or !$Cursor.file_identity) {
-        throw 'Indexed wake requires a canonical complete-prefix cursor'
+        Write-Warning 'Using canonical wake observation: Invalid canonical wake request binding'
+        return $true
     }
     $readOptions = @{Session=$Session; LogPath=$LogPath; RequestId=$id; Revision=$revision
         CoverOffset=$Cursor.offset; DeadlineTimestamp=$DeadlineTimestamp}
     $read = Wait-WdWakeWaiterRequest @readOptions
-    if ($read.Expired -or $read.Reason -cin 'pinned index boundary is unavailable','wake index state is failed','no wake index state record for this fleet run') {
+    if ($read.Status -cne 'known') {
         Write-Warning "Using canonical wake observation: $($read.Reason)"
         return $true
     }
-    if ($read.Status -cne 'known') { throw "Indexed wake request unavailable: $($read.Reason)" }
 
     $json = @{ErrorAction='Stop'}
     if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $json.DateKind = 'String' }
-    $wire = ConvertFrom-Json -InputObject $read.Wire @json
-    $covered = $wire.result.boundary.log
-    $row = $wire.result.request
-    if ($covered.file_identity -cne $Cursor.file_identity -or $covered.generation -cne $Session.LogGeneration -or
-        $covered.offset -lt $Cursor.offset -or
-        ($row.offset -isnot [int] -and $row.offset -isnot [long]) -or $row.offset -lt 0 -or
-        ($row.length -isnot [int] -and $row.length -isnot [long]) -or $row.length -lt 1 -or
-        $row.length -gt $Cursor.offset -or $row.offset -gt ($Cursor.offset - $row.length) -or
-        (ConvertTo-BridgeContractJson $wire.query.revision) -cne (ConvertTo-BridgeContractJson $revision) -or
-        -not (Test-BridgeSameIndexedRequest -IndexedRequest $row.event -ObservedRequest $Event) -or
-        $wire.result.closed -isnot [bool]) {
-        throw 'Indexed wake evidence conflicts with the canonical request observation'
+    # Only an exact, closed request can suppress delivery. Keep lookup evidence
+    # validation separate from the waiter, which enforces fleet ownership and stop.
+    try {
+        $wire = ConvertFrom-Json -InputObject $read.Wire @json
+        $covered = $wire.result.boundary.log
+        $row = $wire.result.request
+        if ($covered.file_identity -isnot [string] -or $covered.file_identity -cne $Cursor.file_identity -or
+            $covered.generation -isnot [string] -or $covered.generation -cne $Session.LogGeneration -or
+            ($covered.offset -isnot [int] -and $covered.offset -isnot [long]) -or $covered.offset -lt $Cursor.offset -or
+            ($row.offset -isnot [int] -and $row.offset -isnot [long]) -or $row.offset -lt 0 -or
+            ($row.length -isnot [int] -and $row.length -isnot [long]) -or $row.length -lt 1 -or
+            $row.length -gt $Cursor.offset -or $row.offset -gt ($Cursor.offset - $row.length) -or
+            (ConvertTo-BridgeContractJson $wire.query.revision) -cne (ConvertTo-BridgeContractJson $revision) -or
+            -not (Test-BridgeSameIndexedRequest -IndexedRequest $row.event -ObservedRequest $Event) -or
+            $wire.result.closed -isnot [bool]) {
+            throw 'Indexed wake evidence conflicts with the canonical request observation'
+        }
+        return -not $wire.result.closed
+    } catch {
+        Write-Warning "Using canonical wake observation: $($_.Exception.Message)"
+        return $true
     }
-    # The marker is a delivery hint. The receiving turn still checks current controls.
-    return -not $wire.result.closed
 }
 
 function Publish-WakeEvents {

@@ -20,7 +20,7 @@ The window is [`ops/windows/reboot/Show-WdBridgeConversation.ps1`](../ops/window
 
 ## One request, eight steps
 
-![Eight boxes around one band. Top row, left to right: 1 Native screens, 2 Bridge, 3 Brainstorm, 4 Worktrees. Bottom row, right to left: 5 Review, 6 Merge gate, 7 Mind, 8 Continuity. The band in the middle is the Bridge log; every step writes a line to it. An arrow leads from step 8 back to step 1: the next request.](images/bridge-mind-eight-steps.svg)
+![Eight boxes around one band. Top row, left to right: 1 Native screens, 2 Bridge, 3 Brainstorm, 4 Worktrees. Bottom row, right to left: 5 Review, 6 Merge gate, 7 Mind, 8 Continuity. The band in the middle is the Bridge log: it records requests, claims, objections and approvals by lane, and Mind reads eligible records. An arrow leads from step 8 back to step 1: the next request.](images/bridge-mind-eight-steps.svg)
 
 ### 1. Native screens: every agent stays in its own program
 

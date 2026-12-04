@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" width="960" height="430" role="img" aria-labelledby="t d" font-family="Segoe UI, Helvetica, Arial, sans-serif">
   <title id="t">One request through the swarm in eight steps</title>
-  <desc id="d">Eight boxes around one band. Top row, left to right: 1 Native screens, 2 Bridge, 3 Brainstorm, 4 Worktrees. Bottom row, right to left: 5 Review, 6 Merge gate, 7 Mind, 8 Continuity. The band in the middle is the Bridge log; every step writes a line to it. An arrow leads from step 8 back to step 1: the next request.</desc>
+  <desc id="d">Eight boxes around one band. Top row, left to right: 1 Native screens, 2 Bridge, 3 Brainstorm, 4 Worktrees. Bottom row, right to left: 5 Review, 6 Merge gate, 7 Mind, 8 Continuity. The band in the middle is the Bridge log: it records requests, claims, objections and approvals by lane, and Mind reads eligible records. An arrow leads from step 8 back to step 1: the next request.</desc>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#80e5ff"/></marker>
   </defs>
@@ -16,7 +16,7 @@
 
   <rect x="80" y="194" width="780" height="50" rx="8" fill="#0b2a33" stroke="#80e5ff" stroke-width="1.5"/>
   <text x="470" y="216" text-anchor="middle" font-size="14" font-weight="600" fill="#80e5ff">Bridge: one local log, only added to</text>
-  <text x="470" y="234" text-anchor="middle" font-size="12" fill="#a9bacb">every step writes a line: request, claim, objection, approval, each named by lane</text>
+  <text x="470" y="234" text-anchor="middle" font-size="12" fill="#a9bacb">records requests, claims, objections and approvals by lane; Mind reads eligible records</text>
 
   <g stroke="#35495b" stroke-width="1.5" stroke-dasharray="3 4">
     <path d="M122 150V194M352 150V194M582 150V194M812 150V194M122 244V288M352 244V288M582 244V288M812 244V288"/>

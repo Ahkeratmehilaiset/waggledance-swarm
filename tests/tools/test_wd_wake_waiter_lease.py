@@ -11,6 +11,47 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows launcher")
+@pytest.mark.parametrize("host", ["powershell", "pwsh"])
+def test_private_generation_is_stable_and_preserves_mind_source(host, tmp_path):
+    from tools.wd_mind_absent_generation_prefix_readonly import _sidecar_absent
+    from waggledance.core.bridge_log_reader import _read_generation
+
+    executable = shutil.which(host)
+    if not executable:
+        pytest.skip(f"{host} unavailable")
+    control = tmp_path / "control"
+    log_dir = tmp_path / "log"
+    control.mkdir()
+    log_dir.mkdir()
+    script = r"""
+$ErrorActionPreference = 'Stop'
+. ./tools/wd_wake_waiter_lease.ps1
+$argsForWrite = @{Directory=$env:WD_TEST_CONTROL; LogDirectory=$env:WD_TEST_LOG; Generation='epoch-1'}
+$p = Initialize-WdWakeLogGeneration @argsForWrite
+$firstWrite = [IO.File]::GetLastWriteTimeUtc($p)
+if ((Initialize-WdWakeLogGeneration @argsForWrite) -cne $p -or
+    [IO.File]::GetLastWriteTimeUtc($p) -ne $firstWrite) { throw 'retry changed published file' }
+$argsForWrite.Generation = 'epoch-2'
+$rejected = $false
+try { Initialize-WdWakeLogGeneration @argsForWrite } catch { $rejected = $true }
+if (!$rejected) { throw 'conflicting token replaced' }
+$argsForWrite.Directory = $env:WD_TEST_LOG
+$rejected = $false
+try { Initialize-WdWakeLogGeneration @argsForWrite } catch { $rejected = $true }
+if (!$rejected) { throw 'published inside Mind log directory' }
+"""
+    proc = subprocess.run(
+        [executable, "-NoProfile", "-NonInteractive", "-Command", script],
+        cwd=ROOT, env={**os.environ, "WD_TEST_CONTROL": str(control), "WD_TEST_LOG": str(log_dir)},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _read_generation(control / "wake-log-generation.json") == "epoch-1"
+    _sidecar_absent(log_dir / "events.generation.json")
+    assert list(log_dir.iterdir()) == []
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows waiter lock")
 @pytest.mark.parametrize("host", ["powershell", "pwsh"])
 def test_owned_atomic_lease(host, tmp_path):

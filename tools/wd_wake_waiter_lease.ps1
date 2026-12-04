@@ -13,6 +13,45 @@ function Get-WdWakeDirectory {
     return $item.FullName
 }
 
+# Publish one log epoch under the launcher's private directory. A conflicting
+# epoch requires a new directory. Neither readers nor waiter restarts rotate it.
+function Initialize-WdWakeLogGeneration {
+    param(
+        [Parameter(Mandatory)][string]$Directory,
+        [Parameter(Mandatory)][string]$LogDirectory,
+        [Parameter(Mandatory)][ValidateScript({ $_ -cmatch '\A[A-Za-z0-9._:-]{1,128}\z' })][string]$Generation
+    )
+    $parent = Get-WdWakeDirectory $Directory
+    $logParent = Get-WdWakeDirectory $LogDirectory
+    if ($parent.TrimEnd('\') -ieq $logParent.TrimEnd('\')) { throw 'Wake generation requires a separate directory' }
+    $path = Join-Path $parent 'wake-log-generation.json'
+    $bytes = [Text.Encoding]::ASCII.GetBytes(('{"generation":"' + $Generation + '"}'))
+    $temp = Join-Path $parent ([IO.Path]::GetRandomFileName())
+    $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+    try {
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        try { [IO.File]::Move($temp, $path); return $path }
+        catch [IO.IOException] {
+            if (($_.Exception.GetBaseException().HResult -band 65535) -notin 80,183) { throw }
+        }
+        $attributes = [IO.File]::GetAttributes($path)
+        if ($attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
+            throw 'Expected a plain wake generation file'
+        }
+        $existing = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+        try {
+            if ($existing.Length -ne $bytes.Length) { throw 'Wake log generation conflict' }
+            foreach ($value in $bytes) {
+                if ($existing.ReadByte() -ne $value) { throw 'Wake log generation conflict' }
+            }
+        } finally { $existing.Dispose() }
+        return $path
+    } finally { [IO.File]::Delete($temp) }
+}
+
 # All lanes use the same private control directory. An empty marker stops exactly
 # one fleet run. It is never removed or overwritten when a new run starts.
 function Get-WdWakeWaiterStopPath {

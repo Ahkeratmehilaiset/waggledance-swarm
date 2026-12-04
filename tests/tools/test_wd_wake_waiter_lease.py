@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify the waiter publishes a complete lease that the existing guard can read."""
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -14,8 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 @pytest.mark.skipif(os.name != "nt", reason="Windows launcher")
 @pytest.mark.parametrize("host", ["powershell", "pwsh"])
 def test_private_generation_is_stable_and_preserves_mind_source(host, tmp_path):
-    from tools.wd_mind_absent_generation_prefix_readonly import _sidecar_absent
-    from waggledance.core.bridge_log_reader import _read_generation
+    from tools.bridge_compact_view import event_id
+    from tools.wd_mind_absent_generation_prefix_readonly import read_complete_generationless_prefix_rows
+    from waggledance.core.bridge_log_reader import read_bridge_log
 
     executable = shutil.which(host)
     if not executable:
@@ -24,6 +26,9 @@ def test_private_generation_is_stable_and_preserves_mind_source(host, tmp_path):
     log_dir = tmp_path / "log"
     control.mkdir()
     log_dir.mkdir()
+    log = log_dir / "events.jsonl"
+    raw = b'{"type":"message","message":"fixture"}\n'
+    log.write_bytes(raw)
     script = r"""
 $ErrorActionPreference = 'Stop'
 . ./tools/wd_wake_waiter_lease.ps1
@@ -47,9 +52,15 @@ if (!$rejected) { throw 'published inside Mind log directory' }
         capture_output=True, text=True, timeout=30,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert _read_generation(control / "wake-log-generation.json") == "epoch-1"
-    _sidecar_absent(log_dir / "events.generation.json")
-    assert list(log_dir.iterdir()) == []
+    wake = read_bridge_log(log, generation_path=control / "wake-log-generation.json")
+    assert wake.candidate_cursor.generation == "epoch-1"
+    row, = wake.rows
+    mind_cursor = read_bridge_log(log).candidate_cursor
+    rows = read_complete_generationless_prefix_rows(
+        str(log), str(log_dir / "events.generation.json"), mind_cursor, hashlib.sha256(raw).hexdigest(),
+    )
+    assert rows == {event_id(row): row}
+    assert list(log_dir.iterdir()) == [log]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows waiter lock")

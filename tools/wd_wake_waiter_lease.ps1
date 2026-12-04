@@ -217,6 +217,196 @@ function Read-WdWakeWaiterRequest {
     return $lines[0]
 }
 
+# One look at this run's index state for the wait below. Kind is 'ready' (with the committed
+# boundary), 'transient' (a publication is running, or the record is being replaced at this
+# moment) or 'final' (nothing here says the state will change). A record of another run or
+# generation, or one that cannot be read as a record, throws.
+function Get-WdWakeIndexView {
+    param([Parameter(Mandatory)]$Session)
+    $state = $null
+    $directory = $null
+    try {
+        $directory = Get-WdWakeDirectory (Join-Path (Split-Path -Parent $Session.GenerationPath) 'wake-index')
+        $state = Read-WdWakeFleetJson (Join-Path $directory 'state.json') 4096
+    } catch {
+        $base = $_.Exception.GetBaseException()
+        if ($base -is [IO.FileNotFoundException] -or $base -is [IO.DirectoryNotFoundException] -or
+            $base -is [Management.Automation.ItemNotFoundException]) {
+            return [pscustomobject]@{Kind='final'; Reason='no wake index state record for this fleet run'}
+        }
+        # The publisher replaces the record atomically; an open can meet the replacement itself.
+        if (($base -is [IO.IOException] -or $base -is [UnauthorizedAccessException]) -and
+            (($base.HResult -band 65535) -in 5,32,33)) {
+            return [pscustomobject]@{Kind='transient'; Reason='the index state record is being replaced'}
+        }
+        throw 'Unreadable wake index state for this fleet run'
+    }
+    if ($state -isnot [pscustomobject]) { throw 'Unreadable wake index state for this fleet run' }
+    $field = @{}
+    foreach ($name in 'schema','fleet_run_id','generation','state','boundary') {
+        $property = $state.PSObject.Properties[$name]
+        $field[$name] = if ($null -ne $property) { $property.Value }
+    }
+    if ($field.schema -isnot [string] -or $field.schema -cne 'wd.wake-index-state.v1' -or
+        $field.fleet_run_id -isnot [string] -or $field.fleet_run_id -cne $Session.FleetRunId -or
+        $field.generation -isnot [string] -or $field.generation -cne $Session.LogGeneration -or
+        $field.state -isnot [string]) {
+        throw 'Wake index state does not belong to this fleet run'
+    }
+    if ($field.state -ceq 'building') {
+        return [pscustomobject]@{Kind='transient'; Reason='an index publication is running'}
+    }
+    if ($field.state -cne 'ready') {
+        $word = if ($field.state -cmatch '\A[a-z_]{1,32}\z') { $field.state } else { 'not recognized' }
+        return [pscustomobject]@{Kind='final'; Reason="wake index state is $word"}
+    }
+    $boundary = $field.boundary
+    $log = if ($boundary -is [pscustomobject] -and $boundary.PSObject.Properties['log']) { $boundary.log }
+    $snapshot = if ($null -ne $log -and $boundary.PSObject.Properties['snapshot_id']) { $boundary.snapshot_id }
+    $offset = if ($log -is [pscustomobject] -and $log.PSObject.Properties['offset']) { $log.offset }
+    if (($snapshot -isnot [int] -and $snapshot -isnot [long]) -or $snapshot -lt 1 -or
+        ($offset -isnot [int] -and $offset -isnot [long]) -or $offset -lt 0) {
+        throw 'Unreadable wake index state for this fleet run'
+    }
+    return [pscustomobject]@{Kind='ready'; Reason=''; Boundary=$boundary; Snapshot=[long]$snapshot
+        Offset=[long]$offset; IndexPath=(Join-Path $directory 'index.sqlite')}
+}
+
+# Wait, inside one deadline, until this run's publisher has committed a boundary that covers
+# the request row, then read once at that boundary. Read-WdWakeWaiterRequest stays the single
+# read; this is the path for a request that has just been appended.
+#
+#   -CoverOffset        log offset just past the request row, as the waiter's own reader saw
+#                       it. The row is covered when the committed boundary has reached it.
+#   -DeadlineTimestamp  a value on the scale of [Diagnostics.Stopwatch]::GetTimestamp(), for
+#                       example GetTimestamp() + 8 * [Diagnostics.Stopwatch]::Frequency.
+#
+# Waited for, until the deadline: a publication that is running, a record that is being
+# replaced, a boundary that has not reached the row, and a boundary that a newer publication
+# replaced under a read. Nothing else is tried again: a read at a covering boundary that
+# answers unknown (absent request, revision or responder, a binding or key conflict, a changed
+# log) is returned as it is, at once. The fleet stop, a record of another run or generation
+# and an unexpected reader answer throw, as in the single read.
+#
+# The read runs beside the caller so that the deadline also ends the wait for a slow wrapper
+# call. Such a read is left to finish, nothing is ended from here, and until it has returned
+# no further read is started for this session.
+#
+# Returns Status ('known' or 'unavailable'), Reason, Expired (the deadline ended the wait),
+# Wire (the reader's own JSON when a read returned), Reads, BoundaryOffset (last committed
+# offset seen) and WaitedMilliseconds.
+function Wait-WdWakeWaiterRequest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Session,
+        [Parameter(Mandatory)][string]$LogPath,
+        [Parameter(Mandatory)][string]$RequestId,
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyString()]$Revision,
+        [Parameter(Mandatory)][ValidateRange(0,[long]::MaxValue)][long]$CoverOffset,
+        [Parameter(Mandatory)][long]$DeadlineTimestamp,
+        [ValidateRange(10,1000)][int]$PollMilliseconds = 50
+    )
+    $ErrorActionPreference = 'Stop'
+    if ($Session.Lock -isnot [IO.FileStream] -or !$Session.Lock.CanWrite -or !$Session.GenerationPath) {
+        throw 'Indexed read requires an open fleet waiter'
+    }
+    if (!$Session.PSObject.Properties['PendingRead']) {
+        $Session | Add-Member -NotePropertyName PendingRead -NotePropertyValue $null
+    }
+    $began = [Diagnostics.Stopwatch]::GetTimestamp()
+    $frequency = [double][Diagnostics.Stopwatch]::Frequency
+    $answer = [ordered]@{Status='unavailable'; Reason=''; Expired=$false; Wire=$null; Reads=0
+        BoundaryOffset=$null; WaitedMilliseconds=0}
+    $replaced = $null
+    while ($true) {
+        if (Test-WdWakeWaiterStop $Session) { throw [OperationCanceledException]::new('Fleet stop requested') }
+        $why = $null
+        $view = $null
+        if ($null -ne $Session.PendingRead) {
+            if ($Session.PendingRead.Handle.IsCompleted) {
+                $Session.PendingRead.Shell.Dispose()
+                $Session.PendingRead = $null
+            } else { $why = 'an earlier read has not returned' }
+        }
+        if (!$why) {
+            $view = Get-WdWakeIndexView $Session
+            if ($view.Kind -ceq 'transient') { $why = $view.Reason }
+            elseif ($view.Kind -ceq 'ready') {
+                $answer.BoundaryOffset = $view.Offset
+                if ($view.Offset -lt $CoverOffset) {
+                    $why = "the committed boundary at $($view.Offset) has not reached the row at $CoverOffset"
+                } elseif ($null -ne $replaced -and $replaced.Snapshot -eq $view.Snapshot) {
+                    # The record still names the boundary the index no longer has.
+                    $answer.Reason = $replaced.Reason
+                    $answer.Wire = $replaced.Wire
+                    break
+                }
+            } else {
+                $answer.Reason = $view.Reason
+                break
+            }
+        }
+        $left = $DeadlineTimestamp - [Diagnostics.Stopwatch]::GetTimestamp()
+        if ($left -le 0) {
+            $answer.Expired = $true
+            $answer.Reason = 'deadline reached: ' + $(if ($why) { $why } else { 'no time left to start the read' })
+            break
+        }
+        if ($why) {
+            [Threading.Thread]::Sleep([int][Math]::Min($PollMilliseconds, [Math]::Ceiling($left * 1000 / $frequency)))
+            continue
+        }
+        $initial = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        foreach ($name in 'Read-WdWakeWaiterRequest','Test-WdWakeWaiterStop') {
+            $initial.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new(
+                $name, (Get-Item -LiteralPath "function:$name").Definition))
+        }
+        $shell = [powershell]::Create($initial)
+        $handle = $null
+        try {
+            [void]$shell.AddCommand('Read-WdWakeWaiterRequest').AddParameter('Session', $Session).
+                AddParameter('Boundary', $view.Boundary).AddParameter('IndexPath', $view.IndexPath).
+                AddParameter('LogPath', $LogPath).AddParameter('RequestId', $RequestId).
+                AddParameter('Revision', $Revision)
+            $handle = $shell.BeginInvoke()
+        } catch { $shell.Dispose(); throw }
+        $answer.Reads++
+        $left = $DeadlineTimestamp - [Diagnostics.Stopwatch]::GetTimestamp()
+        $wait = if ($left -le 0) { 0 } else { [int][Math]::Min([int]::MaxValue, [Math]::Ceiling($left * 1000 / $frequency)) }
+        if (!$handle.AsyncWaitHandle.WaitOne($wait)) {
+            $Session.PendingRead = [pscustomobject]@{Shell=$shell; Handle=$handle}
+            if (Test-WdWakeWaiterStop $Session) { throw [OperationCanceledException]::new('Fleet stop requested') }
+            $answer.Expired = $true
+            $answer.Reason = 'deadline reached: the read at the committed boundary has not returned'
+            break
+        }
+        $lines = $null
+        try { $lines = @($shell.EndInvoke($handle)) }
+        catch {
+            if (Test-WdWakeWaiterStop $Session) { throw [OperationCanceledException]::new('Fleet stop requested') }
+            throw $_.Exception.GetBaseException().Message
+        } finally { $shell.Dispose() }
+        if (Test-WdWakeWaiterStop $Session) { throw [OperationCanceledException]::new('Fleet stop requested') }
+        if ($lines.Count -ne 1 -or $lines[0] -isnot [string]) { throw 'Unexpected indexed reader output' }
+        $wire = [string]$lines[0]
+        $reply = ConvertFrom-Json -InputObject $wire
+        if ($reply.coverage -ceq 'known') {
+            $answer.Status = 'known'
+            $answer.Wire = $wire
+            break
+        }
+        if ($reply.reason -ceq 'pinned index boundary is unavailable') {
+            $replaced = [pscustomobject]@{Snapshot=$view.Snapshot; Reason=[string]$reply.reason; Wire=$wire}
+            continue
+        }
+        $answer.Reason = [string]$reply.reason
+        $answer.Wire = $wire
+        break
+    }
+    $answer.WaitedMilliseconds = [long](([Diagnostics.Stopwatch]::GetTimestamp() - $began) * 1000 / $frequency)
+    return [pscustomobject]$answer
+}
+
 function Write-WdWakeWaiterLease {
     param(
         [Parameter(Mandatory)]$Session,

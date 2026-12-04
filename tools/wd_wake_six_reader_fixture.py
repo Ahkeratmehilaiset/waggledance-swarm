@@ -321,9 +321,7 @@ def make_fixture_paths(base_dir: Path, generation_id: str = "fixture-six-reader-
     )
     owned_paths = (
         paths.generation, paths.log, paths.index,
-        base_dir / "index.sqlite-journal",
-        base_dir / "index.sqlite-shm",
-        base_dir / "index.sqlite-wal",
+        *(base_dir / f"{paths.index.name}{suffix}" for suffix in offline_index.SQLITE_SIDECAR_SUFFIXES),
     )
     for path in owned_paths:
         if os.path.lexists(path):
@@ -1059,12 +1057,24 @@ def run_six_reader_benchmark(
 
 
 def run_control_and_failure_suite(work_dir: Path) -> dict[str, Any]:
-    """Exercise all control/failure parity scenarios on identical fixture bytes."""
+    """Exercise control and failure parity in fresh scenario directories."""
     checks: list[ScenarioCheck] = []
+    s1_dir = work_dir / "controls_and_queue"
+    s2_dir = work_dir / "partial_last_row"
+    s3_dir = work_dir / "replaced_log"
+
+    # Reserve every scenario before publishing any fixture data.
+    with ExitStack() as cleanup:
+        for directory in (s1_dir, s2_dir, s3_dir):
+            try:
+                directory.mkdir(parents=True)
+            except FileExistsError as exc:
+                raise FileExistsError(f"fixture path already exists: {directory}") from exc
+            cleanup.callback(directory.rmdir)
+        cleanup.pop_all()
 
     # Scenario 1: repeated delivery, wrong nonce, replaced request, prior HOLD,
     # later cancellation, and accepted queue entry on identical fixture bytes.
-    s1_dir = work_dir / "controls_and_queue"
     paths = make_fixture_paths(s1_dir)
     lane = DEFAULT_LANES[1]
     req = make_bound_request(lane, suffix="ctrl-r1", revision=1, ts_utc="2026-12-03T12:00:00Z")
@@ -1217,7 +1227,6 @@ def run_control_and_failure_suite(work_dir: Path) -> dict[str, Any]:
         )
 
     # Scenario 2: partial last row -> publish fails closed, pinned boundary stays readable.
-    s2_dir = work_dir / "partial_last_row"
     p2 = make_fixture_paths(s2_dir)
     req2 = make_bound_request(DEFAULT_LANES[0], suffix="partial-r1", revision=1)
     with p2.log.open("xb") as stream:
@@ -1258,14 +1267,14 @@ def run_control_and_failure_suite(work_dir: Path) -> dict[str, Any]:
     )
 
     # Scenario 3: replaced log -> fails closed on old index, separate recovery timing on fresh index.
-    s3_dir = work_dir / "replaced_log"
     p3 = make_fixture_paths(s3_dir)
     req3 = make_bound_request(DEFAULT_LANES[2], suffix="replace-r1", revision=1)
     with p3.log.open("xb") as stream:
         stream.write(encode_jsonl_rows((req3,)))
     pub3 = offline_index.publish(p3.index, p3.log, p3.generation)
     swapped = s3_dir / "swapped.jsonl"
-    swapped.write_bytes(p3.log.read_bytes())
+    with swapped.open("xb") as stream:
+        stream.write(p3.log.read_bytes())
     os.replace(swapped, p3.log)
     publish_rejected = False
     lookup_rejected = False
@@ -1495,7 +1504,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--out",
         type=Path,
         default=None,
-        help="Optional path to write the JSON report.",
+        help="Path to write the JSON report. Replaces an existing file at this path.",
     )
     return parser.parse_args(argv)
 

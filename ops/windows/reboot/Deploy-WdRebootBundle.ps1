@@ -1964,6 +1964,7 @@ foreach ($required in @(
         'wd_supervisor.ps1',
         'wd_supervisor_loop.json',
         'WdBridgeLimitedBootstrap.ps1',
+        'WdWakePublisherLifecycle.ps1',
         'WdWorkerLanes.ps1',
         'start-wd-worker-lane.ps1',
         'start-wd-mind-owner.ps1',

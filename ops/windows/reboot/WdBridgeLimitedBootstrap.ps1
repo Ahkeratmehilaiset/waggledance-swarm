@@ -10,10 +10,12 @@
     The one launch is one run of the installed bundle's own watcher and Tools reconcile
     (wd_supervisor.ps1 -Apply -BridgeWorkersOnly) as this Limited user. That mode only verifies
     the merge-driver HOLD and refuses before any launch, never disabling or stopping a task; a
-    launcher or supervisor without the switch fails parameter binding first. Its workers get the
-    same canonical command lines, generation binding and Global reconcile mutexes as under WD-Supervisor,
-    so when the mode changes each side finds the other's workers current and launches no
-    duplicate. An elevated caller is refused: its workers would be opaque to a later
+    launcher or supervisor without the switch fails parameter binding first. Default workers get the
+    same canonical command lines, generation binding and Global reconcile mutexes as under WD-Supervisor.
+    An indexed opt-in takes a caller-provided wd.supervised-wake.v1 JSON context and its SHA-256.
+    The context carries fleet_directory, fleet_run_id, log_generation and one lanes entry
+    (agent, lane_directory, session_generation) for each supervised lane.
+    An elevated caller is refused: its workers would be opaque to a later
     Limited supervisor. A -BridgeWorkersOnly dry run must then find nothing to launch,
     replace or resolve, the Tools readiness record must bind the pinned generation and thread
     to the live consumer and its native codex.exe (PID and start within 1 s), and
@@ -442,6 +444,8 @@ function Invoke-WdBridgeSupervisorOnce {
         [Parameter(Mandatory)] [string] $SupervisorScript,
         [Parameter(Mandatory)] [string] $ConfigPath,
         [Parameter(Mandatory)] [bool] $Apply,
+        [string] $WakeWatcherContextPath = '',
+        [string] $WakeWatcherContextSha256 = '',
         # The reconcile's bound. Past it the outcome is UNKNOWN: the run is reported as timed_out and
         # its process is left running, because its partial launches are unknown and stopping it could
         # strand a half-started worker.
@@ -456,6 +460,18 @@ function Invoke-WdBridgeSupervisorOnce {
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    # The installed wrapper accepts only its existing switches. Carry this opt-in
+    # across that process boundary without altering the installed command line.
+    $info.EnvironmentVariables.Remove('WD_SUPERVISED_WAKE_CONTEXT_PATH')
+    $info.EnvironmentVariables.Remove('WD_SUPERVISED_WAKE_CONTEXT_SHA256')
+    if ($WakeWatcherContextPath -or $WakeWatcherContextSha256) {
+        if ($WakeWatcherContextPath -notmatch '\A[A-Za-z]:[\\/]' -or
+            $WakeWatcherContextSha256 -notmatch '\A[0-9a-f]{64}\z') {
+            throw 'Indexed supervisor wake requires an absolute context path and SHA-256'
+        }
+        $info.EnvironmentVariables['WD_SUPERVISED_WAKE_CONTEXT_PATH'] = $WakeWatcherContextPath
+        $info.EnvironmentVariables['WD_SUPERVISED_WAKE_CONTEXT_SHA256'] = $WakeWatcherContextSha256
+    }
     # A PowerShell 7 caller leaks its module path into Windows PowerShell 5.1.
     $info.EnvironmentVariables['PSModulePath'] = (@(
             (Join-Path (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'WindowsPowerShell') 'Modules'),
@@ -491,7 +507,9 @@ function Invoke-WdBridgeWrapperBootstrap {
         [Parameter(Mandatory)] [pscustomobject] $FleetManifest,
         [Parameter(Mandatory)] [pscustomobject] $SupervisorConfig,
         [Parameter(Mandatory)] [string] $SupervisorScript,
-        [Parameter(Mandatory)] [string] $HostPath
+        [Parameter(Mandatory)] [string] $HostPath,
+        [string] $WakeWatcherContextPath = '',
+        [string] $WakeWatcherContextSha256 = ''
     )
 
     # The fleet wrapper's real ports. SupervisorScript is the installed wd_supervisor.ps1 launcher
@@ -512,7 +530,8 @@ function Invoke-WdBridgeWrapperBootstrap {
         -RunSupervisorOnce {
             param([bool] $ApplyRun)
             Invoke-WdBridgeSupervisorOnce -HostPath $HostPath -SupervisorScript $SupervisorScript `
-                -ConfigPath $wdbConfigPath -Apply $ApplyRun
+                -ConfigPath $wdbConfigPath -Apply $ApplyRun `
+                -WakeWatcherContextPath $WakeWatcherContextPath -WakeWatcherContextSha256 $WakeWatcherContextSha256
         } `
         -ReadToolsReadiness { Read-WdBridgeToolsReadiness -Path ([string]$wdbTools.readiness_path) } `
         -GetProcess { param([int] $ProcessId) Get-WdBridgeProcessFacts -ProcessId $ProcessId } `

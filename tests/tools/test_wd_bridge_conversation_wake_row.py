@@ -490,3 +490,143 @@ def test_a_source_tree_window_takes_the_guard_only_from_its_own_git_checkout(hos
     (tmp_path / '.agent-bridge' / 'bin' / 'BridgeIncrementalReader.ps1').write_text(DECOY, encoding='utf-8')
     stray = functions(host, tmp_path, "$paths = [ordered]@{}\n" + RESOLVE, guard=False, script=odd / SCRIPT.name)
     assert stray == {'default': 'none', 'reader': 'refused: conversation reader is unavailable; supply -ReaderPath'}
+
+
+INDEX = 'wd.wake-index-state.v1'
+GENERATION = '0123456789abcdef0123456789abcdef'
+LANE_PART = '0/1 listening | lane-a: closed on purpose, open work not known'
+
+INDEX_BODY = r"""
+$fleetPath = '%(fleet)s'
+$statePath = Join-Path $root 'wake-index\state.json'
+$generationPath = Join-Path $root 'wake-log-generation.json'
+$utf8 = New-Object Text.UTF8Encoding($false)
+[void][IO.Directory]::CreateDirectory((Join-Path $root 'wake-index'))
+function Set-Generation($value) { [IO.File]::WriteAllText($generationPath, ('{"generation":"' + $value + '"}'), $utf8) }
+function Set-State($changes, $writtenUtc) {
+    $record = [ordered]@{ schema = '%(index)s'; fleet_run_id = '%(run)s'; generation = '%(generation)s'; publisher_pid = $PID; state = 'ready'
+        boundary = @{ snapshot_id = 3; log = @{ file_identity = 'x'; generation = '%(generation)s'; offset = 10; prefix_sha256 = 'y' } } }
+    foreach ($name in $changes.Keys) { if ($null -eq $changes[$name]) { $record.Remove($name) } else { $record[$name] = $changes[$name] } }
+    [IO.File]::WriteAllText($statePath, ($record | ConvertTo-Json -Depth 6), $utf8)
+    if ($null -ne $writtenUtc) { [IO.File]::SetLastWriteTimeUtc($statePath, $writtenUtc) }
+}
+function Add-Row($name, $path) {
+    if (-not $path) { $path = $fleetPath }
+    $wake = New-WdConversationWake $path ''
+    Update-WdConversationWake $wake $now
+    $Report[$name] = @{ text = $wake.Text; color = $wake.Color; mark = $wake.Mark }
+}
+$ended = [Diagnostics.Process]::Start((New-Object Diagnostics.ProcessStartInfo -Property @{ FileName = 'cmd.exe'; Arguments = '/c exit 0'; UseShellExecute = $false; CreateNoWindow = $true }))
+$ended.WaitForExit()
+Set-Generation '%(generation)s'
+Set-State @{} $null;                                                  Add-Row 'ready'
+Set-State @{ publisher_pid = 2147483644 } $null;                      Add-Row 'ready_needs_no_publisher'
+Set-State @{ boundary = @{ log = @{ generation = 'f' * 32 } } } $null; Add-Row 'ready_boundary_of_other_generation'
+Set-State @{ boundary = $null } $null;                                Add-Row 'ready_without_boundary'
+Set-State @{ state = 'building'; boundary = $null } $null;            Add-Row 'building'
+Set-State @{ state = 'building'; publisher_pid = 2147483644 } $null;  Add-Row 'building_no_such_process'
+Set-State @{ state = 'building'; publisher_pid = $ended.Id } $ended.StartTime.ToUniversalTime().AddSeconds(-10); Add-Row 'building_publisher_ended'
+Set-State @{ state = 'building' } ([DateTime]::UtcNow.AddDays(-2));   Add-Row 'building_number_given_to_a_later_process'
+Set-State @{ state = 'building'; publisher_pid = "$PID" } $null;      Add-Row 'building_pid_as_text'
+Set-State @{ state = 'building'; publisher_pid = $null } $null;       Add-Row 'building_without_pid'
+Set-State @{ state = 'failed'; boundary = $null } $null;              Add-Row 'failed'
+Set-State @{ state = 'resting' } $null;                               Add-Row 'state_word_not_known'
+Set-State @{ state = $null } $null;                                   Add-Row 'no_state'
+Set-State @{ fleet_run_id = 'earlier-run' } $null;                    Add-Row 'other_run'
+Set-State @{ generation = 'f' * 32 } $null;                           Add-Row 'other_generation'
+Set-State @{ schema = 'wd.wake-index-state.v2' } $null;               Add-Row 'other_schema'
+[IO.File]::WriteAllText($statePath, '{"schema":', $utf8);             Add-Row 'state_not_json'
+[IO.File]::WriteAllText($statePath, '[1]', $utf8);                    Add-Row 'state_is_a_list'
+[IO.File]::WriteAllText($statePath, ('{"schema":"%(index)s","pad":"' + ('x' * 70000) + '"}'), $utf8); Add-Row 'state_too_large'
+[IO.File]::Delete($statePath);                                        Add-Row 'no_state_file'
+Set-State @{} $null
+Add-Row 'older_launcher' '%(old)s'
+Add-Row 'other_index_schema' '%(other)s'
+Add-Row 'index_field_is_a_number' '%(number)s'
+Add-Row 'alert_lane_index_ready' '%(alert)s'
+Set-State @{ state = 'building'; boundary = $null } $null;            Add-Row 'alert_lane_index_building' '%(alert)s'
+Set-State @{} $null
+Set-Generation ('f' * 32);                                            Add-Row 'local_generation_differs'
+Set-Generation 'not a token';                                         Add-Row 'local_generation_malformed'
+[IO.File]::Delete($generationPath);                                   Add-Row 'no_local_generation'
+"""
+
+
+def index_fleets(tmp_path: Path) -> dict:
+    """Fleet records in one folder, so that they share the generation and the index state beside them."""
+    (tmp_path / 'lane-a').mkdir()
+    (tmp_path / 'lane-b').mkdir()
+    (tmp_path / 'lane-b' / 'wake-waiter.lock').write_bytes(b'W' + b' ' * 30)  # there and free: never came up
+    base = dict(schema='wd.wake-fleet.v1', fleet_run_id=RUN, boot_started_utc='2026-12-04T10:00:00Z',
+                lanes=[dict(agent='lane-a', folder=str(tmp_path / 'lane-a'))], closed_on_purpose=['lane-a'])
+    records = {
+        'fleet': base | dict(index_publication=INDEX),
+        'old': base,
+        'other': base | dict(index_publication='wd.wake-index-state.v9'),
+        'number': base | dict(index_publication=7),
+        'alert': base | dict(index_publication=INDEX, closed_on_purpose=[],
+                             lanes=[dict(agent='lane-b', folder=str(tmp_path / 'lane-b'))]),
+    }
+    paths = {}
+    for name, record in records.items():
+        paths[name] = tmp_path / f'{name}-fleet.json'
+        paths[name].write_text(json.dumps(record), encoding='utf-8')
+    return paths
+
+
+def test_the_row_starts_with_the_index_state_a_newer_launcher_advertises(host, tmp_path):
+    paths = index_fleets(tmp_path)
+    report = functions(host, tmp_path, INDEX_BODY % dict(paths, index=INDEX, run=RUN, generation=GENERATION))
+    gray = dict(color='Gray', mark='index:ready,lane-a:closed_on_purpose/info')
+    assert report.pop('ready') == dict(gray, text='WAKE first index published | ' + LANE_PART)
+    assert report.pop('ready_needs_no_publisher') == dict(gray, text='WAKE first index published | ' + LANE_PART)
+    assert report.pop('building') == dict(text='WAKE index building, wake not ready yet | ' + LANE_PART, color='Yellow',
+                                          mark='index:building,lane-a:closed_on_purpose/info')
+    assert report.pop('failed') == dict(text='WAKE INDEX FAILED, lanes cannot be woken through it | ' + LANE_PART, color='Red',
+                                        mark='index:failed,lane-a:closed_on_purpose/info')
+    # A record of an older launcher advertises nothing: the row is the guard's row and nothing else.
+    assert report.pop('older_launcher') == dict(text='WAKE ' + LANE_PART, color='Gray', mark='lane-a:closed_on_purpose/info')
+    # The lanes' own alert stays whatever the index says, and the index never makes the colour milder.
+    ready = report.pop('alert_lane_index_ready')
+    assert ready['text'].startswith('WAKE first index published | 0/1 listening, 1 need attention | lane-b: ') and ready['color'] == 'Red'
+    assert ready['mark'] == 'index:ready,lane-b:never_came_up/alert'
+    building = report.pop('alert_lane_index_building')
+    assert building['text'].startswith('WAKE index building, wake not ready yet | 0/1 listening, 1 need attention | lane-b: ')
+    assert building['color'] == 'Red'
+    assert set(report) == {
+        'ready_boundary_of_other_generation', 'ready_without_boundary', 'building_no_such_process', 'building_publisher_ended',
+        'building_number_given_to_a_later_process', 'building_pid_as_text', 'building_without_pid', 'state_word_not_known',
+        'no_state', 'other_run', 'other_generation', 'other_schema', 'state_not_json', 'state_is_a_list', 'state_too_large',
+        'no_state_file', 'other_index_schema', 'index_field_is_a_number', 'local_generation_differs',
+        'local_generation_malformed', 'no_local_generation'}
+    for name, row in report.items():
+        assert row == dict(text='WAKE index state not known | ' + LANE_PART, color='Yellow',
+                           mark='index:unknown,lane-a:closed_on_purpose/info'), name
+
+
+def test_the_whole_window_prints_the_row_again_when_the_index_state_changes(host, tmp_path):
+    paths = index_fleets(tmp_path)
+    (tmp_path / 'wake-index').mkdir()
+    (tmp_path / 'wake-log-generation.json').write_text(json.dumps(dict(generation=GENERATION)), encoding='ascii')
+    state = dict(schema=INDEX, fleet_run_id=RUN, generation=GENERATION, publisher_pid=1, state='ready',
+                 boundary=dict(snapshot_id=1, log=dict(file_identity='x', generation=GENERATION, offset=1, prefix_sha256='y')))
+    (tmp_path / 'wake-index' / 'state.json').write_text(json.dumps(state), encoding='utf-8')
+    before = snapshot(tmp_path / 'wake-index') | snapshot(tmp_path / 'lane-a')
+    lines = whole(host, tmp_path, f"-WakeFleetPath '{paths['fleet']}'", iterations=4)
+    assert [line for line in lines if line['text'].startswith('WAKE')] == [
+        dict(text='WAKE first index published | ' + LANE_PART, color='Gray')]
+    assert before == snapshot(tmp_path / 'wake-index') | snapshot(tmp_path / 'lane-a')
+    # The state changes while the lanes do not: the mark differs, so a plain stream prints once more.
+    report = functions(host, tmp_path, r"""
+$wake = New-WdConversationWake '%s' ''
+Update-WdConversationWake $wake $now
+$first = $wake.Mark
+[IO.File]::Delete((Join-Path $root 'wake-index\state.json'))
+Update-WdConversationWake $wake $now.AddSeconds(2)
+$Report.within = ($wake.Mark -ceq $first)
+Update-WdConversationWake $wake $now.AddSeconds(6)
+$Report.after = $wake.Mark
+$Report.first = $first
+""" % paths['fleet'])
+    assert report == {'within': True, 'first': 'index:ready,lane-a:closed_on_purpose/info',
+                      'after': 'index:unknown,lane-a:closed_on_purpose/info'}

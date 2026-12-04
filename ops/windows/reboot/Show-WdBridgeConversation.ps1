@@ -31,6 +31,10 @@
     start, lanes with their waiter folders) and from each lane's waiter lock and lease;
     -WakeWorkPath optionally names the open-work record of the shared wake state
     machine. Whatever cannot be read is shown as "cannot tell", never as listening.
+    When the fleet record advertises an index state record (newer launchers), the row
+    starts with the state of the wake index: first index published (the first snapshot of
+    this fleet start, not a claim that later rows are indexed), index building, index
+    failed, or index state not known.
     The guard is loaded only from inside the installed bundle with the SHA-256 that the
     deployment manifest lists for it, and only when that manifest is the one the launcher
     vouched for (WD_REBOOT_EXPECTED_MANIFEST_HASH); or in a source tree from inside the git
@@ -1139,7 +1143,8 @@ function Get-WdConversationWakeField {
 
 function Read-WdConversationWakeFleet {
     # The launcher's record of this fleet start, schema wd.wake-fleet.v1: fleet_run_id,
-    # boot_started_utc, lanes (agent, folder) and optionally closed_on_purpose (agent names).
+    # boot_started_utc, lanes (agent, folder) and optionally closed_on_purpose (agent names) and
+    # index_publication (the schema name of the index state record a newer launcher keeps).
     # Lane entries are passed on as they are: the guard gives a bad one its own "cannot tell" row.
     param([string] $Path)
     $bad = { param($why) [pscustomobject]@{ Ok = $false; Reason = $why } }
@@ -1163,7 +1168,75 @@ function Read-WdConversationWakeFleet {
         }
         $closed = @($rawClosed)
     }
-    [pscustomobject]@{ Ok = $true; Reason = ''; FleetRunId = $run; BootStartedUtc = $boot; Lanes = @($lanes); Closed = [string[]]$closed }
+    # Absent in records of older launchers: then there is no index part on the row at all.
+    $index = Get-WdConversationWakeField $record 'index_publication'
+    if ($null -ne $index -and $index -isnot [string]) { $index = '?' }
+    [pscustomobject]@{ Ok = $true; Reason = ''; FleetRunId = $run; BootStartedUtc = $boot; Lanes = @($lanes); Closed = [string[]]$closed
+        IndexSchema = $index }
+}
+
+function Test-WdConversationWakePublisher {
+    # Is the process that the index state record names alive, and is it the process that wrote
+    # the record? A process that started after the record was last written got its number later
+    # and is somebody else. Anything that cannot be observed counts as not alive.
+    param($ProcessId, [DateTime] $RecordWrittenUtc)
+    if ($ProcessId -isnot [int] -and $ProcessId -isnot [long]) { return $false }
+    if ($ProcessId -lt 1 -or $ProcessId -gt [int]::MaxValue) { return $false }
+    $process = $null
+    try {
+        $process = [Diagnostics.Process]::GetProcessById([int]$ProcessId)
+        if ($process.HasExited) { return $false }
+        return ($process.StartTime.ToUniversalTime() -le $RecordWrittenUtc.AddSeconds(2))
+    } catch { return $false }
+    finally { if ($null -ne $process) { $process.Dispose() } }
+}
+
+function Get-WdConversationWakeIndex {
+    # Whether lookups through the wake index can answer yet, from the record a newer launcher
+    # advertises in the fleet record (index_publication = wd.wake-index-state.v1): beside the
+    # fleet record, wake-index/state.json with fleet_run_id, generation, publisher_pid and state
+    # building, ready or failed. It counts only for this fleet run and for the generation in the
+    # local wake-log-generation.json; "building" is said only while its publisher is seen alive,
+    # "ready" only when the published boundary carries the same generation. Everything else,
+    # missing and stale evidence included, is "not known" and never ready.
+    # The publisher runs once per fleet start and ends. So "ready" is shown as "first index
+    # published": it proves that boundary, not that the index has caught up with the log since,
+    # and nothing is concluded from the ended publisher or from the age of the record. "building"
+    # is an observation: a process with the recorded number is alive and is not younger than the
+    # record; who that process is cannot be proved from a number and a write time alone.
+    # Returns $null when the fleet record advertises no index state (older launcher).
+    param($Fleet, [string] $FleetPath)
+    if ($null -eq $Fleet.IndexSchema) { return $null }
+    $unknown = [pscustomobject]@{ State = 'unknown'; Text = 'index state not known'; Color = 'Yellow' }
+    try {
+        if ($Fleet.IndexSchema -cne 'wd.wake-index-state.v1') { return $unknown }
+        $parent = Split-Path -Parent ([IO.Path]::GetFullPath($FleetPath))
+        $local = Get-WdConversationWakeField (Read-WdConversationWakeJson (Join-Path $parent 'wake-log-generation.json') 4096) 'generation'
+        if ($local -isnot [string] -or $local -cnotmatch '\A[A-Za-z0-9._:-]{1,128}\z') { return $unknown }
+        $statePath = Join-Path $parent 'wake-index\state.json'
+        $record = Read-WdConversationWakeJson $statePath 65536
+        if ($null -eq $record) { return $unknown }
+        if ((Get-WdConversationWakeField $record 'schema') -cne 'wd.wake-index-state.v1') { return $unknown }
+        $run = Get-WdConversationWakeField $record 'fleet_run_id'
+        $generation = Get-WdConversationWakeField $record 'generation'
+        if ($run -isnot [string] -or $run -cne $Fleet.FleetRunId) { return $unknown }
+        if ($generation -isnot [string] -or $generation -cne $local) { return $unknown }
+        $state = Get-WdConversationWakeField $record 'state'
+        if ($state -ceq 'ready') {
+            $published = Get-WdConversationWakeField (Get-WdConversationWakeField (Get-WdConversationWakeField $record 'boundary') 'log') 'generation'
+            if ($published -isnot [string] -or $published -cne $local) { return $unknown }
+            return [pscustomobject]@{ State = 'ready'; Text = 'first index published'; Color = '' }
+        }
+        if ($state -ceq 'failed') {
+            return [pscustomobject]@{ State = 'failed'; Text = 'INDEX FAILED, lanes cannot be woken through it'; Color = 'Red' }
+        }
+        if ($state -ceq 'building') {
+            $written = [IO.File]::GetLastWriteTimeUtc($statePath)
+            if (-not (Test-WdConversationWakePublisher (Get-WdConversationWakeField $record 'publisher_pid') $written)) { return $unknown }
+            return [pscustomobject]@{ State = 'building'; Text = 'index building, wake not ready yet'; Color = 'Yellow' }
+        }
+        return $unknown
+    } catch { return $unknown }
 }
 
 function Read-WdConversationWakeWork {
@@ -1232,6 +1305,15 @@ function Update-WdConversationWake {
                 $color = if ($grades -ccontains 'alert') { 'Red' } elseif ($grades -ccontains 'warn') { 'Yellow' }
                     elseif ($grades -ccontains 'info') { 'Gray' } else { 'DarkGray' }
                 $mark = @($rows | ForEach-Object { "$($_.agent):$($_.state)/$($_.grade)" }) -join ','
+                # The lanes' rows stay as the guard gave them; the index part goes in front,
+                # where a narrow window still shows it, and can only make the colour graver.
+                $index = Get-WdConversationWakeIndex $fleet $Wake.FleetPath
+                if ($null -ne $index) {
+                    if ($text.StartsWith('WAKE ', [StringComparison]::Ordinal)) { $text = 'WAKE ' + $index.Text + ' | ' + $text.Substring(5) }
+                    else { $text = 'WAKE ' + $index.Text + ' | ' + $text }
+                    if ($index.Color -ceq 'Red' -or ($index.Color -ceq 'Yellow' -and $color -cne 'Red')) { $color = $index.Color }
+                    $mark = 'index:' + $index.State + ',' + $mark
+                }
             }
         }
     } catch {

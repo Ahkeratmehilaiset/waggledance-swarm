@@ -510,6 +510,11 @@ function Set-State($changes, $writtenUtc) {
     [IO.File]::WriteAllText($statePath, ($record | ConvertTo-Json -Depth 6), $utf8)
     if ($null -ne $writtenUtc) { [IO.File]::SetLastWriteTimeUtc($statePath, $writtenUtc) }
 }
+function Set-Awaiting($changes, $writtenUtc) {
+    $fields = @{ state = 'awaiting_append'; boundary = $null; error = 'partial canonical row at frozen EOF' }
+    foreach ($name in $changes.Keys) { $fields[$name] = $changes[$name] }
+    Set-State $fields $writtenUtc
+}
 function Add-Row($name, $path) {
     if (-not $path) { $path = $fleetPath }
     $wake = New-WdConversationWake $path ''
@@ -529,6 +534,15 @@ Set-State @{ state = 'building'; publisher_pid = $ended.Id } $ended.StartTime.To
 Set-State @{ state = 'building' } ([DateTime]::UtcNow.AddDays(-2));   Add-Row 'building_number_given_to_a_later_process'
 Set-State @{ state = 'building'; publisher_pid = "$PID" } $null;      Add-Row 'building_pid_as_text'
 Set-State @{ state = 'building'; publisher_pid = $null } $null;       Add-Row 'building_without_pid'
+Set-Awaiting @{} $null;                                              Add-Row 'awaiting_append'
+Set-Awaiting @{ publisher_pid = $ended.Id } $null;                   Add-Row 'awaiting_publisher_ended'
+Set-Awaiting @{} ([DateTime]::UtcNow.AddDays(-2));                    Add-Row 'awaiting_pid_reused'
+Set-Awaiting @{ publisher_pid = "$PID" } $null;                      Add-Row 'awaiting_pid_as_text'
+Set-Awaiting @{ fleet_run_id = 'earlier-run' } $null;                 Add-Row 'awaiting_other_run'
+Set-Awaiting @{ generation = 'f' * 32 } $null;                        Add-Row 'awaiting_other_generation'
+Set-Awaiting @{ schema = @('%(index)s') } $null;                      Add-Row 'awaiting_schema_is_list'
+Set-Awaiting @{ state = @('awaiting_append') } $null;                 Add-Row 'awaiting_state_is_list'
+Set-Awaiting @{ boundary = @{ log = @{ generation = '%(generation)s' } } } $null; Add-Row 'awaiting_with_boundary'
 Set-State @{ state = 'failed'; boundary = $null } $null;              Add-Row 'failed'
 Set-State @{ state = 'resting' } $null;                               Add-Row 'state_word_not_known'
 Set-State @{ state = $null } $null;                                   Add-Row 'no_state'
@@ -545,6 +559,7 @@ Add-Row 'other_index_schema' '%(other)s'
 Add-Row 'index_field_is_a_number' '%(number)s'
 Add-Row 'alert_lane_index_ready' '%(alert)s'
 Set-State @{ state = 'building'; boundary = $null } $null;            Add-Row 'alert_lane_index_building' '%(alert)s'
+Set-Awaiting @{} $null;                                              Add-Row 'alert_lane_index_awaiting' '%(alert)s'
 Set-State @{} $null
 Set-Generation ('f' * 32);                                            Add-Row 'local_generation_differs'
 Set-Generation 'not a token';                                         Add-Row 'local_generation_malformed'
@@ -582,6 +597,9 @@ def test_the_row_starts_with_the_index_state_a_newer_launcher_advertises(host, t
     assert report.pop('ready_needs_no_publisher') == dict(gray, text='WAKE first index published | ' + LANE_PART)
     assert report.pop('building') == dict(text='WAKE index building, wake not ready yet | ' + LANE_PART, color='Yellow',
                                           mark='index:building,lane-a:closed_on_purpose/info')
+    waiting_label = 'WAKE last row incomplete, index coverage pending | '
+    assert report.pop('awaiting_append') == dict(text=waiting_label + LANE_PART, color='Yellow',
+                                                 mark='index:awaiting_append,lane-a:closed_on_purpose/info')
     assert report.pop('failed') == dict(text='WAKE INDEX FAILED, lanes cannot be woken through it | ' + LANE_PART, color='Red',
                                         mark='index:failed,lane-a:closed_on_purpose/info')
     # A record of an older launcher advertises nothing: the row is the guard's row and nothing else.
@@ -593,7 +611,13 @@ def test_the_row_starts_with_the_index_state_a_newer_launcher_advertises(host, t
     building = report.pop('alert_lane_index_building')
     assert building['text'].startswith('WAKE index building, wake not ready yet | 0/1 listening, 1 need attention | lane-b: ')
     assert building['color'] == 'Red'
+    awaiting = report.pop('alert_lane_index_awaiting')
+    assert awaiting['text'].startswith(waiting_label + '0/1 listening, 1 need attention | lane-b: ')
+    assert awaiting['color'] == 'Red'
+    assert awaiting['mark'] == 'index:awaiting_append,lane-b:never_came_up/alert'
     assert set(report) == {
+        'awaiting_publisher_ended', 'awaiting_pid_reused', 'awaiting_pid_as_text', 'awaiting_other_run',
+        'awaiting_other_generation', 'awaiting_schema_is_list', 'awaiting_state_is_list', 'awaiting_with_boundary',
         'ready_boundary_of_other_generation', 'ready_without_boundary', 'building_no_such_process', 'building_publisher_ended',
         'building_number_given_to_a_later_process', 'building_pid_as_text', 'building_without_pid', 'state_word_not_known',
         'no_state', 'other_run', 'other_generation', 'other_schema', 'state_not_json', 'state_is_a_list', 'state_too_large',

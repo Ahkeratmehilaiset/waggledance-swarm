@@ -38,6 +38,26 @@ def test_ready_boundary_is_committed_and_single_owner(tmp_path):
     assert json.loads(state.read_bytes()) == record
 
 
+def test_missing_log_records_failure_for_verified_run(tmp_path):
+    run, _ = fleet(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        boot.publish_first(run, tmp_path / "missing.jsonl")
+    failed = json.loads((run / "wake-index" / "state.json").read_bytes())
+    assert failed["state"] == "failed"
+    assert failed["fleet_run_id"] == run.name
+    assert failed["generation"] == "d" * 32
+    assert failed["publisher_pid"] > 0
+    assert "boundary" not in failed
+
+
+def test_invalid_run_identity_creates_no_index_directory(tmp_path):
+    run, log = fleet(tmp_path)
+    (run / "wake-log-generation.json").write_text('{"generation":"invalid"}')
+    with pytest.raises(ValueError, match="invalid run identity"):
+        boot.publish_first(run, log)
+    assert not (run / "wake-index").exists()
+
+
 def test_unfinished_build_cannot_publish_ready(tmp_path, monkeypatch):
     run, log = fleet(tmp_path)
     state = run / "wake-index" / "state.json"

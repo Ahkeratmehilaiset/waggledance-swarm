@@ -62,10 +62,6 @@ def publish_first(run: Path, log: Path, *, follow: bool = False) -> dict:
     if (fleet.get("schema") != "wd.wake-fleet.v1" or fleet.get("fleet_run_id") != run.name
             or not isinstance(generation, str) or not re.fullmatch(r"[a-f0-9]{32}", generation)):
         raise ValueError("invalid run identity or private log generation")
-    log = log.resolve(strict=True)
-    if not log.is_file() or log.is_relative_to(run):
-        raise ValueError("expected a canonical log outside the fleet run directory")
-
     # Each launch has a fresh run directory. Only its first caller may create
     # the index. A repeated call cannot overwrite a result or race the writer.
     directory = run / "wake-index"
@@ -75,6 +71,9 @@ def publish_first(run: Path, log: Path, *, follow: bool = False) -> dict:
     stop = run / ("wake-stop-" + hashlib.sha256(run.name.encode()).hexdigest().upper())
     previous = None
     try:
+        log = log.resolve(strict=True)
+        if not log.is_file() or log.is_relative_to(run):
+            raise ValueError("expected a canonical log outside the fleet run directory")
         while not follow or not stop.exists():
             if _record(generation_path, 4096).get("generation") != generation:
                 raise ValueError("fleet generation changed during publication")

@@ -667,6 +667,9 @@ def decision(agent, status, ts, payload, kind="decision", task="fable-5/ordinary
                  agent_uuid=IDENTITIES.get(agent, "") if uuid is None else uuid, payload=payload)
 
 
+A = {"class": "a"}
+
+
 def strip(output):
     return [item["text"] for item in output
             if item["text"].startswith(("FOR YOU", "OBJECTION", "#", "+", "maybe merged"))]
@@ -675,16 +678,16 @@ def strip(output):
 def test_for_you_lists_a_head_only_with_both_verified_reviewer_passes(runtime):
     write_rows(runtime, [
         decision("claude-rco-1", "rco_pass", "2026-12-02T10:31:34Z",
-                 dict(pr=2228, head=HEAD_A, ci="6/6 green", evidence="C:\\private\\review.json")),
+                 dict(pr=2228, head=HEAD_A, ci="6/6 green", evidence="C:\\private\\review.json", **A)),
         decision("codex-lead-1", "build_consensus_pass", "2026-12-02T10:31:50Z",
                  dict(pr_number=2228, head_sha=HEAD_A)),
-        decision("claude-rco-2", "rco_pass", "2026-12-02T10:32:28Z", dict(pr=2228, exact_head=HEAD_A)),
+        decision("claude-rco-2", "rco_pass", "2026-12-02T10:32:28Z", dict(pr=2228, exact_head=HEAD_A, **A)),
     ])
     output = run_view(runtime, extra="-PlainText")
     assert strip(output) == [
         "FOR YOU 1 | from reviewer decisions only",
         "#2228 @2a302332 | RCO1 pass 10:31Z RCO2 pass 10:32Z | LEAD build 10:31Z TOOLS no build row"
-        " | CI reported 6/6 green by RCO1 10:31Z | RCO passes 2/2",
+        " | CI reported 6/6 green by RCO1 10:31Z | RCO passes 2/2 class a",
     ]
     colors = [item["color"] for item in output if item["text"].startswith(("FOR YOU", "#"))]
     assert colors == ["Yellow", "White"]
@@ -707,14 +710,13 @@ def test_one_pass_an_older_head_or_an_unproven_identity_never_reaches_for_you(ru
         "FOR YOU 0 | unverified rows 1 | from reviewer decisions only"]
 
 
-def test_class_b_needs_one_pass_and_a_newer_head_from_a_verified_lane_drops_old_passes(runtime):
+def test_class_b_with_a_pass_is_lane_owned_not_counted_and_a_newer_head_drops_old_passes(runtime):
     path = write_rows(runtime, [
         decision("claude-rco-2", "rco_pass", "2026-12-02T09:00:00Z", dict(pr=2224, head=HEAD_B, **{"class": "b"})),
     ])
-    assert strip(run_view(runtime, extra="-PlainText")) == [
-        "FOR YOU 1 | from reviewer decisions only",
-        "#2224 @38ef1f63 | RCO1 ? RCO2 pass 09:00Z | LEAD no build row TOOLS no build row | CI ? | RCO passes 1/1 class b",
-    ]
+    output = run_view(runtime, extra="-PlainText")
+    assert strip(output) == ["FOR YOU 0 | lane-owned: #2224 | from reviewer decisions only"]
+    assert [item["color"] for item in output if item["text"].startswith("FOR YOU")] == ["DarkGray"]
     path.write_text(path.read_text(encoding="utf-8") + json.dumps(decision(
         "fable-5", "requested", "2026-12-02T09:10:00Z", dict(pr=2224, head=HEAD_A), kind="message")) + "\n",
         encoding="utf-8")
@@ -723,7 +725,7 @@ def test_class_b_needs_one_pass_and_a_newer_head_from_a_verified_lane_drops_old_
 
 def test_an_objection_outranks_a_pass_shows_under_any_filter_and_clears_only_by_its_reviewer(runtime):
     path = write_rows(runtime, [
-        decision("claude-rco-1", "rco_pass", "2026-12-02T11:00:00Z", dict(pr=2231, head=HEAD_A)),
+        decision("claude-rco-1", "rco_pass", "2026-12-02T11:00:00Z", dict(pr=2231, head=HEAD_A, **A)),
         decision("claude-rco-2", "changes_requested", "2026-12-02T11:05:00Z",
                  dict(pr_number=2231, head_sha=HEAD_A)),
         decision("claude-rco-1", "rco_pass", "2026-12-02T11:06:00Z", dict(pr=2231, head=HEAD_A)),
@@ -738,7 +740,7 @@ def test_an_objection_outranks_a_pass_shows_under_any_filter_and_clears_only_by_
     ]
     assert {item["color"] for item in output if item["text"].startswith(("FOR YOU", "OBJECTION"))} == {"Red"}
     path.write_text(path.read_text(encoding="utf-8") + json.dumps(decision(
-        "claude-rco-2", "rco_pass", "2026-12-02T11:20:00Z", dict(pr=2231, head=HEAD_A))) + "\n", encoding="utf-8")
+        "claude-rco-2", "rco_pass", "2026-12-02T11:20:00Z", dict(pr=2231, head=HEAD_A, **A))) + "\n", encoding="utf-8")
     assert strip(run_view(runtime, extra="-PlainText"))[:2] == [
         "FOR YOU 1 | open objections 1 | historical objections 1 | from reviewer decisions only",
         "OBJECTION #2299 RCO1 decision/changes_requested at ? 11:07Z identity unverified",
@@ -766,14 +768,14 @@ def test_a_task_joined_objection_and_a_merge_commit_from_a_verified_lane_clear_t
 
 def test_a_complete_pr_with_no_row_for_twelve_bridge_hours_folds_to_maybe_merged(runtime):
     write_rows(runtime, [
-        decision("claude-rco-1", "rco_pass", "2026-12-01T08:00:00Z", dict(pr=2226, head=HEAD_A)),
-        decision("claude-rco-2", "rco_pass", "2026-12-01T08:05:00Z", dict(pr=2226, head=HEAD_A)),
-        decision("claude-rco-1", "rco_pass", "2026-12-01T21:00:00Z", dict(pr=2227, head=HEAD_B)),
-        decision("claude-rco-2", "rco_pass", "2026-12-01T21:05:00Z", dict(pr=2227, head=HEAD_B)),
+        decision("claude-rco-1", "rco_pass", "2026-12-01T08:00:00Z", dict(pr=2226, head=HEAD_A, **A)),
+        decision("claude-rco-2", "rco_pass", "2026-12-01T08:05:00Z", dict(pr=2226, head=HEAD_A, **A)),
+        decision("claude-rco-1", "rco_pass", "2026-12-01T21:00:00Z", dict(pr=2227, head=HEAD_B, **A)),
+        decision("claude-rco-2", "rco_pass", "2026-12-01T21:05:00Z", dict(pr=2227, head=HEAD_B, **A)),
     ])
     assert strip(run_view(runtime, extra="-PlainText")) == [
         "FOR YOU 1 | maybe merged 1 | from reviewer decisions only",
-        "#2227 @38ef1f63 | RCO1 pass 21:00Z RCO2 pass 21:05Z | LEAD no build row TOOLS no build row | CI ? | RCO passes 2/2",
+        "#2227 @38ef1f63 | RCO1 pass 21:00Z RCO2 pass 21:05Z | LEAD no build row TOOLS no build row | CI ? | RCO passes 2/2 class a",
         "maybe merged: #2226 (passes complete, no row on them for 12h or more)",
     ]
 
@@ -799,7 +801,7 @@ def test_for_you_frame_lines_carry_ages_stay_above_the_stream_and_strip_escapes(
 $registry = Get-WdConversationIdentityRegistry
 $tracker = New-WdConversationForYou $registry
 $pass = { param($agent, $ts, $ci) [pscustomobject]@{ agent=$agent; type='decision'; status='rco_pass'; ts_utc=$ts;
-    task_id='t'; agent_uuid=$registry[$agent]; payload=[pscustomobject]@{ pr=2228; head='HEAD'; ci=$ci } } }
+    task_id='t'; agent_uuid=$registry[$agent]; payload=[pscustomobject]@{ pr=2228; head='HEAD'; ci=$ci; class='a' } } }
 Update-WdConversationForYou $tracker (& $pass 'claude-rco-1' '2026-12-02T10:31:00Z' ([string][char]27 + '[31m6/6 green'))
 Update-WdConversationForYou $tracker (& $pass 'claude-rco-2' '2026-12-02T10:32:00Z' '')
 $now = [DateTime]::new(2026, 12, 2, 12, 47, 0, [DateTimeKind]::Utc)
@@ -820,7 +822,7 @@ Update-WdConversationForYou $missing (& $pass 'claude-rco-1' '2026-12-02T10:31:0
     assert report["lines"] == [
         "FOR YOU 1 | oldest 2h15m | from reviewer decisions only",
         "#2228 @2a302332 | RCO1 pass 10:31Z RCO2 pass 10:32Z | LEAD no build row TOOLS no build row"
-        " | CI reported 6/6 green by RCO1 10:31Z | RCO passes 2/2",
+        " | CI reported 6/6 green by RCO1 10:31Z | RCO passes 2/2 class a",
     ]
     texts = [row["text"] for row in sorted(report["frame"], key=lambda line: line["y"])]
     assert texts[4].startswith("FOR YOU 1 | oldest ") and texts[5].startswith("#2228 @2a302332")
@@ -847,8 +849,8 @@ def test_a_backup_reviewer_objection_blocks_ready_and_its_pass_only_retires_it(r
     # Lead early read of PR 2229 at aa11b910: the stream marks a registry-matched claude-rco-3
     # objection [OBJ], so the strip must not list that head as ready.
     rows = [
-        decision("claude-rco-1", "rco_pass", "2026-12-02T11:00:00Z", dict(pr=2242, head=HEAD_A)),
-        decision("claude-rco-2", "rco_pass", "2026-12-02T11:01:00Z", dict(pr=2242, head=HEAD_A)),
+        decision("claude-rco-1", "rco_pass", "2026-12-02T11:00:00Z", dict(pr=2242, head=HEAD_A, **A)),
+        decision("claude-rco-2", "rco_pass", "2026-12-02T11:01:00Z", dict(pr=2242, head=HEAD_A, **A)),
         decision("claude-rco-3", "open", "2026-12-02T11:02:00Z", dict(pr=2242, head=HEAD_A), kind="finding"),
     ]
     write_rows(runtime, rows)
@@ -862,7 +864,7 @@ def test_a_backup_reviewer_objection_blocks_ready_and_its_pass_only_retires_it(r
     assert strip(run_view(runtime, extra="-PlainText")) == [
         "FOR YOU 1 | historical objections 1 | from reviewer decisions only",
         "#2242 @2a302332 | RCO1 pass 11:00Z RCO2 pass 11:01Z | LEAD no build row TOOLS no build row"
-        " | CI ? | RCO passes 2/2",
+        " | CI ? | RCO passes 2/2 class a",
     ]
     # A backup pass alone never makes a head ready: the strip stays at its empty state, which
     # plain mode never prints, since it prints the strip only when it changes.
@@ -871,6 +873,179 @@ def test_a_backup_reviewer_objection_blocks_ready_and_its_pass_only_retires_it(r
         decision("claude-rco-3", "rco_pass", "2026-12-02T11:01:00Z", dict(pr=2243, head=HEAD_B)),
     ])
     assert strip(run_view(runtime, extra="-PlainText")) == []
+
+
+def referral(agent, ts, pr, head, flag=True, status="operator_decision_required", **more):
+    return decision(agent, status, ts, dict(pr=pr, head=head, operator_decision_required=flag, **more))
+
+
+def test_two_passes_without_one_stated_class_are_named_never_counted_and_never_hidden(runtime):
+    # 40 of the 64 newest live pass rows on 12-04 stated no class: such a head may be his.
+    write_rows(runtime, [
+        decision("claude-rco-1", "rco_pass", "2026-12-02T10:00:00Z", dict(pr=2235, head=HEAD_A)),
+        decision("claude-rco-2", "rco_pass", "2026-12-02T10:01:00Z", dict(pr=2235, head=HEAD_A)),
+        # Two reviewers state different classes at one head: unresolved, not a guess.
+        decision("claude-rco-1", "rco_pass", "2026-12-02T10:02:00Z", dict(pr=2236, head=HEAD_B, **A)),
+        decision("claude-rco-2", "rco_pass", "2026-12-02T10:03:00Z", dict(pr=2236, head=HEAD_B, **{"class": "b"})),
+        # A class that is not exactly a or b is no class.
+        decision("claude-rco-1", "rco_pass", "2026-12-02T10:04:00Z", dict(pr=2237, head=HEAD_A, **{"class": "A"})),
+        decision("claude-rco-2", "rco_pass", "2026-12-02T10:05:00Z",
+                 dict(pr=2237, head=HEAD_A, **{"class": "allowlist by charter check"})),
+        # One pass without a class stays out, as before.
+        decision("claude-rco-1", "rco_pass", "2026-12-02T10:06:00Z", dict(pr=2238, head=HEAD_A)),
+    ])
+    output = run_view(runtime, extra="-PlainText")
+    assert strip(output) == [
+        "FOR YOU 0 | classification needed: #2235@2a302332 #2236@38ef1f63 #2237@2a302332"
+        " | from reviewer decisions only"]
+    assert [item["color"] for item in output if item["text"].startswith("FOR YOU")] == ["Yellow"]
+
+
+def test_one_reviewer_stating_the_class_is_enough_and_its_later_row_corrects_it(runtime):
+    path = write_rows(runtime, [
+        decision("claude-rco-1", "rco_pass", "2026-12-02T10:00:00Z", dict(pr=2244, head=HEAD_A, **{"class": "b"})),
+        decision("claude-rco-2", "rco_pass", "2026-12-02T10:01:00Z", dict(pr=2244, head=HEAD_A)),
+    ])
+    assert strip(run_view(runtime, extra="-PlainText")) == [
+        "FOR YOU 0 | lane-owned: #2244 | from reviewer decisions only"]
+    # The same reviewer corrects its own class at the same head; a pass row without a class
+    # afterwards keeps the corrected one.
+    path.write_text(path.read_text(encoding="utf-8") + "".join(json.dumps(row) + "\n" for row in [
+        decision("claude-rco-1", "rco_pass", "2026-12-02T10:02:00Z", dict(pr=2244, head=HEAD_A, **A)),
+        decision("claude-rco-1", "rco_pass", "2026-12-02T10:03:00Z", dict(pr=2244, head=HEAD_A)),
+    ]), encoding="utf-8")
+    assert strip(run_view(runtime, extra="-PlainText")) == [
+        "FOR YOU 1 | from reviewer decisions only",
+        "#2244 @2a302332 | RCO1 pass 10:03Z RCO2 pass 10:01Z | LEAD no build row TOOLS no build row"
+        " | CI ? | RCO passes 2/2 class a",
+    ]
+
+
+def test_a_new_head_drops_the_class_of_the_old_head(runtime):
+    # At 927d7dac a new head reset passes, build votes and CI but kept the class.
+    write_rows(runtime, [
+        decision("claude-rco-1", "rco_pass", "2026-12-02T09:00:00Z", dict(pr=2245, head=HEAD_B, **{"class": "b"})),
+        decision("claude-rco-1", "rco_pass", "2026-12-02T09:30:00Z", dict(pr=2245, head=HEAD_A)),
+    ])
+    assert strip(run_view(runtime, extra="-PlainText")) == []
+    write_rows(runtime, [
+        decision("claude-rco-1", "rco_pass", "2026-12-02T09:00:00Z", dict(pr=2245, head=HEAD_B, **A)),
+        decision("claude-rco-2", "rco_pass", "2026-12-02T09:01:00Z", dict(pr=2245, head=HEAD_B, **A)),
+        decision("claude-rco-1", "rco_pass", "2026-12-02T09:30:00Z", dict(pr=2245, head=HEAD_A)),
+        decision("claude-rco-2", "rco_pass", "2026-12-02T09:31:00Z", dict(pr=2245, head=HEAD_A)),
+    ])
+    assert strip(run_view(runtime, extra="-PlainText")) == [
+        "FOR YOU 0 | classification needed: #2245@2a302332 | from reviewer decisions only"]
+
+
+def test_a_referral_from_lead_or_tools_counts_once_without_any_pass_and_says_decision_needed(runtime):
+    # PR 2235 on 12-04: the gate refused the consensus merge; the decision is the operator's.
+    write_rows(runtime, [
+        referral("codex-lead-1", "2026-12-02T10:00:00Z", 2235, HEAD_A, reason="receipt preflight refused"),
+        referral("codex-tools-1", "2026-12-02T10:05:00Z", 2235, HEAD_A),
+    ])
+    output = run_view(runtime, extra="-PlainText")
+    assert strip(output) == [
+        "FOR YOU 1 | from reviewer decisions only",
+        "#2235 @2a302332 | RCO1 ? RCO2 ? | LEAD no build row TOOLS no build row | CI ?"
+        " | decision needed: receipt preflight refused, referred by LEAD 10:00Z",
+    ]
+    assert [item["color"] for item in output if item["text"].startswith(("FOR YOU", "#"))] == ["Yellow", "White"]
+    assert not any("approv" in item["text"].lower() or "ready" in item["text"].lower()
+                   for item in output if item["text"].startswith(("FOR YOU", "#")))
+
+
+def test_a_referral_outranks_class_b_and_is_counted_once(runtime):
+    write_rows(runtime, [
+        decision("claude-rco-1", "rco_pass", "2026-12-02T10:00:00Z", dict(pr=2246, head=HEAD_A, **{"class": "b"})),
+        referral("codex-tools-1", "2026-12-02T10:05:00Z", 2246, HEAD_A),
+    ])
+    assert strip(run_view(runtime, extra="-PlainText")) == [
+        "FOR YOU 1 | from reviewer decisions only",
+        "#2246 @2a302332 | RCO1 pass 10:00Z RCO2 ? | LEAD no build row TOOLS no build row | CI ?"
+        " | decision needed, referred by TOOLS 10:05Z",
+    ]
+
+
+def test_only_a_verified_lead_or_tools_row_with_a_real_boolean_status_and_head_refers(runtime):
+    write_rows(runtime, [
+        referral("fable-5", "2026-12-02T10:00:00Z", 2250, HEAD_A),
+        referral("claude-rco-1", "2026-12-02T10:01:00Z", 2251, HEAD_A),
+        referral("codex-lead-1", "2026-12-02T10:02:00Z", 2252, HEAD_A, flag="true"),
+        referral("codex-lead-1", "2026-12-02T10:03:00Z", 2253, HEAD_A, flag=1),
+        referral("codex-lead-1", "2026-12-02T10:04:00Z", 2254, HEAD_A, status="accepted"),
+        decision("codex-lead-1", "operator_decision_required", "2026-12-02T10:05:00Z",
+                 dict(pr=2255, operator_decision_required=True)),
+        decision("codex-lead-1", "operator_decision_required", "2026-12-02T10:06:00Z",
+                 dict(pr=2256, head=HEAD_A, operator_decision_required=True), kind="message"),
+        decision("codex-lead-1", "operator_decision_required", "2026-12-02T10:07:00Z",
+                 dict(pr=2257, head=HEAD_A, result=dict(operator_decision_required=True))),
+        event("PR 2258 operator_decision_required true at " + HEAD_A, agent="codex-lead-1"),
+        decision("codex-lead-1", "operator_decision_required", "2026-12-02T10:08:00Z",
+                 dict(pr=2259, head=HEAD_A, operator_decision_required=True),
+                 uuid="00000000-0000-0000-0000-000000000000"),
+    ])
+    assert strip(run_view(runtime, extra="-PlainText")) == [
+        "FOR YOU 0 | unverified rows 1 | from reviewer decisions only"]
+
+
+def test_a_referral_ends_by_its_own_writer_a_new_head_or_a_merge_and_old_heads_never_refer(runtime):
+    rows = [
+        decision("claude-rco-1", "rco_pass", "2026-12-02T09:00:00Z", dict(pr=2260, head=HEAD_B)),
+        decision("fable-5", "requested", "2026-12-02T09:30:00Z", dict(pr=2260, head=HEAD_A), kind="message"),
+        # A late referral about the older head neither refers nor moves the head back.
+        referral("codex-lead-1", "2026-12-02T09:40:00Z", 2260, HEAD_B),
+    ]
+    path = write_rows(runtime, rows)
+    assert strip(run_view(runtime, extra="-PlainText")) == []
+
+    def add(*more):
+        path.write_text(path.read_text(encoding="utf-8") + "".join(json.dumps(row) + "\n" for row in more),
+                        encoding="utf-8")
+        return strip(run_view(runtime, extra="-PlainText"))
+
+    assert add(referral("codex-lead-1", "2026-12-02T10:00:00Z", 2260, HEAD_A))[0] == (
+        "FOR YOU 1 | from reviewer decisions only")
+    # Tools cannot take back Lead's referral; Lead can.
+    assert add(referral("codex-tools-1", "2026-12-02T10:10:00Z", 2260, HEAD_A, flag=False))[0].startswith("FOR YOU 1")
+    # (Plain mode prints the strip only when it differs from its empty state.)
+    assert add(referral("codex-lead-1", "2026-12-02T10:20:00Z", 2260, HEAD_A, flag=False)) == []
+    # Referred again, then a merge commit named by a verified lane clears the PR.
+    assert add(referral("codex-lead-1", "2026-12-02T10:30:00Z", 2260, HEAD_A))[0].startswith("FOR YOU 1")
+    assert add(decision("fable-5", "info", "2026-12-02T10:40:00Z", dict(pr=2260, merge_commit=HEAD_B),
+                        kind="message")) == []
+
+
+def test_a_referral_is_dropped_by_a_new_head_but_not_by_twelve_quiet_hours_or_newer_prs(runtime):
+    path = write_rows(runtime, [
+        referral("codex-lead-1", "2026-12-01T08:00:00Z", 2261, HEAD_B),
+        decision("claude-rco-1", "rco_pass", "2026-12-02T09:00:00Z", dict(pr=2262, head=HEAD_A)),
+    ])
+    assert strip(run_view(runtime, extra="-PlainText"))[:2] == [
+        "FOR YOU 1 | from reviewer decisions only",
+        "#2261 @38ef1f63 | RCO1 ? RCO2 ? | LEAD no build row TOOLS no build row | CI ?"
+        " | decision needed, referred by LEAD 08:00Z",
+    ]
+    path.write_text(path.read_text(encoding="utf-8") + json.dumps(decision(
+        "fable-5", "requested", "2026-12-02T09:10:00Z", dict(pr=2261, head=HEAD_A), kind="message")) + "\n",
+        encoding="utf-8")
+    assert strip(run_view(runtime, extra="-PlainText")) == []
+    report = run_view_functions(runtime, r"""
+$registry = Get-WdConversationIdentityRegistry
+$tracker = New-WdConversationForYou $registry
+$row = { param($agent, $status, $pr, $extra) $payload = [ordered]@{ pr=$pr; head='HEAD' }
+    foreach ($key in $extra.Keys) { $payload[$key] = $extra[$key] }
+    [pscustomobject]@{ agent=$agent; type='decision'; status=$status; ts_utc='2026-12-02T10:00:00Z';
+        task_id=('task-' + $pr); agent_uuid=$registry[$agent]; payload=[pscustomobject]$payload } }
+Update-WdConversationForYou $tracker (& $row 'codex-tools-1' 'operator_decision_required' 1000 @{ operator_decision_required=$true })
+for ($i = 1; $i -le 80; $i++) { Update-WdConversationForYou $tracker (& $row 'claude-rco-1' 'rco_pass' (2000 + $i) @{ class='b' }) }
+@{items=$tracker.Items.Count; kept=$tracker.Items.Contains('1000');
+  lines=@(Get-WdConversationForYouLines $tracker | ForEach-Object { $_.Text })} | ConvertTo-Json -Depth 4 -Compress
+""".replace("HEAD", HEAD_A))
+    assert report["kept"] is True and report["items"] == 8
+    assert report["lines"][0] == (
+        "FOR YOU 1 | lane-owned: #2074 #2075 #2076 #2077 +3 more | from reviewer decisions only")
+    assert report["lines"][1].endswith("| decision needed, referred by TOOLS 10:00Z")
 
 
 def colour_cases(shell, script):

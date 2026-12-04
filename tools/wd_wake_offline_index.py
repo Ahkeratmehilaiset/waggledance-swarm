@@ -3,7 +3,9 @@
 
 The index is derived. A single writer validates and indexes an append-only
 capture; readers seek only the selected evidence in the canonical capture.
-Neither the index nor a queue capture authorizes a wake or a reply.
+The capture needs a matching generation record and must be at most 256 MiB.
+The index and its queue capture provide evidence only. They authorize no
+wake or reply.
 """
 from __future__ import annotations
 

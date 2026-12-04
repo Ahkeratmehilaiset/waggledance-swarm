@@ -54,6 +54,42 @@ def test_unfinished_build_cannot_publish_ready(tmp_path, monkeypatch):
     assert "boundary" not in failed
 
 
+def test_one_shot_partial_row_remains_failed(tmp_path):
+    run, log = fleet(tmp_path)
+    with log.open("ab") as stream:
+        stream.write(b'{"unfinished":')
+    with pytest.raises(CoverageUnknown, match="partial"):
+        boot.publish_first(run, log)
+    failed = json.loads((run / "wake-index/state.json").read_bytes())
+    assert failed["state"] == "failed"
+    assert "boundary" not in failed
+
+
+@pytest.mark.parametrize("tail", [b"x" * 32, b"invalid JSON\n"],
+                         ids=["oversized-unterminated", "invalid-complete"])
+def test_follow_other_coverage_failures_remain_failed(tmp_path, monkeypatch, tail):
+    from tools import wd_wake_offline_index as index
+
+    run, log = fleet(tmp_path)
+    monkeypatch.setattr(index, "MAX_ROW_BYTES", 31)
+    with log.open("ab") as stream:
+        stream.write(tail)
+    states = []
+    write_state = boot._write_state
+    stop = run / ("wake-stop-" + hashlib.sha256(run.name.encode()).hexdigest().upper())
+
+    def observe(directory, record):
+        write_state(directory, record)
+        states.append(record)
+        if record["state"] in {"awaiting_append", "failed"}:
+            stop.touch()
+
+    monkeypatch.setattr(boot, "_write_state", observe)
+    boot.publish_first(run, log, follow=True)
+    assert [record["state"] for record in states] == ["building", "failed", "stopped"]
+    assert "boundary" not in states[1]
+
+
 def test_launcher_orders_publication_after_roster_before_lanes():
     source = (Path(__file__).resolve().parents[2] / "ops/windows/reboot/start-wd-all.ps1").read_text()
     assert source.index("  Initialize-WdFleetWakeGeneration -BundleRoot") < source.index(
@@ -90,13 +126,13 @@ def test_follow_publishes_completed_append_and_observes_run_stop(tmp_path):
         query = {"request_id": "post-boot", "revision": "01", "responder": "test-lane"}
         with log.open("ab") as stream:
             stream.write(json.dumps(event).encode())
-        partial = wait_for(lambda row: row["state"] == "failed")
+        partial = wait_for(lambda row: row["state"] == "awaiting_append")
         assert "boundary" not in partial
         with log.open("ab") as stream:
             stream.write(b'\n')
         later = wait_for(lambda row: row["state"] == "ready" and
                          row["boundary"]["log"]["offset"] == log.stat().st_size)
-        assert later["boundary"]["snapshot_id"] > first["boundary"]["snapshot_id"]
+        assert later["boundary"]["snapshot_id"] == first["boundary"]["snapshot_id"] + 1
         with pytest.raises(CoverageUnknown):
             lookup(*paths, _boundary(first["boundary"]), **query)
         assert lookup(*paths, _boundary(later["boundary"]), **query).request.event == event

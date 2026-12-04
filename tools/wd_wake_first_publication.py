@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.wd_wake_offline_index import CoverageUnknown, publish
+from tools.wd_wake_offline_index import CoverageUnknown, IncompleteFinalRow, publish
 from waggledance.core.bridge_log_reader import _file_identity, _open_log, parse_bridge_json_object
 
 
@@ -88,9 +88,10 @@ def publish_first(run: Path, log: Path, *, follow: bool = False) -> dict:
                 except CoverageUnknown as exc:
                     if not follow:
                         raise
-                    # A writer can be between halves of a row. Withhold the
-                    # boundary and retry only when the source changes again.
-                    _write_state(directory, {**identity, "state": "failed", "error": str(exc)[:512]})
+                    # Waiting for the rest of a verified partial row is distinct
+                    # from other unknown coverage. Neither state exposes a boundary.
+                    state = "awaiting_append" if isinstance(exc, IncompleteFinalRow) else "failed"
+                    _write_state(directory, {**identity, "state": state, "error": str(exc)[:512]})
                 else:
                     if publication.boundary.log.generation != generation:
                         raise ValueError("fleet generation changed during publication")

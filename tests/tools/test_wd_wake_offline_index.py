@@ -414,7 +414,7 @@ def test_changed_capture_fails_closed(tmp_path, change):
     if change == "partial":
         with log.open("ab") as stream:
             stream.write(b'{"unfinished":')
-        with pytest.raises(index.CoverageUnknown, match="partial"):
+        with pytest.raises(index.IncompleteFinalRow, match="partial canonical row at frozen EOF"):
             index.publish(*paths)
         assert _lookup(paths, current.boundary, request).request.event == request
         return
@@ -433,6 +433,34 @@ def test_changed_capture_fails_closed(tmp_path, change):
         index.publish(*paths)
     with pytest.raises(index.CoverageUnknown):
         _lookup(paths, current.boundary, request)
+
+
+@pytest.mark.parametrize("tail", [b"x" * 33, b"x" * 32, b"invalid JSON\n"],
+                         ids=["oversized", "cannot-fit-lf", "invalid-complete"])
+def test_other_bad_rows_are_not_an_incomplete_final_row(tmp_path, monkeypatch, tail):
+    paths = _paths(tmp_path)
+    _, log, _ = paths
+    monkeypatch.setattr(index, "MAX_ROW_BYTES", 32)
+    log.write_bytes(b'{"type":"fixture"}\n' + tail)
+    with pytest.raises(index.CoverageUnknown) as exc:
+        index.publish(*paths)
+    assert not isinstance(exc.value, index.IncompleteFinalRow)
+
+
+def test_partial_row_with_changed_generation_is_not_retryable(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _, log, generation = paths
+    log.write_bytes(b'{"unfinished":')
+    require_same = index._require_same_log
+
+    def change_generation(path, generation_path, boundary):
+        generation.write_text('{"generation":"fixture-g2"}', encoding="utf-8")
+        require_same(path, generation_path, boundary)
+
+    monkeypatch.setattr(index, "_require_same_log", change_generation)
+    with pytest.raises(index.CoverageUnknown, match="identity, generation, or extent") as exc:
+        index.publish(*paths)
+    assert not isinstance(exc.value, index.IncompleteFinalRow)
 
 
 def test_wrong_boundary_revision_conflict_and_overflow_have_no_fallback(tmp_path, monkeypatch):

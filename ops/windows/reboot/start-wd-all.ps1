@@ -231,12 +231,46 @@ function Initialize-WdFleetWakeGeneration {
     }
     [void](Assert-WdFleetPathWithoutReparse -Path $HandshakeDirectory `
       -TrustedRoot ([IO.Path]::GetPathRoot($HandshakeDirectory)) -ExpectedType Directory -AllowMissing)
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($fleetRecord | ConvertTo-Json -Compress -Depth 4))
+    if ($RestoreChannel) {
+      # Paired restore: the Limited parent owns every write in the run directory.
+      # This elevated child builds the same records and sends them over the
+      # checked channel; the parent writes them before it starts the publisher.
+      if ([IO.Path]::GetFullPath($HandshakeDirectory).TrimEnd([char]92) -ieq [IO.Path]::GetFullPath($LogDirectory).TrimEnd([char]92)) {
+        throw 'Wake generation requires a separate directory'
+      }
+      $generationBytes = [Text.Encoding]::ASCII.GetBytes(('{"generation":"' + $generation + '"}'))
+      $fleetHash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+      $context = New-WdSupervisedWatcherContext -EnableIndexedWake -FleetDirectory $HandshakeDirectory `
+        -FleetRunId $fleetRecord.fleet_run_id -FleetRecordSha256 $fleetHash -LogGeneration $generation `
+        -WatcherSessions $reservations -FleetRecordBytes $bytes -LogGenerationRecordBytes $generationBytes
+      . (Join-Path $BundleRoot 'WdWakeRestoreChannel.ps1')
+      Send-WdWakeRestoreContext -Name $RestoreChannel.Name -ParentProcessId $RestoreChannel.ParentProcessId `
+        -ContextSha256 $context.WakeWatcherContextSha256 -LogGenerationRecord $generationBytes -FleetRecord $bytes `
+        -WatcherContext $context.WakeWatcherContextBytes -TimeoutMilliseconds $RestoreChannel.TimeoutMilliseconds
+      # The parent acknowledged readiness. Read only: the records it wrote must be the ones sent.
+      foreach ($record in @(
+          @{Name='wake-log-generation.json'; Bytes=$generationBytes}, @{Name='wake-fleet.json'; Bytes=$bytes},
+          @{Name='wake-supervised-watchers.json'; Bytes=$context.WakeWatcherContextBytes})) {
+        $path = Join-Path $HandshakeDirectory $record.Name
+        if ([IO.File]::GetAttributes($path) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
+          throw "Paired parent did not write an ordinary $($record.Name)"
+        }
+        $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+        try {
+          $expected = [BitConverter]::ToString($sha.ComputeHash($record.Bytes))
+          if ($stream.Length -ne $record.Bytes.Length -or [BitConverter]::ToString($sha.ComputeHash($stream)) -cne $expected) {
+            throw "Paired parent wrote a different $($record.Name)"
+          }
+        } finally { $stream.Dispose() }
+      }
+      return @{FleetRecordSha256=$fleetHash; LogGeneration=$generation; NativeMonitorAgents=$nativeMonitorAgents}
+    }
     [void](New-Item -ItemType Directory -Path $HandshakeDirectory -ErrorAction Stop)
     [void](Initialize-WdWakeLogGeneration -Directory $HandshakeDirectory `
       -LogDirectory $LogDirectory -Generation $generation)
     $temp = Join-Path $HandshakeDirectory ([IO.Path]::GetRandomFileName())
     try {
-      $bytes = [Text.Encoding]::UTF8.GetBytes(($fleetRecord | ConvertTo-Json -Compress -Depth 4))
       [IO.File]::WriteAllBytes($temp, $bytes)
       [IO.File]::Move($temp, (Join-Path $HandshakeDirectory 'wake-fleet.json'))
     } finally { [IO.File]::Delete($temp) }
@@ -245,12 +279,6 @@ function Initialize-WdFleetWakeGeneration {
       $context = New-WdSupervisedWatcherContext -EnableIndexedWake -FleetDirectory $HandshakeDirectory `
         -FleetRunId $fleetRecord.fleet_run_id -FleetRecordSha256 $fleetHash -LogGeneration $generation `
         -WatcherSessions $reservations
-      if ($RestoreChannel) {
-        . (Join-Path $BundleRoot 'WdWakeRestoreChannel.ps1')
-        Send-WdWakeRestoreContext -Name $RestoreChannel.Name -ParentProcessId $RestoreChannel.ParentProcessId `
-          -ContextSha256 $context.WakeWatcherContextSha256 -TimeoutMilliseconds $RestoreChannel.TimeoutMilliseconds
-        return @{FleetRecordSha256=$fleetHash; LogGeneration=$generation; NativeMonitorAgents=$nativeMonitorAgents}
-      }
     }
   } finally {
     foreach ($stream in $streams) { $stream.Dispose() }

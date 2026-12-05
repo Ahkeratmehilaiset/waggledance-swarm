@@ -97,31 +97,34 @@ $options = @{
     SupervisedLaneStates=@($fleet.lanes | ForEach-Object { [pscustomobject]@{lane=$_; live=@()} })
 }
 function Invoke-FixtureRestoreHandoff {
-    param($Name, $ParentProcessId, $ContextSha256, $TimeoutMilliseconds)
+    param($Name, $ParentProcessId, $ContextSha256, $LogGenerationRecord, $FleetRecord, $WatcherContext, $TimeoutMilliseconds)
     if ($Name -cne $channel.Name -or $ParentProcessId -ne $channel.ParentProcessId) {
         throw 'Staged restore handoff used a different pipe or parent'
     }
-    $contextPath = Join-Path $run 'wake-supervised-watchers.json'
-    $context = Get-Content -LiteralPath $contextPath -Raw | ConvertFrom-Json
-    $digest = (Get-FileHash -LiteralPath $contextPath -Algorithm SHA256).Hash
-    $fleetPath = Join-Path $run 'wake-fleet.json'
-    $fleetRecord = Get-Content -LiteralPath $fleetPath -Raw | ConvertFrom-Json
-    $fleetHash = (Get-FileHash -LiteralPath $fleetPath -Algorithm SHA256).Hash
+    # The restore child builds the records but leaves the run directory to the Limited parent.
+    if (Test-Path -LiteralPath $run) { throw 'Restore child wrote into the run directory' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = [BitConverter]::ToString($sha.ComputeHash([byte[]]$WatcherContext)).Replace('-', '')
+        $fleetHash = [BitConverter]::ToString($sha.ComputeHash([byte[]]$FleetRecord)).Replace('-', '')
+    } finally { $sha.Dispose() }
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $context = $utf8.GetString($WatcherContext) | ConvertFrom-Json
+    $fleetObject = $utf8.GetString($FleetRecord) | ConvertFrom-Json
     $log = Join-Path $options.LogDirectory 'events.jsonl'
     $prelaunchSize = (Get-Item -LiteralPath $log).Length
     if ($digest -cne $ContextSha256 -or $context.fleet_record_sha256 -cne $fleetHash -or
-        $fleetRecord.startup_cursor.offset -ne $prelaunchSize -or !$fleetRecord.startup_cursor.file_identity) {
+        $fleetObject.startup_cursor.offset -ne $prelaunchSize -or !$fleetObject.startup_cursor.file_identity) {
         throw 'Staged paired initializer did not bind the startup cursor'
     }
-    $generationPath = Join-Path $run 'wake-log-generation.json'
     $statePath = Join-Path $run 'wake-index/state.json'
-    if (Test-Path -LiteralPath $statePath) { throw 'Private publisher is already ready before digest' }
     $sent = $digest
+    $sentGeneration = $LogGenerationRecord
     switch ($env:WD_PAIRED_TEST_CASE) {
         'wrong-digest' { $sent = '0' * 64 }
         'wrong-generation' {
             $different = if ($context.log_generation -ceq ('a'*32)) {'b'*32} else {'a'*32}
-            [IO.File]::WriteAllText($generationPath, (@{generation=$different} | ConvertTo-Json -Compress))
+            $sentGeneration = [Text.Encoding]::ASCII.GetBytes(('{"generation":"' + $different + '"}'))
         }
         'matched' {
             [IO.File]::AppendAllText($log, ('{"type":"fixture","phase":"after-cursor"}' + [char]10), [Text.UTF8Encoding]::new($false))
@@ -130,20 +133,20 @@ function Invoke-FixtureRestoreHandoff {
     [IO.File]::WriteAllText((Join-Path $machine 'child-digest.json'), (@{
         ticks=[Diagnostics.Stopwatch]::GetTimestamp(); ts_utc=[DateTimeOffset]::UtcNow.ToString('o')
         child_pid=$PID; parent_pid=$ParentProcessId; digest=$digest; sent=$sent
-        generation=$context.log_generation; elevated=$false
-        fleet_sha256=$fleetHash; startup_cursor=$fleetRecord.startup_cursor; prelaunch_size=$prelaunchSize
+        generation=$context.log_generation; sent_generation=$utf8.GetString($sentGeneration); elevated=$false
+        fleet_sha256=$fleetHash; startup_cursor=$fleetObject.startup_cursor; prelaunch_size=$prelaunchSize
     } | ConvertTo-Json -Depth 6 -Compress))
     $send = @{
-        Name=$Name; ParentProcessId=$ParentProcessId
-        ContextSha256=$sent; TimeoutMilliseconds=$TimeoutMilliseconds
+        Name=$Name; ParentProcessId=$ParentProcessId; ContextSha256=$sent; TimeoutMilliseconds=$TimeoutMilliseconds
+        LogGenerationRecord=$sentGeneration; FleetRecord=$FleetRecord; WatcherContext=$WatcherContext
     }
     Send-WdWakeRestoreContext @send
     $ready = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
     if ($ready.state -cne 'ready' -or $ready.fleet_run_id -cne $RunId -or
         $ready.generation -cne $context.log_generation -or
         $ready.boundary.log.generation -cne $context.log_generation -or
-        $ready.boundary.log.file_identity -cne $fleetRecord.startup_cursor.file_identity -or
-        $ready.boundary.log.offset -le $fleetRecord.startup_cursor.offset) {
+        $ready.boundary.log.file_identity -cne $fleetObject.startup_cursor.file_identity -or
+        $ready.boundary.log.offset -le $fleetObject.startup_cursor.offset) {
         throw 'Acknowledgement did not identify a published boundary past the startup cursor'
     }
     [IO.File]::WriteAllText((Join-Path $machine 'child-ack.json'), (@{
@@ -436,27 +439,37 @@ def test_generated_limited_auto_pairs_real_restore_peer_before_reconcile(ps, tmp
     run = machine / "handshakes" / RUN
     context = run / "wake-supervised-watchers.json"
     fleet_record = run / "wake-fleet.json"
-    generation = _read(run / "wake-log-generation.json")["generation"]
     assert report["child_pid"] == sent["child_pid"] == preflight["pid"] != report["pid"]
     assert sent["parent_pid"] == report["pid"] and sent["elevated"] is False
-    assert sent["digest"] == _sha(context)
-    context_record = _read(context)
-    assert len(context_record["lanes"]) == 4
-    assert sent["fleet_sha256"] == context_record["fleet_record_sha256"] == _sha(fleet_record)
-    assert sent["startup_cursor"] == _read(fleet_record)["startup_cursor"]
     assert sent["startup_cursor"]["offset"] == sent["prelaunch_size"] == len(b'{"type":"fixture"}\n')
     if error:
         assert error in report["error"].lower()
         assert report["child_exit"] == 1
         assert not (machine / "child-ack.json").exists()
         assert not list(machine.glob("reconcile-*.json"))
-        assert not (run / "wake-index").exists()
+        # The parent refuses before its first write: no run directory, no publisher.
+        assert not run.exists()
         assert report["retirement"] is None
         if case == "wrong-digest":
             assert sent["sent"] != sent["digest"]
         else:
-            assert sent["sent"] == sent["digest"] and generation != sent["generation"]
+            assert sent["sent"] == sent["digest"] and sent["generation"] not in sent["sent_generation"]
         return
+    generation = _read(run / "wake-log-generation.json")["generation"]
+    assert sent["sent_generation"] == '{"generation":"%s"}' % generation
+    assert sent["digest"] == _sha(context)
+    context_record = _read(context)
+    assert len(context_record["lanes"]) == 4
+    assert sent["fleet_sha256"] == context_record["fleet_record_sha256"] == _sha(fleet_record)
+    assert sent["startup_cursor"] == _read(fleet_record)["startup_cursor"]
+    # Every record in the run directory belongs to the Limited parent's user, written at its level.
+    paths = [run, context, fleet_record, run / "wake-log-generation.json"]
+    owners = subprocess.run(
+        [ps, "-NoProfile", "-NonInteractive", "-Command",
+         "$u=[Security.Principal.WindowsIdentity]::GetCurrent().User.Translate([Security.Principal.NTAccount]).Value; "
+         "foreach ($p in $env:WD_OWNER_PATHS.Split('|')) { (Get-Acl -LiteralPath $p).Owner -ceq $u }"],
+        env={**env, "WD_OWNER_PATHS": "|".join(map(str, paths))}, capture_output=True, text=True, timeout=30)
+    assert owners.stdout.split() == ["True"] * 4, (owners.stdout, owners.stderr)
     assert report["error"] is None, (report, result.stdout, result.stderr)
     assert report["child_exit"] == 0
     assert _read(machine / "child-native-pins.json") == {

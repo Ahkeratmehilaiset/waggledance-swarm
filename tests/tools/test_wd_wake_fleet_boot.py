@@ -149,7 +149,14 @@ $boot.SupervisedLaneStates = @((Get-Content -Raw (Join-Path $bundle 'wd-fleet.js
 $boot.AttestationPaths = @{}
 $boot.HandshakeDirectory = Join-Path $env:WD_FIXTURE 'paired'
 $target = $boot.SupervisedLaneStates | Where-Object { $_.lane.agent -eq 'fable-5' }
-$target.live = @(Get-CimInstance Win32_Process -Filter "ProcessId=$PID")
+$self = [Diagnostics.Process]::GetCurrentProcess()
+try {
+    $target.live = @([pscustomobject]@{
+        ProcessId = $self.Id
+        CreationDate = $self.StartTime.ToUniversalTime()
+        CommandLine = [Environment]::CommandLine
+    })
+} finally { $self.Dispose() }
 # Exercise the retained path with the test host's real PID and lifetime.
 function Test-LaneGenerationAttestation($Lane,$Process) {
     return ($fixtureAttested -and $Lane.agent -ceq 'fable-5' -and $Process.ProcessId -eq $PID)

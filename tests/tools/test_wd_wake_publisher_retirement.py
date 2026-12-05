@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Hand the wake publisher over between private fleet runs on both Windows PowerShell hosts.
 
-Every publisher here is the real follow publisher behind a fixture wrapper, started by the
-lifecycle helper inside a temporary handshake root. Launchers that die are separate processes
-of this rig. Nothing outside the temporary folder is read or written.
+The fixture wrapper runs the real publisher inside a temporary handshake root and can
+release a bootstrap child and publisher independently. Launchers that die are separate
+processes of this rig.
 """
 
 import hashlib
@@ -39,7 +39,54 @@ if (Test-Path -LiteralPath (Join-Path $run 'fixture-wait')) {
         Start-Sleep -Milliseconds 50
     }
 }
+$modePath = Join-Path $run 'fixture-publisher-mode'
+if (Test-Path -LiteralPath $modePath) {
+    $mode = [IO.File]::ReadAllText($modePath)
+    if ($mode -ceq 'leave-ready') {
+        $arguments = @('-B', $env:WD_FIXTURE_READY_PUBLISHER, $run, $ToolArguments[3])
+    } elseif ($mode -ceq 'follow') {
+        $arguments = @('-B', $env:WD_FIXTURE_PUBLISHER) + $ToolArguments
+    } else {
+        throw 'Unknown fixture publisher mode'
+    }
+    $quoted = @($arguments | ForEach-Object { '"' + $_ + '"' })
+    $publisher = Start-Process -FilePath $env:WD_FIXTURE_PYTHON -WindowStyle Hidden -PassThru -ArgumentList $quoted
+    try {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while (!(Test-Path -LiteralPath (Join-Path $run 'fixture-exit-child'))) {
+            if ($clock.ElapsedMilliseconds -gt 40000) { throw 'Fixture child exit gate timed out' }
+            Start-Sleep -Milliseconds 50
+        }
+        if ($mode -ceq 'leave-ready' -and (!$publisher.WaitForExit(20000) -or $publisher.ExitCode -ne 0)) {
+            throw 'Fixture publisher did not exit after its completed publication'
+        }
+    } finally { $publisher.Dispose() }
+    # The bootstrap reads LASTEXITCODE, which Start-Process does not set.
+    $global:LASTEXITCODE = 0
+    return
+}
 & $env:WD_FIXTURE_PYTHON -B $env:WD_FIXTURE_PUBLISHER @ToolArguments
+"""
+
+READY_PUBLISHER = r"""
+import os
+from pathlib import Path
+import runpy
+import sys
+import time
+
+run, log = map(Path, sys.argv[1:])
+publish_first = runpy.run_path(os.environ["WD_FIXTURE_PUBLISHER"])["publish_first"]
+publish_first(run, log)
+
+# Remain observable as the real writer of the ready record until the fixture
+# permits exit. A one-shot publication leaves that record at ready.
+exit_requested = run / "fixture-exit-child"
+deadline = time.monotonic() + 40
+while not exit_requested.exists():
+    if time.monotonic() >= deadline:
+        raise TimeoutError("fixture publisher exit gate timed out")
+    time.sleep(0.05)
 """
 
 PRELUDE = r"""
@@ -47,12 +94,13 @@ $ErrorActionPreference = 'Stop'
 . $env:WD_FIXTURE_LIFECYCLE
 . $env:WD_FIXTURE_HELPER
 $root = $env:WD_FIXTURE_ROOT
-function New-Run([string]$Name, [switch]$Gated) {
+function New-Run([string]$Name, [switch]$Gated, [string]$PublisherMode) {
     $directory = Join-Path $root $Name
     [void][IO.Directory]::CreateDirectory($directory)
     [IO.File]::WriteAllText((Join-Path $directory 'wake-fleet.json'), (@{schema='wd.wake-fleet.v1'; fleet_run_id=$Name} | ConvertTo-Json -Compress))
     [IO.File]::WriteAllText((Join-Path $directory 'wake-log-generation.json'), ('{"generation":"' + [guid]::NewGuid().ToString('N') + '"}'))
     if ($Gated) { [IO.File]::WriteAllText((Join-Path $directory 'fixture-wait'), 'x') }
+    if ($PublisherMode) { [IO.File]::WriteAllText((Join-Path $directory 'fixture-publisher-mode'), $PublisherMode) }
 }
 # Fault injection for a child that fails before it invokes the wrapper. The launcher checks the
 # pinned wrapper and closes it, then asks for the next pin; at that request, and only inside
@@ -161,6 +209,8 @@ def rig(tmp_path):
     (bundle / "deployment-manifest.json").write_text(manifest, encoding="ascii")
     log = base / "operator's log.jsonl"
     log.write_bytes(b'{"type":"fixture"}\n')
+    ready_publisher = base / "ready-publisher.py"
+    ready_publisher.write_text(READY_PUBLISHER, encoding="ascii")
     return {
         **os.environ,
         "WD_FIXTURE_BASE": str(base), "WD_FIXTURE_ROOT": str(root), "WD_FIXTURE_LOG": str(log),
@@ -168,6 +218,7 @@ def rig(tmp_path):
         "WD_FIXTURE_ANCHOR": hashlib.sha256(manifest.encode("ascii")).hexdigest(),
         "WD_FIXTURE_PYTHON": sys.executable,
         "WD_FIXTURE_PUBLISHER": str(ROOT / "tools/wd_wake_first_publication.py"),
+        "WD_FIXTURE_READY_PUBLISHER": str(ready_publisher),
         "WD_FIXTURE_LIFECYCLE": str(LIFECYCLE), "WD_FIXTURE_HELPER": str(HELPER),
         "WD_FIXTURE_PRELUDE": PRELUDE,
     }
@@ -186,6 +237,8 @@ def invoke(host, rig, script, *, left_as_found=()):
         for run in runs:
             (run / ("wake-stop-" + hashlib.sha256(run.name.encode()).hexdigest().upper())).touch()
             (run / "fixture-go").touch()
+            if (run / "fixture-publisher-mode").exists():
+                (run / "fixture-exit-child").touch()
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             words = {}
@@ -271,22 +324,35 @@ Close-Run $b
 
 def test_a_previous_publisher_that_is_gone_is_proven_by_both_identities(host, rig):
     invoke(host, rig, r"""
-# Both processes of the previous run are ended by the rig itself, as a restart would leave them.
-New-Run 'run a'
-$launcher = Start-Launcher 'a' @'
-$r = Start-Run 'run a' $null 0
-Ready $r
-$child = (Get-WdWakePublisherOwnedRun $r.Session).Process
-$null = & taskkill.exe /F /T /PID $child.Id 2>&1
-if (!$child.WaitForExit(20000)) { throw 'rig child did not end' }
-Result @{state=$r.State}
-'@
-$null = Wait-Launcher $launcher 'a'
+function Observed-Publisher([string]$Name, $Child) {
+    $state = Read-WdWakePublisherJson (Join-Path $root "$Name/wake-index/state.json") 4096
+    $record = Owner
+    if ($state.state -cne 'ready' -or $state.publisher_pid -eq $Child.Id -or $Child.HasExited -or
+        $record.child_pid -ne $Child.Id -or $record.child_start_ticks -cne [string]$Child.StartTime.ToUniversalTime().Ticks) {
+        throw 'Fixture did not observe a distinct publisher and its recorded live bootstrap child'
+    }
+    return [Diagnostics.Process]::GetProcessById([int]$state.publisher_pid)
+}
+function Request-ChildExit([string]$Name, $Child) {
+    [IO.File]::WriteAllText((Join-Path $root "$Name/fixture-exit-child"), 'x')
+    if (!$Child.WaitForExit(20000) -or $Child.ExitCode -ne 0) { throw 'Fixture child did not exit normally' }
+}
+
+# The published record stays ready after the one-shot writer and bootstrap child exit.
+New-Run 'run a' -PublisherMode leave-ready
+$a = Start-Run 'run a' $null 0
+Expect $a started ''
+Ready $a
 $owner = Owner
-$publisher = (Read-WdWakePublisherJson (Join-Path $root 'run a\wake-index\state.json') 4096).publisher_pid
-for ($i = 0; $i -lt 200 -and (Get-Process -Id $publisher -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 50 }
+$child = (Get-WdWakePublisherOwnedRun $a.Session).Process
+$publisher = Observed-Publisher 'run a' $child
+try {
+    if ($publisher.HasExited) { throw 'The ready publisher must first be observed alive' }
+    Request-ChildExit 'run a' $child
+    if (!$publisher.HasExited) { throw 'The publisher did not exit after the fixture signal' }
+} finally { $publisher.Dispose() }
 if ((State 'run a') -cne 'ready') { throw 'the record of the ended publisher should still say ready' }
-New-Run 'run b'
+New-Run 'run b' -PublisherMode follow
 $b = Start-Run 'run b' $owner 3000
 Expect $b started gone
 if (!(Marker 'run a')) { throw 'marker not written' }
@@ -294,8 +360,11 @@ Ready $b
 
 # The child of this run ends, its publisher lives on: a child that is gone is no proof.
 $child = (Get-WdWakePublisherOwnedRun $b.Session).Process
-$child.Kill()
-if (!$child.WaitForExit(20000)) { throw 'rig child did not end' }
+$publisher = Observed-Publisher 'run b' $child
+try {
+    Request-ChildExit 'run b' $child
+    if ($publisher.HasExited) { throw 'The follow publisher must outlive the fixture child' }
+} finally { $publisher.Dispose() }
 $owner = Owner
 $seen = Get-WdWakeRetirementProof (Join-Path $root 'run b') $owner
 [Console]::Out.WriteLine("child gone, publisher alive -> proof=$($seen.Proof) detail=$($seen.Detail)")

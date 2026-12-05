@@ -425,6 +425,9 @@ function New-WdSupervisedWatcherContext {
     The Tools consumer derives its conversation ID after process creation. The caller
     supplies a separate, stable Tools watcher reservation before Limited supervision.
     The returned hashtable splats into Invoke-WdBridgeWrapperBootstrap.
+    With FleetRecordBytes and LogGenerationRecordBytes (the elevated side of a paired
+    restore) it reads and writes nothing in the run directory, which need not exist
+    yet: it returns the context bytes for the Limited parent to write.
     #>
     [CmdletBinding()]
     param(
@@ -433,7 +436,9 @@ function New-WdSupervisedWatcherContext {
         [string] $FleetRunId,
         [string] $FleetRecordSha256,
         [string] $LogGeneration,
-        [object[]] $WatcherSessions = @()
+        [object[]] $WatcherSessions = @(),
+        [byte[]] $FleetRecordBytes,
+        [byte[]] $LogGenerationRecordBytes
     )
 
     if (-not $EnableIndexedWake) { return @{} }
@@ -445,7 +450,13 @@ function New-WdSupervisedWatcherContext {
     }
     $fleetPath = [IO.Path]::GetFullPath($FleetDirectory).TrimEnd('\')
     if ([IO.Path]::GetFileName($fleetPath) -cne $FleetRunId) { throw 'Fleet directory belongs to another run' }
+    $supplied = $null -ne $FleetRecordBytes -or $null -ne $LogGenerationRecordBytes
+    if ($supplied -and ($FleetRecordBytes.Length -lt 1 -or $FleetRecordBytes.Length -gt 65536 -or
+        $LogGenerationRecordBytes.Length -lt 1 -or $LogGenerationRecordBytes.Length -gt 4096)) {
+        throw 'Supplied fleet records need both records within their limits'
+    }
     for ($dir = [IO.DirectoryInfo]::new($fleetPath); $null -ne $dir; $dir = $dir.Parent) {
+        if ($supplied -and -not $dir.Exists -and -not [IO.File]::Exists($dir.FullName)) { continue }
         if (-not $dir.Exists -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Fleet directory is absent or aliased: $($dir.FullName)"
         }
@@ -472,11 +483,11 @@ function New-WdSupervisedWatcherContext {
     $utf8 = [Text.UTF8Encoding]::new($false, $true)
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
-        $fleetBytes = & $read (Join-Path $fleetPath 'wake-fleet.json') 65536
+        $fleetBytes = if ($supplied) { $FleetRecordBytes } else { & $read (Join-Path $fleetPath 'wake-fleet.json') 65536 }
         $fleetHash = [BitConverter]::ToString($sha.ComputeHash($fleetBytes)).Replace('-', '')
         if ($fleetHash -ine $FleetRecordSha256) { throw 'Fleet record SHA-256 mismatch' }
         $fleet = ConvertFrom-Json -InputObject ($utf8.GetString($fleetBytes)) -ErrorAction Stop
-        $logBytes = & $read (Join-Path $fleetPath 'wake-log-generation.json') 4096
+        $logBytes = if ($supplied) { $LogGenerationRecordBytes } else { & $read (Join-Path $fleetPath 'wake-log-generation.json') 4096 }
         $log = ConvertFrom-Json -InputObject ($utf8.GetString($logBytes)) -ErrorAction Stop
         if ($fleet.schema -cne 'wd.wake-fleet.v1' -or $fleet.fleet_run_id -cne $FleetRunId -or
             $fleet.lanes -isnot [array] -or $fleet.lanes.Count -gt 32 -or $log.generation -cne $LogGeneration) {
@@ -517,6 +528,7 @@ function New-WdSupervisedWatcherContext {
         $bytes = $utf8.GetBytes(($context | ConvertTo-Json -Depth 6 -Compress))
         $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
         $path = Join-Path $fleetPath 'wake-supervised-watchers.json'
+        if ($supplied) { return @{WakeWatcherContextPath=$path; WakeWatcherContextSha256=$hash; WakeWatcherContextBytes=$bytes} }
         if (-not [IO.File]::Exists($path)) {
             $temp = Join-Path $fleetPath ([IO.Path]::GetRandomFileName())
             $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')

@@ -71,14 +71,22 @@ def test_fleet_publishes_only_from_pinned_bundle(host, workers_enabled, tmp_path
     data = ("param(" + ",".join("[string]$" + p for p in parameters) + ")\nthrow 'unexpected execution'").encode()
     (bundle / monitor).write_bytes(data)
     pins[monitor] = hashlib.sha256(data).hexdigest()
-    # Capture the digest at the transport boundary; the real pipe is exercised by
+    # Capture the records at the transport boundary and write them with the real
+    # parent-side writer, as the Limited parent does; the real pipe is exercised by
     # test_wd_wake_restore_channel with separate PowerShell processes.
+    env["WD_RESTORE_LIBRARY"] = str(LAUNCHER.parent / "WdWakeRestoreChannel.ps1")
     stub = b"""
-function Send-WdWakeRestoreContext($Name, $ParentProcessId, $ContextSha256, $TimeoutMilliseconds) {
+. $env:WD_RESTORE_LIBRARY
+function Send-WdWakeRestoreContext($Name, $ParentProcessId, $ContextSha256, $LogGenerationRecord, $FleetRecord,
+    $WatcherContext, $TimeoutMilliseconds) {
     if ($Name -cne 'fixture-channel' -or $ParentProcessId -ne 1729 -or $TimeoutMilliseconds -ne 10000) {
         throw 'Incorrect restore channel'
     }
+    $run = Join-Path $env:WD_FIXTURE 'paired'
+    if (Test-Path -LiteralPath $run) { throw 'The elevated child wrote into the run directory' }
     [IO.File]::WriteAllText((Join-Path $env:WD_FIXTURE 'sent.sha256'), $ContextSha256)
+    Write-WdWakeRestoreRecords -FleetDirectory $run -FleetRunId 'paired' -ContextSha256 $ContextSha256 `
+        -LogGenerationRecord $LogGenerationRecord -FleetRecord $FleetRecord -WatcherContext $WatcherContext
 }
 """
     (bundle / "WdWakeRestoreChannel.ps1").write_bytes(stub)

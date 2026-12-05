@@ -1,6 +1,10 @@
 #requires -Version 5.1
-# A paired restore sends one SHA-256 digest from the Apply child. The Limited
-# parent acknowledges it only after its publisher reports the matching run ready.
+# A paired restore sends one bounded frame from the elevated Apply child: the
+# SHA-256 digest of the supervised watcher context, then the generation, fleet and
+# context record bytes. The Limited parent checks them against its own run, writes
+# them with ordinary rights into its fixed run directory, and acknowledges only
+# after its publisher reports the matching run ready. The elevated child never
+# writes into the run directory.
 function Initialize-WdWakeRestorePipeType {
     if (-not ('WdWakeRestore.Peer' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -43,6 +47,96 @@ function Assert-WdWakeRestorePeer {
         $actualId -ne $ProcessId) { throw 'Restore channel has an unexpected server process' }
 }
 
+function Get-WdWakeRestoreRecordLimits {
+    # Generation, fleet and context, the same limits the record readers use.
+    return @(4096, 65536, 65536)
+}
+
+function Assert-WdWakeRestoreDirectory {
+    param([Parameter(Mandatory)][string] $Path, [switch] $AllowMissing)
+    for ($dir = [IO.DirectoryInfo]::new($Path); $null -ne $dir; $dir = $dir.Parent) {
+        if (-not $dir.Exists) {
+            if (!$AllowMissing -or [IO.File]::Exists($dir.FullName)) { throw "Restore run directory is absent: $($dir.FullName)" }
+            continue
+        }
+        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Restore run directory is aliased: $($dir.FullName)" }
+    }
+}
+
+function Write-WdWakeRestoreRecords {
+    # Runs in the Limited parent. The destination comes from the parent's own run,
+    # never from the frame, and every check passes before the first write.
+    param([Parameter(Mandatory)][string] $FleetDirectory,
+        [Parameter(Mandatory)][ValidatePattern('\A[A-Za-z0-9._-]{1,128}\z')][string] $FleetRunId,
+        [Parameter(Mandatory)][ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string] $ContextSha256,
+        [Parameter(Mandatory)][byte[]] $LogGenerationRecord,
+        [Parameter(Mandatory)][byte[]] $FleetRecord,
+        [Parameter(Mandatory)][byte[]] $WatcherContext)
+    if ($FleetDirectory -notmatch '\A[A-Za-z]:[\\/]') { throw 'Restore records need an absolute run directory' }
+    $directory = [IO.Path]::GetFullPath($FleetDirectory).TrimEnd('\')
+    if ([IO.Path]::GetFileName($directory) -cne $FleetRunId) { throw 'Restore run directory belongs to another run' }
+    $records = @(
+        @{Name='wake-log-generation.json'; Bytes=$LogGenerationRecord},
+        @{Name='wake-fleet.json'; Bytes=$FleetRecord},
+        @{Name='wake-supervised-watchers.json'; Bytes=$WatcherContext})
+    $limits = Get-WdWakeRestoreRecordLimits
+    for ($i = 0; $i -lt $records.Count; $i++) {
+        if ($records[$i].Bytes.Length -lt 1 -or $records[$i].Bytes.Length -gt $limits[$i]) {
+            throw "Restore record has an invalid length: $($records[$i].Name)"
+        }
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = { param([byte[]] $Bytes) [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '') }
+        if ((& $digest $WatcherContext) -ine $ContextSha256) {
+            throw 'Restore context does not match the external anchor digest'
+        }
+        $utf8 = [Text.UTF8Encoding]::new($false, $true)
+        $generationText = $utf8.GetString($LogGenerationRecord)
+        if ($generationText -cnotmatch '\A\{"generation":"([0-9a-f]{32})"\}\z') {
+            throw 'Restore log generation record is not canonical'
+        }
+        $generation = $Matches[1]
+        $fleet = ConvertFrom-Json -InputObject $utf8.GetString($FleetRecord) -ErrorAction Stop
+        $context = ConvertFrom-Json -InputObject $utf8.GetString($WatcherContext) -ErrorAction Stop
+        $fleetPin = $context.PSObject.Properties['fleet_record_sha256']
+        if ($fleet.schema -cne 'wd.wake-fleet.v1' -or $fleet.fleet_run_id -cne $FleetRunId -or
+            $context.schema -cne 'wd.supervised-wake.v1' -or $context.fleet_run_id -cne $FleetRunId -or
+            $context.fleet_directory -isnot [string] -or $context.fleet_directory -ine $directory -or
+            $context.log_generation -cne $generation -or $null -eq $fleetPin -or
+            $fleetPin.Value -isnot [string] -or $fleetPin.Value -ine (& $digest $FleetRecord)) {
+            throw 'Restore context does not match the selected fleet run and log generation'
+        }
+        Assert-WdWakeRestoreDirectory -Path $directory -AllowMissing
+        [void][IO.Directory]::CreateDirectory($directory)
+        Assert-WdWakeRestoreDirectory -Path $directory
+        foreach ($record in $records) {
+            $path = Join-Path $directory $record.Name
+            $temp = Join-Path $directory ([IO.Path]::GetRandomFileName())
+            $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+            try {
+                try { $stream.Write($record.Bytes, 0, $record.Bytes.Length); $stream.Flush($true) }
+                finally { $stream.Dispose() }
+                # A retry of the same run may find identical bytes; anything else refuses below.
+                try { [IO.File]::Move($temp, $path) }
+                catch [IO.IOException] {
+                    if (($_.Exception.GetBaseException().HResult -band 65535) -notin 80,183) { throw }
+                }
+            } finally { [IO.File]::Delete($temp) }
+            if ([IO.File]::GetAttributes($path) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
+                throw "Expected an ordinary restore record: $($record.Name)"
+            }
+            $installed = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+            try {
+                if ($installed.Length -ne $record.Bytes.Length -or
+                    [BitConverter]::ToString($sha.ComputeHash($installed)).Replace('-', '') -cne (& $digest $record.Bytes)) {
+                    throw "This run already has a different $($record.Name)"
+                }
+            } finally { $installed.Dispose() }
+        }
+    } finally { $sha.Dispose() }
+}
+
 function New-WdWakeRestoreChannel {
     Initialize-WdWakeRestorePipeType
     $name = 'wd-wake-restore-' + [guid]::NewGuid().ToString('N')
@@ -67,6 +161,7 @@ function Read-WdWakeRestoreFrame {
 
 function Receive-WdWakeRestoreContext {
     param([Parameter(Mandatory)] $Channel, [Parameter(Mandatory)][int] $ChildProcessId,
+        [Parameter(Mandatory)][string] $FleetDirectory, [Parameter(Mandatory)][string] $FleetRunId,
         [ValidateRange(1,600000)][int] $TimeoutMilliseconds = 90000)
     $clock = [Diagnostics.Stopwatch]::StartNew()
     if (-not $Channel.Pipe.IsConnected -and -not $Channel.Pipe.WaitForConnectionAsync().Wait($TimeoutMilliseconds)) {
@@ -74,12 +169,23 @@ function Receive-WdWakeRestoreContext {
     }
     Assert-WdWakeRestorePeer -Pipe $Channel.Pipe -ProcessId $ChildProcessId -Client
     $digest = Read-WdWakeRestoreFrame $Channel.Pipe 32 $clock $TimeoutMilliseconds
+    $header = Read-WdWakeRestoreFrame $Channel.Pipe 12 $clock $TimeoutMilliseconds
+    $limits = Get-WdWakeRestoreRecordLimits
+    $records = @(for ($i = 0; $i -lt 3; $i++) {
+        $length = [BitConverter]::ToUInt32($header, 4 * $i)
+        if ($length -lt 1 -or $length -gt $limits[$i]) { throw 'Restore channel frame has an invalid record length' }
+        ,(Read-WdWakeRestoreFrame $Channel.Pipe ([int]$length) $clock $TimeoutMilliseconds)
+    })
+    $hash = [BitConverter]::ToString($digest).Replace('-', '')
+    Write-WdWakeRestoreRecords -FleetDirectory $FleetDirectory -FleetRunId $FleetRunId -ContextSha256 $hash `
+        -LogGenerationRecord $records[0] -FleetRecord $records[1] -WatcherContext $records[2]
     $Channel.Received = $true
-    return [BitConverter]::ToString($digest).Replace('-', '')
+    return $hash
 }
 
 function Receive-WdWakeRestoreChildContext {
     param([Parameter(Mandatory)] $Channel, [Parameter(Mandatory)][Diagnostics.Process] $Child,
+        [Parameter(Mandatory)][string] $FleetDirectory, [Parameter(Mandatory)][string] $FleetRunId,
         [ValidateRange(1,600000)][int] $TimeoutMilliseconds = 90000)
     # Preflight runs before Apply can connect. Observe its exit independently so
     # a failed preflight can report its original exit code and transcript.
@@ -87,7 +193,8 @@ function Receive-WdWakeRestoreChildContext {
     while (-not $connection.Wait(250)) {
         if ($Child.HasExited) { return }
     }
-    Receive-WdWakeRestoreContext -Channel $Channel -ChildProcessId $Child.Id -TimeoutMilliseconds $TimeoutMilliseconds
+    Receive-WdWakeRestoreContext -Channel $Channel -ChildProcessId $Child.Id -FleetDirectory $FleetDirectory `
+        -FleetRunId $FleetRunId -TimeoutMilliseconds $TimeoutMilliseconds
 }
 
 function Confirm-WdWakeRestoreReady {
@@ -102,7 +209,15 @@ function Send-WdWakeRestoreContext {
     param([Parameter(Mandatory)][ValidatePattern('^wd-wake-restore-[0-9a-f]{32}$')][string] $Name,
         [Parameter(Mandatory)][int] $ParentProcessId,
         [Parameter(Mandatory)][ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string] $ContextSha256,
+        [Parameter(Mandatory)][byte[]] $LogGenerationRecord,
+        [Parameter(Mandatory)][byte[]] $FleetRecord,
+        [Parameter(Mandatory)][byte[]] $WatcherContext,
         [ValidateRange(1,600000)][int] $TimeoutMilliseconds = 90000)
+    $records = @(,$LogGenerationRecord) + @(,$FleetRecord) + @(,$WatcherContext)
+    $limits = Get-WdWakeRestoreRecordLimits
+    for ($i = 0; $i -lt 3; $i++) {
+        if ($records[$i].Length -lt 1 -or $records[$i].Length -gt $limits[$i]) { throw 'Restore record exceeds its frame limit' }
+    }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $Name, [IO.Pipes.PipeDirection]::InOut,
         [IO.Pipes.PipeOptions]::Asynchronous, [Security.Principal.TokenImpersonationLevel]::Anonymous)
@@ -114,6 +229,8 @@ function Send-WdWakeRestoreContext {
             $digest[$i] = [Convert]::ToByte($ContextSha256.Substring(2 * $i, 2), 16)
         }
         $pipe.Write($digest, 0, $digest.Length)
+        foreach ($record in $records) { $pipe.Write([BitConverter]::GetBytes([uint32]$record.Length), 0, 4) }
+        foreach ($record in $records) { $pipe.Write($record, 0, $record.Length) }
         $pipe.Flush()
         $ready = Read-WdWakeRestoreFrame $pipe 1 $clock $TimeoutMilliseconds
         if ($ready[0] -ne 1) {throw 'Restore peer supplied an invalid readiness byte'}

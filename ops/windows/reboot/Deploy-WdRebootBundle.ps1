@@ -1408,7 +1408,11 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
         }
         $null = $elevated.Handle
         Write-Host "Administrator restore started; progress log: $elevationLogPath"
-        $wdContextHash = Receive-WdWakeRestoreChildContext -Channel $wdChannel -Child $elevated -TimeoutMilliseconds ($HandshakeTimeoutSeconds * 1000)
+        # This Limited process writes the run's generation, fleet and context
+        # records from the checked frame into its own fixed run directory.
+        $wdContextHash = Receive-WdWakeRestoreChildContext -Channel $wdChannel -Child $elevated `
+            -FleetDirectory (Join-Path $wdHandshakeRoot $targetParameters['RunId']) -FleetRunId $targetParameters['RunId'] `
+            -TimeoutMilliseconds ($HandshakeTimeoutSeconds * 1000)
         if ($wdContextHash) {
             [void](Read-WdWrapperPinnedJson -Path $manifestPath -ExpectedHash $env:WD_REBOOT_EXPECTED_MANIFEST_HASH)
             $wdBridgeFleet = Read-WdWrapperPinnedJson -Path $wdBridgeFleetManifest -ExpectedHash $wdFleetHash

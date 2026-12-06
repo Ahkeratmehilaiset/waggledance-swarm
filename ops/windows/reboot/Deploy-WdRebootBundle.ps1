@@ -2111,6 +2111,7 @@ foreach ($required in @(
         'WdWakeRestoreChannel.ps1',
         'WdWakePublisherRetirement.ps1',
         'WdWorkerLanes.ps1',
+        'WdWakeFleetRoster.ps1',
         'start-wd-worker-lane.ps1',
         'start-wd-mind-owner.ps1',
         'wd-worker-lanes.json',

@@ -40,7 +40,7 @@ def test_fleet_publishes_only_from_pinned_bundle(host, workers_enabled, route, t
         env["WD_" + label] = hashlib.sha256(data).hexdigest().upper()
     bundle = tools.parents[1]
     pins = {}
-    for name in ("WdWorkerLanes.ps1", "start-wd-worker-lane.ps1", "wd-worker-lanes.json", "wd-fleet.json",
+    for name in ("WdWorkerLanes.ps1", "WdWakeFleetRoster.ps1", "start-wd-worker-lane.ps1", "wd-worker-lanes.json", "wd-fleet.json",
                  "WdSupervisedWatcherReservations.ps1", "WdBridgeLimitedBootstrap.ps1"):
         data = (LAUNCHER.parent / name).read_bytes()
         if name in {"wd-fleet.json", "wd-worker-lanes.json"}:
@@ -96,7 +96,7 @@ function Send-WdWakeRestoreContext($Name, $ParentProcessId, $ContextSha256, $Log
     (bundle / "WdWakeRestoreChannel.ps1").write_bytes(stub)
     pins["WdWakeRestoreChannel.ps1"] = hashlib.sha256(stub).hexdigest()
     manifest = json.dumps({"files": pins}).encode()
-    env["WD_WORKER_PIN"] = pins["WdWorkerLanes.ps1"]
+    env["WD_WORKER_PIN"] = pins["WdWakeFleetRoster.ps1"]
     (bundle / "deployment-manifest.json").write_bytes(manifest)
     env["WD_FIXTURE_MANIFEST_HASH"] = hashlib.sha256(manifest).hexdigest()
     (tmp_path / "log").mkdir()
@@ -114,10 +114,10 @@ $bundle = Join-Path $env:WD_FIXTURE 'bundle'
 $guard = 'tools-bootstrap/tools/wd_wake_guard.ps1'
 $lease = 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1'
 $pins = [pscustomobject]@{$guard=$env:WD_GUARD; $lease=$env:WD_LEASE}
-$worker = 'WdWorkerLanes.ps1'
+$worker = 'WdWakeFleetRoster.ps1'
 $pins | Add-Member -NotePropertyName $worker -NotePropertyValue $env:WD_WORKER_PIN
 $manifest = Get-Content -Raw (Join-Path $bundle 'deployment-manifest.json') | ConvertFrom-Json
-foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1', 'WdWakeRestoreChannel.ps1',
+foreach ($lib in 'WdWorkerLanes.ps1', 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1', 'WdWakeRestoreChannel.ps1',
     'tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1','tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1',
     'tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1') {
     $pins | Add-Member -NotePropertyName $lib -NotePropertyValue $manifest.files.$lib
@@ -157,7 +157,7 @@ $failed = $false
 try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $_ -like '*matching paired fleet run*' }
 if (!$failed -or (Test-Path $boot.HandshakeDirectory)) {throw 'Accepted mismatched restore channel'}
 $boot.RestoreChannel.RunId = 'paired'
-foreach ($lib in $guard,$lease,$worker,'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1', 'WdWakeRestoreChannel.ps1',
+foreach ($lib in $guard,$lease,$worker,'WdWorkerLanes.ps1','WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1', 'WdWakeRestoreChannel.ps1',
     'tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1') {
     $priorPin = $pins.$lib
     $pins.$lib = '0' * 64

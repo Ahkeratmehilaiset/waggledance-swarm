@@ -90,9 +90,13 @@ def test_the_scrub_runs_first_before_anything_is_started(launcher):
     call = source.index("$script:WdScrubbedClaudeMarkers = @(Clear-WdInheritedClaudeSessionMarkers)")
     head = source.index("Set-StrictMode -Version Latest\n")
     assert head < call
-    # Nothing but the scrub function sits between StrictMode and the call.
+    # The agent launcher may define the wake-owner selector and validate paired
+    # wake inputs first; neither is allowed to start a child before the scrub.
     between = source[head:call]
-    assert "Start-Process" not in between and "& $" not in between and between.count("function ") == 1
+    functions = re.findall(r"(?m)^function\s+([A-Za-z0-9-]+)\s*\{", between)
+    expected = (["Get-WdIndexedWakeOwner"] if launcher.name == "start-wd-agent.ps1" else [])
+    assert functions == expected + ["Clear-WdInheritedClaudeSessionMarkers"]
+    assert "Start-Process" not in between and "& $" not in between
     for spawn in (r"Start-Process", r"& \$cliPath", r"Invoke-WdLaneProfileShadowRead -BundleRoot", r"& \$[A-Za-z]*[Pp]ython"):
         for match in re.finditer(spawn, source):
             assert match.start() > call, (launcher.name, spawn)

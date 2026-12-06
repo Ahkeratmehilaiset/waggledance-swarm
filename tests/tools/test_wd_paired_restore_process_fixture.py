@@ -19,7 +19,7 @@ LIBRARIES = (
     "BridgeCodeContext.ps1", "Invoke-WdBridgePython.ps1", "bridge-code-files.json",
     "WdBridgeLimitedBootstrap.ps1", "WdWakePublisherLifecycle.ps1",
     "WdWakePublisherRetirement.ps1", "WdWakeRestoreChannel.ps1",
-    "WdSupervisedWatcherReservations.ps1", "WdWorkerLanes.ps1", "start-wd-worker-lane.ps1",
+    "WdSupervisedWatcherReservations.ps1", "WdWorkerLanes.ps1", "WdWakeFleetRoster.ps1", "start-wd-worker-lane.ps1",
     "wd_supervisor.ps1",
 )
 

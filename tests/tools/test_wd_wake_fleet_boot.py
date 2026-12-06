@@ -78,8 +78,9 @@ def test_fleet_publishes_only_from_pinned_bundle(host, workers_enabled, tmp_path
     stub = b"""
 . $env:WD_RESTORE_LIBRARY
 function Send-WdWakeRestoreContext($Name, $ParentProcessId, $ContextSha256, $LogGenerationRecord, $FleetRecord,
-    $WatcherContext, $TimeoutMilliseconds) {
-    if ($Name -cne 'fixture-channel' -or $ParentProcessId -ne 1729 -or $TimeoutMilliseconds -ne 10000) {
+    $WatcherContext, $TimeoutMilliseconds, $ReadyFrameTimeoutMilliseconds) {
+    if ($Name -cne 'fixture-channel' -or $ParentProcessId -ne 1729 -or $TimeoutMilliseconds -ne 10000 -or
+        $ReadyFrameTimeoutMilliseconds -ne 340000) {
         throw 'Incorrect restore channel'
     }
     $run = Join-Path $env:WD_FIXTURE 'paired'
@@ -170,7 +171,7 @@ $failed = $false
 try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $_ -like '*unique attested launcher*' }
 if (!$failed -or (Test-Path $boot.HandshakeDirectory)) {throw 'Bad retained evidence produced a run'}
 $fixtureAttested = $true
-$boot.RestoreChannel = @{RunId='another-run'; Name='fixture-channel'; ParentProcessId=1729; TimeoutMilliseconds=10000}
+$boot.RestoreChannel = @{RunId='another-run'; Name='fixture-channel'; ParentProcessId=1729; TimeoutMilliseconds=10000; ReadyFrameTimeoutMilliseconds=340000}
 $failed = $false
 try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $_ -like '*matching paired fleet run*' }
 if (!$failed -or (Test-Path $boot.HandshakeDirectory)) {throw 'Accepted mismatched restore channel'}

@@ -212,7 +212,8 @@ function Send-WdWakeRestoreContext {
         [Parameter(Mandatory)][byte[]] $LogGenerationRecord,
         [Parameter(Mandatory)][byte[]] $FleetRecord,
         [Parameter(Mandatory)][byte[]] $WatcherContext,
-        [ValidateRange(1,600000)][int] $TimeoutMilliseconds = 90000)
+        [ValidateRange(1,600000)][int] $TimeoutMilliseconds = 90000,
+        [ValidateRange(1,900000)][int] $ReadyFrameTimeoutMilliseconds = $TimeoutMilliseconds)
     $records = @(,$LogGenerationRecord) + @(,$FleetRecord) + @(,$WatcherContext)
     $limits = Get-WdWakeRestoreRecordLimits
     for ($i = 0; $i -lt 3; $i++) {
@@ -232,7 +233,8 @@ function Send-WdWakeRestoreContext {
         foreach ($record in $records) { $pipe.Write([BitConverter]::GetBytes([uint32]$record.Length), 0, 4) }
         foreach ($record in $records) { $pipe.Write($record, 0, $record.Length) }
         $pipe.Flush()
-        $ready = Read-WdWakeRestoreFrame $pipe 1 $clock $TimeoutMilliseconds
+        if ($PSBoundParameters.ContainsKey('ReadyFrameTimeoutMilliseconds')) { $clock.Restart() }
+        $ready = Read-WdWakeRestoreFrame $pipe 1 $clock $ReadyFrameTimeoutMilliseconds
         if ($ready[0] -ne 1) {throw 'Restore peer supplied an invalid readiness byte'}
     } finally { $pipe.Dispose() }
 }

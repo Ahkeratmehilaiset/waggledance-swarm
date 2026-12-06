@@ -97,7 +97,8 @@ $options = @{
     SupervisedLaneStates=@($fleet.lanes | ForEach-Object { [pscustomobject]@{lane=$_; live=@()} })
 }
 function Invoke-FixtureRestoreHandoff {
-    param($Name, $ParentProcessId, $ContextSha256, $LogGenerationRecord, $FleetRecord, $WatcherContext, $TimeoutMilliseconds)
+    param($Name, $ParentProcessId, $ContextSha256, $LogGenerationRecord, $FleetRecord, $WatcherContext,
+          $TimeoutMilliseconds, $ReadyFrameTimeoutMilliseconds)
     if ($Name -cne $channel.Name -or $ParentProcessId -ne $channel.ParentProcessId) {
         throw 'Staged restore handoff used a different pipe or parent'
     }
@@ -138,6 +139,7 @@ function Invoke-FixtureRestoreHandoff {
     } | ConvertTo-Json -Depth 6 -Compress))
     $send = @{
         Name=$Name; ParentProcessId=$ParentProcessId; ContextSha256=$sent; TimeoutMilliseconds=$TimeoutMilliseconds
+        ReadyFrameTimeoutMilliseconds=$ReadyFrameTimeoutMilliseconds
         LogGenerationRecord=$sentGeneration; FleetRecord=$FleetRecord; WatcherContext=$WatcherContext
     }
     Send-WdWakeRestoreContext @send

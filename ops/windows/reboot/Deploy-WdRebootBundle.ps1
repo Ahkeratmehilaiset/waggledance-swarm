@@ -1357,6 +1357,13 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
             [Guid]::NewGuid().ToString('N')
     )
     $wdChannel = New-WdWakeRestoreChannel
+    # Cold builds on private copies of the ~230 MB log took up to 150 s.
+    # The publisher gets twice that budget, independently of lane handshakes.
+    $wdFirstPublicationTimeoutMs = 300000
+    $wdContextTimeoutMs = $HandshakeTimeoutSeconds * 1000
+    # After flushing the context, the child also waits for parent-side context
+    # validation, publisher handoff (1 s lock, 10 s retirement) and acknowledgement.
+    $wdReadyFrameTimeoutMs = $wdContextTimeoutMs + $wdFirstPublicationTimeoutMs + 30000
     $restoreCommand = $commandParts -join ' '
     $loggedCommand = @(
         '$ErrorActionPreference = ''Stop''',
@@ -1370,8 +1377,8 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
         ("  {0} -DryRun" -f $restoreCommand),
         "  Write-Host 'Preflight passed; applying the verified fleet restore...'",
         ('  $global:WdLimitedPublisherRunId = {0}' -f (ConvertTo-WdSingleQuotedLiteral $targetParameters['RunId'])),
-        ('  $global:WdLimitedRestoreChannel = @{{ RunId=$global:WdLimitedPublisherRunId; Name={0}; ParentProcessId={1}; TimeoutMilliseconds={2} }}' -f
-            (ConvertTo-WdSingleQuotedLiteral $wdChannel.Name), $PID, ($HandshakeTimeoutSeconds * 1000 + 30000)),
+        ('  $global:WdLimitedRestoreChannel = @{{ RunId=$global:WdLimitedPublisherRunId; Name={0}; ParentProcessId={1}; TimeoutMilliseconds={2}; ReadyFrameTimeoutMilliseconds={3} }}' -f
+            (ConvertTo-WdSingleQuotedLiteral $wdChannel.Name), $PID, $wdContextTimeoutMs, $wdReadyFrameTimeoutMs),
         ("  {0} -Apply" -f $restoreCommand),
         '}',
         'catch {',
@@ -1412,7 +1419,7 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
         # records from the checked frame into its own fixed run directory.
         $wdContextHash = Receive-WdWakeRestoreChildContext -Channel $wdChannel -Child $elevated `
             -FleetDirectory (Join-Path $wdHandshakeRoot $targetParameters['RunId']) -FleetRunId $targetParameters['RunId'] `
-            -TimeoutMilliseconds ($HandshakeTimeoutSeconds * 1000)
+            -TimeoutMilliseconds $wdContextTimeoutMs
         if ($wdContextHash) {
             [void](Read-WdWrapperPinnedJson -Path $manifestPath -ExpectedHash $env:WD_REBOOT_EXPECTED_MANIFEST_HASH)
             $wdBridgeFleet = Read-WdWrapperPinnedJson -Path $wdBridgeFleetManifest -ExpectedHash $wdFleetHash
@@ -1434,7 +1441,7 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
             if ($wdPublisher.State -cne 'started' -or !$wdPublisher.Session) {
                 throw "Wake publisher handoff $($wdPublisher.State): $($wdPublisher.Detail)"
             }
-            $wdReady = Wait-WdWakePublisherReady -Session $wdPublisher.Session -TimeoutMilliseconds ($HandshakeTimeoutSeconds * 1000)
+            $wdReady = Wait-WdWakePublisherReady -Session $wdPublisher.Session -TimeoutMilliseconds $wdFirstPublicationTimeoutMs
             if ($wdReady.State -cne 'ready' -or $wdReady.Boundary.log.generation -cne $wdContext.log_generation) {
                 throw "Wake index readiness failed for selected generation: $($wdReady.State) $($wdReady.Detail)"
             }

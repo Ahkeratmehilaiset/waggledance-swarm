@@ -8172,6 +8172,7 @@ function Open-WdMindOwner {
         ("limited_auto_publisher_library_tampered", False, "-Auto"),
         ("limited_auto_retirement_pending", False, "-Auto"),
         ("limited_auto_index_pending", False, "-Auto"),
+        ("limited_auto_index_failed", False, "-Auto"),
         ("limited_auto_publisher_exited", False, "-Auto"),
         ("limited_auto_worker_lanes_failed", False, "-Auto"),
         ("apply", True, "-Apply"),
@@ -8201,6 +8202,7 @@ function New-WdWakeRestoreChannel {
 }
 function Receive-WdWakeRestoreChildContext {
     param($Channel, $Child, $TimeoutMilliseconds)
+    $global:wdContextTimeout = $TimeoutMilliseconds
     if ($global:wdFixtureCase -in 'limited_auto_restore_failed','limited_auto_no_context') {return}
     $dir = Join-Path $wdHandshakeRoot $targetParameters['RunId']
     [void][IO.Directory]::CreateDirectory($dir)
@@ -8223,8 +8225,19 @@ function Read-WdWakePublisherJson {
 function Get-WdWakePublisherGeneration { param($RunDirectory,$RunId) return ('a'*32) }
 function Wait-WdWakePublisherReady {
     param($Session, $TimeoutMilliseconds)
-    if ($Session -cne 'private-session' -or $TimeoutMilliseconds -notin 0,90000) {throw 'incorrect readiness wait'}
-    if ($TimeoutMilliseconds) {$global:wdWakeSteps.Add('wait-ready')}
+    if ($Session -cne 'private-session') {throw 'incorrect publisher session'}
+    if ($TimeoutMilliseconds) {
+        $global:wdWakeSteps.Add('wait-ready')
+        # A fake publisher publishes at the scheduled instant on this virtual clock.
+        $publication = switch ($global:wdFixtureCase) {
+            limited_auto_first_boot {150000}
+            limited_auto_index_pending {300001}
+            limited_auto_index_failed {98000}
+            default {0}
+        }
+        $global:wdPublicationElapsed = [Math]::Min([int]$publication, [int]$TimeoutMilliseconds)
+        if ($publication -gt $TimeoutMilliseconds) {return @{State='pending'; Detail='first publication timed out'}}
+    }
     else {
         $global:wdWakeSteps.Add('recheck')
         if ($global:wdFixtureCase -eq 'limited_auto_readiness_lost') {return @{State='exited'}}
@@ -8362,7 +8375,7 @@ $global:wdRetirementPending = '__CASE__' -eq 'limited_auto_retirement_pending'
 $global:wdFixtureCase = '__CASE__'
 $global:wdFirstBoot = '__CASE__' -eq 'limited_auto_first_boot'
 $global:wdIndexState = switch ('__CASE__') {
-    limited_auto_index_pending {'pending'}
+    limited_auto_index_failed {'failed'}
     limited_auto_publisher_exited {'exited'}
     default {'ready'}
 }
@@ -8430,6 +8443,8 @@ $json = [pscustomobject]@{
     targets = @($global:wdTargetModes)
     wake_steps = @($global:wdWakeSteps)
     fleet_directory = $global:wdFleetDirectory
+    publication_elapsed = $global:wdPublicationElapsed
+    context_timeout = $global:wdContextTimeout
 } | ConvertTo-Json -Compress -Depth 5
 if ('__CASE__' -eq 'limited_auto') {
     & $wrapperFile -Auto -SupervisorOff
@@ -8458,7 +8473,11 @@ if ('__CASE__' -eq 'limited_auto') {
         }.get(case, ""))
         .replace("__MANIFEST_ARGUMENT__", "-ManifestPath '" + str(alternate).replace("'", "''") + "'"
                  if case == "limited_auto_alternate_fleet" else "")
-        .replace("__MODE__", mode + (" -RunId 'operator-run.01'" if case == "limited_auto_worker_lanes_failed" else ""))
+        .replace("__MODE__", mode + {
+            "limited_auto_worker_lanes_failed": " -RunId 'operator-run.01'",
+            "limited_auto_first_boot": " -HandshakeTimeoutSeconds 10",
+            "limited_auto_index_pending": " -HandshakeTimeoutSeconds 300",
+        }.get(case, ""))
     )
     completed = _run_powershell(script, executable=ps, check=False)
     assert completed.returncode == 0, completed.stderr
@@ -8498,6 +8517,9 @@ if ('__CASE__' -eq 'limited_auto') {
         marker = f"$global:WdLimitedPublisherRunId = '{run_ids[0]}'"
         assert child.index("-SupervisorOff -DryRun") < child.index(marker) < child.index("-SupervisorOff -Apply")
         assert child.index(marker) < child.index("$global:WdLimitedRestoreChannel =") < child.index("-SupervisorOff -Apply")
+        context_timeout = {"limited_auto_first_boot": 10000, "limited_auto_index_pending": 300000}.get(case, 90000)
+        assert observed["context_timeout"] == context_timeout
+        assert f"TimeoutMilliseconds={context_timeout}; ReadyFrameTimeoutMilliseconds={context_timeout + 330000}" in child
         if case in {"limited_auto_config_changed_after_child", "limited_auto_anchor_changed_after_child"}:
             assert "integrity mismatch" in observed["error"]
             assert counters["bootstrap"] == 0
@@ -8513,11 +8535,18 @@ if ('__CASE__' -eq 'limited_auto') {
         elif case == "limited_auto_retirement_pending":
             assert "retirement_pending" in observed["error"]
             assert counters["bootstrap"] == 0
-        elif case in {"limited_auto_index_pending", "limited_auto_publisher_exited", "limited_auto_wrong_ready_generation"}:
+        elif case in {"limited_auto_index_pending", "limited_auto_index_failed", "limited_auto_publisher_exited",
+                      "limited_auto_wrong_ready_generation"}:
             assert counters["bootstrap"] == 0
             assert "index readiness" in observed["error"]
+            if case == "limited_auto_index_pending":
+                assert observed["publication_elapsed"] == 300000
+            elif case == "limited_auto_index_failed":
+                assert observed["publication_elapsed"] == 98000 and "failed" in observed["error"]
         else:
-            assert counters["bootstrap"] == 1
+            assert counters["bootstrap"] == 1, observed["error"]
+            if case == "limited_auto_first_boot":
+                assert observed["publication_elapsed"] == 150000
             passed = observed["bootstrap"]
             assert passed["BundleRoot"] == str(bundle)
             context = Path(observed["fleet_directory"]) / "wake-supervised-watchers.json"
@@ -8560,7 +8589,8 @@ if ('__CASE__' -eq 'limited_auto') {
     elif case in {"limited_auto_late_exit", "limited_auto_readiness_lost"}:
         recheck = ["recheck"] if case == "limited_auto_readiness_lost" else []
         assert steps == ["observe", "elevate", "start", "wait-ready", "confirm", "restore-exit", *recheck, "close"]
-    elif case in {"limited_auto_index_pending", "limited_auto_publisher_exited", "limited_auto_wrong_ready_generation"}:
+    elif case in {"limited_auto_index_pending", "limited_auto_index_failed", "limited_auto_publisher_exited",
+                  "limited_auto_wrong_ready_generation"}:
         assert steps == ["observe", "elevate", "start", "wait-ready", "close"]
     elif counters["process"]:
         assert steps == ["observe", "elevate"]

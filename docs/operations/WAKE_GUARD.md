@@ -248,7 +248,21 @@ the age of a record or from a publisher that has ended.
 **Publication during paired restore.** The Limited parent starts a publisher in `--follow`
 mode after checking the preceding publisher's ownership and retirement. It acknowledges
 readiness only when the publisher has committed a boundary for the selected generation.
-A failed handoff or readiness timeout leaves paired startup incomplete.
+Cold builds on private copies of the roughly 230 MB log took up to 150 seconds.
+The parent allows 300 seconds for first publication. The child starts its acknowledgement
+timer after flushing the context and allows the publication budget plus the context handshake
+budget and 30 seconds for handoff. The ordinary lane handshake still defaults to 90 seconds.
+A failed publisher, failed handoff or readiness timeout leaves paired startup incomplete.
+
+**Recovery after a Windows restart.** The publisher owner record stores the machine GUID
+and kernel boot identifier. On a fresh restore the parent requests a stop for the previous
+run and checks its generation and state identity. A matching host and a different boot
+identifier establish `previous_boot`: processes from the earlier boot have ended.
+Elapsed time and PID reuse alone cannot establish this. For the same boot, a foreign host,
+or unavailable boot identity, the parent still needs the ordinary retirement evidence.
+When an older ownership record lacks boot identity and retirement cannot be proved, the
+parent records its first boot observation under the owner lock and reports `retirement_pending`.
+A subsequent restore can use a later observed boot change on that host to clear the record.
 
 The publisher checks the log for changes and publishes a new boundary when it grows or
 changes identity. During publication the state is `building`. A partial final row yields

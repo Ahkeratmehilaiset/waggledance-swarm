@@ -247,7 +247,8 @@ function Initialize-WdFleetWakeGeneration {
       . (Join-Path $BundleRoot 'WdWakeRestoreChannel.ps1')
       Send-WdWakeRestoreContext -Name $RestoreChannel.Name -ParentProcessId $RestoreChannel.ParentProcessId `
         -ContextSha256 $context.WakeWatcherContextSha256 -LogGenerationRecord $generationBytes -FleetRecord $bytes `
-        -WatcherContext $context.WakeWatcherContextBytes -TimeoutMilliseconds $RestoreChannel.TimeoutMilliseconds
+        -WatcherContext $context.WakeWatcherContextBytes -TimeoutMilliseconds $RestoreChannel.TimeoutMilliseconds `
+        -ReadyFrameTimeoutMilliseconds $RestoreChannel.ReadyFrameTimeoutMilliseconds
       # The parent acknowledged readiness. Read only: the records it wrote must be the ones sent.
       foreach ($record in @(
           @{Name='wake-log-generation.json'; Bytes=$generationBytes}, @{Name='wake-fleet.json'; Bytes=$bytes},

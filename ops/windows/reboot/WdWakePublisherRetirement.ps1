@@ -48,10 +48,11 @@
 #              A child that is gone proves nothing about the publisher it started, so
 #              without a state record there is no such proof.
 #   recorded   the record says retired
+#   previous_boot  this owner was written or witnessed on a different Windows kernel boot
+#              of the same host. Even an unrecorded child cannot survive that transition.
 # Without one of them inside the bound nothing is started, and the answer stays
-# retirement_pending for as long as none appears. A reserved run with an owner file and no
-# recorded child is such a case, with or without a receipt; so is a child that reached the
-# wrapper line and ended before its publisher wrote a record.
+# retirement_pending. An unresolved legacy owner without boot provenance is witnessed under
+# the owner lock. That observation permits recovery only after a subsequent, proven boot.
 #
 # The caller passes the owner it observed (Get-WdWakePublisherOwner) before it decided to
 # start. Under the lock the record must still name that run, or nothing is done: a launcher
@@ -74,6 +75,56 @@ function Get-WdWakeOwnerField {
     $property = $Record.PSObject.Properties[$Name]
     if ($null -eq $property) { return $null }
     return $property.Value
+}
+
+# The kernel BootIdentifier is the same OS observation used by bridge_runtime_deployment_gate.
+# Pair it with the local Windows installation identity. Neither wall time nor PID reuse
+# establishes a reboot. Hosts that cannot supply both keep the existing retirement proofs.
+function Get-WdWakePublisherBootIdentity {
+    try {
+        if (-not ('WdWake.NativeBoot' -as [type])) {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace WdWake {
+    public static class NativeBoot {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BootEnvironment {
+            public Guid BootIdentifier;
+            public uint FirmwareType;
+            public ulong BootFlags;
+        }
+        [DllImport("ntdll.dll")]
+        private static extern int NtQuerySystemInformation(int informationClass,
+            out BootEnvironment info, int size, out int returned);
+        public static Guid Read() {
+            BootEnvironment info;
+            int returned;
+            int status = NtQuerySystemInformation(90, out info,
+                Marshal.SizeOf(typeof(BootEnvironment)), out returned);
+            return status == 0 && returned >= 16 ? info.BootIdentifier : Guid.Empty;
+        }
+    }
+}
+'@
+        }
+        $boot = [WdWake.NativeBoot]::Read()
+        $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+        try {
+            $key = $registry.OpenSubKey('SOFTWARE\Microsoft\Cryptography')
+            if ($null -eq $key) { return $null }
+            try { $machine = [guid]$key.GetValue('MachineGuid') } finally { $key.Dispose() }
+        } finally { $registry.Dispose() }
+        if ($boot -ne [guid]::Empty -and $machine -ne [guid]::Empty) {
+            return ($machine.ToString('N') + '/' + $boot.ToString('N'))
+        }
+    } catch { return $null }
+}
+
+function Test-WdWakePublisherBootIdentity {
+    param($Identity)
+    return ($Identity -is [string] -and
+        $Identity -cmatch '\A(?!0{32}/)[0-9a-f]{32}/(?!0{32}\z)[0-9a-f]{32}\z')
 }
 
 # A run directory is the root plus the recorded name, nothing else. The name must be one
@@ -114,10 +165,14 @@ function Read-WdWakeOwnerRecord {
     if (![IO.File]::Exists($path)) { return $null }
     $raw = Read-WdWakePublisherJson $path 4096
     $record = [ordered]@{}
-    foreach ($name in 'schema', 'fleet_run_id', 'generation', 'state', 'child_pid', 'child_start_ticks', 'written_utc') {
+    foreach ($name in 'schema', 'fleet_run_id', 'generation', 'state', 'child_pid', 'child_start_ticks', 'written_utc', 'boot_identity') {
         $record[$name] = Get-WdWakeOwnerField $raw $name
     }
     $ticks = $record.child_start_ticks
+    $boot = $record.boot_identity
+    if ($null -ne $boot -and !(Test-WdWakePublisherBootIdentity $boot)) {
+        throw 'Invalid publisher owner boot identity'
+    }
     if ($record.schema -isnot [string] -or $record.schema -cne 'wd.wake-publisher-owner.v1' -or
         $record.fleet_run_id -isnot [string] -or
         $record.generation -isnot [string] -or $record.generation -cnotmatch '\A[0-9a-f]{32}\z' -or
@@ -132,7 +187,8 @@ function Read-WdWakeOwnerRecord {
 }
 
 function Write-WdWakeOwnerRecord {
-    param([string]$Root, [string]$RunId, [string]$Generation, [string]$State, $ChildPid, $ChildStartTicks)
+    param([string]$Root, [string]$RunId, [string]$Generation, [string]$State, $ChildPid, $ChildStartTicks,
+        $BootIdentity = (Get-WdWakePublisherBootIdentity))
     $record = [ordered]@{
         schema = 'wd.wake-publisher-owner.v1'
         fleet_run_id = $RunId
@@ -141,6 +197,7 @@ function Write-WdWakeOwnerRecord {
         child_pid = $ChildPid
         child_start_ticks = $ChildStartTicks
         written_utc = [DateTime]::UtcNow.ToString('o')
+        boot_identity = $BootIdentity
     }
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($record | ConvertTo-Json -Compress -ErrorAction Stop))
     if ($bytes.Length -gt 4096) { throw 'Publisher owner record exceeds its read limit' }
@@ -182,7 +239,7 @@ function Test-WdWakeRetiredProcess {
 }
 
 function Get-WdWakeRetirementProof {
-    param([string]$Directory, $Record)
+    param([string]$Directory, $Record, $CurrentBoot = (Get-WdWakePublisherBootIdentity))
     if ($Record.state -ceq 'retired') { return [pscustomobject]@{Proof='recorded'; Detail=''} }
     $index = Join-Path $Directory 'wake-index'
     $statePath = Join-Path $index 'state.json'
@@ -200,6 +257,11 @@ function Get-WdWakeRetirementProof {
             return [pscustomobject]@{Proof=$null; Detail='the previous index state record is not of the recorded run'}
         }
         if ($word -ceq 'stopped') { return [pscustomobject]@{Proof='stopped'; Detail=''} }
+    }
+    $recordedBoot = Get-WdWakeOwnerField $Record 'boot_identity'
+    if ((Test-WdWakePublisherBootIdentity $recordedBoot) -and (Test-WdWakePublisherBootIdentity $CurrentBoot) -and
+        $recordedBoot -cne $CurrentBoot -and $recordedBoot.Split('/')[0] -ceq $CurrentBoot.Split('/')[0]) {
+        return [pscustomobject]@{Proof='previous_boot'; Detail=''}
     }
     $launched = [IO.File]::Exists((Join-Path $Directory 'wake-publisher.owner'))
     $indexed = [IO.Directory]::Exists($index) -or [IO.File]::Exists($index)
@@ -260,7 +322,15 @@ function Test-WdWakeSameOwner {
     $b = Get-WdWakeOwnerField $Right 'fleet_run_id'
     $c = Get-WdWakeOwnerField $Left 'generation'
     $d = Get-WdWakeOwnerField $Right 'generation'
-    return ($a -is [string] -and $b -is [string] -and $c -is [string] -and $d -is [string] -and $a -ceq $b -and $c -ceq $d)
+    return ($a -is [string] -and $b -is [string] -and $c -is [string] -and $d -is [string] -and $a -ceq $b -and $c -ceq $d -and
+        (Get-WdWakeOwnerField $Left 'boot_identity') -ceq (Get-WdWakeOwnerField $Right 'boot_identity'))
+}
+
+function Test-WdWakeOwnerUnchanged {
+    param($Left, $Right)
+    return ((Test-WdWakeSameOwner $Left $Right) -and ($null -eq $Left -or
+        ($Left.state -ceq $Right.state -and $Left.written_utc -ceq $Right.written_utc -and
+        $Left.child_pid -eq $Right.child_pid -and $Left.child_start_ticks -ceq $Right.child_start_ticks)))
 }
 
 # Start this run's publisher after the recorded previous one is proven over.
@@ -344,12 +414,24 @@ function Start-WdWakePublisherAfterRetirement {
                     } -Request
                 } catch { return New-WdWakeRetirementResult 'refused' $null ('previous run stop marker: ' + $_.Exception.Message) $previous }
             }
+            $currentBoot = Get-WdWakePublisherBootIdentity
             $clock = [Diagnostics.Stopwatch]::StartNew()
             while ($true) {
-                $seen = Get-WdWakeRetirementProof $old $record
+                $seen = Get-WdWakeRetirementProof $old $record $currentBoot
                 if ($seen.Proof) { $proof = $seen.Proof; break }
                 $left = $RetireTimeoutMilliseconds - $clock.ElapsedMilliseconds
-                if ($left -le 0) { return New-WdWakeRetirementResult 'retirement_pending' $null $seen.Detail $previous }
+                if ($left -le 0) {
+                    if ($null -eq $record.boot_identity -and (Test-WdWakePublisherBootIdentity $currentBoot)) {
+                        # The owner lock is held. Atomically witness this same legacy record;
+                        # this observation alone authorizes neither retirement nor a start.
+                        $again = Read-WdWakeOwnerRecord $root
+                        if (!(Test-WdWakeOwnerUnchanged $again $record)) {
+                            return New-WdWakeRetirementResult 'refused' $null 'the publisher owner changed during the handoff' $previous
+                        }
+                        Write-WdWakeOwnerRecord $root $previous $record.generation $record.state $record.child_pid $record.child_start_ticks $currentBoot
+                    }
+                    return New-WdWakeRetirementResult 'retirement_pending' $null $seen.Detail $previous
+                }
                 Start-Sleep -Milliseconds ([Math]::Min(50, $left))
             }
         }
@@ -358,8 +440,7 @@ function Start-WdWakePublisherAfterRetirement {
         $again = $null
         try { $again = Read-WdWakeOwnerRecord $root }
         catch { return New-WdWakeRetirementResult 'refused' $null ('owner record: ' + $_.Exception.Message) $previous }
-        if (!(Test-WdWakeSameOwner $again $record) -or
-            ($null -ne $again -and ($again.state -cne $record.state -or $again.written_utc -cne $record.written_utc))) {
+        if (!(Test-WdWakeOwnerUnchanged $again $record)) {
             return New-WdWakeRetirementResult 'refused' $null 'the publisher owner changed during the handoff' $previous
         }
         Write-WdWakeOwnerRecord $root $runId $generation 'reserved' $null $null

@@ -36,6 +36,36 @@ def _records(run_directory, case):
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows paired restore")
 @pytest.mark.parametrize("host", ["powershell", "pwsh"])
+def test_publisher_readiness_frame_gets_its_own_budget(host):
+    executable = shutil.which(host)
+    if not executable:
+        pytest.skip(f"{host} unavailable")
+    # A private same-process peer isolates the sender and its read timeout. The
+    # real byte exchange and separate process identities are exercised below.
+    script = r"""
+$ErrorActionPreference = 'Stop'
+. $env:WD_TEST_LIBRARY
+$channel = New-WdWakeRestoreChannel
+try {
+    $connection = $channel.Pipe.WaitForConnectionAsync()
+    function Read-WdWakeRestoreFrame($Pipe, $Length, $Clock, $TimeoutMilliseconds) {
+        if ($Length -ne 1 -or $TimeoutMilliseconds -ne 630000) {throw 'Wrong readiness frame budget'}
+        return ,([byte[]]@(1))
+    }
+    Send-WdWakeRestoreContext -Name $channel.Name -ParentProcessId $PID -ContextSha256 ('A'*64) `
+        -LogGenerationRecord ([byte[]]@(1)) -FleetRecord ([byte[]]@(2)) -WatcherContext ([byte[]]@(3)) `
+        -TimeoutMilliseconds 1000 -ReadyFrameTimeoutMilliseconds 630000
+    if (!$connection.Wait(1000)) {throw 'Private context did not connect'}
+} finally { $channel.Pipe.Dispose() }
+"""
+    result = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script],
+                            env=dict(os.environ, WD_TEST_LIBRARY=str(LIBRARY)), capture_output=True, text=True,
+                            timeout=20)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows paired restore")
+@pytest.mark.parametrize("host", ["powershell", "pwsh"])
 @pytest.mark.parametrize("case", ["ready", "wrong-child", "wrong-parent", "no-ready", "invalid-ready", "preflight-exit",
                                   "tampered-digest", "other-run", "oversized", "existing-different", "existing-same",
                                   "aliased-root"])

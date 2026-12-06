@@ -1205,6 +1205,7 @@ function Assert-WdToolsLauncherGeneration {
 function Get-WdSupervisorIndexedWatchers {
     param([string]$ContextPath, [string]$ContextSha256, [string[]]$Agents)
 
+    Assert-WdExactWatcherAgentSet -Agents $Agents
     if ($ContextPath -notmatch '\A[A-Za-z]:[\\/]' -or $ContextSha256 -notmatch '\A[0-9a-f]{64}\z') {
         throw 'Indexed supervisor wake requires an absolute context path and SHA-256'
     }
@@ -1257,7 +1258,7 @@ function Get-WdSupervisorIndexedWatchers {
                 -not $fleetPin -or -not $fleet.PSObject.Properties['startup_cursor'] -or
                 $fleet.startup_cursor -isnot [pscustomobject] -or
                 -not $fleet.PSObject.Properties['index_publication'] -or $fleet.index_publication -cne 'wd.wake-index-state.v1' -or
-                $agent -cnotin @('claude-rco-1','claude-rco-2','fable-5') -or
+                $agent -ceq 'codex-tools-1' -or
                 $lane.session_generation -cne $context.fleet_run_id) {
                 throw "Invalid native Monitor reservation for $agent"
             }

@@ -31,7 +31,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     $Launcher, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
 foreach ($name in @('Assert-LanePathWithoutReparse', 'Read-Utf8LaneSnapshot',
-                    'Get-WdIndexedLaneWakeArguments', 'Get-WdClaudeMonitorInboxArguments')) {
+                    'Get-WdIndexedWakeOwner', 'Get-WdIndexedLaneWakeArguments', 'Get-WdClaudeMonitorInboxArguments')) {
     $function = $ast.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -233,6 +233,7 @@ def test_native_lead_launch_passes_indexed_arguments_to_real_session(ps, tmp_pat
     ("agent", "missing", "switch", "error"),
     [
         ("codex-tools-1", None, None, "Unsupported indexed wake lane"),
+        ("claude-rco-3", None, None, "Unsupported indexed wake lane"),
         ("codex-lead-1", "-WakeLogGeneration", None, "requires explicit RunId"),
         ("codex-lead-1", "-ExpectedManifestHash", None, "requires explicit RunId"),
         ("codex-lead-1", None, "-RecoverInteractive", "requires a normal interactive startup"),

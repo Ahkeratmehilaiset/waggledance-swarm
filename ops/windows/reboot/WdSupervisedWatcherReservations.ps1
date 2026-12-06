@@ -24,6 +24,7 @@ function Get-WdSupervisedWatcherReservations {
         $LogGeneration -cnotmatch '\A[0-9a-f]{32}\z') {
         throw 'Watcher reservations require an exact fleet run and log generation'
     }
+    # Provisioned interactive watcher inventory for this fleet.
     $agents = @('claude-rco-1', 'claude-rco-2', 'fable-5')
     if ($InteractivePlans.Count -ne $agents.Count) { throw 'Expected exactly three interactive watcher plans' }
 

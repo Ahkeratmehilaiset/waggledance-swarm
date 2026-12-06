@@ -45,10 +45,21 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+function Get-WdIndexedWakeOwner {
+  param([string] $Agent)
+  # Only these provisioned native sessions own an indexed waiter at startup.
+  switch -CaseSensitive ($Agent) {
+    'codex-lead-1' { return 'native_lead' }
+    'fable-5'      { return 'native_monitor' }
+    'claude-rco-1' { return 'native_monitor' }
+    'claude-rco-2' { return 'native_monitor' }
+  }
+}
+
 $indexedWakeRequested = $PSBoundParameters.ContainsKey('WakeFleetRecordSha256') -or
   $PSBoundParameters.ContainsKey('WakeLogGeneration')
 if ($indexedWakeRequested) {
-  if ($Agent -cnotin @('codex-lead-1','fable-5','claude-rco-1','claude-rco-2')) { throw 'Unsupported indexed wake lane' }
+  if (-not (Get-WdIndexedWakeOwner -Agent $Agent)) { throw 'Unsupported indexed wake lane' }
   if ($CheckManagedAdmission -or $RecoverInteractive -or $RetireManagedAttempt) {
     throw 'Indexed wake requires a normal interactive startup'
   }
@@ -244,8 +255,9 @@ function Get-WdIndexedLaneWakeArguments {
   )
 
   if (-not $Requested) { return @{} }
-  $lead = $NativeLead -and $Agent -ceq 'codex-lead-1'
-  $monitor = $NativeMonitor -and $Agent -cin @('fable-5','claude-rco-1','claude-rco-2')
+  $wakeOwner = Get-WdIndexedWakeOwner -Agent $Agent
+  $lead = $NativeLead -and $wakeOwner -ceq 'native_lead'
+  $monitor = $NativeMonitor -and $wakeOwner -ceq 'native_monitor'
   if (-not ($lead -or $monitor) -or -not $AnchoredDeployment) {
     throw 'Indexed wake requires a deployed native Lead or Claude Monitor lane'
   }

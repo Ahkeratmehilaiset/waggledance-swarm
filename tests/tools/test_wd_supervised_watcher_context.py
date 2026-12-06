@@ -32,7 +32,7 @@ try {
 
         # Use the supervisor's actual context reader without executing reconcile.
         $ast = [Management.Automation.Language.Parser]::ParseFile($Supervisor, [ref]$null, [ref]$null)
-        foreach ($name in 'Read-Utf8SupervisorSnapshot', 'Assert-WdSupervisorPathWithoutReparse', 'Get-WdSupervisorIndexedWatchers') {
+        foreach ($name in 'Read-Utf8SupervisorSnapshot', 'Assert-WdSupervisorPathWithoutReparse', 'Assert-WdExactWatcherAgentSet', 'Get-WdSupervisorIndexedWatchers') {
             $fn = $ast.Find({
                 param($node)
                 $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name

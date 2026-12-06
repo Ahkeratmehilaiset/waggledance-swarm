@@ -179,7 +179,7 @@ if ($env:WD_SUPERVISED_WAKE_CONTEXT_PATH -ine $contextPath -or
 . (Join-Path $bundle 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1')
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $bundle 'wd_supervisor.ps1'), [ref]$null, [ref]$null)
-foreach ($name in 'Assert-WdSupervisorPathWithoutReparse','Read-Utf8SupervisorSnapshot','Get-WdSupervisorIndexedWatchers') {
+foreach ($name in 'Assert-WdSupervisorPathWithoutReparse','Read-Utf8SupervisorSnapshot','Assert-WdExactWatcherAgentSet','Get-WdSupervisorIndexedWatchers') {
     $definition = $ast.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name

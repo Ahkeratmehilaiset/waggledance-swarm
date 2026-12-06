@@ -47,7 +47,7 @@ if ($env:WD_SUPERVISED_WAKE_CONTEXT_PATH -cne $ConfigPath) { throw 'Wrong contex
 $ast = [Management.Automation.Language.Parser]::ParseFile($env:FIXTURE_SUPERVISOR, [ref]$null, [ref]$null)
 foreach ($name in @(
     'Read-Utf8SupervisorSnapshot', 'Assert-WdSupervisorPathWithoutReparse',
-    'Get-WdSupervisorIndexedWatchers', 'Test-WdSupervisorIndexedWatcherReady',
+    'Get-WdSupervisorIndexedWatchers', 'Assert-WdExactWatcherAgentSet', 'Test-WdSupervisorIndexedWatcherReady',
     'Start-WdSupervisorWatcherProcess', 'Invoke-WithChildIdentity',
     'Start-OutOfTaskJobPowerShell', 'ConvertTo-WindowsCommandLineArgument',
     'Test-WdCanonicalWatcherProcess', 'Get-WdPowerShellFileInvocation',

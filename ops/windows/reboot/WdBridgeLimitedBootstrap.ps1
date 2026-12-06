@@ -28,15 +28,17 @@
 #>
 
 function Get-WdBridgeLimitedBootstrapDecision {
+    [CmdletBinding(DefaultParameterSetName='Decision')]
     param(
-        [Parameter(Mandatory)] [bool] $IsAdministrator,
+        [Parameter(Mandatory, ParameterSetName='Decision')] [bool] $IsAdministrator,
         [AllowNull()] [object] $SupervisorTaskEnabled = $null,
         [AllowEmptyString()] [string] $SupervisorTaskState = '',
         [AllowNull()] [object[]] $DriverTasks = $null,
         [AllowEmptyString()] [string] $DeployedGeneration = '',
         [AllowEmptyString()] [string] $ExpectedGeneration = '',
         [AllowNull()] [string[]] $WatcherAgents = $null,
-        [AllowEmptyString()] [string] $ToolsThreadId = ''
+        [AllowEmptyString()] [string] $ToolsThreadId = '',
+        [Parameter(Mandatory, ParameterSetName='Inventory')] [switch] $ListRuntimeWatcherAgents
     )
 
     # Native Lead owns its session producer; this result does not certify it.
@@ -45,6 +47,7 @@ function Get-WdBridgeLimitedBootstrapDecision {
     # pinned fleet lane/native session yet; enabling it needs a separately
     # approved, consistent fleet and watcher configuration, not this list.
     $runtimeWatcherAgents = @('codex-tools-1', 'claude-rco-1', 'claude-rco-2', 'fable-5')
+    if ($PSCmdlet.ParameterSetName -eq 'Inventory') { return $runtimeWatcherAgents }
     $reasons = New-Object System.Collections.Generic.List[string]
     if ($IsAdministrator) {
         $reasons.Add('elevated caller: the workers must run Limited like WD-Supervisor workers; use a non-elevated terminal')
@@ -424,7 +427,7 @@ function New-WdSupervisedWatcherContext {
     supervised lane. A retained interactive session needs an observed current identity.
     The Tools consumer derives its conversation ID after process creation. The caller
     supplies a separate, stable Tools watcher reservation before Limited supervision.
-    The returned hashtable splats into Invoke-WdBridgeWrapperBootstrap.
+    The returned hashtable contains the context path and SHA-256 for a future wrapper call.
     With FleetRecordBytes and LogGenerationRecordBytes (the elevated side of a paired
     restore) it reads and writes nothing in the run directory, which need not exist
     yet: it returns the context bytes for the Limited parent to write.
@@ -494,7 +497,7 @@ function New-WdSupervisedWatcherContext {
             throw 'Fleet record or log generation belongs to another run'
         }
 
-        $agents = @('codex-tools-1', 'claude-rco-1', 'claude-rco-2', 'fable-5')
+        $agents = @(Get-WdBridgeLimitedBootstrapDecision -ListRuntimeWatcherAgents)
         $directories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $lanes = @(foreach ($agent in $agents) {
             $records = @($WatcherSessions | Where-Object { $_ -is [pscustomobject] -and $_.PSObject.Properties['agent'] -and $_.agent -ceq $agent })

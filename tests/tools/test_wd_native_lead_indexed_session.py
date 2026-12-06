@@ -31,7 +31,8 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     $Launcher, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
 foreach ($name in @('Assert-LanePathWithoutReparse', 'Read-Utf8LaneSnapshot',
-                    'Get-WdIndexedWakeOwner', 'Get-WdIndexedLaneWakeArguments', 'Get-WdClaudeMonitorInboxArguments')) {
+                    'Get-WdIndexedWakeOwner', 'Get-WdIndexedLaneWakeArguments', 'Test-WdLaneIndexInputsPresent',
+                    'Get-WdClaudeMonitorInboxArguments')) {
     $function = $ast.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -44,6 +45,9 @@ $indexedWakeRequested = $Case -cne 'standalone'
 $nativeLead = $Case -cne 'non-native'
 $Agent = 'codex-lead-1'
 $nativeMonitor = $false
+$PairedWakeControl = $Case -like 'paired-*'
+$deploymentAnchor = if ($PairedWakeControl) { 'anchored private fixture' }
+$laneTrustedDrive = [IO.Path]::GetPathRoot($worktree)
 $sourceTreeMode = $Case -ceq 'source-tree'
 $handshakeDirectoryFull = Join-Path $handshakeRootFull $RunId
 if ($Case -ceq 'wrong-directory') {
@@ -74,9 +78,28 @@ $sessionArgs = @{
 }
 $leasePath = Join-Path $worktree '.codex-audit/wake-waiter-lease.json'
 try {
+    if ($PairedWakeControl) {
+        $check = $ast.EndBlock.Statements | Where-Object {
+            $_ -is [System.Management.Automation.Language.IfStatementAst] -and
+            $_.Clauses[0].Item1.Extent.Text -ceq '$PairedWakeControl'
+        }
+        . ([ScriptBlock]::Create($check.Extent.Text))
+        $env:WD_PAIRED_WAKE_RUN_ID = $RunId
+        $env:WD_PAIRED_WAKE_REASON = $pairedWakeReason
+    }
     . ([ScriptBlock]::Create($validation.Extent.Text))
     . ([ScriptBlock]::Create($merge.Extent.Text))
     . ([ScriptBlock]::Create($invoke.Extent.Text))
+    if ($PairedWakeControl) {
+        $json = '{"agent":"operator","to":"codex-lead-1","type":"message","status":"requested","task_id":"fixture"}'
+        [IO.File]::AppendAllText((Join-Path $Runtime 'shared/events.jsonl'), $json + [char]10)
+        $wakePath = Join-Path $Runtime 'wake_codex-lead-1'
+        $elapsed = [Diagnostics.Stopwatch]::StartNew()
+        while (![IO.File]::Exists($wakePath) -and $elapsed.Elapsed.TotalSeconds -lt 8) { Start-Sleep -Milliseconds 50 }
+        if ((Get-Content -LiteralPath $wakePath -Raw | ConvertFrom-Json).metadata.reason -cne 'indexed_start_unavailable') {
+            throw 'Fixture did not observe a canonical wake with its startup reason'
+        }
+    }
     $lease = $null
     if (Test-Path -LiteralPath $leasePath) {
         $lease = Get-Content -LiteralPath $leasePath -Raw | ConvertFrom-Json
@@ -145,6 +168,8 @@ def _private_runtime(tmp_path):
     [
         ("indexed", None),
         ("standalone", None),
+        ("paired-missing-argument", None),
+        ("paired-malformed-json", None),
         ("wrong-hash", "fleet record SHA-256 mismatch"),
         ("wrong-run", "fleet record belongs to another run or schema"),
         ("wrong-generation", "log generation mismatch"),
@@ -189,6 +214,28 @@ def test_native_lead_launch_passes_indexed_arguments_to_real_session(ps, tmp_pat
         fleet_record.write_text(json.dumps(record), encoding="ascii")
     digest = "0" * 64 if case == "wrong-hash" else hashlib.sha256(fleet_record.read_bytes()).hexdigest()
     generation = "e" * 32 if case == "wrong-generation" else GENERATION
+    if case.startswith("paired-"):
+        if case == "paired-missing-argument":
+            generation = "malformed"
+        else:
+            fleet_record.write_bytes(b'{')
+            digest = hashlib.sha256(fleet_record.read_bytes()).hexdigest()
+        bundle = starter.parents[3]
+        roster = bundle / "wd-fleet.json"
+        roster.write_text(json.dumps({
+            "schema_version": 2, "runtime_root": str(runtime), "handshake_root": str(handshake_root),
+            "lanes": [{"agent": "codex-lead-1", "agent_uuid": "fixture-uuid", "worktree": str(repo)}],
+        }))
+        (audit / 'wake-waiter.lock').touch()
+        manifest_path = bundle / "deployment-manifest.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        for name in ('BridgeLogReader', 'BridgeIncrementalReader', 'BridgeEventClassifier', 'BridgeRequestContract', 'BridgeTelemetry'):
+            relative = f'tools-bootstrap/.agent-bridge/bin/{name}.ps1'
+            manifest["files"][relative] = hashlib.sha256((bundle / relative).read_bytes()).hexdigest()
+        manifest["files"]["wd-fleet.json"] = hashlib.sha256(roster.read_bytes()).hexdigest()
+        manifest_path.write_text(json.dumps(manifest))
+        env.update(WD_REBOOT_EXPECTED_MANIFEST_HASH=hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+                   WD_AGENT_CURRENT_STATE=str(audit / "wd-current-state.json"), AGENT_BRIDGE_AGENT_UUID="fixture-uuid")
     driver = tmp_path / "driver.ps1"
     driver.write_text(DRIVER, encoding="ascii")
     process = subprocess.run(
@@ -197,7 +244,9 @@ def test_native_lead_launch_passes_indexed_arguments_to_real_session(ps, tmp_pat
         env=env, capture_output=True, text=True, timeout=40,
     )
     assert process.returncode == 0, process.stdout + process.stderr
-    reply = json.loads(process.stdout)
+    if case.startswith("paired-"):
+        assert "indexed_start_unavailable" in process.stdout
+    reply = json.loads(process.stdout.splitlines()[-1])
     if error:
         assert error in reply["error"]
         assert reply["jobs"] == 0
@@ -224,7 +273,10 @@ def test_native_lead_launch_passes_indexed_arguments_to_real_session(ps, tmp_pat
                 json.dumps(reply), encoding="ascii",
             )
             return
-        assert reply["ready"] is None
+        if case.startswith("paired-"):
+            assert reply["ready"] is True
+        else:
+            assert reply["ready"] is None
         assert reply["arguments"] == {}
     assert not (audit / "wake-waiter-lease.json").exists()
 

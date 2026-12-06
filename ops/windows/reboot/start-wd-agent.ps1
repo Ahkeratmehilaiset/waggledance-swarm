@@ -38,6 +38,7 @@ param(
   [switch] $FreshSession,
   [string] $SupersededThreadId = '',
   [string] $FreshSessionReason = '',
+  [switch] $PairedWakeControl,
   [string] $WakeFleetRecordSha256 = '',
   [string] $WakeLogGeneration = ''
 )
@@ -58,14 +59,17 @@ function Get-WdIndexedWakeOwner {
 
 $indexedWakeRequested = $PSBoundParameters.ContainsKey('WakeFleetRecordSha256') -or
   $PSBoundParameters.ContainsKey('WakeLogGeneration')
-if ($indexedWakeRequested) {
+Remove-Item Env:WD_PAIRED_WAKE_RUN_ID -ErrorAction SilentlyContinue
+Remove-Item Env:WD_PAIRED_WAKE_REASON -ErrorAction SilentlyContinue
+$pairedWakeReason = 'paired_canonical'
+if ($indexedWakeRequested -or $PairedWakeControl) {
   if (-not (Get-WdIndexedWakeOwner -Agent $Agent)) { throw 'Unsupported indexed wake lane' }
   if ($CheckManagedAdmission -or $RecoverInteractive -or $RetireManagedAttempt) {
     throw 'Indexed wake requires a normal interactive startup'
   }
   if (-not $RunId -or $HandshakeDirectory -notmatch '\A[A-Za-z]:[\\/]' -or
       $ExpectedManifestHash -notmatch '\A[0-9a-f]{64}\z' -or
-      -not $WakeFleetRecordSha256 -or -not $WakeLogGeneration) {
+      (!$PairedWakeControl -and (-not $WakeFleetRecordSha256 -or -not $WakeLogGeneration))) {
     throw 'Paired indexed wake requires explicit RunId, HandshakeDirectory, ExpectedManifestHash, WakeFleetRecordSha256, and WakeLogGeneration'
   }
 }
@@ -310,6 +314,29 @@ function Get-WdIndexedLaneWakeArguments {
   }
   if ($fleet.PSObject.Properties['startup_cursor']) { $options.WakeFleetRecordSha256 = $snapshot.Hash }
   return $options
+}
+
+function Test-WdLaneIndexInputsPresent {
+  param([string]$Directory, [string]$FleetRecordSha256, [string]$LogGeneration)
+  if ($FleetRecordSha256 -notmatch '\A[0-9a-f]{64}\z' -or $LogGeneration -cnotmatch '\A[0-9a-f]{32}\z') {
+    return $false
+  }
+  foreach ($name in 'wake-fleet.json','wake-log-generation.json') {
+    $path = Join-Path $Directory $name
+    try { $attributes = [IO.File]::GetAttributes($path) }
+    catch [IO.FileNotFoundException] { return $false }
+    if ($attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
+      throw 'Expected a plain optional wake record'
+    }
+    $snapshot = Read-Utf8LaneSnapshot -Path $path -MaxBytes 65536
+    # A readable inconsistent pin is separate from optional unavailability.
+    if ($name -ceq 'wake-fleet.json' -and $snapshot.Hash -ine $FleetRecordSha256) {
+      throw 'Indexed wake fleet record SHA-256 mismatch'
+    }
+    try { [void](ConvertFrom-Json -InputObject $snapshot.Text -ErrorAction Stop) }
+    catch { return $false }
+  }
+  return $true
 }
 
 function Get-WdClaudeMonitorInboxArguments {
@@ -2535,6 +2562,19 @@ if (-not (
   )) {
   throw "handshake directory escapes the configured root: $handshakeDirectoryFull"
 }
+if ($PairedWakeControl) {
+  if ($sourceTreeMode -or $null -eq $deploymentAnchor -or !($nativeMonitor -or $nativeLead) -or
+      $RunId -cnotmatch '\A[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}\z' -or
+      $handshakeDirectoryFull -ine (Join-Path $handshakeRootFull $RunId)) {
+    throw 'Paired wake requires the anchored deployed lane and exact run control directory'
+  }
+  [void](Assert-LanePathWithoutReparse -Path $handshakeDirectoryFull -TrustedRoot $laneTrustedDrive -ExpectedType Directory)
+  if ($indexedWakeRequested -and !(Test-WdLaneIndexInputsPresent $handshakeDirectoryFull $WakeFleetRecordSha256 $WakeLogGeneration)) {
+    Write-Warning 'Using independently guarded canonical wake: indexed_start_unavailable'
+    $pairedWakeReason = 'indexed_start_unavailable'
+    $indexedWakeRequested = $false
+  }
+}
 $indexedWakeSessionArgs = Get-WdIndexedLaneWakeArguments `
   -Requested:$indexedWakeRequested -Agent $Agent -NativeMonitor:$nativeMonitor -NativeLead:$nativeLead -AnchoredDeployment:(-not $sourceTreeMode) `
   -RunId $RunId -HandshakeRoot $handshakeRootFull -HandshakeDirectory $handshakeDirectoryFull `
@@ -2819,6 +2859,10 @@ if ($launchTurnMode -ceq 'interactive' -and [Console]::IsInputRedirected) {
 $env:AGENT_BRIDGE_AGENT = [string]$lane.agent
 $env:AGENT_BRIDGE_AGENT_UUID = ([string]$lane.agent_uuid).ToLowerInvariant()
 $env:AGENT_BRIDGE_RUN_ID = $RunId
+if ($PairedWakeControl) {
+  $env:WD_PAIRED_WAKE_RUN_ID = $RunId
+  if (!$indexedWakeRequested) { $env:WD_PAIRED_WAKE_REASON = $pairedWakeReason }
+}
 $env:AGENT_BRIDGE_SESSION_ID = $RunId
 $env:AGENT_BRIDGE_RUNTIME_ROOT = $runtimeRoot
 $env:WD_AGENT_PROMPT_FILE = [string]$lane.prompt

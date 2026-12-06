@@ -67,6 +67,7 @@ if (-not $SkipWakeWatcher -and $wakeEnabled) {
     }
 }
 $indexedWake = $watchOptions.Count -gt 0
+$requireWakeReady = $indexedWake -or ![string]::IsNullOrWhiteSpace($env:WD_PAIRED_WAKE_RUN_ID)
 
 $sessionIdentity = Join-Path $PSScriptRoot 'AgentBridgeSessionIdentity.ps1'
 . $sessionIdentity
@@ -261,8 +262,15 @@ if ((-not $SkipWakeWatcher) -and $wakeEnabled) {
         $wakeReadyPath = $null
         try {
             $wakeJobName = "agent-bridge-watcher-$Agent"
-            Stop-AgentBridgeExistingJob -Name $wakeJobName -EnvName 'AGENT_BRIDGE_WAKE_JOB'
-            if ($indexedWake) {
+            if ($env:WD_PAIRED_WAKE_RUN_ID) {
+                if (@(Get-Job -Name $wakeJobName -ErrorAction SilentlyContinue |
+                        Where-Object { $_.State -notin 'Stopped','Completed','Failed' }).Count) {
+                    throw 'Paired wake has an existing session watcher job'
+                }
+            } else {
+                Stop-AgentBridgeExistingJob -Name $wakeJobName -EnvName 'AGENT_BRIDGE_WAKE_JOB'
+            }
+            if ($requireWakeReady) {
                 $wakeReadyCandidate = Join-Path $runtimeFull ("wake-watcher-ready-" + [guid]::NewGuid().ToString('N'))
                 if (Test-Path -LiteralPath $wakeReadyCandidate) { throw 'Watcher readiness path already exists' }
                 $wakeReadyPath = $wakeReadyCandidate
@@ -273,7 +281,7 @@ if ((-not $SkipWakeWatcher) -and $wakeEnabled) {
                 param($scriptPath, $agentArg, $runtimeArg, [hashtable]$optionsArg)
                 & $scriptPath -Agent $agentArg -RuntimeRoot $runtimeArg @optionsArg
             } -ArgumentList $watchScript, $Agent, $runtimeFull, $watchOptions
-            if ($indexedWake) {
+            if ($requireWakeReady) {
                 while ($true) {
                     if ($wakeJob.State -notin @('NotStarted', 'Running')) {
                         Receive-Job -Job $wakeJob -Keep -ErrorAction Stop | Out-Null
@@ -290,7 +298,7 @@ if ((-not $SkipWakeWatcher) -and $wakeEnabled) {
             $wakeJobId = $wakeJob.Id
             $env:AGENT_BRIDGE_WAKE_JOB = [string]$wakeJobId
         } catch {
-            if ($indexedWake) {
+            if ($requireWakeReady) {
                 if ($null -ne $wakeJob) { Remove-Job -Job $wakeJob -Force -ErrorAction SilentlyContinue }
                 throw "Start-AgentBridgeSession: indexed wake watcher startup failed: $($_.Exception.Message)"
             }
@@ -298,7 +306,7 @@ if ((-not $SkipWakeWatcher) -and $wakeEnabled) {
         } finally {
             if ($wakeReadyPath) { Remove-Item -LiteralPath $wakeReadyPath -ErrorAction SilentlyContinue }
         }
-    } elseif ($indexedWake) {
+    } elseif ($requireWakeReady) {
         throw "Start-AgentBridgeSession: indexed wake watcher startup failed: watcher script is missing"
     }
 }

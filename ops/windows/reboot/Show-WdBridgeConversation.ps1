@@ -1041,13 +1041,13 @@ function Resolve-WdConversationWakeGuard {
     # taken, and that holds for an explicit -WakeGuardPath as well:
     #   installed bundle (a deployment-manifest.json beside this script): the manifest's own bytes
     #     have the SHA-256 the launcher handed down in WD_REBOOT_EXPECTED_MANIFEST_HASH, the file
-    #     lies inside the bundle folder and its SHA-256 is the one that manifest lists for the
+    #     occupies the designated guard path and its SHA-256 is the one that manifest lists for the
     #     path. Manifest and guard are each read once, within a size cap that is checked before
     #     any buffer is made, and the verified guard bytes themselves are returned as a script
     #     block, so what was checked is what is loaded. A window without the launcher's anchor
     #     (started by hand from a bundle folder) loads no guard;
-    #   source tree (this script at <root>/ops/windows/reboot of a git checkout): the file lies
-    #     inside <root>; its path is returned.
+    #   source tree (this script at <root>/ops/windows/reboot of a git checkout): return the
+    #     designated guard under <root>/tools.
     # Everything else returns $null and the row says that the guard is not loaded.
     param([string] $Requested)
     try {
@@ -1055,16 +1055,14 @@ function Resolve-WdConversationWakeGuard {
         $manifestPath = Join-Path $here 'deployment-manifest.json'
         $installed = Test-Path -LiteralPath $manifestPath -PathType Leaf
         if ($installed) {
-            $root = $here
             $default = Join-Path $here 'tools-bootstrap/tools/wd_wake_guard.ps1'
         } else {
             $root = Get-WdConversationSourceRoot
             if (-not $root -or -not (Test-Path -LiteralPath (Join-Path $root '.git'))) { return $null }
             $default = Join-Path $root 'tools/wd_wake_guard.ps1'
         }
-        $candidate = if ($Requested) { [IO.Path]::GetFullPath($Requested) } else { [IO.Path]::GetFullPath($default) }
-        $prefix = $root.TrimEnd([char[]]@('\', '/')) + [IO.Path]::DirectorySeparatorChar
-        if (-not $candidate.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+        $candidate = [IO.Path]::GetFullPath($default)
+        if ($Requested -and -not $candidate.Equals([IO.Path]::GetFullPath($Requested), [StringComparison]::OrdinalIgnoreCase)) { return $null }
         if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $null }
         if (-not $installed) { return $candidate }
         $anchor = [string]$env:WD_REBOOT_EXPECTED_MANIFEST_HASH
@@ -1072,7 +1070,7 @@ function Resolve-WdConversationWakeGuard {
         $manifestBytes = Read-WdConversationWakeBytes $manifestPath 2 4194304
         if ($null -eq $manifestBytes -or (Get-WdConversationWakeSha256 $manifestBytes) -ine $anchor) { return $null }
         $files = Get-WdConversationWakeField (ConvertFrom-WdConversationWakeJsonBytes $manifestBytes) 'files'
-        $listed = Get-WdConversationWakeField $files ($candidate.Substring($prefix.Length).Replace('\', '/'))
+        $listed = Get-WdConversationWakeField $files 'tools-bootstrap/tools/wd_wake_guard.ps1'
         if ($listed -isnot [string] -or $listed -cnotmatch '\A[0-9A-Fa-f]{64}\z') { return $null }
         $bytes = Read-WdConversationWakeBytes $candidate 1 1048576
         if ($null -eq $bytes -or (Get-WdConversationWakeSha256 $bytes) -ine $listed) { return $null }
@@ -1198,6 +1196,33 @@ function Test-WdConversationWakePublisher {
     finally { if ($null -ne $process) { $process.Dispose() } }
 }
 
+function Get-WdConversationCanonicalRoute {
+    param($Fleet, [string] $FleetPath)
+    try {
+        $fleetFile = [IO.FileInfo]::new([IO.Path]::GetFullPath($FleetPath))
+        if ($fleetFile.Name -cne 'wake-fleet.json' -or $fleetFile.Directory.Name -cne $Fleet.FleetRunId) { return $null }
+        $routePath = Join-Path $fleetFile.DirectoryName 'wake-routing.json'
+        $generationPath = Join-Path $fleetFile.DirectoryName 'wake-log-generation.json'
+        foreach ($path in @($fleetFile.DirectoryName, $fleetFile.FullName, $routePath, $generationPath)) {
+            if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { return $null }
+        }
+        $route = Read-WdConversationWakeJson $routePath 4096
+        $generation = Get-WdConversationWakeField (Read-WdConversationWakeJson $generationPath 4096) 'generation'
+        $run = Get-WdConversationWakeField $route 'fleet_run_id'
+        $bound = Get-WdConversationWakeField $route 'log_generation'
+        $schema = Get-WdConversationWakeField $route 'schema'
+        $mode = Get-WdConversationWakeField $route 'route'
+        if ($schema -isnot [string] -or $schema -cne 'wd.wake-routing.v1' -or
+            $mode -isnot [string] -or $mode -cne 'canonical' -or
+            $run -isnot [string] -or $run -cne $Fleet.FleetRunId -or
+            $generation -isnot [string] -or $generation -cnotmatch '\A[0-9a-f]{32}\z' -or
+            $bound -isnot [string] -or $bound -cne $generation) { return $null }
+        $reason = Get-WdConversationWakeField $route 'reason'
+        if ($reason -isnot [string] -or $reason -cnotin @('operator_selected','publisher_busy','retirement_pending','publication_timeout','readiness_lost')) { return $null }
+        return [pscustomobject]@{ State = 'canonical/' + $reason; Text = 'canonical routing: ' + $reason.Replace('_', ' '); Color = 'Gray' }
+    } catch { return $null }
+}
+
 function Get-WdConversationWakeIndex {
     # Whether lookups through the wake index can answer yet, from the record a newer launcher
     # advertises in the fleet record (index_publication = wd.wake-index-state.v1): beside the
@@ -1209,6 +1234,8 @@ function Get-WdConversationWakeIndex {
     # The PID and write time are used for liveness and age checks.
     # Returns $null when the fleet record advertises no index state (older launcher).
     param($Fleet, [string] $FleetPath)
+    $routing = Get-WdConversationCanonicalRoute $Fleet $FleetPath
+    if ($null -ne $routing) { return $routing }
     if ($null -eq $Fleet.IndexSchema) { return $null }
     $unknown = [pscustomobject]@{ State = 'unknown'; Text = 'index state not known'; Color = 'Yellow' }
     try {

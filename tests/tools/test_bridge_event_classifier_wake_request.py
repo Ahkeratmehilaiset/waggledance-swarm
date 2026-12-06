@@ -182,6 +182,18 @@ def test_directed_message_request_still_routes() -> None:
         ("review_requested", True),
         ("changes_requested", True),
         ("bypass_requested", True),
+        ("autonomous_merge_receipt", False),
+        ("changes_requested_retracted", False),
+        ("changes_requested_resolved", False),
+        ("changes_requested_withdrawn", False),
+        ("deferred_with_reason", False),
+        ("finding_retracted", False),
+        ("finding_withdrawn", False),
+        ("retracted", False),
+        ("rco_finding_retracted", False),
+        ("rco_finding_withdrawn", False),
+        ("withdrawn", False),
+        ("withdrawal_requested", True),
     ],
 )
 def test_finding_request_id_status_parity(status: str, expected: bool) -> None:

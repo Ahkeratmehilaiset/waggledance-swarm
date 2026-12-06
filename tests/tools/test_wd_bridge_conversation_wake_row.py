@@ -349,6 +349,22 @@ def anchor_of(folder: Path) -> str:
     return hashlib.sha256((folder / 'deployment-manifest.json').read_bytes()).hexdigest().upper()
 
 
+def test_guard_role_requires_its_expected_manifest_path(host, tmp_path):
+    guard = GUARD.read_bytes()
+    digest = hashlib.sha256(guard).hexdigest()
+    folder = bundle(tmp_path, guard=guard, listed=digest)
+    alias = folder / 'other_helper.ps1'
+    alias.write_bytes(guard)
+    path = folder / 'deployment-manifest.json'
+    manifest = json.loads(path.read_text(encoding='utf-8'))
+    manifest['files'][alias.name] = digest
+    path.write_text(json.dumps(manifest), encoding='utf-8')
+    body = f"$Report.default = $null -ne (Resolve-WdConversationWakeGuard '')\n" \
+           f"$Report.other = $null -ne (Resolve-WdConversationWakeGuard '{alias}')"
+    assert functions(host, tmp_path, body, guard=False, script=folder / SCRIPT.name,
+                     anchor=anchor_of(folder)) == {'default': True, 'other': False}
+
+
 RESOLVE = r"""
 function Resolve-Kind($requested) {
     $found = Resolve-WdConversationWakeGuard $requested
@@ -593,6 +609,33 @@ def index_fleets(tmp_path: Path) -> dict:
         paths[name] = tmp_path / f'{name}-fleet.json'
         paths[name].write_text(json.dumps(record), encoding='utf-8')
     return paths
+
+
+def test_window_shows_only_canonical_reasons_bound_to_its_run_and_generation(host, tmp_path):
+    directory = tmp_path / RUN
+    directory.mkdir()
+    fleet_path = fleet(directory, ['lane-a'], closed_on_purpose=['lane-a']).rename(directory / 'wake-fleet.json')
+    generation = '12ab' * 8
+    (directory / 'wake-log-generation.json').write_text(json.dumps({'generation': generation}), encoding='utf-8')
+    record = dict(schema='wd.wake-routing.v1', fleet_run_id=RUN, log_generation=generation,
+                  route='canonical', reason='publisher_busy')
+    body = f"Set-Boot '{fleet_path}' 10\n" + r"""
+function Read-Row($key) {
+    $wake = New-WdConversationWake $fleetPath ''
+    Update-WdConversationWake $wake $now
+    $Report[$key] = $wake.Text
+}
+""" + f"$fleetPath = '{fleet_path}'\nRead-Row 'absent'\n"
+    for key, changes in {
+        'valid': {}, 'run': {'fleet_run_id': 'other'}, 'generation': {'log_generation': 'ab12' * 8},
+        'unknown': {'reason': 'unknown reason'}, 'wrong_route': {'route': 'indexed'}
+    }.items():
+        payload = json.dumps(record | changes)
+        body += (f"[IO.File]::WriteAllText('{directory / 'wake-routing.json'}', '{payload}')\n"
+                 f"Read-Row '{key}'\n")
+    report = functions(host, tmp_path, body)
+    assert report.pop('valid').startswith('WAKE canonical routing: publisher busy | ')
+    assert set(report.values()) == {'WAKE ' + LANE_PART}
 
 
 def test_the_row_starts_with_the_index_state_a_newer_launcher_advertises(host, tmp_path):

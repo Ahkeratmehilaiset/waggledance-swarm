@@ -258,6 +258,95 @@ def invoke(host, rig, script, *, left_as_found=()):
     assert all(word == "stopped" for word in words.values()), words
 
 
+def test_prior_boot_retires_an_owner_without_a_publisher_state(host, rig):
+    invoke(host, rig, r"""
+$machine = [guid]::NewGuid().ToString('N')
+$first = "$machine/$([guid]::NewGuid().ToString('N'))"
+$second = "$machine/$([guid]::NewGuid().ToString('N'))"
+$foreign = "$([guid]::NewGuid().ToString('N'))/$([guid]::NewGuid().ToString('N'))"
+function Get-WdWakePublisherBootIdentity { $script:boot }
+New-Run 'case previous'
+$dir = Join-Path $root 'case previous'
+$gen = Get-WdWakePublisherGeneration $dir 'case previous'
+[IO.File]::WriteAllBytes((Join-Path $dir 'wake-publisher.owner'), [byte[]]@())
+foreach ($state in 'reserved', 'active') {
+    $script:boot = $first
+    $child = $null
+    $ticks = $null
+    if ($state -ceq 'active') {
+        # An unrelated process can reuse a previous boot's PID. Never signal that PID.
+        $child = $PID
+        $ticks = [string]([Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks)
+    }
+    Write-WdWakeOwnerRecord $root 'case previous' $gen $state $child $ticks
+    $owner = Owner
+    foreach ($script:boot in @($first, $foreign, $null, "$machine/", "$machine/$('0' * 32)")) {
+        if ((Get-WdWakeRetirementProof $dir $owner).Proof) { throw "ambiguous boot retired $state owner" }
+    }
+    $script:boot = $second
+    $seen = Get-WdWakeRetirementProof $dir $owner
+    if ($seen.Proof -cne 'previous_boot') { throw "previous boot remained pending: $state ($($seen.Detail))" }
+}
+""")
+
+
+def test_legacy_owner_is_witnessed_atomically_before_cross_boot_recovery(host, rig):
+    invoke(host, rig, r"""
+$machine = [guid]::NewGuid().ToString('N')
+$first = "$machine/$([guid]::NewGuid().ToString('N'))"
+$second = "$machine/$([guid]::NewGuid().ToString('N'))"
+function Get-WdWakePublisherBootIdentity { $script:boot }
+New-Run 'case legacy'
+New-Run 'case fresh'
+$dir = Join-Path $root 'case legacy'
+$gen = Get-WdWakePublisherGeneration $dir 'case legacy'
+$path = Join-Path $root 'wake-publisher-owner.json'
+$legacy = [ordered]@{schema='wd.wake-publisher-owner.v1'; state='reserved'; fleet_run_id='case legacy'
+    generation=$gen; child_pid=$null; child_start_ticks=$null; written_utc='2001-01-01T00:00:00.0000000Z'}
+$legacyJson = $legacy | ConvertTo-Json -Compress
+[IO.File]::WriteAllText($path, $legacyJson)
+[IO.File]::WriteAllBytes((Join-Path $dir 'wake-publisher.owner'), [byte[]]@())
+$observed = Owner
+$script:boot = $null
+Expect (Start-Run 'case fresh' $observed 0) retirement_pending '' 'reserved'
+if ([IO.File]::ReadAllText($path) -cne $legacyJson) { throw 'unavailable identity rewrote owner' }
+# An interrupted witness write leaves the canonical legacy owner intact. Ignore stray temp bytes.
+[IO.File]::WriteAllText((Join-Path $root 'wake-publisher-owner.interrupted.tmp'), '{"boot_identity":"')
+$script:boot = $first
+Expect (Start-Run 'case fresh' $observed 0) retirement_pending '' 'reserved'
+$witnessed = Owner
+if ($witnessed.boot_identity -cne $first -or $witnessed.generation -cne $gen -or
+    $witnessed.state -cne 'reserved' -or $witnessed.fleet_run_id -cne 'case legacy') { throw 'bad legacy witness' }
+Expect (Start-Run 'case fresh' $witnessed 0) retirement_pending '' 'reserved'
+if ((Owner).written_utc -cne $witnessed.written_utc -or (Started 'case fresh')) { throw 'same boot started over legacy owner' }
+$script:boot = $second
+Expect (Start-Run 'case fresh' $observed 0) refused '' 'not the one this launcher observed'
+$next = Start-Run 'case fresh' $witnessed 0
+Expect $next started previous_boot
+Ready $next
+if ((Owner).boot_identity -cne $second) { throw 'fresh run used the retired owner identity' }
+New-Run 'case later'
+Expect (Start-Run 'case later' $witnessed 0) refused '' 'not the one this launcher observed'
+Close-Run $next
+""")
+
+
+def test_native_boot_identity_is_stable_across_powershell_processes(host, rig):
+    script = f". '{HELPER}'; Get-WdWakePublisherBootIdentity"
+    ids = [subprocess.run(
+        [host, "-NoProfile", "-NonInteractive", "-Command", script], env=rig,
+        check=True, capture_output=True, text=True, timeout=30,
+    ).stdout.strip() for _ in range(2)]
+    import uuid
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography",
+                        0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+        machine = uuid.UUID(winreg.QueryValueEx(key, "MachineGuid")[0]).hex
+    host_id, boot_id = ids[0].split("/")
+    assert host_id == machine and uuid.UUID(boot_id).int and ids[0] == ids[1]
+
+
 def test_one_launcher_hands_over_between_its_runs(host, rig):
     invoke(host, rig, r"""
 if ($null -ne (Owner)) { throw 'owner before any start' }
@@ -606,6 +695,8 @@ $unreadable = [ordered]@{
     'too large' = '{"pad":"' + ('a' * 5000) + '"}'
     'other schema' = { $c = [ordered]@{} + $good; $c.schema = 'wd.wake-publisher-owner.v2'; $c }
     'unknown state' = { $c = [ordered]@{} + $good; $c.state = 'not_started'; $c }
+    'malformed boot witness' = { $c = [ordered]@{} + $good; $c.boot_identity = 'unknown'; $c }
+    'zero boot identifier' = { $c = [ordered]@{} + $good; $c.boot_identity = ('b' * 32) + '/' + ('0' * 32); $c }
     'generation of another shape' = { $c = [ordered]@{} + $good; $c.generation = 'D' * 32; $c }
     'child number without a start time' = { $c = [ordered]@{} + $good; $c.child_start_ticks = $null; $c }
     'child number as text' = { $c = [ordered]@{} + $good; $c.child_pid = '4'; $c }

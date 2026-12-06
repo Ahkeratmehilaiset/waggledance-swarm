@@ -19,20 +19,21 @@ def test_fleet_generation_precedes_consumers_and_follows_dry_run():
     publish = source.index("  Initialize-WdFleetWakeGeneration -BundleRoot")
     assert source.index("DRY RUN: no updates") < source.index("$mutexAcquired = Enter-WdFleetRebootMutex") < publish
     assert publish < source.index("$conversationProcess = Start-WdBridgeConversationWindow")
-    assert "-WakeFleetPath (Join-Path $handshakeDirectory 'wake-fleet.json')" in source[publish:]
+    assert "WakeFleetPath=(Join-Path $handshakeDirectory 'wake-fleet.json')" in source[publish:]
     assert publish < source.index("foreach ($state in $laneStates)", publish)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows fleet launcher")
 @pytest.mark.parametrize("host", ["powershell", "pwsh"])
 @pytest.mark.parametrize("workers_enabled", [True, False])
-def test_fleet_publishes_only_from_pinned_bundle(host, workers_enabled, tmp_path):
+@pytest.mark.parametrize("route", ["indexed", "canonical_explicit", "canonical_automatic"])
+def test_fleet_publishes_only_from_pinned_bundle(host, workers_enabled, route, tmp_path):
     executable = shutil.which(host)
     if not executable:
         pytest.skip(f"{host} unavailable")
     tools = tmp_path / "bundle/tools-bootstrap/tools"
     tools.mkdir(parents=True)
-    env = {**os.environ, "WD_FIXTURE": str(tmp_path), "WD_LAUNCHER": str(LAUNCHER)}
+    env = {**os.environ, "WD_FIXTURE": str(tmp_path), "WD_LAUNCHER": str(LAUNCHER), "WD_ROUTE": route}
     for label, name in (("GUARD", "wd_wake_guard.ps1"), ("LEASE", "wd_wake_waiter_lease.ps1")):
         data = (ROOT / "tools" / name).read_bytes()
         (tools / name).write_bytes(data)
@@ -78,9 +79,9 @@ def test_fleet_publishes_only_from_pinned_bundle(host, workers_enabled, tmp_path
     stub = b"""
 . $env:WD_RESTORE_LIBRARY
 function Send-WdWakeRestoreContext($Name, $ParentProcessId, $ContextSha256, $LogGenerationRecord, $FleetRecord,
-    $WatcherContext, $TimeoutMilliseconds, $ReadyFrameTimeoutMilliseconds) {
+    $WatcherContext, $TimeoutMilliseconds, $ReadyFrameTimeoutMilliseconds, [switch]$ReturnRoute) {
     if ($Name -cne 'fixture-channel' -or $ParentProcessId -ne 1729 -or $TimeoutMilliseconds -ne 10000 -or
-        $ReadyFrameTimeoutMilliseconds -ne 340000) {
+        $ReadyFrameTimeoutMilliseconds -ne 340000 -or !$ReturnRoute) {
         throw 'Incorrect restore channel'
     }
     $run = Join-Path $env:WD_FIXTURE 'paired'
@@ -88,6 +89,8 @@ function Send-WdWakeRestoreContext($Name, $ParentProcessId, $ContextSha256, $Log
     [IO.File]::WriteAllText((Join-Path $env:WD_FIXTURE 'sent.sha256'), $ContextSha256)
     Write-WdWakeRestoreRecords -FleetDirectory $run -FleetRunId 'paired' -ContextSha256 $ContextSha256 `
         -LogGenerationRecord $LogGenerationRecord -FleetRecord $FleetRecord -WatcherContext $WatcherContext
+    if ($env:WD_ROUTE -like 'canonical*') { return 'canonical' }
+    return 'indexed'
 }
 """
     (bundle / "WdWakeRestoreChannel.ps1").write_bytes(stub)
@@ -122,29 +125,6 @@ foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstra
 $boot = @{BundleRoot=$bundle; FilePins=$pins; HandshakeDirectory=(Join-Path $env:WD_FIXTURE 'run-one'); LogDirectory=(Join-Path $env:WD_FIXTURE 'log')}
 $boot.ExpectedManifestHash = $env:WD_FIXTURE_MANIFEST_HASH
 $boot.BootStartedUtc = [datetime]::UtcNow
-Initialize-WdFleetWakeGeneration @boot
-$file = Join-Path $boot.HandshakeDirectory 'wake-log-generation.json'
-$record = [IO.File]::ReadAllText($file) | ConvertFrom-Json
-if ($record.generation -cnotmatch '^[0-9a-f]{32}$') {throw 'bad generation'}
-. (Join-Path $bundle $lease)
-$toolsFolder = [IO.Path]::Combine($env:WD_FIXTURE, 'worktrees', 'codex-tools-1', '.codex-audit')
-$session = Open-WdWakeWaiterLease -Directory $toolsFolder -Agent 'codex-tools-1' -FleetRunId 'run-one' `
-    -FleetDirectory $boot.HandshakeDirectory -SessionGeneration 'fixture-session'
-try {
-    if ($session.LogGeneration -cne $record.generation) {throw 'Tools waiter opened a different log generation'}
-} finally { $session.Lock.Dispose() }
-$failed = $false
-try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $true }
-if (!$failed -or ([IO.File]::ReadAllText($file)|ConvertFrom-Json).generation -cne $record.generation) {throw 'replaced an existing run'}
-foreach ($name in $guard,$lease,$worker) {
-    $boot.HandshakeDirectory = Join-Path $env:WD_FIXTURE 'bad-run'
-    $pin = $pins.$name
-    $pins.$name = '0' * 64
-    $failed = $false
-    try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $true }
-    if (!$failed -or (Test-Path -LiteralPath $boot.HandshakeDirectory)) {throw 'unverified input accepted or left state'}
-    $pins.$name = $pin
-}
 $boot.SupervisedLaneStates = @((Get-Content -Raw (Join-Path $bundle 'wd-fleet.json') | ConvertFrom-Json).lanes |
     ForEach-Object { [pscustomobject]@{lane=$_; live=@()} })
 $boot.AttestationPaths = @{}
@@ -166,26 +146,46 @@ function Get-NamedCommandLineArgumentValue($CommandLine,$Name) {
     if ($Name -cne 'RunId' -or $CommandLine -cne $target.live[0].CommandLine) { throw 'Wrong retained process' }
     return 'prior-run'
 }
+$boot.RestoreChannel = @{RunId='paired'; Name='fixture-channel'; ParentProcessId=1729; TimeoutMilliseconds=10000; ReadyFrameTimeoutMilliseconds=340000}
 $fixtureAttested = $false
 $failed = $false
 try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $_ -like '*unique attested launcher*' }
 if (!$failed -or (Test-Path $boot.HandshakeDirectory)) {throw 'Bad retained evidence produced a run'}
 $fixtureAttested = $true
-$boot.RestoreChannel = @{RunId='another-run'; Name='fixture-channel'; ParentProcessId=1729; TimeoutMilliseconds=10000; ReadyFrameTimeoutMilliseconds=340000}
+$boot.RestoreChannel.RunId='another-run'
 $failed = $false
 try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $_ -like '*matching paired fleet run*' }
 if (!$failed -or (Test-Path $boot.HandshakeDirectory)) {throw 'Accepted mismatched restore channel'}
 $boot.RestoreChannel.RunId = 'paired'
-foreach ($lib in 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1', 'WdWakeRestoreChannel.ps1',
+foreach ($lib in $guard,$lease,$worker,'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1', 'WdWakeRestoreChannel.ps1',
     'tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1') {
+    $priorPin = $pins.$lib
     $pins.$lib = '0' * 64
     $failed = $false
     try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $_ -like '*hash mismatch*' }
     if (!$failed -or (Test-Path $boot.HandshakeDirectory)) {throw 'Unverified paired helper accepted'}
-    $pins.$lib = $manifest.files.$lib
+    $pins.$lib = $priorPin
 }
+$boot.CanonicalWake = $env:WD_ROUTE -ceq 'canonical_explicit'
 $nativePins = Initialize-WdFleetWakeGeneration @boot
-[IO.File]::WriteAllText((Join-Path $env:WD_FIXTURE 'native-pins.json'), ($nativePins | ConvertTo-Json -Compress))
+$pinResult = @{has_pins=[bool]$nativePins}
+if ($nativePins) { $pinResult.pins = $nativePins }
+[string]$pinJson = $pinResult | ConvertTo-Json -Compress
+[IO.File]::WriteAllText((Join-Path $env:WD_FIXTURE 'native-pins.json'), $pinJson)
+$file = Join-Path $boot.HandshakeDirectory 'wake-log-generation.json'
+$record = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+if ($record.generation -cnotmatch '^[0-9a-f]{32}$') {throw 'bad generation'}
+. (Join-Path $bundle $lease)
+$toolsFolder = [IO.Path]::Combine($env:WD_FIXTURE, 'worktrees', 'codex-tools-1', '.codex-audit')
+$session = Open-WdWakeWaiterLease -Directory $toolsFolder -Agent 'codex-tools-1' -FleetRunId 'paired' `
+    -FleetDirectory $boot.HandshakeDirectory -SessionGeneration 'fixture-session'
+try {
+    if ($session.LogGeneration -cne $record.generation) {throw 'Tools waiter opened a different log generation'}
+} finally { $session.Lock.Dispose() }
+$failed = $false
+try { Initialize-WdFleetWakeGeneration @boot } catch { $failed = $true }
+if (!$failed -or ([IO.File]::ReadAllText($file)|ConvertFrom-Json).generation -cne $record.generation) {throw 'replaced an existing run'}
+
 """
     proc = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script],
                           env=env, capture_output=True, text=True, timeout=40)
@@ -194,9 +194,9 @@ $nativePins = Initialize-WdFleetWakeGeneration @boot
     paired = json.loads((tmp_path / "paired/wake-fleet.json").read_bytes())
     assert paired["startup_cursor"]["offset"] == len(first_line)
     assert paired["startup_cursor"]["file_identity"].startswith("windows-v1:")
-    fleet = json.loads((tmp_path / "run-one/wake-fleet.json").read_text(encoding="utf-8-sig"))
+    fleet = paired
     assert fleet["schema"] == "wd.wake-fleet.v1"
-    assert fleet["fleet_run_id"] == "run-one"
+    assert fleet["fleet_run_id"] == "paired"
     assert fleet["boot_started_utc"].endswith("Z")
     expected = []
     for name in ("wd-fleet.json", "wd-worker-lanes.json"):
@@ -208,22 +208,27 @@ $nativePins = Initialize-WdFleetWakeGeneration @boot
             lanes.append(config["tools_supervisor"])
         for lane in lanes:
             expected.append({"agent": lane["agent"], "folder": str(Path(lane["worktree"]) / ".codex-audit")})
-    assert fleet["lanes"] == expected
-    assert not (tmp_path / "run-one/wake-supervised-watchers.json").exists()
+    assert [{"agent": lane["agent"], "folder": lane["folder"]} for lane in fleet["lanes"]] == expected
     context_bytes = (tmp_path / "paired/wake-supervised-watchers.json").read_bytes()
     assert (tmp_path / "sent.sha256").read_text() == hashlib.sha256(context_bytes).hexdigest().upper()
     context = json.loads(context_bytes)
     generation = json.loads((tmp_path / "paired/wake-log-generation.json").read_bytes())["generation"]
-    expected_owners = ["claude-rco-1", "claude-rco-2"] if workers_enabled else []
+    assert ("index_publication" in paired) == (route != "canonical_explicit")
+    expected_owners = ["claude-rco-1", "claude-rco-2"] if workers_enabled and route != "canonical_explicit" else []
     assert {row["agent"]: row["wake_owner"] for row in paired["lanes"] if "wake_owner" in row} == {
         agent: "native_monitor" for agent in expected_owners
     }
-    native_pins = json.loads((tmp_path / "native-pins.json").read_bytes())
-    assert sorted(native_pins.pop("NativeMonitorAgents")) == expected_owners
-    assert native_pins == {
-        "FleetRecordSha256": hashlib.sha256((tmp_path / "paired/wake-fleet.json").read_bytes()).hexdigest().upper(),
-        "LogGeneration": generation,
-    }
+    result = json.loads((tmp_path / "native-pins.json").read_bytes())
+    if route == "indexed":
+        assert result["has_pins"] is True
+        native_pins = result["pins"]
+        assert sorted(native_pins.pop("NativeMonitorAgents")) == expected_owners
+        assert native_pins == {
+            "FleetRecordSha256": hashlib.sha256((tmp_path / "paired/wake-fleet.json").read_bytes()).hexdigest().upper(),
+            "LogGeneration": generation,
+        }
+    else:
+        assert result == {"has_pins": False}
     assert context["fleet_record_sha256"] == hashlib.sha256((tmp_path / "paired/wake-fleet.json").read_bytes()).hexdigest().upper()
     assert context["fleet_run_id"] == "paired" and context["log_generation"] == generation
     reservation = hashlib.sha256(f"wd-watcher-codex-tools-1.v1/paired/{generation}".encode()).hexdigest()

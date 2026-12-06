@@ -1124,6 +1124,7 @@ param(
     [string] $ExternalSessionsHash = '',
     [ValidateRange(10, 300)]
     [int] $HandshakeTimeoutSeconds = 90,
+    [switch] $CanonicalWake,
     [switch] $SkipCliUpdate,
     [switch] $NoBridgeConversation,
     [switch] $SupervisorOff,
@@ -1303,7 +1304,7 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
     try { [void][IO.File]::GetAttributes($wdHandshakeRoot) }
     catch [IO.FileNotFoundException] { $wdHasHandshakeRoot = $false }
     catch [IO.DirectoryNotFoundException] { $wdHasHandshakeRoot = $false }
-    $wdObservedOwner = if ($wdHasHandshakeRoot) { Get-WdWakePublisherOwner -HandshakeRoot $wdHandshakeRoot }
+    $wdObservedOwner = if (!$CanonicalWake -and $wdHasHandshakeRoot) { Get-WdWakePublisherOwner -HandshakeRoot $wdHandshakeRoot }
     $elevationHost = [IO.Path]::Combine(
         [Environment]::SystemDirectory,
         'WindowsPowerShell',
@@ -1331,6 +1332,7 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
     if ([bool]$targetParameters['SkipCliUpdate']) {
         [void]$commandParts.Add('-SkipCliUpdate')
     }
+    if ($CanonicalWake) { [void]$commandParts.Add('-CanonicalWake') }
     if ([bool]$targetParameters['NoBridgeConversation']) {
         [void]$commandParts.Add('-NoBridgeConversation')
     }
@@ -1395,6 +1397,8 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
     )
     Write-Host 'Automatic restore needs Administrator rights for Task Scheduler; requesting one UAC elevation...' -ForegroundColor Yellow
     $wdPublisher = $null
+    $wdCanonicalReason = if ($CanonicalWake) { 'operator_selected' }
+    $wdWakePins = @{}
     $elevated = $null
     try {
         try {
@@ -1433,19 +1437,43 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
                 $wdContext.log_generation -cne (Get-WdWakePublisherGeneration $wdFleetDirectory $targetParameters['RunId'])) {
                 throw 'Restore context does not match the selected fleet run and log generation'
             }
-            $wdPublisher = Start-WdWakePublisherAfterRetirement -HandshakeRoot $wdHandshakeRoot `
-                -BundleRoot $wdBridgeBundleRoot -ExpectedManifestHash $env:WD_REBOOT_EXPECTED_MANIFEST_HASH `
-                -FleetDirectory $wdFleetDirectory `
-                -LogPath (Join-Path $wdBridgeFleet.runtime_root 'shared/events.jsonl') `
-                -ObservedOwner $wdObservedOwner -RetireTimeoutMilliseconds 10000 -LockTimeoutMilliseconds 1000
-            if ($wdPublisher.State -cne 'started' -or !$wdPublisher.Session) {
-                throw "Wake publisher handoff $($wdPublisher.State): $($wdPublisher.Detail)"
+            if (!$wdCanonicalReason) {
+                $wdPublisher = Start-WdWakePublisherAfterRetirement -HandshakeRoot $wdHandshakeRoot `
+                    -BundleRoot $wdBridgeBundleRoot -ExpectedManifestHash $env:WD_REBOOT_EXPECTED_MANIFEST_HASH `
+                    -FleetDirectory $wdFleetDirectory `
+                    -LogPath (Join-Path $wdBridgeFleet.runtime_root 'shared/events.jsonl') `
+                    -ObservedOwner $wdObservedOwner -RetireTimeoutMilliseconds 10000 -LockTimeoutMilliseconds 1000
+                if ($wdPublisher.State -ceq 'busy') { $wdCanonicalReason = 'publisher_busy' }
+                elseif ($wdPublisher.State -ceq 'retirement_pending') { $wdCanonicalReason = 'retirement_pending' }
+                elseif ($wdPublisher.State -cne 'started' -or !$wdPublisher.Session) {
+                    throw "Wake publisher handoff $($wdPublisher.State): $($wdPublisher.Detail)"
+                } else {
+                    $wdReady = Wait-WdWakePublisherReady -Session $wdPublisher.Session -TimeoutMilliseconds $wdFirstPublicationTimeoutMs
+                    if ($wdReady.State -ceq 'pending' -and $wdReady.CanonicalEligible -is [bool] -and $wdReady.CanonicalEligible) {
+                        $wdCanonicalReason = 'publication_timeout'
+                    } elseif ($wdReady.State -cne 'ready' -or $wdReady.Boundary.log.generation -cne $wdContext.log_generation) {
+                        throw "Wake index readiness failed for selected generation: $($wdReady.State) $($wdReady.Detail)"
+                    }
+                }
             }
-            $wdReady = Wait-WdWakePublisherReady -Session $wdPublisher.Session -TimeoutMilliseconds $wdFirstPublicationTimeoutMs
-            if ($wdReady.State -cne 'ready' -or $wdReady.Boundary.log.generation -cne $wdContext.log_generation) {
-                throw "Wake index readiness failed for selected generation: $($wdReady.State) $($wdReady.Detail)"
+            # The Limited parent records canonical routing once. All resulting choices
+            # still require the authenticated child, context and matching generation.
+            $wdRouteStatus = @{FleetDirectory=$wdFleetDirectory; FleetRunId=$targetParameters['RunId']; LogGeneration=$wdContext.log_generation}
+            $wdCheckStop = {
+                $marker = Invoke-WdWakePublisherStopMarker @{
+                    Bundle=$wdBridgeBundleRoot; Directory=$wdFleetDirectory; RunId=$wdContext.fleet_run_id
+                    LeaseHash=(Get-WdWakePublisherPin $wdBridgeManifest 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1')
+                    GuardHash=(Get-WdWakePublisherPin $wdBridgeManifest 'tools-bootstrap/tools/wd_wake_guard.ps1')
+                }
+                try { [void][IO.File]::GetAttributes($marker); throw 'Fleet stop requested before canonical routing' }
+                catch [IO.FileNotFoundException] { }
             }
-            Confirm-WdWakeRestoreReady -Channel $wdChannel
+            if ($wdCanonicalReason) {
+                & $wdCheckStop
+                Write-WdWakeCanonicalRoute @wdRouteStatus -Reason $wdCanonicalReason
+                Write-Warning "Using canonical wake routing for this run ($wdCanonicalReason)."
+            }
+            Confirm-WdWakeRestoreReady -Channel $wdChannel -CanonicalWake:([bool]$wdCanonicalReason)
         }
         $restoreWatch = [Diagnostics.Stopwatch]::StartNew()
         while (-not $elevated.WaitForExit(30000)) {
@@ -1477,16 +1505,26 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
         [void](Read-WdWrapperPinnedJson -Path $manifestPath -ExpectedHash $env:WD_REBOOT_EXPECTED_MANIFEST_HASH)
         $wdBridgeFleet = Read-WdWrapperPinnedJson -Path $wdBridgeFleetManifest -ExpectedHash $wdFleetHash
         $wdBridgeSupervisor = Read-WdWrapperPinnedJson -Path $wdBridgeSupervisorConfig -ExpectedHash $wdSupervisorHash
-        $wdCurrent = Wait-WdWakePublisherReady -Session $wdPublisher.Session -TimeoutMilliseconds 0
-        if ($wdCurrent.State -cne 'ready' -or $wdCurrent.Boundary.log.generation -cne $wdContext.log_generation) {
-            throw 'Wake publisher lost readiness before supervised bootstrap'
+        if (!$wdCanonicalReason) {
+            $wdCurrent = Wait-WdWakePublisherReady -Session $wdPublisher.Session -TimeoutMilliseconds 0
+            if ($wdCurrent.State -ceq 'pending' -and $wdCurrent.CanonicalEligible -is [bool] -and $wdCurrent.CanonicalEligible) {
+                $wdCanonicalReason = 'readiness_lost'
+                & $wdCheckStop
+                Write-WdWakeCanonicalRoute @wdRouteStatus -Reason $wdCanonicalReason
+                Write-Warning "Using canonical wake routing for supervised bootstrap ($wdCanonicalReason)."
+            } elseif ($wdCurrent.State -cne 'ready' -or $wdCurrent.Boundary.log.generation -cne $wdContext.log_generation) {
+                throw 'Wake publisher lost readiness before supervised bootstrap'
+            } else {
+                $wdWakePins = @{WakeWatcherContextPath=$wdContextPath; WakeWatcherContextSha256=$wdContextHash}
+            }
         }
+        if ($wdCanonicalReason) { & $wdCheckStop }
         Write-Host 'Starting four supervised bridge watchers and Tools from this non-elevated wrapper (Supervisor OFF); native Lead owns its session producer...'
         $wdBridgeResult = Invoke-WdBridgeWrapperBootstrap `
             -BundleRoot $wdBridgeBundleRoot `
             -FleetManifest $wdBridgeFleet `
             -SupervisorConfig $wdBridgeSupervisor `
-            -WakeWatcherContextPath $wdContextPath -WakeWatcherContextSha256 $wdContextHash `
+            @wdWakePins `
             -SupervisorScript (Join-Path (Split-Path -Parent $PSCommandPath) 'wd_supervisor.ps1') `
             -HostPath $elevationHost
         Write-Host ($wdBridgeResult | ConvertTo-Json -Depth 6 -Compress)

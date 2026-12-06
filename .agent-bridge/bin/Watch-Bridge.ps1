@@ -24,8 +24,8 @@
 
     The indexed waiter option uses the pinned fleet lease and lookup before
     signalling bound requests. One observed page supplies the complete-prefix
-    offset and one monotonic read deadline. An unavailable indexed read stops
-    the watcher visibly before emitting that page's wake marker.
+    offset and one monotonic read deadline. With a verified lease and cursor,
+    an unavailable publication permits a wake hint from the canonical row.
 
     Toggle: respects $env:WAGGLE_BRIDGE_WAKE_ENABLED. Watcher exits
     immediately if set to '0'.
@@ -239,8 +239,9 @@ function Test-IndexedWakeRequest {
 
 function Publish-WakeEvents {
     param([object[]]$Events)
-    if ($null -ne $waiter -and (Test-WdWakeWaiterStop $waiter)) {
-        throw [OperationCanceledException]::new('Fleet stop requested')
+    if ($null -ne $waiter) {
+        Assert-WdWakeWaiterGeneration $waiter
+        if (Test-WdWakeWaiterStop $waiter) { throw [OperationCanceledException]::new('Fleet stop requested') }
     }
     foreach ($event in $Events) {
         try { Write-BridgeStageObservation -BridgeRoot $bridgeRoot -Stage watcher_seen -Request $event -Target $Agent }
@@ -279,7 +280,7 @@ try {
     if ($WakeFleetRecordSha256) {
         if (!$cursor -and $StartLineCount -lt 0 -and $baseline.status -ceq 'IDLE' -and $baseline.reason -ceq 'no_rows') {
             # A partial first row still has an identity-bound position at offset zero.
-            $first = Read-BridgeEventDelta -Path $eventsPath -Cursor $null -MaxRows 1
+            $first = Read-BridgeEventDelta -Path $eventsPath -Cursor $null -MaxRows 1 -AllowLargerWakeRow
             if ($first.status -in 'IDLE','OK') { $cursor = $first.candidate_cursor }
         }
         $start = Get-BridgeCursorValidation -Cursor $waiter.StartupCursor
@@ -318,29 +319,21 @@ try {
         }
         $position = @{offset=$cursor.offset; file_identity=$cursor.file_identity; generation=$waiter.LogGeneration}
         Write-WdWakeWaiterLease -Session $waiter -State waiting -Cursor $position -PrintedIds @()
-        $startup = [Diagnostics.Stopwatch]::StartNew()
-        while ($true) {
-            if (Test-WdWakeWaiterStop $waiter) { return }
-            if ($startup.ElapsedMilliseconds -ge 10000) { throw 'Indexed wake startup timed out before first publication' }
-            $view = Get-WdWakeIndexView $waiter
-            if ($view.Kind -ceq 'final') { throw "Indexed wake startup refused: $($view.Reason)" }
-            if ($view.Kind -ceq 'ready') {
-                $log = $view.Boundary.log
-                if ($log.generation -cne $waiter.LogGeneration -or $log.file_identity -cne $cursor.file_identity -or
-                    $log.prefix_sha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Indexed wake startup boundary mismatch' }
-                if ($view.Offset -ge $cursor.offset) {
-                    $current = Read-WdWakeFleetJson $waiter.GenerationPath 4096
-                    $stream = Open-BridgeLogReadStream -Path $eventsPath
-                    try {
-                        if ($current.generation -cne $waiter.LogGeneration -or
-                            (Get-BridgeLogFileIdentity $stream) -cne $cursor.file_identity -or $stream.Length -lt $view.Offset) {
-                            throw 'Indexed wake startup log identity or generation changed'
-                        }
-                    } finally { $stream.Dispose() }
-                    break
+        if (Test-WdWakeWaiterStop $waiter) { return }
+        Assert-WdWakeWaiterGeneration $waiter
+        $view = Get-WdWakeIndexView $waiter
+        if ($view.Kind -ceq 'ready') {
+            $log = $view.Boundary.log
+            if ($log.generation -cne $waiter.LogGeneration -or $log.file_identity -cne $cursor.file_identity -or
+                $log.prefix_sha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Indexed wake startup boundary mismatch' }
+            $stream = Open-BridgeLogReadStream -Path $eventsPath
+            try {
+                if ((Get-BridgeLogFileIdentity $stream) -cne $cursor.file_identity -or $stream.Length -lt $view.Offset) {
+                    throw 'Indexed wake startup log identity or generation changed'
                 }
-            }
-            Start-Sleep -Milliseconds 50
+            } finally { $stream.Dispose() }
+        } else {
+            Write-Warning "Using canonical wake observation: $($view.Reason)"
         }
     } elseif ($null -ne $waiter) {
         Write-WdWakeWaiterLease -Session $waiter -State waiting -Cursor $null -PrintedIds @()
@@ -360,7 +353,7 @@ try {
         if ($null -ne $waiter -and (Test-WdWakeWaiterStop $waiter)) { break }
         Start-Sleep -Milliseconds $PollIntervalMs
 
-        $result = Read-BridgeEventDelta -Path $eventsPath -Cursor $cursor
+        $result = Read-BridgeEventDelta -Path $eventsPath -Cursor $cursor -AllowLargerWakeRow
         if ($result.status -ceq 'RETRY') {
             throw "Watch-Bridge: bridge read retry required: $($result.reason)"
         }

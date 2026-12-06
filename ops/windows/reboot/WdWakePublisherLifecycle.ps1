@@ -309,12 +309,13 @@ function Get-WdWakePublisherNotInvoked {
 }
 
 function New-WdWakePublisherResult {
-    param($Run, [string]$State, $Boundary, [string]$Detail)
+    param($Run, [string]$State, $Boundary, [string]$Detail, [switch]$CanonicalEligible)
     return [pscustomobject]@{
         State = $State
         ExitCode = if ($Run.Process.HasExited) { $Run.Process.ExitCode } else { $null }
         Boundary = $Boundary
         Detail = $Detail
+        CanonicalEligible = [bool]$CanonicalEligible
         StdoutPath = $Run.StdoutPath
         StderrPath = $Run.StderrPath
     }
@@ -378,9 +379,13 @@ function Wait-WdWakePublisherReady {
             }
         } catch { return New-WdWakePublisherResult $run 'failed' $null $_.Exception.Message }
         $remaining = $TimeoutMilliseconds - $clock.ElapsedMilliseconds
-        if ($remaining -gt 0) { Start-Sleep -Milliseconds ([Math]::Min(50, $remaining)) }
-    } while ($clock.ElapsedMilliseconds -lt $TimeoutMilliseconds)
-    return New-WdWakePublisherResult $run 'pending'
+        if ($remaining -le 0) {
+            if ($run.Process.HasExited) { return Get-WdWakePublisherExitResult $run }
+            if (Test-Path -LiteralPath $run.StopPath) { return New-WdWakePublisherResult $run 'pending' }
+            return New-WdWakePublisherResult $run 'pending' $null 'publication_timeout' -CanonicalEligible
+        }
+        Start-Sleep -Milliseconds ([Math]::Min(50, $remaining))
+    } while ($true)
 }
 
 function Stop-WdWakePublisher {

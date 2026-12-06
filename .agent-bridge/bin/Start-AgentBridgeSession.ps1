@@ -14,7 +14,8 @@
       . .\.agent-bridge\bin\Start-AgentBridgeSession.ps1 -Agent codex
 
     An indexed watcher takes all five Wake parameters. Bootstrap waits for
-    its startup marker and fails if the job exits or the marker times out.
+    its startup marker after the lease and canonical cursor checks. The
+    optional publication can still be building when the watcher is ready.
 #>
 [CmdletBinding()]
 param(

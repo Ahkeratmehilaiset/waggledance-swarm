@@ -36,7 +36,11 @@ def _records(run_directory, case):
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows paired restore")
 @pytest.mark.parametrize("host", ["powershell", "pwsh"])
-def test_publisher_readiness_frame_gets_its_own_budget(host):
+@pytest.mark.parametrize(("frame", "route_aware", "expected"), [
+    (1, False, "legacy"), (1, True, "indexed"), (3, True, "canonical"),
+    (3, False, "rejected"), (2, True, "rejected"),
+])
+def test_publisher_readiness_frame_gets_its_own_budget(host, frame, route_aware, expected):
     executable = shutil.which(host)
     if not executable:
         pytest.skip(f"{host} unavailable")
@@ -50,16 +54,25 @@ try {
     $connection = $channel.Pipe.WaitForConnectionAsync()
     function Read-WdWakeRestoreFrame($Pipe, $Length, $Clock, $TimeoutMilliseconds) {
         if ($Length -ne 1 -or $TimeoutMilliseconds -ne 630000) {throw 'Wrong readiness frame budget'}
-        return ,([byte[]]@(1))
+        return ,([byte[]]@([byte]::Parse($env:WD_TEST_FRAME)))
     }
-    Send-WdWakeRestoreContext -Name $channel.Name -ParentProcessId $PID -ContextSha256 ('A'*64) `
-        -LogGenerationRecord ([byte[]]@(1)) -FleetRecord ([byte[]]@(2)) -WatcherContext ([byte[]]@(3)) `
-        -TimeoutMilliseconds 1000 -ReadyFrameTimeoutMilliseconds 630000
+    try {
+        $route = Send-WdWakeRestoreContext -Name $channel.Name -ParentProcessId $PID -ContextSha256 ('A'*64) `
+            -LogGenerationRecord ([byte[]]@(1)) -FleetRecord ([byte[]]@(2)) -WatcherContext ([byte[]]@(3)) `
+            -TimeoutMilliseconds 1000 -ReadyFrameTimeoutMilliseconds 630000 -ReturnRoute:($env:WD_TEST_ROUTE -eq 'yes')
+    } catch {
+        if ($_ -notlike '*invalid readiness byte*') { throw }
+        $route = 'rejected'
+    }
+    if ($null -eq $route) { $route = 'legacy' }
+    if ($route -cne $env:WD_TEST_EXPECTED) {throw "Unexpected route: $route"}
     if (!$connection.Wait(1000)) {throw 'Private context did not connect'}
 } finally { $channel.Pipe.Dispose() }
 """
     result = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script],
-                            env=dict(os.environ, WD_TEST_LIBRARY=str(LIBRARY)), capture_output=True, text=True,
+                            env=dict(os.environ, WD_TEST_LIBRARY=str(LIBRARY), WD_TEST_FRAME=str(frame),
+                                     WD_TEST_ROUTE="yes" if route_aware else "no", WD_TEST_EXPECTED=expected),
+                            capture_output=True, text=True,
                             timeout=20)
     assert result.returncode == 0, result.stderr
 

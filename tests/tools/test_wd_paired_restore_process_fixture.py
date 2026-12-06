@@ -98,7 +98,7 @@ $options = @{
 }
 function Invoke-FixtureRestoreHandoff {
     param($Name, $ParentProcessId, $ContextSha256, $LogGenerationRecord, $FleetRecord, $WatcherContext,
-          $TimeoutMilliseconds, $ReadyFrameTimeoutMilliseconds)
+          $TimeoutMilliseconds, $ReadyFrameTimeoutMilliseconds, [switch]$ReturnRoute)
     if ($Name -cne $channel.Name -or $ParentProcessId -ne $channel.ParentProcessId) {
         throw 'Staged restore handoff used a different pipe or parent'
     }
@@ -142,7 +142,7 @@ function Invoke-FixtureRestoreHandoff {
         ReadyFrameTimeoutMilliseconds=$ReadyFrameTimeoutMilliseconds
         LogGenerationRecord=$sentGeneration; FleetRecord=$FleetRecord; WatcherContext=$WatcherContext
     }
-    Send-WdWakeRestoreContext @send
+    $route = Send-WdWakeRestoreContext @send -ReturnRoute:$ReturnRoute
     $ready = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
     if ($ready.state -cne 'ready' -or $ready.fleet_run_id -cne $RunId -or
         $ready.generation -cne $context.log_generation -or
@@ -155,6 +155,7 @@ function Invoke-FixtureRestoreHandoff {
         ticks=[Diagnostics.Stopwatch]::GetTimestamp(); ts_utc=[DateTimeOffset]::UtcNow.ToString('o')
         pid=$PID; boundary=$ready
     } | ConvertTo-Json -Depth 10 -Compress))
+    return $route
 }
 $nativePins = Initialize-WdFleetWakeGeneration @options
 [IO.File]::WriteAllText((Join-Path $machine 'child-native-pins.json'), ($nativePins | ConvertTo-Json -Compress))

@@ -290,6 +290,57 @@ foreach ($state in 'reserved', 'active') {
 """)
 
 
+@pytest.mark.parametrize("old_directory_exists", [False, True])
+def test_prior_boot_recovers_missing_metadata_without_writing_old_run(host, rig, old_directory_exists):
+    invoke(host, rig, "$directoryExists = $" + str(old_directory_exists).lower() + "\n" + r"""
+$machine = [guid]::NewGuid().ToString('N')
+$first = "$machine/$([guid]::NewGuid().ToString('N'))"
+$second = "$machine/$([guid]::NewGuid().ToString('N'))"
+function Get-WdWakePublisherBootIdentity { $script:boot }
+$name = 'case previous'
+$dir = Join-Path $root $name
+$gen = [guid]::NewGuid().ToString('N')
+if ($directoryExists) {
+    [void][IO.Directory]::CreateDirectory($dir)
+    [IO.File]::WriteAllText((Join-Path $dir 'wake-fleet.json'), (@{schema='wd.wake-fleet.v1'; fleet_run_id=$name} | ConvertTo-Json))
+}
+New-Run 'case fresh'
+$script:boot = $first
+Write-WdWakeOwnerRecord $root $name $gen 'reserved' $null $null
+$owner = Owner
+foreach ($script:boot in @($first, $null, "$([guid]::NewGuid().ToString('N'))/$([guid]::NewGuid().ToString('N'))")) {
+    Expect (Start-Run 'case fresh' $owner 0) refused '' 'previous run'
+    if (!(Test-WdWakeOwnerUnchanged (Owner) $owner)) { throw 'unproven handoff changed the owner' }
+}
+$script:boot = $second
+$ownerPath = Join-Path $root 'wake-publisher-owner.json'
+$saved = [IO.File]::ReadAllBytes($ownerPath)
+$invalid = Owner
+$invalid.written_utc = 'unknown'
+[IO.File]::WriteAllText($ownerPath, ($invalid | ConvertTo-Json -Compress))
+Expect (Start-Run 'case fresh' (Owner) 0) refused '' 'previous run'
+[IO.File]::WriteAllBytes($ownerPath, $saved)
+$indexDir = Join-Path $dir 'wake-index'
+if ($directoryExists) {
+    [void][IO.Directory]::CreateDirectory($indexDir)
+    $statePath = Join-Path $indexDir 'state.json'
+    $state = @{schema='wd.wake-index-state.v1'; state='ready'; fleet_run_id=$name; generation=[guid]::NewGuid().ToString('N')}
+    [IO.File]::WriteAllText($statePath, ($state | ConvertTo-Json))
+    Expect (Start-Run 'case fresh' $owner 0) refused '' 'index state'
+    $state.generation = $gen
+    [IO.File]::WriteAllText($statePath, ($state | ConvertTo-Json))
+}
+$next = Start-Run 'case fresh' $owner 0
+Expect $next started previous_boot
+if ($directoryExists) {
+    if (@([IO.Directory]::GetFileSystemEntries($dir)).Count -ne 2 -or
+        @([IO.Directory]::GetFileSystemEntries($indexDir)).Count -ne 1) { throw 'old directory changed' }
+} elseif ([IO.Directory]::Exists($dir)) { throw 'old directory was recreated' }
+Ready $next
+Close-Run $next
+""")
+
+
 def test_legacy_owner_is_witnessed_atomically_before_cross_boot_recovery(host, rig):
     invoke(host, rig, r"""
 $machine = [guid]::NewGuid().ToString('N')

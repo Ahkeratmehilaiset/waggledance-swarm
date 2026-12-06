@@ -152,6 +152,12 @@ function Test-BridgeRequestLikeEvent {
 
     if ($type -eq 'wake_request' -and ([string]$Event.task_id).StartsWith(
         'bridge-follow-nudge-', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    # Exact terminal statuses in the canonical reader that have no response-only token.
+    if ($status -in @(
+        'autonomous_merge_receipt','deferred_with_reason','retracted','withdrawn',
+        'changes_requested_retracted','changes_requested_withdrawn',
+        'finding_retracted','finding_withdrawn','rco_finding_retracted','rco_finding_withdrawn'
+    )) { return $false }
     if (Test-BridgeResponseOnlyStatus $status) { return $false }
     if (Test-BridgeRequesterClosureEvent -Event $Event) { return $false }
     if ($Event.PSObject.Properties['request_id'] -and $Event.request_id) {

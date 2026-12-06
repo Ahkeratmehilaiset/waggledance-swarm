@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BUSL-1.1
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -58,6 +59,45 @@ def test_invalid_run_identity_creates_no_index_directory(tmp_path):
     assert not (run / "wake-index").exists()
 
 
+@pytest.mark.parametrize("record_name", ["wake-fleet.json", "wake-log-generation.json"])
+def test_private_launcher_records_failure_before_index_build(tmp_path, record_name):
+    run, log = fleet(tmp_path)
+    (run / record_name).unlink()
+    result = subprocess.run(
+        [sys.executable, boot.__file__, "--follow", "--run-directory", str(run), "--log", str(log)],
+        env={**os.environ, "WD_WAKE_PUBLISHER_RUN": str(run), "WD_WAKE_PUBLISHER_RUN_ID": run.name,
+             "WD_WAKE_PUBLISHER_GENERATION": "d" * 32},
+        capture_output=True, timeout=15,
+    )
+    assert result.returncode == 1
+    state = json.loads((run / "wake-index/state.json").read_bytes())
+    assert (state["state"], state["fleet_run_id"], state["generation"]) == ("failed", run.name, "d" * 32)
+    assert state["publisher_pid"] > 0
+    assert "boundary" not in state
+
+
+def test_stale_launcher_identity_cannot_create_index(tmp_path, monkeypatch):
+    run, log = fleet(tmp_path)
+    monkeypatch.setenv("WD_WAKE_PUBLISHER_RUN", str(run))
+    monkeypatch.setenv("WD_WAKE_PUBLISHER_RUN_ID", "older-run")
+    monkeypatch.setenv("WD_WAKE_PUBLISHER_GENERATION", "d" * 32)
+    with pytest.raises(ValueError, match="launch identity"):
+        boot.publish_first(run, log, follow=True)
+    assert not (run / "wake-index").exists()
+
+
+def test_generation_changed_after_launch_records_failure(tmp_path, monkeypatch):
+    run, log = fleet(tmp_path)
+    monkeypatch.setenv("WD_WAKE_PUBLISHER_RUN", str(run))
+    monkeypatch.setenv("WD_WAKE_PUBLISHER_RUN_ID", run.name)
+    monkeypatch.setenv("WD_WAKE_PUBLISHER_GENERATION", "a" * 32)
+    with pytest.raises(ValueError, match="generation changed"):
+        boot.publish_first(run, log, follow=True)
+    state = json.loads((run / "wake-index/state.json").read_bytes())
+    assert (state["state"], state["generation"]) == ("failed", "a" * 32)
+    assert "boundary" not in state
+
+
 def test_unfinished_build_cannot_publish_ready(tmp_path, monkeypatch):
     run, log = fleet(tmp_path)
     state = run / "wake-index" / "state.json"
@@ -110,11 +150,15 @@ def test_follow_other_coverage_failures_remain_failed(tmp_path, monkeypatch, tai
     assert "boundary" not in states[1]
 
 
-def test_launcher_orders_publication_after_roster_before_lanes():
-    source = (Path(__file__).resolve().parents[2] / "ops/windows/reboot/start-wd-all.ps1").read_text()
-    assert source.index("  Initialize-WdFleetWakeGeneration -BundleRoot") < source.index(
-        "-Tool 'tools/wd_wake_first_publication.py'"
-    ) < source.index("  Write-Host 'Updating Grok Build once")
+def test_only_limited_parent_can_start_publisher_after_verified_context():
+    reboot = Path(__file__).resolve().parents[2] / "ops/windows/reboot"
+    launcher = (reboot / "start-wd-all.ps1").read_text(encoding="utf-8-sig")
+    wrapper = (reboot / "Deploy-WdRebootBundle.ps1").read_text(encoding="utf-8-sig")
+    assert "wd_wake_first_publication.py" not in launcher
+    assert launcher.index("  Initialize-WdFleetWakeGeneration -BundleRoot") < launcher.index(
+        "  Write-Host 'Updating Grok Build once")
+    assert wrapper.index("$wdContextHash = Receive-WdWakeRestoreChildContext") < wrapper.index(
+        "$wdPublisher = Start-WdWakePublisherAfterRetirement") < wrapper.index("Confirm-WdWakeRestoreReady -Channel")
 
 
 def test_follow_publishes_completed_append_and_observes_run_stop(tmp_path):

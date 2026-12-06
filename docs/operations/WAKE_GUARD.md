@@ -16,8 +16,8 @@ are the waiter that writes the two files and the bundling of this file with the 
   open work and turn records as an input.
 - It runs no model, makes no network call, reads no Mind data, writes no bridge event, and
   never starts, ends, opens or closes anything. It only reports.
-- It keeps no rule of its own for what counts as open work. The caller passes that in from
-  the shared wake state machine (plan step 1), so the row and the waiter cannot disagree.
+- The caller can supply an external work record. With the current launcher, open work
+  and turn completion are unknown because the launcher supplies no work record.
 - Anything it cannot read is shown as "cannot tell". It never turns a failed read into
   "no waiter" or into "listening".
 
@@ -80,7 +80,7 @@ a wrong folder, so after the first 5 min it is "cannot tell", not an alert.
 | --- | --- | --- |
 | `FleetRunId`, `BootStartedUtc` | the coordinating launcher, passed explicitly | every row is "cannot tell" |
 | lanes (`agent`, `folder`) | the verified rosters, resolved by the caller | an entry with a bad name or no folder gets a "cannot tell" row; with no lanes at all the row says "cannot tell, no lanes given" |
-| `WorkByAgent`: `open_count`, `oldest_open_utc`, `turn_begun_utc`, `turn_completed_utc`, `turn_records_complete` | the shared wake state machine and the turn records | the row says "open work not known", and a missing waiter is a warning instead of an alert |
+| `WorkByAgent`: `open_count`, `oldest_open_utc`, `turn_begun_utc`, `turn_completed_utc`, `turn_records_complete` | optional external work record supplied with `-WakeWorkPath` | the row says "open work not known", and a missing waiter is a warning instead of an alert |
 | `ClosedOnPurpose` | the operator's own record that a lane is away | the lane is judged like any other |
 
 `turn_records_complete` is the producer's word that a missing turn time means "no turn was
@@ -179,7 +179,7 @@ The window reads two records and writes nothing:
 | Record | Written by | Content |
 | --- | --- | --- |
 | fleet record, `wd.wake-fleet.v1`, at most 64 KiB | the coordinating launcher, once per fleet start | `fleet_run_id` (1 to 128 printable characters without blanks), `boot_started_utc`, `lanes` (1 to 32 entries of `agent` and `folder`), optionally `closed_on_purpose` (agent names) and `index_publication` (see the index part below) |
-| work record, `wd.wake-work.v1`, at most 256 KiB | the shared wake state machine, replaced atomically | `written_utc` and `by_agent`: agent name to `open_count`, `oldest_open_utc`, `turn_begun_utc`, `turn_completed_utc`, `turn_records_complete` |
+| work record, `wd.wake-work.v1`, at most 256 KiB | optional external source; the launcher currently supplies no producer or path | `written_utc` and `by_agent`: agent name to `open_count`, `oldest_open_utc`, `turn_begun_utc`, `turn_completed_utc`, `turn_records_complete` |
 
 A fleet record that is missing, too large, malformed or of another schema gives the one row
 `WAKE cannot tell, <reason>`. A lane entry with a bad name or folder is passed on and gets the
@@ -208,18 +208,19 @@ a reply was written through it.
 
 A lane's waiter verifies a request through the wake index, and the index covers the log only
 up to a published point. So the row first says whether that point exists for this fleet
-start. The part is shown only when the fleet record carries
+start. The index state is shown when the fleet record carries
 `"index_publication": "wd.wake-index-state.v1"`; a fleet record without the member gives the
-row exactly as described above.
+ordinary guard row. A verified run-local canonical route takes precedence over index state.
 
 **Run and generation.** The launcher's private folder for one fleet start is named with the
-`fleet_run_id` and holds three things the window reads:
+`fleet_run_id` and holds the following records for the window:
 
 | File | Written by | Content |
 | --- | --- | --- |
 | `wake-fleet.json` | the launcher | the fleet record above |
 | `wake-log-generation.json` | the launcher, new for every fleet start | `generation`, 32 hex characters. It lives here and not beside the canonical log, where a generation file would make the Mind reads refuse. |
 | `wake-index/state.json` | the publisher (`tools/wd_wake_first_publication.py`), replaced atomically | schema `wd.wake-index-state.v1`: `fleet_run_id`, `generation`, `publisher_pid`, `state`, and with `ready` a `boundary` |
+| `wake-routing.json` | the Limited restore parent, once if canonical routing is selected | schema `wd.wake-routing.v1`, `fleet_run_id`, `log_generation`, `route=canonical` and the reason |
 
 A state record counts only when its schema, its `fleet_run_id` and its `generation` are those
 of this folder. A record of another run or generation, a record that is missing, too large
@@ -252,17 +253,47 @@ Cold builds on private copies of the roughly 230 MB log took up to 150 seconds.
 The parent allows 300 seconds for first publication. The child starts its acknowledgement
 timer after flushing the context and allows the publication budget plus the context handshake
 budget and 30 seconds for handoff. The ordinary lane handshake still defaults to 90 seconds.
-A failed publisher, failed handoff or readiness timeout leaves paired startup incomplete.
+A verified parent can also acknowledge canonical routing over the same authenticated channel.
+The child compares the exact fleet, context and generation records before continuing.
+A broken channel, invalid evidence, failed publisher or fleet stop aborts the affected startup.
+
+**Canonical routing and rollback.** For a paired restore, pass `-Auto -CanonicalWake` to
+the fleet wrapper to select the canonical bridge readers without starting or retiring an
+index publisher. A direct elevated restore also uses canonical readers. It does not create
+optional wake records or start a publisher. The Limited parent owns optional publication.
+With indexed mode selected, a busy owner or an unresolved retirement can select canonical
+routing for the new run. An owned, live publisher still building at its first-publication
+deadline, or building again at the supervisor recheck, can also select this route after
+the lifecycle and stop checks pass. The run record names the reason: `operator_selected`,
+`publisher_busy`, `retirement_pending`, `publication_timeout` or `readiness_lost`.
+An unrelated or unverifiable publisher is never adopted or killed to obtain a fallback.
+
+An indexed watcher that loses optional coverage continues from the same verified cursor
+and retains its lane lease and fleet stop marker. The reader retries an oversized first
+complete row once from that cursor, up to 8 MiB. A row above that limit leaves the cursor
+in place and reports the error. A watcher can issue a canonical hint before the first
+index publication. Request and reply validation still use the pinned bridge procedures.
+
+Switching readers does not cancel the fleet. If a valid slow publisher remains owned,
+the next indexed restore uses the usual retirement protocol. For an authorized bundle
+rollback, request orderly stop with `Request-WdWakeWaiterStop` for the verified original
+run directory and fleet ID, then verify the matching publisher has stopped or the
+retirement protocol has established prior-boot proof before restoring the previous
+bundle. An unresolved owner stays pending. Reverting a Git commit alone cannot stop a
+running publisher.
 
 **Recovery after a Windows restart.** The publisher owner record stores the machine GUID
-and kernel boot identifier. On a fresh restore the parent requests a stop for the previous
-run and checks its generation and state identity. A matching host and a different boot
+and kernel boot identifier. On a fresh restore the parent checks the previous run's generation
+and state identity and requests its scoped stop when the records are present. A matching host and a different boot
 identifier establish `previous_boot`: processes from the earlier boot have ended.
 Elapsed time and PID reuse alone cannot establish this. For the same boot, a foreign host,
 or unavailable boot identity, the parent still needs the ordinary retirement evidence.
 When an older ownership record lacks boot identity and retirement cannot be proved, the
 parent records its first boot observation under the owner lock and reports `retirement_pending`.
 A subsequent restore can use a later observed boot change on that host to clear the record.
+If cleanup removed the prior run directory or its generation file, an unchanged, timestamped
+owner record from that earlier boot can still establish retirement. A contradictory surviving
+record or an unverifiable path still blocks the handoff.
 
 The publisher checks the log for changes and publishes a new boundary when it grows or
 changes identity. During publication the state is `building`. A partial final row yields

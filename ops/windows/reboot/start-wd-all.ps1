@@ -28,6 +28,7 @@ param(
   [int] $HandshakeTimeoutSeconds = 90,
   [switch] $SkipCliUpdate,
   [switch] $NoBridgeConversation,
+  [switch] $CanonicalWake,
   [switch] $SupervisorOff,
   [switch] $Apply,
   [switch] $DryRun
@@ -109,7 +110,8 @@ function Initialize-WdFleetWakeGeneration {
     [Parameter(Mandatory)] [string] $LogDirectory,
     [object[]] $SupervisedLaneStates,
     [hashtable] $AttestationPaths,
-    [hashtable] $RestoreChannel
+    [hashtable] $RestoreChannel,
+    [switch] $CanonicalWake
   )
 
   # The waiter library imports the guard next to it. Keep both verified files
@@ -117,20 +119,14 @@ function Initialize-WdFleetWakeGeneration {
   $streams = [Collections.Generic.List[IO.FileStream]]::new()
   $sha = [Security.Cryptography.SHA256]::Create()
   try {
-    $libraries = @('tools-bootstrap/tools/wd_wake_guard.ps1',
-      'tools-bootstrap/tools/wd_wake_waiter_lease.ps1', 'WdWorkerLanes.ps1')
-    $prepareWatchers = $PSBoundParameters.ContainsKey('SupervisedLaneStates')
-    if ($prepareWatchers) {
-      $libraries += 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1'
+    if (!$RestoreChannel -or $RestoreChannel.RunId -cne [IO.Path]::GetFileName($HandshakeDirectory)) {
+      throw 'Restore channel requires the matching paired fleet run'
     }
-    if ($RestoreChannel) {
-      if (!$prepareWatchers -or $RestoreChannel.RunId -cne [IO.Path]::GetFileName($HandshakeDirectory)) {
-        throw 'Restore channel requires the matching paired fleet run'
-      }
-      $monitorRelative = 'tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1'
-      $libraries += 'WdWakeRestoreChannel.ps1', 'tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1',
-        'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1', $monitorRelative
-    }
+    $monitorRelative = 'tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1'
+    $libraries = @('tools-bootstrap/tools/wd_wake_guard.ps1', 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1',
+      'WdWorkerLanes.ps1', 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1',
+      'WdWakeRestoreChannel.ps1', 'tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1',
+      'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1', $monitorRelative)
     foreach ($relative in $libraries) {
       $pin = $FilePins.PSObject.Properties[$relative]
       if ($null -eq $pin -or [string]$pin.Value -cnotmatch '^[0-9A-Fa-f]{64}$') {
@@ -154,133 +150,119 @@ function Initialize-WdFleetWakeGeneration {
     }
     $fleetRecord = [ordered]@{
       schema = 'wd.wake-fleet.v1'
-      index_publication = 'wd.wake-index-state.v1'
       fleet_run_id = [IO.Path]::GetFileName($HandshakeDirectory)
       boot_started_utc = $BootStartedUtc.ToUniversalTime().ToString('o')
       lanes = @(foreach ($lane in $lanes) {
         [ordered]@{ agent = $lane.agent; folder = [IO.Path]::Combine($lane.worktree, '.codex-audit') }
       })
     }
-    if ($RestoreChannel) {
-      . (Join-Path $BundleRoot 'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1')
-      $logPath = Join-Path $LogDirectory 'events.jsonl'
-      $baseline = Read-BridgeEventTail -Path $logPath -MaxLines 1
-      $startupCursor = $baseline.candidate_cursor
-      if ($baseline.status -ceq 'IDLE' -and $baseline.reason -ceq 'no_rows' -and !$startupCursor) {
-        # The first row is still being written. Preserve offset zero even if a
-        # newline arrives between the tail read and identification of the file.
-        $first = Read-BridgeEventDelta -Path $logPath -Cursor $null -MaxRows 1
-        if ($first.status -in 'IDLE','OK' -and $first.candidate_cursor) {
-          $startupCursor = New-BridgeLogCandidateCursor -Offset 0 -FileIdentity $first.candidate_cursor.file_identity `
-            -Generation $first.candidate_cursor.generation
-        }
+    if (!$CanonicalWake) { $fleetRecord['index_publication'] = 'wd.wake-index-state.v1' }
+    . (Join-Path $BundleRoot 'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1')
+    $logPath = Join-Path $LogDirectory 'events.jsonl'
+    $baseline = Read-BridgeEventTail -Path $logPath -MaxLines 1
+    $startupCursor = $baseline.candidate_cursor
+    if ($baseline.status -ceq 'IDLE' -and $baseline.reason -ceq 'no_rows' -and !$startupCursor) {
+      # The first row is still being written. Preserve offset zero even if a
+      # newline arrives between the tail read and identification of the file.
+      $first = Read-BridgeEventDelta -Path $logPath -Cursor $null -MaxRows 1
+      if ($first.status -in 'IDLE','OK' -and $first.candidate_cursor) {
+        $startupCursor = New-BridgeLogCandidateCursor -Offset 0 -FileIdentity $first.candidate_cursor.file_identity `
+          -Generation $first.candidate_cursor.generation
       }
-      if ($baseline.status -notin 'OK','IDLE' -or !$startupCursor) {
-        throw "Cannot establish a complete, identity-bound fleet startup cursor: $($baseline.reason)"
-      }
-      $fleetRecord.startup_cursor = $startupCursor
     }
+    if ($baseline.status -notin 'OK','IDLE' -or !$startupCursor) {
+      throw "Cannot establish a complete, identity-bound fleet startup cursor: $($baseline.reason)"
+    }
+    $fleetRecord.startup_cursor = $startupCursor
     $generation = [guid]::NewGuid().ToString('N')
-    if ($prepareWatchers) {
-      . (Join-Path $BundleRoot 'WdSupervisedWatcherReservations.ps1')
-      . (Join-Path $BundleRoot 'WdBridgeLimitedBootstrap.ps1')
-      $retained = @()
-      $plans = @(foreach ($state in $SupervisedLaneStates) {
-        $lane = $state.lane
-        if ($lane.agent -cnotin @('claude-rco-1', 'claude-rco-2', 'fable-5')) { continue }
-        $session = $fleetRecord.fleet_run_id
-        $mode = 'planned'
-        if ($state.live.Count -gt 0) {
-          $observed = $state.live[0]
-          if ($state.live.Count -ne 1 -or -not (Test-LaneGenerationAttestation -Lane $lane -Process $observed @AttestationPaths)) {
-            throw "Cannot reserve retained watcher for $($lane.agent) without a unique attested launcher"
-          }
-          $process = Get-Process -Id $observed.ProcessId -ErrorAction Stop
-          try {
-            $started = $process.StartTime.ToUniversalTime()
-            # CIM creation times omit the last (100 ns) digit.
-            $ticks = $started.Ticks - $observed.CreationDate.ToUniversalTime().Ticks
-            if ($ticks -lt 0 -or $ticks -gt 9) { throw "Retained launcher PID changed for $($lane.agent)" }
-          } finally { $process.Dispose() }
-          $mode = 'retained'
-          $session = Get-NamedCommandLineArgumentValue -CommandLine $observed.CommandLine -Name 'RunId'
-          $retained += [pscustomobject]@{agent=$lane.agent; agent_uuid=$lane.agent_uuid; session_id=$session
-            pid=[int]$observed.ProcessId; process_start_utc=([datetimeoffset]$started).ToString('o')}
+    . (Join-Path $BundleRoot 'WdSupervisedWatcherReservations.ps1')
+    . (Join-Path $BundleRoot 'WdBridgeLimitedBootstrap.ps1')
+    $retained = @()
+    $plans = @(foreach ($state in $SupervisedLaneStates) {
+      $lane = $state.lane
+      if ($lane.agent -cnotin @('claude-rco-1', 'claude-rco-2', 'fable-5')) { continue }
+      $session = $fleetRecord.fleet_run_id
+      $mode = 'planned'
+      if ($state.live.Count -gt 0) {
+        $observed = $state.live[0]
+        if ($state.live.Count -ne 1 -or -not (Test-LaneGenerationAttestation -Lane $lane -Process $observed @AttestationPaths)) {
+          throw "Cannot reserve retained watcher for $($lane.agent) without a unique attested launcher"
         }
-        [pscustomobject]@{agent=$lane.agent; agent_uuid=$lane.agent_uuid; mode=$mode; session_id=$session}
-      })
-      $reservations = @(Get-WdSupervisedWatcherReservations -FleetRunId $fleetRecord.fleet_run_id `
-        -LogGeneration $generation -InteractivePlans $plans -RetainedEvidence $retained)
-      if ($RestoreChannel) {
-        $nativeMonitorAgents = @()
-        $monitor = Get-Command -Name (Join-Path $BundleRoot $monitorRelative) -CommandType ExternalScript -ErrorAction Stop
-        $wakeParameters = 'WakeFleetDirectory','WakeLaneDirectory','WakeFleetRunId',
-          'WakeLogGeneration','WakeSessionGeneration','WakeFleetRecordSha256'
-        if (@($wakeParameters | Where-Object { !$monitor.Parameters.ContainsKey($_) }).Count -eq 0) {
-          foreach ($plan in $plans) {
-            if ($plan.mode -cne 'planned') { continue }
-            $registered = @($fleetRecord.lanes | Where-Object { $_.agent -ceq $plan.agent })
-            if ($registered.Count -ne 1) { throw "Missing native Monitor registration for $($plan.agent)" }
-            $registered[0]['wake_owner'] = 'native_monitor'
-            $nativeMonitorAgents += $plan.agent
-          }
-        } else {
-          Write-Warning 'Packaged Monitor lacks pinned cursor support. Claude lanes retain supervised watchers.'
+        $process = Get-Process -Id $observed.ProcessId -ErrorAction Stop
+        try {
+          $started = $process.StartTime.ToUniversalTime()
+          # CIM creation times omit the last (100 ns) digit.
+          $ticks = $started.Ticks - $observed.CreationDate.ToUniversalTime().Ticks
+          if ($ticks -lt 0 -or $ticks -gt 9) { throw "Retained launcher PID changed for $($lane.agent)" }
+        } finally { $process.Dispose() }
+        $mode = 'retained'
+        $session = Get-NamedCommandLineArgumentValue -CommandLine $observed.CommandLine -Name 'RunId'
+        $retained += [pscustomobject]@{agent=$lane.agent; agent_uuid=$lane.agent_uuid; session_id=$session
+          pid=[int]$observed.ProcessId; process_start_utc=([datetimeoffset]$started).ToString('o')}
+      }
+      [pscustomobject]@{agent=$lane.agent; agent_uuid=$lane.agent_uuid; mode=$mode; session_id=$session}
+    })
+    $reservations = @(Get-WdSupervisedWatcherReservations -FleetRunId $fleetRecord.fleet_run_id `
+      -LogGeneration $generation -InteractivePlans $plans -RetainedEvidence $retained)
+    if (!$CanonicalWake) {
+      $nativeMonitorAgents = @()
+      $monitor = Get-Command -Name (Join-Path $BundleRoot $monitorRelative) -CommandType ExternalScript -ErrorAction Stop
+      $wakeParameters = 'WakeFleetDirectory','WakeLaneDirectory','WakeFleetRunId',
+        'WakeLogGeneration','WakeSessionGeneration','WakeFleetRecordSha256'
+      if (@($wakeParameters | Where-Object { !$monitor.Parameters.ContainsKey($_) }).Count -eq 0) {
+        foreach ($plan in $plans) {
+          if ($plan.mode -cne 'planned') { continue }
+          $registered = @($fleetRecord.lanes | Where-Object { $_.agent -ceq $plan.agent })
+          if ($registered.Count -ne 1) { throw "Missing native Monitor registration for $($plan.agent)" }
+          $registered[0]['wake_owner'] = 'native_monitor'
+          $nativeMonitorAgents += $plan.agent
         }
+      } else {
+        Write-Warning 'Packaged Monitor lacks pinned cursor support. Claude lanes retain supervised watchers.'
       }
     }
     [void](Assert-WdFleetPathWithoutReparse -Path $HandshakeDirectory `
       -TrustedRoot ([IO.Path]::GetPathRoot($HandshakeDirectory)) -ExpectedType Directory -AllowMissing)
     $bytes = [Text.Encoding]::UTF8.GetBytes(($fleetRecord | ConvertTo-Json -Compress -Depth 4))
-    if ($RestoreChannel) {
-      # Paired restore: the Limited parent owns every write in the run directory.
-      # This elevated child builds the same records and sends them over the
-      # checked channel; the parent writes them before it starts the publisher.
-      if ([IO.Path]::GetFullPath($HandshakeDirectory).TrimEnd([char]92) -ieq [IO.Path]::GetFullPath($LogDirectory).TrimEnd([char]92)) {
-        throw 'Wake generation requires a separate directory'
+    # Paired restore: the Limited parent owns every write in the run directory.
+    # This elevated child builds the same records and sends them over the
+    # checked channel; the parent writes them before it starts the publisher.
+    if ([IO.Path]::GetFullPath($HandshakeDirectory).TrimEnd([char]92) -ieq [IO.Path]::GetFullPath($LogDirectory).TrimEnd([char]92)) {
+      throw 'Wake generation requires a separate directory'
+    }
+    $generationBytes = [Text.Encoding]::ASCII.GetBytes(('{"generation":"' + $generation + '"}'))
+    $fleetHash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+    $context = New-WdSupervisedWatcherContext -EnableIndexedWake -FleetDirectory $HandshakeDirectory `
+      -FleetRunId $fleetRecord.fleet_run_id -FleetRecordSha256 $fleetHash -LogGeneration $generation `
+      -WatcherSessions $reservations -FleetRecordBytes $bytes -LogGenerationRecordBytes $generationBytes
+    . (Join-Path $BundleRoot 'WdWakeRestoreChannel.ps1')
+    $route = Send-WdWakeRestoreContext -Name $RestoreChannel.Name -ParentProcessId $RestoreChannel.ParentProcessId `
+      -ContextSha256 $context.WakeWatcherContextSha256 -LogGenerationRecord $generationBytes -FleetRecord $bytes `
+      -WatcherContext $context.WakeWatcherContextBytes -TimeoutMilliseconds $RestoreChannel.TimeoutMilliseconds `
+      -ReadyFrameTimeoutMilliseconds $RestoreChannel.ReadyFrameTimeoutMilliseconds -ReturnRoute
+    # The parent acknowledged readiness. Read only: the records it wrote must be the ones sent.
+    foreach ($record in @(
+        @{Name='wake-log-generation.json'; Bytes=$generationBytes}, @{Name='wake-fleet.json'; Bytes=$bytes},
+        @{Name='wake-supervised-watchers.json'; Bytes=$context.WakeWatcherContextBytes})) {
+      $path = Join-Path $HandshakeDirectory $record.Name
+      if ([IO.File]::GetAttributes($path) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
+        throw "Paired parent did not write an ordinary $($record.Name)"
       }
-      $generationBytes = [Text.Encoding]::ASCII.GetBytes(('{"generation":"' + $generation + '"}'))
-      $fleetHash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
-      $context = New-WdSupervisedWatcherContext -EnableIndexedWake -FleetDirectory $HandshakeDirectory `
-        -FleetRunId $fleetRecord.fleet_run_id -FleetRecordSha256 $fleetHash -LogGeneration $generation `
-        -WatcherSessions $reservations -FleetRecordBytes $bytes -LogGenerationRecordBytes $generationBytes
-      . (Join-Path $BundleRoot 'WdWakeRestoreChannel.ps1')
-      Send-WdWakeRestoreContext -Name $RestoreChannel.Name -ParentProcessId $RestoreChannel.ParentProcessId `
-        -ContextSha256 $context.WakeWatcherContextSha256 -LogGenerationRecord $generationBytes -FleetRecord $bytes `
-        -WatcherContext $context.WakeWatcherContextBytes -TimeoutMilliseconds $RestoreChannel.TimeoutMilliseconds `
-        -ReadyFrameTimeoutMilliseconds $RestoreChannel.ReadyFrameTimeoutMilliseconds
-      # The parent acknowledged readiness. Read only: the records it wrote must be the ones sent.
-      foreach ($record in @(
-          @{Name='wake-log-generation.json'; Bytes=$generationBytes}, @{Name='wake-fleet.json'; Bytes=$bytes},
-          @{Name='wake-supervised-watchers.json'; Bytes=$context.WakeWatcherContextBytes})) {
-        $path = Join-Path $HandshakeDirectory $record.Name
-        if ([IO.File]::GetAttributes($path) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
-          throw "Paired parent did not write an ordinary $($record.Name)"
+      $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+      try {
+        $expected = [BitConverter]::ToString($sha.ComputeHash($record.Bytes))
+        if ($stream.Length -ne $record.Bytes.Length -or [BitConverter]::ToString($sha.ComputeHash($stream)) -cne $expected) {
+          throw "Paired parent wrote a different $($record.Name)"
         }
-        $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
-        try {
-          $expected = [BitConverter]::ToString($sha.ComputeHash($record.Bytes))
-          if ($stream.Length -ne $record.Bytes.Length -or [BitConverter]::ToString($sha.ComputeHash($stream)) -cne $expected) {
-            throw "Paired parent wrote a different $($record.Name)"
-          }
-        } finally { $stream.Dispose() }
-      }
-      return @{FleetRecordSha256=$fleetHash; LogGeneration=$generation; NativeMonitorAgents=$nativeMonitorAgents}
+      } finally { $stream.Dispose() }
     }
-    [void](New-Item -ItemType Directory -Path $HandshakeDirectory -ErrorAction Stop)
-    [void](Initialize-WdWakeLogGeneration -Directory $HandshakeDirectory `
-      -LogDirectory $LogDirectory -Generation $generation)
-    $temp = Join-Path $HandshakeDirectory ([IO.Path]::GetRandomFileName())
-    try {
-      [IO.File]::WriteAllBytes($temp, $bytes)
-      [IO.File]::Move($temp, (Join-Path $HandshakeDirectory 'wake-fleet.json'))
-    } finally { [IO.File]::Delete($temp) }
-    if ($prepareWatchers) {
-      $fleetHash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
-      $context = New-WdSupervisedWatcherContext -EnableIndexedWake -FleetDirectory $HandshakeDirectory `
-        -FleetRunId $fleetRecord.fleet_run_id -FleetRecordSha256 $fleetHash -LogGeneration $generation `
-        -WatcherSessions $reservations
+    if ($route -ceq 'canonical') {
+      $stop = @{StopPath=(Get-WdWakeWaiterStopPath $HandshakeDirectory $fleetRecord.fleet_run_id)}
+      if (Test-WdWakeWaiterStop $stop) { throw 'Fleet stop requested before canonical launch' }
+      return
     }
+    if ($route -cne 'indexed' -or $CanonicalWake) { throw 'Unexpected paired wake route' }
+    return @{FleetRecordSha256=$fleetHash; LogGeneration=$generation; NativeMonitorAgents=$nativeMonitorAgents}
   } finally {
     foreach ($stream in $streams) { $stream.Dispose() }
     $sha.Dispose()
@@ -3933,15 +3915,20 @@ try {
     }
   }
 
-  $watcherPlan = @{}
+  $nativeWakePins = $null
+  $conversationWake = @{}
   if ($wdLimitedOwnsPublisher) {
-    $watcherPlan = @{SupervisedLaneStates=$laneStates; AttestationPaths=$laneAttestationPaths}
-    if ($wdRestoreChannel) { $watcherPlan.RestoreChannel = $wdRestoreChannel }
+    if (!$wdRestoreChannel) { throw 'Paired restore requires the authenticated Limited parent channel' }
+    $nativeWakePins =
+      Initialize-WdFleetWakeGeneration -BundleRoot $PSScriptRoot -FilePins $deploymentAnchor.files `
+        -ExpectedManifestHash $bundleManifestAnchor -BootStartedUtc $fleetBootStartedUtc `
+        -HandshakeDirectory $handshakeDirectory -LogDirectory (Split-Path -Parent $bridgeSafetyBaseline.canonical.path) `
+        -SupervisedLaneStates $laneStates -AttestationPaths $laneAttestationPaths `
+        -RestoreChannel $wdRestoreChannel -CanonicalWake:$CanonicalWake
+    $conversationWake = @{WakeFleetPath=(Join-Path $handshakeDirectory 'wake-fleet.json')}
+  } else {
+    Write-Host 'Direct restore uses canonical wake routing. Optional index publication runs only under the Limited parent.'
   }
-  $nativeWakePins =
-    Initialize-WdFleetWakeGeneration -BundleRoot $PSScriptRoot -FilePins $deploymentAnchor.files `
-      -ExpectedManifestHash $bundleManifestAnchor -BootStartedUtc $fleetBootStartedUtc `
-      -HandshakeDirectory $handshakeDirectory -LogDirectory (Split-Path -Parent $bridgeSafetyBaseline.canonical.path) @watcherPlan
   if (-not $NoBridgeConversation) {
     try {
       $conversationProcess = Start-WdBridgeConversationWindow `
@@ -3949,37 +3936,10 @@ try {
         -ViewerPath (Join-Path $PSScriptRoot 'Show-WdBridgeConversation.ps1') `
         -ReaderPath (Join-Path $PSScriptRoot 'tools-bootstrap\.agent-bridge\bin\BridgeIncrementalReader.ps1') `
         -RuntimeRoot ([string]$manifest.runtime_root) `
-        -WakeFleetPath (Join-Path $handshakeDirectory 'wake-fleet.json')
+        @conversationWake
       Write-Host ("  Bridge conversation window: viewer requested PID {0}; read-only, restore still in progress" -f $conversationProcess.Id)
     } catch {
       Write-Warning ("Conversation window could not open; restore is not yet verified: {0}" -f $_.Exception.Message)
-    }
-  }
-  if ($wdLimitedOwnsPublisher) {
-    Write-Host 'The Limited wrapper owns the wake publisher for this restore.'
-  } else {
-    # Direct Apply publishes once, after the viewer can open and before starting any lane.
-    Write-Host 'Building the first wake index for this fleet run...'
-    try {
-      $global:LASTEXITCODE = 1
-      $wakePublication = @(& (Join-Path $PSScriptRoot 'Invoke-WdBridgePython.ps1') `
-        -Tool 'tools/wd_wake_first_publication.py' -VerifyPackage `
-        --run-directory $handshakeDirectory --log $bridgeSafetyBaseline.canonical.path)
-      if ($global:LASTEXITCODE -ne 0 -or $wakePublication.Count -ne 1) {
-        throw "First publication exited with code $global:LASTEXITCODE"
-      }
-      $wakeReady = $wakePublication[0] | ConvertFrom-Json -ErrorAction Stop
-      if ($wakeReady -isnot [pscustomobject] -or $wakeReady.schema -isnot [string] -or
-          $wakeReady.state -isnot [string] -or $wakeReady.fleet_run_id -isnot [string] -or
-          $wakeReady.generation -isnot [string] -or $wakeReady.generation -cnotmatch '\A[0-9a-f]{32}\z' -or
-          $wakeReady.boundary.log.generation -isnot [string] -or
-          $wakeReady.schema -cne 'wd.wake-index-state.v1' -or $wakeReady.state -cne 'ready' -or
-          $wakeReady.fleet_run_id -cne $RunId -or !$wakeReady.boundary -or
-          $wakeReady.boundary.log.generation -cne $wakeReady.generation) {
-        throw 'First publication returned an unexpected boundary'
-      }
-    } catch {
-      Write-Warning ("Wake index unavailable for this run: {0}" -f $_.Exception.Message)
     }
   }
   # Console containment -Apply disables and stops the legacy merge-driver loop and rewrites two task

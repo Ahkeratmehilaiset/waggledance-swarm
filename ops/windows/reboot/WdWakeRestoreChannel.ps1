@@ -198,11 +198,31 @@ function Receive-WdWakeRestoreChildContext {
 }
 
 function Confirm-WdWakeRestoreReady {
-    param([Parameter(Mandatory)] $Channel)
+    param([Parameter(Mandatory)] $Channel, [switch] $CanonicalWake)
     if (!$Channel.Received) { throw 'Receive the verified restore context before confirming readiness' }
-    $Channel.Pipe.WriteByte(1)
+    $Channel.Pipe.WriteByte($(if ($CanonicalWake) { 3 } else { 1 }))
     $Channel.Pipe.Flush()
     $Channel.Received = $false
+}
+
+function Write-WdWakeCanonicalRoute {
+    param([Parameter(Mandatory)][string] $FleetDirectory,
+        [Parameter(Mandatory)][ValidatePattern('\A[A-Za-z0-9._-]{1,128}\z')][string] $FleetRunId,
+        [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{32}\z')][string] $LogGeneration,
+        [Parameter(Mandatory)][ValidateSet('operator_selected','publisher_busy','retirement_pending','publication_timeout','readiness_lost')][string] $Reason)
+    $directory = [IO.Path]::GetFullPath($FleetDirectory)
+    if ([IO.Path]::GetFileName($directory) -cne $FleetRunId) { throw 'Routing status belongs to another run' }
+    Assert-WdWakeRestoreDirectory -Path $directory
+    $status = [ordered]@{schema='wd.wake-routing.v1'; fleet_run_id=$FleetRunId; log_generation=$LogGeneration
+        route='canonical'; reason=$Reason}
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($status | ConvertTo-Json -Compress))
+    $temp = Join-Path $directory ([IO.Path]::GetRandomFileName())
+    $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+    try {
+        try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) }
+        finally { $stream.Dispose() }
+        [IO.File]::Move($temp, (Join-Path $directory 'wake-routing.json'))
+    } finally { [IO.File]::Delete($temp) }
 }
 
 function Send-WdWakeRestoreContext {
@@ -213,7 +233,8 @@ function Send-WdWakeRestoreContext {
         [Parameter(Mandatory)][byte[]] $FleetRecord,
         [Parameter(Mandatory)][byte[]] $WatcherContext,
         [ValidateRange(1,600000)][int] $TimeoutMilliseconds = 90000,
-        [ValidateRange(1,900000)][int] $ReadyFrameTimeoutMilliseconds = $TimeoutMilliseconds)
+        [ValidateRange(1,900000)][int] $ReadyFrameTimeoutMilliseconds = $TimeoutMilliseconds,
+        [switch] $ReturnRoute)
     $records = @(,$LogGenerationRecord) + @(,$FleetRecord) + @(,$WatcherContext)
     $limits = Get-WdWakeRestoreRecordLimits
     for ($i = 0; $i -lt 3; $i++) {
@@ -235,6 +256,10 @@ function Send-WdWakeRestoreContext {
         $pipe.Flush()
         if ($PSBoundParameters.ContainsKey('ReadyFrameTimeoutMilliseconds')) { $clock.Restart() }
         $ready = Read-WdWakeRestoreFrame $pipe 1 $clock $ReadyFrameTimeoutMilliseconds
-        if ($ready[0] -ne 1) {throw 'Restore peer supplied an invalid readiness byte'}
+        if ($ready[0] -eq 1) {
+            if ($ReturnRoute) { return 'indexed' }
+        } elseif ($ready[0] -eq 3 -and $ReturnRoute) {
+            return 'canonical'
+        } else { throw 'Restore peer supplied an invalid readiness byte' }
     } finally { $pipe.Dispose() }
 }

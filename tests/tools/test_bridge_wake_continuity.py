@@ -63,6 +63,7 @@ def indexed_watcher(tmp_path):
         "if ($args[0] -cne 'tools/wd_wake_dispatch_read.py') { throw 'Unexpected test tool' }\n"
         "$dispatch = @($args | Select-Object -Skip 1)\n"
         "$wire = & $env:FIXTURE_PYTHON -B $env:FIXTURE_DISPATCH @dispatch\n"
+        "if ($env:FIXTURE_MALFORMED_REPLY) { Write-Output '{'; return }\n"
         "if ($env:FIXTURE_STOP_AFTER_READ -and $LASTEXITCODE -eq 0) { [IO.File]::WriteAllText($env:FIXTURE_STOP_AFTER_READ, '') }\n"
         "if (($env:FIXTURE_ROW_OFFSET -or $env:FIXTURE_FALSE_CLOSURE) -and $LASTEXITCODE -eq 0) {\n"
         "    $options = @{}\n"
@@ -128,6 +129,63 @@ def indexed_watcher(tmp_path):
     return options, environment, log, fleet, lane, ready, runtime / f'wake_{agent}'
 
 
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('publication', ['malformed', 'stopped', 'missing', 'after-ready', 'oversize'])
+def test_optional_index_keeps_one_watcher_and_one_delivery(ps, indexed_watcher, publication):
+    from tools.wd_wake_offline_index import MAX_ROW_BYTES
+
+    options, env, log, fleet, lane, ready, marker = indexed_watcher
+    state = fleet / 'wake-index/state.json'
+    record = json.loads(state.read_bytes())
+    boundary = record['boundary']['log']
+    fleet_file = fleet / 'wake-fleet.json'
+    fleet_record = json.loads(fleet_file.read_bytes())
+    fleet_record.update(index_publication='wd.wake-index-state.v1',
+                        startup_cursor=dict(offset=boundary['offset'], file_identity=boundary['file_identity'],
+                                            generation=None))
+    fleet_file.write_text(json.dumps(fleet_record), encoding='ascii')
+    del options[options.index('-StartLineCount'):options.index('-StartLineCount') + 2]
+    options += ['-WakeFleetRecordSha256', hashlib.sha256(fleet_file.read_bytes()).hexdigest(),
+                '-WakeReadBudgetMilliseconds', '100']
+    options[options.index('-MaxIterations') + 1] = '3'
+    prefix, row = log.read_bytes().splitlines(keepends=True)
+    if publication == 'after-ready':
+        log.write_bytes(prefix)
+        options[options.index('-PollIntervalMs') + 1] = '300'
+    elif publication == 'oversize':
+        log.write_bytes(prefix + b' ' * MAX_ROW_BYTES + row)
+    elif publication == 'missing':
+        state.unlink()
+    elif publication == 'stopped':
+        record.update(state='stopped')
+        record.pop('boundary')
+        state.write_text(json.dumps(record), encoding='ascii')
+    else:
+        state.write_bytes(b'{"unfinished":')
+    with subprocess.Popen([ps, *options], env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as process:
+        if publication == 'after-ready':
+            deadline = time.monotonic() + 15
+            while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready.exists()
+            state.write_bytes(b'{"unfinished":')
+            with log.open('ab') as stream:
+                stream.write(row)
+        stdout, stderr = process.communicate(timeout=25)
+    assert process.returncode == 0, stdout + stderr
+    assert ready.exists() and 'canonical wake observation' in stdout + stderr
+    observed = json.loads(marker.read_text(encoding='utf-8-sig'))
+    assert observed['authority_effect'] == 'none'
+    assert [request['request_id'] for request in observed['requests']] == ['request-exact']
+    final = json.loads((lane / 'wake-waiter-lease.json').read_bytes())
+    assert final['state'] == 'ended' and final['cursor']['offset'] == log.stat().st_size
+    marker.unlink()
+    assert subprocess.run([ps, *options], env=env, capture_output=True, timeout=25).returncode == 0
+    assert not marker.exists()
+
+
 def _advance_indexed_watcher(fleet, log):
     from tools.wd_wake_first_publication import _write_state
     from tools.wd_wake_offline_index import publish
@@ -151,6 +209,7 @@ def test_cold_watcher_retains_baseline_until_first_publication(ps, indexed_watch
     options = list(options)
     start_arg = options.index('-StartLineCount')
     del options[start_arg:start_arg + 2]
+    options[options.index('-PollIntervalMs') + 1] = '300'
     first_row, request = log.read_bytes().splitlines(keepends=True)
     log.write_bytes(first_row)
     fleet_path = fleet / 'wake-fleet.json'
@@ -167,9 +226,9 @@ def test_cold_watcher_retains_baseline_until_first_publication(ps, indexed_watch
         try:
             lease = lane / 'wake-waiter-lease.json'
             until = time.monotonic() + 10
-            while not lease.exists() and process.poll() is None and time.monotonic() < until:
+            while not ready.exists() and process.poll() is None and time.monotonic() < until:
                 time.sleep(0.02)
-            assert lease.exists() and not ready.exists()
+            assert lease.exists() and ready.exists()
             baseline = json.loads(lease.read_bytes())['cursor']
             assert baseline and baseline['offset'] == len(first_row)
             with log.open('ab') as stream:
@@ -188,7 +247,7 @@ def test_cold_watcher_retains_baseline_until_first_publication(ps, indexed_watch
                 process.wait(timeout=5)
     if change_generation:
         assert process.returncode != 0 and 'does not belong to this fleet run' in (stdout + stderr)
-        assert not ready.exists() and not marker.exists()
+        assert ready.exists() and not marker.exists()
     else:
         assert process.returncode == 0, stdout + stderr
         assert ready.exists()
@@ -297,12 +356,14 @@ if (!(Test-BridgeSameIndexedRequest $indexed $retry)) { throw 'Transport-only re
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows indexed wake watcher')
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
-@pytest.mark.parametrize('case', ['repost', 'follow-nudge', 'changed-nonce', 'changed-message'])
+@pytest.mark.parametrize('case', ['identical', 'repost', 'follow-nudge', 'changed-nonce', 'changed-message'])
 def test_indexed_watcher_request_identity(ps, indexed_watcher, case):
     options, environment, log, fleet, _, _, marker = indexed_watcher
     original = json.loads(log.read_bytes().splitlines()[-1])
     event = {**original, 'ts_utc': '2026-12-03T11:00:01Z'}
-    if case == 'follow-nudge':
+    if case == 'identical':
+        event = original
+    elif case == 'follow-nudge':
         event.update(type='wake_request', task_id='bridge-follow-nudge-fixture', status='open',
                      request_id='reminder', request_digest='b' * 64)
     elif case == 'changed-nonce':
@@ -316,7 +377,14 @@ def test_indexed_watcher_request_identity(ps, indexed_watcher, case):
     assert observed.returncode == 0, observed.stderr
     observation = json.loads(marker.read_text(encoding='utf-8-sig'))
     assert observation['authority_effect'] == 'none'
-    assert original['request_id'] in [item['request_id'] for item in observation['requests']]
+    ids = [item['request_id'] for item in observation['requests']]
+    if case == 'identical':
+        assert ids == [original['request_id']]
+    elif case == 'follow-nudge':
+        assert ids == ['reminder', original['request_id']]
+    else:
+        # A fresh transport row, including a correction, gets its own observation.
+        assert ids == [original['request_id'], original['request_id']]
     if case in {'changed-nonce', 'changed-message'}:
         assert 'canonical request ID is ambiguous' in observed.stdout + observed.stderr
 
@@ -379,6 +447,7 @@ def test_indexed_watcher_holds_unverified_requests(ps, indexed_watcher, case, er
     ('negative-offset', 'Invalid indexed request byte span'),
     ('false-closure', 'conflicts with the canonical request'),
     ('bad-digest', 'Invalid canonical wake request binding'),
+    ('malformed-reply', 'Malformed indexed reader JSON'),
 ])
 def test_indexed_watcher_wakes_from_canonical_row_on_lookup_failure(ps, indexed_watcher, case, error):
     options, environment, log, fleet, _, _, marker = indexed_watcher
@@ -389,6 +458,8 @@ def test_indexed_watcher_wakes_from_canonical_row_on_lookup_failure(ps, indexed_
         log.write_bytes(prefix + b'\n' + json.dumps(request).encode('ascii') + b'\n')
     elif case == 'false-closure':
         environment['FIXTURE_FALSE_CLOSURE'] = '1'
+    elif case == 'malformed-reply':
+        environment['FIXTURE_MALFORMED_REPLY'] = '1'
     else:
         environment['FIXTURE_ROW_OFFSET'] = str(log.stat().st_size if case == 'past-cover' else -1)
     _advance_indexed_watcher(fleet, log)

@@ -50,6 +50,8 @@
 #   recorded   the record says retired
 #   previous_boot  this owner was written or witnessed on a different Windows kernel boot
 #              of the same host. Even an unrecorded child cannot survive that transition.
+#              If the previous directory or generation file was removed, surviving metadata
+#              must still agree. The handoff leaves the old directory untouched.
 # Without one of them inside the bound nothing is started, and the answer stays
 # retirement_pending. An unresolved legacy owner without boot provenance is witnessed under
 # the owner lock. That observation permits recovery only after a subsequent, proven boot.
@@ -127,17 +129,41 @@ function Test-WdWakePublisherBootIdentity {
         $Identity -cmatch '\A(?!0{32}/)[0-9a-f]{32}/(?!0{32}\z)[0-9a-f]{32}\z')
 }
 
+function Test-WdWakePriorBoot {
+    param($Recorded, $Current)
+    return ((Test-WdWakePublisherBootIdentity $Recorded) -and (Test-WdWakePublisherBootIdentity $Current) -and
+        $Recorded -cne $Current -and $Recorded.Split('/')[0] -ceq $Current.Split('/')[0])
+}
+
+function Test-WdWakeRetirementOwnerTimestamp {
+    param($Written)
+    if ($Written -is [DateTime]) { return $Written.Kind -eq [DateTimeKind]::Utc }
+    if ($Written -isnot [string]) { return $false }
+    $stamp = [DateTime]::MinValue
+    return ([DateTime]::TryParseExact($Written, 'o', [CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::RoundtripKind, [ref]$stamp) -and $stamp.Kind -eq [DateTimeKind]::Utc)
+}
+
+# Called with a previously validated parent. Access and other I/O errors must propagate.
+function Test-WdWakeRetirementEntryAbsent {
+    param([string]$Path)
+    try { $null = [IO.File]::GetAttributes($Path); return $false }
+    catch [IO.FileNotFoundException] { return $true }
+}
+
 # A run directory is the root plus the recorded name, nothing else. The name must be one
 # plain path segment that Windows keeps as written.
 function Get-WdWakeOwnerRunDirectory {
-    param([string]$Root, [string]$RunId)
+    param([string]$Root, [string]$RunId, [switch]$AllowMissing)
     if (!$RunId -or $RunId.Length -gt 128 -or $RunId -in '.', '..' -or
         $RunId.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) { throw 'Invalid recorded fleet run name' }
-    $directory = Get-WdWakePublisherPath (Join-Path $Root $RunId) -Directory
-    if ([IO.Path]::GetDirectoryName($directory) -ine $Root -or [IO.Path]::GetFileName($directory) -ine $RunId) {
+    $directory = [IO.Path]::GetFullPath((Join-Path $Root $RunId))
+    if ([IO.Path]::GetDirectoryName($directory) -ine $Root -or [IO.Path]::GetFileName($directory) -cne $RunId -or
+        $RunId -match '[. ]\z|\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9\u00b9\u00b2\u00b3])(?:\.|\z)') {
         throw 'Recorded fleet run is not a directory directly under the handshake root'
     }
-    return $directory
+    if ($AllowMissing -and (Test-WdWakeRetirementEntryAbsent $directory)) { return $null }
+    return Get-WdWakePublisherPath $directory -Directory
 }
 
 function Open-WdWakeOwnerLock {
@@ -238,6 +264,15 @@ function Test-WdWakeRetiredProcess {
     finally { $process.Dispose() }
 }
 
+function Test-WdWakeRetirementIndexBinding {
+    param($State, $Owner)
+    foreach ($field in 'schema','fleet_run_id','generation','state') {
+        if ((Get-WdWakeOwnerField $State $field) -isnot [string]) { return $false }
+    }
+    return ($State.schema -ceq 'wd.wake-index-state.v1' -and
+        $State.fleet_run_id -ceq $Owner.fleet_run_id -and $State.generation -ceq $Owner.generation)
+}
+
 function Get-WdWakeRetirementProof {
     param([string]$Directory, $Record, $CurrentBoot = (Get-WdWakePublisherBootIdentity))
     if ($Record.state -ceq 'retired') { return [pscustomobject]@{Proof='recorded'; Detail=''} }
@@ -251,16 +286,13 @@ function Get-WdWakeRetirementProof {
             $written = [IO.File]::GetLastWriteTimeUtc($statePath)
         } catch { return [pscustomobject]@{Proof=$null; Detail='the previous index state record cannot be read'} }
         $word = Get-WdWakeOwnerField $state 'state'
-        if ((Get-WdWakeOwnerField $state 'schema') -cne 'wd.wake-index-state.v1' -or
-            (Get-WdWakeOwnerField $state 'fleet_run_id') -cne $Record.fleet_run_id -or
-            (Get-WdWakeOwnerField $state 'generation') -cne $Record.generation -or $word -isnot [string]) {
+        if (!(Test-WdWakeRetirementIndexBinding $state $Record)) {
             return [pscustomobject]@{Proof=$null; Detail='the previous index state record is not of the recorded run'}
         }
         if ($word -ceq 'stopped') { return [pscustomobject]@{Proof='stopped'; Detail=''} }
     }
     $recordedBoot = Get-WdWakeOwnerField $Record 'boot_identity'
-    if ((Test-WdWakePublisherBootIdentity $recordedBoot) -and (Test-WdWakePublisherBootIdentity $CurrentBoot) -and
-        $recordedBoot -cne $CurrentBoot -and $recordedBoot.Split('/')[0] -ceq $CurrentBoot.Split('/')[0]) {
+    if (Test-WdWakePriorBoot $recordedBoot $CurrentBoot) {
         return [pscustomobject]@{Proof='previous_boot'; Detail=''}
     }
     $launched = [IO.File]::Exists((Join-Path $Directory 'wake-publisher.owner'))
@@ -393,13 +425,38 @@ function Start-WdWakePublisherAfterRetirement {
         } elseif ($null -ne $record) {
             $previous = $record.fleet_run_id
             $old = $null
+            $currentBoot = Get-WdWakePublisherBootIdentity
+            $priorBoot = (Test-WdWakePriorBoot $record.boot_identity $currentBoot) -and
+                (Test-WdWakeRetirementOwnerTimestamp $record.written_utc) -and (Test-WdWakeOwnerUnchanged $record $ObservedOwner)
             try {
-                $old = Get-WdWakeOwnerRunDirectory $root $previous
-                if ((Get-WdWakePublisherGeneration $old $previous) -cne $record.generation) {
+                $old = Get-WdWakeOwnerRunDirectory $root $previous -AllowMissing:$priorBoot
+                if ($null -eq $old) {
+                    $proof = 'previous_boot'
+                } elseif ($priorBoot -and (Test-WdWakeRetirementEntryAbsent (Join-Path $old 'wake-log-generation.json'))) {
+                    # Preserve every surviving identity check. A missing generation is not
+                    # itself evidence that the publisher stopped; the old boot is the proof.
+                    $fleet = Read-WdWakePublisherJson (Join-Path $old 'wake-fleet.json') 65536
+                    if ($fleet.schema -isnot [string] -or $fleet.schema -cne 'wd.wake-fleet.v1' -or
+                        $fleet.fleet_run_id -isnot [string] -or $fleet.fleet_run_id -cne $previous) {
+                        throw 'its fleet record is not the recorded one'
+                    }
+                    $index = Join-Path $old 'wake-index'
+                    if (!(Test-WdWakeRetirementEntryAbsent $index)) {
+                        $index = Get-WdWakePublisherPath $index -Directory
+                        $statePath = Join-Path $index 'state.json'
+                        if (!(Test-WdWakeRetirementEntryAbsent $statePath)) {
+                            $state = Read-WdWakePublisherJson $statePath 4096
+                            if (!(Test-WdWakeRetirementIndexBinding $state $record)) {
+                                throw 'its index state is not of the recorded run'
+                            }
+                        }
+                    }
+                    $proof = 'previous_boot'
+                } elseif ((Get-WdWakePublisherGeneration $old $previous) -cne $record.generation) {
                     throw 'its generation is not the recorded one'
                 }
             } catch { return New-WdWakeRetirementResult 'refused' $null ('previous run: ' + $_.Exception.Message) $previous }
-            if ($record.state -cne 'retired') {
+            if (!$proof -and $record.state -cne 'retired') {
                 # The marker first, whatever the proof will be: a previous publisher that is
                 # still to look at its run directory then ends by itself.
                 try {
@@ -414,9 +471,8 @@ function Start-WdWakePublisherAfterRetirement {
                     } -Request
                 } catch { return New-WdWakeRetirementResult 'refused' $null ('previous run stop marker: ' + $_.Exception.Message) $previous }
             }
-            $currentBoot = Get-WdWakePublisherBootIdentity
             $clock = [Diagnostics.Stopwatch]::StartNew()
-            while ($true) {
+            while (!$proof) {
                 $seen = Get-WdWakeRetirementProof $old $record $currentBoot
                 if ($seen.Proof) { $proof = $seen.Proof; break }
                 $left = $RetireTimeoutMilliseconds - $clock.ElapsedMilliseconds

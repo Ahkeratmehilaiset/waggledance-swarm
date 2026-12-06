@@ -102,9 +102,20 @@ function Read-WdWakeFleetJson {
                 finally { $sha.Dispose() }
                 if ($actual -ine $ExpectedSha256) { throw 'Fleet record SHA-256 mismatch' }
             }
-            return [Text.UTF8Encoding]::new($false, $true).GetString($bytes) | ConvertFrom-Json -ErrorAction Stop
+            try {
+                return [Text.UTF8Encoding]::new($false, $true).GetString($bytes) | ConvertFrom-Json -ErrorAction Stop
+            } catch {
+                throw [IO.InvalidDataException]::new('Invalid fleet record JSON', $_.Exception)
+            }
         } finally { $reader.Dispose() }
     } finally { $stream.Dispose() }
+}
+
+function Assert-WdWakeWaiterGeneration {
+    param([Parameter(Mandatory)]$Session)
+    if ((Read-WdWakeFleetJson $Session.GenerationPath 4096).generation -cne $Session.LogGeneration) {
+        throw 'Fleet log generation changed during wake observation'
+    }
 }
 
 function Open-WdWakeWaiterLease {
@@ -230,7 +241,8 @@ function Read-WdWakeWaiterRequest {
     if ($code -notin 0,1 -or $lines.Count -ne 1 -or $lines[0] -isnot [string]) {
         throw "Unexpected indexed reader output (exit $code)"
     }
-    $reply = ConvertFrom-Json -InputObject $lines[0]
+    try { $reply = ConvertFrom-Json -InputObject $lines[0] -ErrorAction Stop }
+    catch { throw [IO.InvalidDataException]::new('Malformed indexed reader JSON') }
     if ($reply.schema -cne 'wd.wake-dispatch-read.v1' -or $reply.authority_effect -cne 'none' -or
         ($code -eq 1 -and ($reply.coverage -cne 'unknown' -or $null -ne $reply.result -or !$reply.reason)) -or
         ($code -eq 0 -and ($reply.coverage -cne 'known' -or $null -eq $reply.result -or
@@ -243,7 +255,8 @@ function Read-WdWakeWaiterRequest {
 # One look at this run's index state for the wait below. Kind is 'ready' (with the committed
 # boundary), 'transient' (a publication is running, or the record is being replaced at this
 # moment) or 'final' (nothing here says the state will change). A record of another run or
-# generation, or one that cannot be read as a record, throws.
+# generation and filesystem integrity or access failures throw. A malformed
+# optional publication supplies no indexed evidence.
 function Get-WdWakeIndexView {
     param([Parameter(Mandatory)]$Session)
     $state = $null
@@ -252,6 +265,10 @@ function Get-WdWakeIndexView {
     try {
         $directory = Get-WdWakeDirectory (Join-Path (Split-Path -Parent $Session.GenerationPath) 'wake-index')
         $state = Read-WdWakeFleetJson (Join-Path $directory 'state.json') 4096
+    } catch [IO.InvalidDataException] {
+        # Only the optional publication was malformed. The fleet record, generation,
+        # lane lease and stop marker are separate, mandatory controls.
+        return [pscustomobject]@{Kind='final'; Reason='Unreadable wake index state for this fleet run'}
     } catch {
         $base = $_.Exception.GetBaseException()
         if ($base -is [IO.FileNotFoundException] -or $base -is [IO.DirectoryNotFoundException] -or
@@ -276,16 +293,20 @@ function Get-WdWakeIndexView {
     }
     if ($field.schema -isnot [string] -or $field.schema -cne 'wd.wake-index-state.v1' -or
         $field.fleet_run_id -isnot [string] -or $field.fleet_run_id -cne $Session.FleetRunId -or
-        $field.generation -isnot [string] -or $field.generation -cne $Session.LogGeneration -or
-        $field.state -isnot [string]) {
+        $field.generation -isnot [string] -or $field.generation -cne $Session.LogGeneration) {
         throw 'Wake index state does not belong to this fleet run'
+    }
+    if ($field.state -isnot [string]) {
+        return [pscustomobject]@{Kind='final'; Reason='Unreadable wake index state for this fleet run'}
     }
     if ($null -ne $firstPublication) { $firstPublication.Value = $false }
     if ($field.state -ceq 'building') {
         return [pscustomobject]@{Kind='transient'; Reason='an index publication is running'}
     }
     if ($field.state -ceq 'awaiting_append') {
-        if ($state.PSObject.Properties['boundary']) { throw 'Unreadable wake index state: incomplete row has a boundary' }
+        if ($state.PSObject.Properties['boundary']) {
+            return [pscustomobject]@{Kind='final'; Reason='Unreadable wake index state: incomplete row has a boundary'}
+        }
         return [pscustomobject]@{Kind='transient'; Reason='waiting for the end of the last log row'}
     }
     if ($field.state -cne 'ready') {
@@ -298,7 +319,7 @@ function Get-WdWakeIndexView {
     $offset = if ($log -is [pscustomobject] -and $log.PSObject.Properties['offset']) { $log.offset }
     if (($snapshot -isnot [int] -and $snapshot -isnot [long]) -or $snapshot -lt 1 -or
         ($offset -isnot [int] -and $offset -isnot [long]) -or $offset -lt 0) {
-        throw 'Unreadable wake index state for this fleet run'
+        return [pscustomobject]@{Kind='final'; Reason='Unreadable wake index state for this fleet run'}
     }
     return [pscustomobject]@{Kind='ready'; Reason=''; Boundary=$boundary; Snapshot=[long]$snapshot
         Offset=[long]$offset; IndexPath=(Join-Path $directory 'index.sqlite')}
@@ -416,7 +437,12 @@ function Wait-WdWakeWaiterRequest {
         try { $lines = @($shell.EndInvoke($handle)) }
         catch {
             if (Test-WdWakeWaiterStop $Session) { throw [OperationCanceledException]::new('Fleet stop requested') }
-            throw $_.Exception.GetBaseException().Message
+            $cause = $_.Exception.GetBaseException()
+            if ($cause -is [IO.InvalidDataException]) {
+                $answer.Reason = $cause.Message
+                break
+            }
+            throw $cause.Message
         } finally { $shell.Dispose() }
         if (Test-WdWakeWaiterStop $Session) { throw [OperationCanceledException]::new('Fleet stop requested') }
         if ($lines.Count -ne 1 -or $lines[0] -isnot [string]) { throw 'Unexpected indexed reader output' }

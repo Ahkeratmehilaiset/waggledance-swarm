@@ -317,26 +317,36 @@ function Get-WdIndexedLaneWakeArguments {
 }
 
 function Test-WdLaneIndexInputsPresent {
-  param([string]$Directory, [string]$FleetRecordSha256, [string]$LogGeneration)
-  if ($FleetRecordSha256 -notmatch '\A[0-9a-f]{64}\z' -or $LogGeneration -cnotmatch '\A[0-9a-f]{32}\z') {
-    return $false
-  }
+  param([string]$Directory, [string]$FleetRecordSha256, [string]$LogGeneration,
+    [string]$Agent, [string]$RunId, [string]$LaneDirectory)
+  $hasHash = $FleetRecordSha256 -match '\A[0-9a-f]{64}\z'
+  $hasGeneration = $LogGeneration -cmatch '\A[0-9a-f]{32}\z'
+  $available = $hasHash -and $hasGeneration
   foreach ($name in 'wake-fleet.json','wake-log-generation.json') {
     $path = Join-Path $Directory $name
     try { $attributes = [IO.File]::GetAttributes($path) }
-    catch [IO.FileNotFoundException] { return $false }
+    catch [IO.FileNotFoundException] { $available = $false; continue }
     if ($attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
       throw 'Expected a plain optional wake record'
     }
     $snapshot = Read-Utf8LaneSnapshot -Path $path -MaxBytes 65536
     # A readable inconsistent pin is separate from optional unavailability.
-    if ($name -ceq 'wake-fleet.json' -and $snapshot.Hash -ine $FleetRecordSha256) {
+    if ($name -ceq 'wake-fleet.json' -and $hasHash -and $snapshot.Hash -ine $FleetRecordSha256) {
       throw 'Indexed wake fleet record SHA-256 mismatch'
     }
-    try { [void](ConvertFrom-Json -InputObject $snapshot.Text -ErrorAction Stop) }
-    catch { return $false }
+    try { $record = ConvertFrom-Json -InputObject $snapshot.Text -ErrorAction Stop }
+    catch { $available = $false; continue }
+    if ($name -ceq 'wake-fleet.json') {
+      $owners = @($record.lanes | Where-Object { $_.agent -ceq $Agent })
+      if ($record.schema -cne 'wd.wake-fleet.v1' -or $record.fleet_run_id -cne $RunId -or
+          $owners.Count -ne 1 -or $owners[0].folder -ine $LaneDirectory) {
+        throw 'Indexed wake run or lane conflicts with independent paired control'
+      }
+    } elseif ($hasGeneration -and $record.generation -cne $LogGeneration) {
+      throw 'Indexed wake log generation mismatch'
+    }
   }
-  return $true
+  return $available
 }
 
 function Get-WdClaudeMonitorInboxArguments {
@@ -2569,7 +2579,7 @@ if ($PairedWakeControl) {
     throw 'Paired wake requires the anchored deployed lane and exact run control directory'
   }
   [void](Assert-LanePathWithoutReparse -Path $handshakeDirectoryFull -TrustedRoot $laneTrustedDrive -ExpectedType Directory)
-  if ($indexedWakeRequested -and !(Test-WdLaneIndexInputsPresent $handshakeDirectoryFull $WakeFleetRecordSha256 $WakeLogGeneration)) {
+  if ($indexedWakeRequested -and !(Test-WdLaneIndexInputsPresent $handshakeDirectoryFull $WakeFleetRecordSha256 $WakeLogGeneration $Agent $RunId (Join-Path $worktree '.codex-audit'))) {
     Write-Warning 'Using independently guarded canonical wake: indexed_start_unavailable'
     $pairedWakeReason = 'indexed_start_unavailable'
     $indexedWakeRequested = $false

@@ -288,6 +288,7 @@ def test_paired_missing_optional_record_reads_canonical_once(ps, rig, fault):
 
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
 @pytest.mark.parametrize('case', ['stopped', 'missing-lock', 'wrong-run', 'wrong-anchor', 'wrong-fleet-pin',
+                                  'missing-fleet-wrong-generation', 'missing-generation-wrong-lane',
                                   'unknown-owner', 'indexed-owner'])
 def test_paired_canonical_reader_requires_stop_and_exclusive_owner(ps, rig, case):
     paired_rig(rig)
@@ -305,6 +306,14 @@ def test_paired_canonical_reader_requires_stop_and_exclusive_owner(ps, rig, case
     elif case == 'wrong-fleet-pin':
         (rig.fleet / 'wake-fleet.json').write_text('{}')
         rig.indexed += ['-WakeFleetRecordSha256', 'f' * 64]
+    elif case == 'missing-fleet-wrong-generation':
+        (rig.fleet / 'wake-log-generation.json').write_text(json.dumps({'generation': '1' * 32}))
+    elif case == 'missing-generation-wrong-lane':
+        (rig.fleet / 'wake-log-generation.json').unlink()
+        (rig.fleet / 'wake-fleet.json').write_text(json.dumps({
+            'schema': 'wd.wake-fleet.v1', 'fleet_run_id': rig.fleet.name,
+            'lanes': [{'agent': AGENT, 'folder': str(rig.fleet)}],
+        }))
     else:
         script = rig.lane / 'owner.ps1'
         guard = rig.bundle / 'tools-bootstrap/tools/wd_wake_guard.ps1'

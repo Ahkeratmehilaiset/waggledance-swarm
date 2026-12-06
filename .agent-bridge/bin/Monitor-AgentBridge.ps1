@@ -523,7 +523,7 @@ if ($null -ne $pairedControl) {
     }
     if (Test-WdWakeWaiterStop $pairedControl) { return }
     if ($useIndex) {
-        $useIndex = (Test-WdPairedIndexInputsPresent $pairedControl $WakeFleetDirectory $WakeLaneDirectory $WakeFleetRunId $WakeSessionGeneration $WakeFleetRecordSha256) -and $pairedWrapperValid
+        $useIndex = (Test-WdPairedIndexInputsPresent $pairedControl $WakeFleetDirectory $WakeLaneDirectory $WakeFleetRunId $WakeSessionGeneration $WakeFleetRecordSha256 $WakeLogGeneration) -and $pairedWrapperValid
         if (!$useIndex) {
             $pairedRouteReason = 'indexed_start_unavailable'
             Write-MonitorFallback $pairedRouteReason

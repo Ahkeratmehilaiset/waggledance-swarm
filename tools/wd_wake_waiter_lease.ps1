@@ -140,7 +140,7 @@ function Get-WdPairedWakeControl {
         throw 'Paired wake worktree does not match the lane'
     }
     $controlDir = Get-WdWakeDirectory (Join-Path $roster.handshake_root $run)
-    return [pscustomobject]@{LaneDirectory=$laneDir; FleetDirectory=$controlDir; RunId=$run
+    return [pscustomobject]@{Agent=$Agent; LaneDirectory=$laneDir; FleetDirectory=$controlDir; RunId=$run
         StopPath=(Get-WdWakeWaiterStopPath $controlDir $run); Lock=$null}
 }
 
@@ -165,20 +165,31 @@ function Open-WdPairedCanonicalReader {
 }
 
 function Test-WdPairedIndexInputsPresent {
-    param($Control, [string]$FleetDirectory, [string]$LaneDirectory, [string]$RunId, [string]$SessionId, [string]$FleetPin)
+    param($Control, [string]$FleetDirectory, [string]$LaneDirectory, [string]$RunId, [string]$SessionId,
+        [string]$FleetPin, [string]$LogGeneration)
     if ($Control.FleetDirectory -ine $FleetDirectory -or $Control.LaneDirectory -ine $LaneDirectory -or
         $Control.RunId -cne $RunId -or $Control.RunId -cne $SessionId) {
         throw 'Indexed wake input conflicts with independent paired control'
     }
+    $available = $true
     foreach ($file in 'wake-fleet.json','wake-log-generation.json') {
         # Only absent optional files or undecodable JSON are availability faults.
         # Unsafe paths, access failures and conflicting readable pins stay fatal.
         $pin = if ($file -ceq 'wake-fleet.json') { $FleetPin }
-        try { [void](Read-WdWakeFleetJson (Join-Path $Control.FleetDirectory $file) 65536 $pin) }
-        catch [IO.FileNotFoundException] { return $false }
-        catch [IO.InvalidDataException] { return $false }
+        try { $record = Read-WdWakeFleetJson (Join-Path $Control.FleetDirectory $file) 65536 $pin }
+        catch [IO.FileNotFoundException] { $available = $false; continue }
+        catch [IO.InvalidDataException] { $available = $false; continue }
+        if ($file -ceq 'wake-log-generation.json') {
+            if ($record.generation -cne $LogGeneration) { throw 'Indexed wake log generation mismatch' }
+        } else {
+            $owners = @($record.lanes | Where-Object { $_.agent -ceq $Control.Agent })
+            if ($record.schema -cne 'wd.wake-fleet.v1' -or $record.fleet_run_id -cne $RunId -or
+                $owners.Count -ne 1 -or $owners[0].folder -ine $LaneDirectory) {
+                throw 'Indexed wake run or lane conflicts with independent paired control'
+            }
+        }
     }
-    return $true
+    return $available
 }
 
 function Open-WdWakeWaiterLease {

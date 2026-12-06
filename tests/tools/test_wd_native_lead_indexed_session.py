@@ -170,6 +170,7 @@ def _private_runtime(tmp_path):
         ("standalone", None),
         ("paired-missing-argument", None),
         ("paired-malformed-json", None),
+        ("paired-missing-fleet-generation-conflict", "log generation mismatch"),
         ("wrong-hash", "fleet record SHA-256 mismatch"),
         ("wrong-run", "fleet record belongs to another run or schema"),
         ("wrong-generation", "log generation mismatch"),
@@ -216,7 +217,10 @@ def test_native_lead_launch_passes_indexed_arguments_to_real_session(ps, tmp_pat
     generation = "e" * 32 if case == "wrong-generation" else GENERATION
     if case.startswith("paired-"):
         if case == "paired-missing-argument":
-            generation = "malformed"
+            generation = ""
+        elif case == "paired-missing-fleet-generation-conflict":
+            fleet_record.unlink()
+            generation = "e" * 32
         else:
             fleet_record.write_bytes(b'{')
             digest = hashlib.sha256(fleet_record.read_bytes()).hexdigest()
@@ -244,7 +248,7 @@ def test_native_lead_launch_passes_indexed_arguments_to_real_session(ps, tmp_pat
         env=env, capture_output=True, text=True, timeout=40,
     )
     assert process.returncode == 0, process.stdout + process.stderr
-    if case.startswith("paired-"):
+    if case.startswith("paired-") and error is None:
         assert "indexed_start_unavailable" in process.stdout
     reply = json.loads(process.stdout.splitlines()[-1])
     if error:

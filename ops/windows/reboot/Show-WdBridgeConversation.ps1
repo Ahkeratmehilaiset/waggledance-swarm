@@ -1206,7 +1206,7 @@ function Test-WdConversationWakePublisher {
     finally { if ($null -ne $process) { $process.Dispose() } }
 }
 
-function Get-WdConversationCanonicalRoute {
+function Get-WdConversationRoutingStatus {
     param($Fleet, [string] $FleetPath)
     try {
         $fleetFile = [IO.FileInfo]::new([IO.Path]::GetFullPath($FleetPath))
@@ -1223,13 +1223,19 @@ function Get-WdConversationCanonicalRoute {
         $schema = Get-WdConversationWakeField $route 'schema'
         $mode = Get-WdConversationWakeField $route 'route'
         if ($schema -isnot [string] -or $schema -cne 'wd.wake-routing.v1' -or
-            $mode -isnot [string] -or $mode -cne 'canonical' -or
+            $mode -isnot [string] -or $mode -cnotin @('canonical','mixed') -or
             $run -isnot [string] -or $run -cne $Fleet.FleetRunId -or
             $generation -isnot [string] -or $generation -cnotmatch '\A[0-9a-f]{32}\z' -or
             $bound -isnot [string] -or $bound -cne $generation) { return $null }
         $reason = Get-WdConversationWakeField $route 'reason'
-        if ($reason -isnot [string] -or $reason -cnotin @('operator_selected','publisher_busy','retirement_pending','publication_timeout','readiness_lost')) { return $null }
-        return [pscustomobject]@{ State = 'canonical/' + $reason; Text = 'canonical routing: ' + $reason.Replace('_', ' '); Color = 'Gray' }
+        if ($reason -isnot [string]) { return $null }
+        $lost = $reason -cin @('readiness_lost','coverage_failed','publisher_exited')
+        $label = 'canonical routing: '
+        if ($mode -ceq 'mixed') {
+            if (!$lost) { return $null }
+            $label = 'native indexed; supervised canonical: '
+        } elseif (!$lost -and $reason -cnotin @('operator_selected','publisher_busy','retirement_pending','publication_timeout')) { return $null }
+        return [pscustomobject]@{ State = "$mode/$reason"; Text = $label + $reason.Replace('_', ' '); Color = 'Gray' }
     } catch { return $null }
 }
 
@@ -1244,7 +1250,7 @@ function Get-WdConversationWakeIndex {
     # The PID and write time are used for liveness and age checks.
     # Returns $null when the fleet record advertises no index state (older launcher).
     param($Fleet, [string] $FleetPath)
-    $routing = Get-WdConversationCanonicalRoute $Fleet $FleetPath
+    $routing = Get-WdConversationRoutingStatus $Fleet $FleetPath
     if ($null -ne $routing) { return $routing }
     if ($null -eq $Fleet.IndexSchema) { return $null }
     $unknown = [pscustomobject]@{ State = 'unknown'; Text = 'index state not known'; Color = 'Yellow' }

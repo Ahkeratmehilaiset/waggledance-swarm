@@ -611,7 +611,7 @@ def index_fleets(tmp_path: Path) -> dict:
     return paths
 
 
-def test_window_shows_only_canonical_reasons_bound_to_its_run_and_generation(host, tmp_path):
+def test_window_shows_only_routing_reasons_bound_to_its_run_and_generation(host, tmp_path):
     directory = tmp_path / RUN
     directory.mkdir()
     fleet_path = fleet(directory, ['lane-a'], closed_on_purpose=['lane-a']).rename(directory / 'wake-fleet.json')
@@ -626,15 +626,26 @@ function Read-Row($key) {
     $Report[$key] = $wake.Text
 }
 """ + f"$fleetPath = '{fleet_path}'\nRead-Row 'absent'\n"
-    for key, changes in {
+    changes_by_key = {
         'valid': {}, 'run': {'fleet_run_id': 'other'}, 'generation': {'log_generation': 'ab12' * 8},
-        'unknown': {'reason': 'unknown reason'}, 'wrong_route': {'route': 'indexed'}
-    }.items():
+        'unknown': {'reason': 'unknown reason'}, 'wrong_route': {'route': 'indexed'},
+        'mixed_wrong_generation': {'route': 'mixed', 'reason': 'publisher_exited', 'log_generation': 'ab12' * 8},
+        'mixed_prelaunch': {'route': 'mixed', 'reason': 'publisher_busy'},
+    }
+    loss_reasons = ['coverage_failed', 'publisher_exited', 'readiness_lost']
+    for reason in loss_reasons:
+        for route in ['canonical', 'mixed']:
+            changes_by_key[f'{route}_{reason}'] = {'route': route, 'reason': reason}
+    for key, changes in changes_by_key.items():
         payload = json.dumps(record | changes)
         body += (f"[IO.File]::WriteAllText('{directory / 'wake-routing.json'}', '{payload}')\n"
                  f"Read-Row '{key}'\n")
     report = functions(host, tmp_path, body)
     assert report.pop('valid').startswith('WAKE canonical routing: publisher busy | ')
+    for reason in loss_reasons:
+        description = reason.replace('_', ' ')
+        assert report.pop(f'canonical_{reason}') == f'WAKE canonical routing: {description} | ' + LANE_PART
+        assert report.pop(f'mixed_{reason}') == f'WAKE native indexed; supervised canonical: {description} | ' + LANE_PART
     assert set(report.values()) == {'WAKE ' + LANE_PART}
 
 

@@ -565,7 +565,17 @@ function Test-WdConversationAnswerRow {
     # A bound message that opens an addressed request of its own is a new ask, unless it closes one.
     $to = @((Get-WdConversationField $Event 'to').Split(',') | Where-Object { $_.Trim() })
     if (-not (Get-WdConversationField $Event 'request_id') -or $to.Count -eq 0) { return $true }
-    return $status -match '^(done|closed|superseded|merged|abandoned|completed|approved|cancelled|canceled|withdrawn)(_|$)'
+    if ($status -match '^(done|closed|superseded|merged|abandoned|completed|approved|cancelled|canceled|withdrawn)(_|$)') { return $true }
+    if ($status -in @('autonomous_merge_receipt','deferred_with_reason','retracted',
+            'changes_requested_retracted','changes_requested_withdrawn','finding_retracted','finding_withdrawn',
+            'rco_finding_retracted','rco_finding_withdrawn')) { return $true }
+    # Match the response-only tokens in BridgeEventClassifier. A pass can request another
+    # pass, and a missing or required result does not itself close the wait.
+    $tokens = $status.ToLowerInvariant() -csplit '[^a-z0-9]+'
+    if ($tokens -cmatch '^(ack|acknowledged|received|seen)$') { return $true }
+    if ($tokens -cmatch '^(not|required|needed|missing)$') { return $false }
+    if ($tokens -cmatch '^(accepted|answered|approved|closed|done|merged|observed|reported|resolved|superseded|validated|verified)$') { return $true }
+    return ($tokens -ccontains 'pass' -and -not ($tokens -cmatch '^(request|requested)$'))
 }
 
 function Update-WdConversationActionLog {

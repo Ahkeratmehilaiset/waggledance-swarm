@@ -112,6 +112,22 @@ class FixturePaths:
     generation: Path
 
 
+def confirm_published_boundary(
+    paths: FixturePaths, expected: offline_index.Boundary,
+) -> offline_index.Boundary:
+    """Observe the writer's exact commit from a separate read-only connection."""
+    with offline_index._connect(paths.index, writer=False) as reader:
+        reader.execute("BEGIN")
+        offline_index._check_schema(reader)
+        row = reader.execute(
+            "SELECT * FROM boundaries WHERE snapshot_id=?", (expected.snapshot_id,),
+        ).fetchone()
+        if row is None or offline_index._log_boundary(row) != expected.log:
+            raise offline_index.CoverageUnknown("publisher boundary is not visible to readers")
+        offline_index._require_same_log(paths.log, paths.generation, expected.log)
+    return expected
+
+
 @dataclass(frozen=True)
 class ExpectedLaneReference:
     lane: str
@@ -763,6 +779,8 @@ def run_six_reader_benchmark(
     build_start_ns = perf_counter_ns()
     initial_pub = offline_index.publish(paths.index, paths.log, paths.generation)
     initial_build_ms = (perf_counter_ns() - build_start_ns) / 1e6
+    initial_boundary = confirm_published_boundary(paths, initial_pub.boundary)
+    initial_read_ready_ms = (perf_counter_ns() - build_start_ns) / 1e6
 
     # 2) Publish caller-verified accepted queue capture at the same log boundary.
     expected_queue: dict[str, tuple[str, ...]] = {
@@ -770,7 +788,7 @@ def run_six_reader_benchmark(
         for idx, req in enumerate(requests)
     }
     accepted_capture = offline_index.AcceptedCapture(
-        initial_pub.boundary.log,
+        initial_boundary.log,
         tuple(
             offline_index.AcceptedEntry(
                 req["request_id"],
@@ -790,6 +808,7 @@ def run_six_reader_benchmark(
         accepted=accepted_capture,
     )
     queue_publish_ms = (perf_counter_ns() - queue_start_ns) / 1e6
+    reader_boundary = confirm_published_boundary(paths, published.boundary)
 
     # 3) Read identical fixture bytes via canonical reader for reference parity.
     canonical_rows, canonical_bytes_read, canonical_read_ms = read_canonical_reference(
@@ -828,7 +847,7 @@ def run_six_reader_benchmark(
                 str(paths.index),
                 str(paths.log),
                 str(paths.generation),
-                published.boundary,
+                reader_boundary,
                 {
                     "lane": req["to"],
                     "request_id": req["request_id"],
@@ -1024,6 +1043,7 @@ def run_six_reader_benchmark(
         },
         "index_construction": {
             "initial_build_ms": round(initial_build_ms, 3),
+            "initial_read_ready_ms": round(initial_read_ready_ms, 3),
             "initial_indexed_rows": initial_pub.indexed_rows,
             "initial_canonical_bytes_read": initial_pub.canonical_bytes_read,
             "queue_publish_ms": round(queue_publish_ms, 3),

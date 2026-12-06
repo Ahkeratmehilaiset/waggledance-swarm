@@ -234,6 +234,109 @@ def rig(tmp_path):
     return Rig(tmp_path)
 
 
+def paired_rig(rig):
+    root = rig.lane
+    rig.lane = root / '.codex-audit'
+    rig.lane.mkdir()
+    (rig.lane / 'wake-waiter.lock').touch()
+    rig.indexed[3] = str(rig.lane)
+    rig.indexed[-1] = rig.fleet.name
+    rig.cursor = rig.log.parent / f'monitor_{AGENT}.cursor.json'
+    rig.inbox[-1] = str(rig.cursor)
+    roster = rig.bundle / 'wd-fleet.json'
+    roster.write_text(json.dumps({
+        'schema_version': 2, 'runtime_root': str(rig.runtime), 'handshake_root': str(rig.fleet.parent),
+        'lanes': [{'agent': AGENT, 'agent_uuid': 'fixture-uuid', 'worktree': str(root)}],
+    }))
+    manifest = json.loads(rig.manifest.read_bytes())
+    relative = 'tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1'
+    manifest['files'][relative] = hashlib.sha256((rig.bundle / relative).read_bytes()).hexdigest()
+    manifest['files']['wd-fleet.json'] = hashlib.sha256(roster.read_bytes()).hexdigest()
+    rig.manifest.write_text(json.dumps(manifest))
+    rig.environment.update(
+        WD_REBOOT_EXPECTED_MANIFEST_HASH=hashlib.sha256(rig.manifest.read_bytes()).hexdigest(),
+        WD_PAIRED_WAKE_RUN_ID=rig.fleet.name, AGENT_BRIDGE_RUN_ID=rig.fleet.name,
+        AGENT_BRIDGE_SESSION_ID=rig.fleet.name, AGENT_BRIDGE_AGENT=AGENT,
+        AGENT_BRIDGE_AGENT_UUID='fixture-uuid', AGENT_BRIDGE_RUNTIME_ROOT=str(rig.runtime),
+        WD_AGENT_CURRENT_STATE=str(rig.lane / 'wd-current-state.json'),
+    )
+    (rig.fleet / 'wake-fleet.json').unlink()
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('fault', ['missing', 'malformed', 'wrapper-unavailable'])
+def test_paired_missing_optional_record_reads_canonical_once(ps, rig, fault):
+    paired_rig(rig)
+    if fault == 'malformed':
+        body = b'{'
+        (rig.fleet / 'wake-fleet.json').write_bytes(body)
+        rig.indexed += ['-WakeFleetRecordSha256', hashlib.sha256(body).hexdigest()]
+    elif fault == 'wrapper-unavailable':
+        (rig.fleet / 'wake-fleet.json').write_text(json.dumps({
+            'schema': 'wd.wake-fleet.v1', 'fleet_run_id': rig.fleet.name,
+            'lanes': [{'agent': AGENT, 'folder': str(rig.lane)}],
+        }))
+        rig.wrapper.unlink()
+    rig.append(REQUEST)
+    code, rows, errors = rig.run(ps, '-MaxIterations', '2')
+    assert code == 0, errors
+    assert rows == [REQUEST]
+    assert 'indexed_start_unavailable' in errors and rig.read_count() == 0
+    assert json.loads(rig.cursor.read_bytes())['metadata']['wake_route_reason'] == 'indexed_start_unavailable'
+    assert rig.run(ps, '-MaxIterations', '1')[1] == []
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('case', ['stopped', 'missing-lock', 'wrong-run', 'wrong-anchor', 'wrong-fleet-pin',
+                                  'missing-fleet-wrong-generation', 'missing-generation-wrong-lane',
+                                  'unknown-owner', 'indexed-owner'])
+def test_paired_canonical_reader_requires_stop_and_exclusive_owner(ps, rig, case):
+    paired_rig(rig)
+    rig.append(REQUEST)
+    lock = rig.lane / 'wake-waiter.lock'
+    holder = None
+    if case == 'stopped':
+        rig.end_run()
+    elif case == 'missing-lock':
+        lock.unlink()
+    elif case == 'wrong-run':
+        rig.environment['AGENT_BRIDGE_RUN_ID'] = 'another-run'
+    elif case == 'wrong-anchor':
+        rig.environment['WD_REBOOT_EXPECTED_MANIFEST_HASH'] = '0' * 64
+    elif case == 'wrong-fleet-pin':
+        (rig.fleet / 'wake-fleet.json').write_text('{}')
+        rig.indexed += ['-WakeFleetRecordSha256', 'f' * 64]
+    elif case == 'missing-fleet-wrong-generation':
+        (rig.fleet / 'wake-log-generation.json').write_text(json.dumps({'generation': '1' * 32}))
+    elif case == 'missing-generation-wrong-lane':
+        (rig.fleet / 'wake-log-generation.json').unlink()
+        (rig.fleet / 'wake-fleet.json').write_text(json.dumps({
+            'schema': 'wd.wake-fleet.v1', 'fleet_run_id': rig.fleet.name,
+            'lanes': [{'agent': AGENT, 'folder': str(rig.fleet)}],
+        }))
+    else:
+        script = rig.lane / 'owner.ps1'
+        guard = rig.bundle / 'tools-bootstrap/tools/wd_wake_guard.ps1'
+        script.write_text(
+            "param($Guard,$Lock,$Kind)\n. $Guard\n"
+            "$handle = if ($Kind -eq 'indexed-owner') { New-WdWakeWaiterLock $Lock } "
+            "else { [IO.File]::Open($Lock,'Open','Read','None') }\n"
+            "try { [Console]::WriteLine('ready'); [void][Console]::ReadLine() } finally { $handle.Dispose() }"
+        )
+        holder = subprocess.Popen([ps, '-NoProfile', '-File', str(script), str(guard), str(lock), case],
+                                  text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert holder.stdout.readline().strip() == 'ready'
+    try:
+        code, rows, errors = rig.run(ps, '-MaxIterations', '1')
+    finally:
+        if holder:
+            holder.communicate('\n', timeout=20)
+    assert rows == [] and not rig.cursor.exists()
+    assert (code == 0) == (case == 'stopped'), errors
+    if case in ('indexed-owner', 'unknown-owner'):
+        assert said(errors, 'live waiter lock' if case == 'indexed-owner' else 'lock ownership unknown')
+
+
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
 def test_without_the_wake_names_the_monitor_is_the_ordinary_one(ps, rig):
     rig.append(REQUEST, CONTROL)

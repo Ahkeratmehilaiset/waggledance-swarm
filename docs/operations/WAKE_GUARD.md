@@ -220,7 +220,7 @@ ordinary guard row. A verified run-local canonical route takes precedence over i
 | `wake-fleet.json` | the launcher | the fleet record above |
 | `wake-log-generation.json` | the launcher, new for every fleet start | `generation`, 32 hex characters. It lives here and not beside the canonical log, where a generation file would make the Mind reads refuse. |
 | `wake-index/state.json` | the publisher (`tools/wd_wake_first_publication.py`), replaced atomically | schema `wd.wake-index-state.v1`: `fleet_run_id`, `generation`, `publisher_pid`, `state`, and with `ready` a `boundary` |
-| `wake-routing.json` | the Limited restore parent, once if canonical routing is selected | schema `wd.wake-routing.v1`, `fleet_run_id`, `log_generation`, `route=canonical` and the reason |
+| `wake-routing.json` | the Limited restore parent, once on canonical selection or fallback | schema `wd.wake-routing.v1`, `fleet_run_id`, `log_generation`, `route` (`canonical` or `mixed`) and the reason |
 
 A state record counts only when its schema, its `fleet_run_id` and its `generation` are those
 of this folder. A record of another run or generation, a record that is missing, too large
@@ -255,18 +255,37 @@ timer after flushing the context and allows the publication budget plus the cont
 budget and 30 seconds for handoff. The ordinary lane handshake still defaults to 90 seconds.
 A verified parent can also acknowledge canonical routing over the same authenticated channel.
 The child compares the exact fleet, context and generation records before continuing.
-A broken channel, invalid evidence, failed publisher or fleet stop aborts the affected startup.
+A broken channel, invalid run evidence, an unverified publisher exit or a fleet stop aborts the affected startup.
 
 **Canonical routing and rollback.** For a paired restore, pass `-Auto -CanonicalWake` to
 the fleet wrapper to select the canonical bridge readers without starting or retiring an
 index publisher. A direct elevated restore also uses canonical readers. It does not create
 optional wake records or start a publisher. The Limited parent owns optional publication.
 With indexed mode selected, a busy owner or an unresolved retirement can select canonical
-routing for the new run. An owned, live publisher still building at its first-publication
-deadline, or building again at the supervisor recheck, can also select this route after
-the lifecycle and stop checks pass. The run record names the reason: `operator_selected`,
-`publisher_busy`, `retirement_pending`, `publication_timeout` or `readiness_lost`.
+routing for the new run. The same applies when an owned publisher is still building
+at its deadline, reports a verified coverage failure, or exits after a verified start.
+The parent rechecks the bundle, authenticated context digest, fleet record, generation and stop
+marker before downgrading. The run record gives the reason as `operator_selected`,
+`publisher_busy`, `retirement_pending`, `publication_timeout`, `coverage_failed` or `publisher_exited`.
 An unrelated or unverifiable publisher is never adopted or killed to obtain a fallback.
+
+After an indexed native launch, ordinary rebuilding or an incomplete tail on the same
+verified live publisher keeps supervised watchers on the indexed route. If that publication
+disappears (`readiness_lost`), its coverage fails, or the publisher exits, the run record
+reports `mixed`. The native launch selected indexed routing and the supervised bootstrap
+selected canonical routing. The label describes those selections; each retained lane's
+actual consumer requires separate observation. A malformed complete row can prevent the
+publisher from indexing a log. The canonical reader still validates rows and requests.
+
+Before releasing native lanes, the Limited parent ensures each registered worktree has
+its regular `.codex-audit/wake-waiter.lock`, creating only a missing file. The native
+recovery reader holds that file exclusively using a read-only handle. A held or
+unverifiable lock prevents a second reader from starting. The paired lane validates
+its run, registered worktree and fleet stop marker independently of the optional index.
+The per-lane cursor and diagnostics record a switch to canonical reading. The fleet
+routing record describes the parent's selection at startup.
+The separate per-lane startup attestation written by `start-wd-agent.ps1` predates
+this integration. The paired wake records are written by the Limited parent.
 
 An indexed watcher that loses optional coverage continues from the same verified cursor
 and retains its lane lease and fleet stop marker. The reader retries an oversized first
@@ -281,6 +300,10 @@ run directory and fleet ID, then verify the matching publisher has stopped or th
 retirement protocol has established prior-boot proof before restoring the previous
 bundle. An unresolved owner stays pending. Reverting a Git commit alone cannot stop a
 running publisher.
+The installer only stages the bundle. Its rollback does not stop a previously launched
+follow process. A verified coverage failure ends the publisher through its own error
+path. For a timeout with a still-live publisher the owner remains recorded and the
+publisher can run until its fleet is stopped or it undergoes verified retirement.
 
 **Recovery after a Windows restart.** The publisher owner record stores the machine GUID
 and kernel boot identifier. On a fresh restore the parent checks the previous run's generation
@@ -294,6 +317,9 @@ A subsequent restore can use a later observed boot change on that host to clear 
 If cleanup removed the prior run directory or its generation file, an unchanged, timestamped
 owner record from that earlier boot can still establish retirement. A contradictory surviving
 record or an unverifiable path still blocks the handoff.
+Windows Fast Startup can resume the saved kernel session after shutdown. The retirement
+check requires an observed change of boot identifier on the same host. [Windows system
+power states](https://learn.microsoft.com/en-us/windows/win32/power/system-power-states).
 
 The publisher checks the log for changes and publishes a new boundary when it grows or
 changes identity. During publication the state is `building`. A partial final row yields

@@ -108,7 +108,7 @@ def publish_first(run: Path, log: Path, *, follow: bool = False) -> dict:
                 try:
                     publication = publish(directory / "index.sqlite", log, generation_path)
                 except CoverageUnknown as exc:
-                    if not follow:
+                    if not follow or exc.unindexable_log:
                         raise
                     # Waiting for the rest of a verified partial row is distinct
                     # from other unknown coverage. Neither state exposes a boundary.
@@ -129,7 +129,10 @@ def publish_first(run: Path, log: Path, *, follow: bool = False) -> dict:
         _write_state(directory, stopped)
         return stopped
     except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
-        _write_state(directory, {**identity, "state": "failed", "error": str(exc)[:512]})
+        failed = {**identity, "state": "failed", "error": str(exc)[:512]}
+        if isinstance(exc, CoverageUnknown) and exc.unindexable_log:
+            failed["failure_kind"] = "unindexable_log"
+        _write_state(directory, failed)
         raise
 
 

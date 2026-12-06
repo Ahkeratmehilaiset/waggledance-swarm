@@ -8156,7 +8156,14 @@ function Open-WdMindOwner {
         ("limited_auto_canonical", False, "-Auto"),
         ("limited_auto_publisher_busy", False, "-Auto"),
         ("limited_auto_canonical_stopped", False, "-Auto"),
+        ("limited_auto_stop_before_ack", False, "-Auto"),
         ("limited_auto_recheck_building", False, "-Auto"),
+        ("limited_auto_coverage_bad_row", False, "-Auto"),
+        ("limited_auto_trusted_exit", False, "-Auto"),
+        ("limited_auto_recheck_failed", False, "-Auto"),
+        ("limited_auto_recheck_exit", False, "-Auto"),
+        ("limited_auto_recheck_missing", False, "-Auto"),
+        ("limited_auto_fallback_stale_generation", False, "-Auto"),
         ("limited_auto_first_boot", False, "-Auto"),
         ("limited_auto_bootstrap_refused", False, "-Auto"),
         ("limited_auto_restore_failed", False, "-Auto"),
@@ -8194,8 +8201,14 @@ def test_generated_fleet_wrapper_starts_bridge_workers_only_from_a_limited_auto(
     helper.write_text(FAKE_BRIDGE_HELPER, encoding="utf-8")
     worker_library = bundle / "WdWorkerLanes.ps1"
     worker_library.write_text(FAKE_WORKER_LANES, encoding="utf-8")
+    native_dirs = [tmp_path / "worktrees" / name for name in ("fixture-new", "fixture-existing")]
+    for path in native_dirs:
+        (path / ".codex-audit").mkdir(parents=True)
+    existing_lock = native_dirs[1] / ".codex-audit/wake-waiter.lock"
+    existing_lock.write_bytes(b"existing-owner")
     staged_inputs = {
         "wd-fleet.json": json.dumps({
+            "lanes": [{"agent": path.name, "worktree": str(path)} for path in native_dirs],
             "tools_supervisor": {"fixture": "pinned-fleet"},
             "handshake_root": str(tmp_path / "new-handshakes" if case == "limited_auto_first_boot" else tmp_path),
             "runtime_root": str(tmp_path),
@@ -8214,8 +8227,12 @@ function Receive-WdWakeRestoreChildContext {
         [IO.File]::WriteAllText((Join-Path $dir 'fixture-stop'), '')
     }
     $generation = if ($global:wdFixtureCase -eq 'limited_auto_wrong_generation') {'c'*32} else {'a'*32}
+    $fleetBytes = [Text.Encoding]::UTF8.GetBytes((@{schema='wd.wake-fleet.v1'; fleet_run_id=$targetParameters['RunId']} | ConvertTo-Json -Compress))
+    [IO.File]::WriteAllBytes((Join-Path $dir 'wake-fleet.json'), $fleetBytes)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $fleetHash = [BitConverter]::ToString($hash.ComputeHash($fleetBytes)).Replace('-', '') } finally { $hash.Dispose() }
     $context = @{schema='wd.supervised-wake.v1'; fleet_directory=$dir; fleet_run_id=$targetParameters['RunId'];
-                 log_generation=$generation}
+                 log_generation=$generation; fleet_record_sha256=$fleetHash}
     $bytes = [Text.Encoding]::UTF8.GetBytes(($context | ConvertTo-Json -Compress))
     [IO.File]::WriteAllBytes((Join-Path $dir 'wake-supervised-watchers.json'), $bytes)
     if ($global:wdFixtureCase -eq 'limited_auto_wrong_digest') {return ('B'*64)}
@@ -8230,12 +8247,21 @@ function Confirm-WdWakeRestoreReady {
 """,
         "WdWakePublisherLifecycle.ps1": b"""
 function Get-WdWakePublisherPin { param($Manifest,$Path) return ('A'*64) }
-function Invoke-WdWakePublisherStopMarker { param($Run) return (Join-Path $Run.Directory 'fixture-stop') }
+function Invoke-WdWakePublisherStopMarker {
+    param($Run)
+    $stop = Join-Path $Run.Directory 'fixture-stop'
+    if ($global:wdFixtureCase -eq 'limited_auto_stop_before_ack') { [IO.File]::WriteAllText($stop, '') }
+    return $stop
+}
 function Read-WdWakePublisherJson {
     param($Path,$Limit,$ExpectedHash)
     return Read-WdWrapperPinnedJson -Path $Path -ExpectedHash $ExpectedHash
 }
-function Get-WdWakePublisherGeneration { param($RunDirectory,$RunId) return ('a'*32) }
+function Get-WdWakePublisherGeneration {
+    param($RunDirectory,$RunId)
+    if ($global:wdWakeSteps.Contains('wait-ready') -and $global:wdFixtureCase -eq 'limited_auto_fallback_stale_generation') { return ('b'*32) }
+    return ('a'*32)
+}
 function Wait-WdWakePublisherReady {
     param($Session, $TimeoutMilliseconds)
     if ($Session -cne 'private-session') {throw 'incorrect publisher session'}
@@ -8249,6 +8275,10 @@ function Wait-WdWakePublisherReady {
             default {0}
         }
         $global:wdPublicationElapsed = [Math]::Min([int]$publication, [int]$TimeoutMilliseconds)
+        if ($global:wdFixtureCase -in 'limited_auto_coverage_bad_row','limited_auto_fallback_stale_generation') {
+            return @{State='failed'; Detail='coverage_unavailable'; CanonicalEligible=$true}
+        }
+        if ($global:wdFixtureCase -eq 'limited_auto_trusted_exit') {return @{State='exited'; CanonicalEligible=$true}}
         if ($publication -gt $TimeoutMilliseconds) {
             return @{State='pending'; Detail='first publication timed out'; CanonicalEligible=$true}
         }
@@ -8256,7 +8286,10 @@ function Wait-WdWakePublisherReady {
     else {
         $global:wdWakeSteps.Add('recheck')
         if ($global:wdFixtureCase -eq 'limited_auto_readiness_lost') {return @{State='exited'}}
-        if ($global:wdFixtureCase -eq 'limited_auto_recheck_building') {return @{State='pending'; CanonicalEligible=$true}}
+        if ($global:wdFixtureCase -eq 'limited_auto_recheck_building') {return @{State='pending'; CanonicalEligible=$true; Rebuilding=$true}}
+        if ($global:wdFixtureCase -eq 'limited_auto_recheck_missing') {return @{State='pending'; CanonicalEligible=$true; Rebuilding=$false}}
+        if ($global:wdFixtureCase -eq 'limited_auto_recheck_failed') {return @{State='failed'; CanonicalEligible=$true}}
+        if ($global:wdFixtureCase -eq 'limited_auto_recheck_exit') {return @{State='exited'; CanonicalEligible=$true}}
     }
     $generation = if ($global:wdFixtureCase -eq 'limited_auto_wrong_ready_generation') {'b'*32} else {'a'*32}
     return @{State=$global:wdIndexState; Boundary=@{log=@{generation=$generation}}; Detail='fixture'}
@@ -8504,6 +8537,13 @@ if ('__CASE__' -eq 'limited_auto') {
         observed = json.loads(base64.b64decode(completed.stdout.strip()))
     except (ValueError, UnicodeError) as exc:
         raise AssertionError(f"fake wrapper stdout={completed.stdout!r}; stderr={completed.stderr!r}") from exc
+    canonical_reasons = {
+        "limited_auto_canonical": "operator_selected", "limited_auto_publisher_busy": "publisher_busy",
+        "limited_auto_retirement_pending": "retirement_pending", "limited_auto_index_pending": "publication_timeout",
+        "limited_auto_coverage_bad_row": "coverage_failed", "limited_auto_trusted_exit": "publisher_exited",
+    }
+    mixed_reasons = {"limited_auto_recheck_failed": "coverage_failed", "limited_auto_recheck_exit": "publisher_exited",
+                     "limited_auto_recheck_missing": "readiness_lost"}
     counters = observed["counters"]
     if case == "elevated_auto":
         assert "Supervisor OFF: an elevated -Auto cannot start" in observed["error"]
@@ -8539,8 +8579,7 @@ if ('__CASE__' -eq 'limited_auto') {
         context_timeout = {"limited_auto_first_boot": 10000, "limited_auto_index_pending": 300000}.get(case, 90000)
         assert observed["context_timeout"] == context_timeout
         assert f"TimeoutMilliseconds={context_timeout}; ReadyFrameTimeoutMilliseconds={context_timeout + 330000}" in child
-        canonical = case in {"limited_auto_canonical", "limited_auto_publisher_busy", "limited_auto_retirement_pending",
-                             "limited_auto_index_pending", "limited_auto_recheck_building"}
+        canonical = case in canonical_reasons or case in mixed_reasons
         if case in {"limited_auto_config_changed_after_child", "limited_auto_anchor_changed_after_child"}:
             assert "integrity mismatch" in observed["error"]
             assert counters["bootstrap"] == 0
@@ -8561,12 +8600,13 @@ if ('__CASE__' -eq 'limited_auto') {
                 assert observed["publication_elapsed"] == 300000
             assert any("canonical" in msg.lower() for msg in observed["warnings"])
             status = json.loads((Path(tmp_path) / run_ids[0] / "wake-routing.json").read_bytes())
-            expected_reason = {"limited_auto_index_pending": "publication_timeout", "limited_auto_canonical": "operator_selected",
-                               "limited_auto_recheck_building": "readiness_lost",
-                               "limited_auto_publisher_busy": "publisher_busy", "limited_auto_retirement_pending": "retirement_pending"}
             assert status == {"schema": "wd.wake-routing.v1", "fleet_run_id": run_ids[0], "log_generation": "a" * 32,
-                              "route": "canonical", "reason": expected_reason[case]}
-        elif case == "limited_auto_canonical_stopped":
+                              "route": "mixed" if case in mixed_reasons else "canonical",
+                              "reason": (canonical_reasons | mixed_reasons)[case]}
+        elif case == "limited_auto_fallback_stale_generation":
+            assert counters["bootstrap"] == 0 and "generation" in observed["error"]
+            assert not (tmp_path / run_ids[0] / "wake-routing.json").exists()
+        elif case in {"limited_auto_canonical_stopped", "limited_auto_stop_before_ack"}:
             assert counters["bootstrap"] == 0
             assert "Fleet stop requested" in observed["error"]
             assert not (tmp_path / run_ids[0] / "wake-routing.json").exists()
@@ -8592,7 +8632,9 @@ if ('__CASE__' -eq 'limited_auto') {
             # (pwsh on Linux CI, 2026-10-01); the elevated restore it names exists only on Windows.
             if os.name == "nt":
                 assert passed["HostPath"].lower().endswith("\\windowspowershell\\v1.0\\powershell.exe")
-            if case in {"limited_auto", "limited_auto_first_boot", "limited_auto_worker_lanes_failed"}:
+            if case == "limited_auto_recheck_building":
+                assert not (Path(observed["fleet_directory"]) / "wake-routing.json").exists()
+            if case in {"limited_auto", "limited_auto_first_boot", "limited_auto_worker_lanes_failed", "limited_auto_recheck_building"}:
                 # A worker lane failure is only a warning: the restore itself succeeded.
                 assert observed["error"] is None
             else:
@@ -8607,20 +8649,27 @@ if ('__CASE__' -eq 'limited_auto') {
         }[case]]
     # Worker lanes open exactly once, last, and only from a limited automatic restore whose
     # bridge bootstrap succeeded: never from a dry run, an Apply or any refused restore.
-    opens_workers = case in {"limited_auto", "limited_auto_first_boot", "limited_auto_worker_lanes_failed",
-                             "limited_auto_canonical", "limited_auto_publisher_busy", "limited_auto_retirement_pending",
-                             "limited_auto_index_pending", "limited_auto_recheck_building"}
+    opens_workers = (case in {"limited_auto", "limited_auto_first_boot", "limited_auto_worker_lanes_failed",
+                              "limited_auto_recheck_building"} or case in canonical_reasons or case in mixed_reasons)
     steps = observed["wake_steps"]
+    new_lock = native_dirs[0] / ".codex-audit/wake-waiter.lock"
+    if "confirm" in steps or "confirm-canonical" in steps or case == "limited_auto_stop_before_ack":
+        assert new_lock.read_bytes() == b"W"
+    else:
+        assert not new_lock.exists()
+    assert existing_lock.read_bytes() == b"existing-owner"
     if opens_workers and canonical:
         expected = ["elevate"] if case == "limited_auto_canonical" else ["observe", "elevate", "start"]
-        if case == "limited_auto_index_pending":
+        if case in {"limited_auto_index_pending", "limited_auto_coverage_bad_row", "limited_auto_trusted_exit"}:
             expected += ["wait-ready"]
-        if case == "limited_auto_recheck_building":
+        if case in mixed_reasons:
             assert steps == expected + ["wait-ready", "confirm", "restore-exit", "recheck", "bootstrap"]
         else:
             assert steps == expected + ["confirm-canonical", "restore-exit", "bootstrap"]
     elif case == "limited_auto_canonical_stopped":
         assert steps == ["elevate"]
+    elif case == "limited_auto_stop_before_ack":
+        assert steps == ["observe", "elevate", "start", "wait-ready", "close"]
     elif opens_workers or case == "limited_auto_bootstrap_refused":
         assert Path(observed["fleet_directory"]).name == run_ids[0]
         observation = [] if case == "limited_auto_first_boot" else ["observe"]
@@ -8633,7 +8682,7 @@ if ('__CASE__' -eq 'limited_auto') {
         recheck = ["recheck"] if case == "limited_auto_readiness_lost" else []
         assert steps == ["observe", "elevate", "start", "wait-ready", "confirm", "restore-exit", *recheck, "close"]
     elif case in {"limited_auto_index_failed", "limited_auto_publisher_exited",
-                  "limited_auto_wrong_ready_generation"}:
+                  "limited_auto_wrong_ready_generation", "limited_auto_fallback_stale_generation"}:
         assert steps == ["observe", "elevate", "start", "wait-ready", "close"]
     elif counters["process"]:
         assert steps == ["observe", "elevate"]

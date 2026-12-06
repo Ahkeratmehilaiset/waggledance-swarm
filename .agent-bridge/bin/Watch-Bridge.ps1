@@ -86,6 +86,68 @@ if ($env:WAGGLE_BRIDGE_WAKE_ENABLED -eq '0') {
 }
 
 # Mirror bridge-root resolution from Write-AgentEvent.ps1.
+function Get-VerifiedWakeWaiterPath {
+    param([switch]$PairedCanonical)
+    $anchor = [string]$env:WD_REBOOT_EXPECTED_MANIFEST_HASH
+    if ($anchor -notmatch '\A[0-9a-f]{64}\z' -or
+        [string]$env:WD_BRIDGE_BUNDLE_ROOT -notmatch '\A[A-Za-z]:[\\/]') {
+        throw 'Indexed wake requires a launcher bundle and external manifest anchor'
+    }
+    $bundle = [IO.Path]::GetFullPath($env:WD_BRIDGE_BUNDLE_ROOT).TrimEnd('\')
+    if ($PSScriptRoot -ine (Join-Path $bundle 'tools-bootstrap/.agent-bridge/bin') -or
+        (!$PairedCanonical -and $env:WD_BRIDGE_PYTHON_WRAPPER -ine (Join-Path $bundle 'Invoke-WdBridgePython.ps1'))) {
+        throw 'Indexed wake requires the installed watcher and bridge wrapper'
+    }
+
+    $manifestPath = Join-Path $bundle 'deployment-manifest.json'
+    $stream = [IO.File]::Open($manifestPath, 'Open', 'Read', 'Read')
+    try {
+        $size = $stream.Length
+        if ($size -lt 1 -or $size -gt 4194304) { throw 'Invalid indexed wake manifest size' }
+        $reader = [IO.BinaryReader]::new($stream)
+        try { $bytes = $reader.ReadBytes([int]$size) } finally { $reader.Dispose() }
+        if ($bytes.Length -ne $size) { throw 'Truncated indexed wake manifest' }
+    } finally { $stream.Dispose() }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') }
+    finally { $sha.Dispose() }
+    if ($hash -ine $anchor) { throw 'Indexed wake manifest anchor mismatch' }
+    $manifest = ([Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)) | ConvertFrom-Json
+    if ($manifest.schema_version -ne 1 -or $manifest.files -isnot [pscustomobject]) {
+        throw 'Invalid indexed wake deployment manifest'
+    }
+
+    $lease = 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1'
+    foreach ($relative in @('tools-bootstrap/.agent-bridge/bin/Watch-Bridge.ps1',
+            $lease, 'tools-bootstrap/tools/wd_wake_guard.ps1', 'Invoke-WdBridgePython.ps1')) {
+        if ($PairedCanonical -and $relative -ceq 'Invoke-WdBridgePython.ps1') { continue }
+        $pin = $manifest.files.PSObject.Properties[$relative]
+        $item = Join-Path $bundle $relative
+        if ($null -eq $pin -or $pin.Value -isnot [string] -or
+            (Get-FileHash -LiteralPath $item -Algorithm SHA256).Hash -ine $pin.Value) {
+            throw "Indexed wake pin mismatch for $relative"
+        }
+    }
+    if ($PairedCanonical) {
+        foreach ($name in 'BridgeLogReader','BridgeIncrementalReader','BridgeEventClassifier','BridgeRequestContract','BridgeTelemetry') {
+            $relative = "tools-bootstrap/.agent-bridge/bin/$name.ps1"
+            $pin = $manifest.files.PSObject.Properties[$relative]
+            if ($null -eq $pin -or (Get-FileHash -LiteralPath (Join-Path $bundle $relative)).Hash -ine $pin.Value) {
+                throw 'Paired canonical reader pin mismatch'
+            }
+        }
+        $fleetPin = $manifest.files.PSObject.Properties['wd-fleet.json']
+        if ($null -eq $fleetPin -or $fleetPin.Value -notmatch '\A[0-9a-f]{64}\z') { throw 'Paired wake roster pin missing' }
+        $script:pairedFleetPin = [string]$fleetPin.Value
+        $relative = 'Invoke-WdBridgePython.ps1'
+        $expectedWrapper = Join-Path $bundle $relative
+        $wrapperPin = $manifest.files.PSObject.Properties[$relative]
+        $script:pairedWrapperValid = $null -ne $wrapperPin -and $env:WD_BRIDGE_PYTHON_WRAPPER -ieq $expectedWrapper -and
+            [IO.File]::Exists($expectedWrapper) -and (Get-FileHash -LiteralPath $expectedWrapper).Hash -ieq $wrapperPin.Value
+    }
+    return Join-Path $bundle $lease
+}
+
 $bridgeRoot = if ($RuntimeRoot) {
     $RuntimeRoot
 } elseif ($env:AGENT_BRIDGE_RUNTIME_ROOT) {
@@ -94,6 +156,13 @@ $bridgeRoot = if ($RuntimeRoot) {
     Split-Path -Parent $PSScriptRoot
 }
 
+$pairedControl = $null
+if ($env:WD_PAIRED_WAKE_RUN_ID) {
+    . (Get-VerifiedWakeWaiterPath -PairedCanonical)
+    $pairedControl = Get-WdPairedWakeControl $Agent $bridgeRoot $pairedFleetPin
+    [void](Get-WdWakeDirectory (Join-Path $bridgeRoot 'shared'))
+    if (Test-WdWakeWaiterStop $pairedControl) { return }
+}
 if (-not (Test-Path -LiteralPath $bridgeRoot -PathType Container)) {
     [void](New-Item -ItemType Directory -Path $bridgeRoot -Force -ErrorAction Stop)
 }
@@ -127,49 +196,6 @@ function Test-IsTargeted {
     # 'to' is a string; may be single agent or comma-separated list.
     $targets = ($to -split ',') | ForEach-Object { $_.Trim() }
     return ($targets -contains $WatchedAgent -and (Test-BridgeWakeEligible $Event))
-}
-
-function Get-VerifiedWakeWaiterPath {
-    $anchor = [string]$env:WD_REBOOT_EXPECTED_MANIFEST_HASH
-    if ($anchor -notmatch '\A[0-9a-f]{64}\z' -or
-        [string]$env:WD_BRIDGE_BUNDLE_ROOT -notmatch '\A[A-Za-z]:[\\/]') {
-        throw 'Indexed wake requires a launcher bundle and external manifest anchor'
-    }
-    $bundle = [IO.Path]::GetFullPath($env:WD_BRIDGE_BUNDLE_ROOT).TrimEnd('\')
-    if ($PSScriptRoot -ine (Join-Path $bundle 'tools-bootstrap/.agent-bridge/bin') -or
-        $env:WD_BRIDGE_PYTHON_WRAPPER -ine (Join-Path $bundle 'Invoke-WdBridgePython.ps1')) {
-        throw 'Indexed wake requires the installed watcher and bridge wrapper'
-    }
-
-    $manifestPath = Join-Path $bundle 'deployment-manifest.json'
-    $stream = [IO.File]::Open($manifestPath, 'Open', 'Read', 'Read')
-    try {
-        $size = $stream.Length
-        if ($size -lt 1 -or $size -gt 4194304) { throw 'Invalid indexed wake manifest size' }
-        $reader = [IO.BinaryReader]::new($stream)
-        try { $bytes = $reader.ReadBytes([int]$size) } finally { $reader.Dispose() }
-        if ($bytes.Length -ne $size) { throw 'Truncated indexed wake manifest' }
-    } finally { $stream.Dispose() }
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') }
-    finally { $sha.Dispose() }
-    if ($hash -ine $anchor) { throw 'Indexed wake manifest anchor mismatch' }
-    $manifest = ([Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)) | ConvertFrom-Json
-    if ($manifest.schema_version -ne 1 -or $manifest.files -isnot [pscustomobject]) {
-        throw 'Invalid indexed wake deployment manifest'
-    }
-
-    $lease = 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1'
-    foreach ($relative in @('tools-bootstrap/.agent-bridge/bin/Watch-Bridge.ps1',
-            $lease, 'tools-bootstrap/tools/wd_wake_guard.ps1', 'Invoke-WdBridgePython.ps1')) {
-        $pin = $manifest.files.PSObject.Properties[$relative]
-        $item = Join-Path $bundle $relative
-        if ($null -eq $pin -or $pin.Value -isnot [string] -or
-            (Get-FileHash -LiteralPath $item -Algorithm SHA256).Hash -ine $pin.Value) {
-            throw "Indexed wake pin mismatch for $relative"
-        }
-    }
-    return Join-Path $bundle $lease
 }
 
 function Test-WakeNeedsIndex {
@@ -239,19 +265,40 @@ function Test-IndexedWakeRequest {
 
 function Publish-WakeEvents {
     param([object[]]$Events)
+    if ($null -ne $pairedControl -and (Test-WdWakeWaiterStop $pairedControl)) {
+        throw [OperationCanceledException]::new('Fleet stop requested')
+    }
     if ($null -ne $waiter) {
         Assert-WdWakeWaiterGeneration $waiter
         if (Test-WdWakeWaiterStop $waiter) { throw [OperationCanceledException]::new('Fleet stop requested') }
     }
     foreach ($event in $Events) {
-        try { Write-BridgeStageObservation -BridgeRoot $bridgeRoot -Stage watcher_seen -Request $event -Target $Agent }
+        try { Write-BridgeStageObservation -BridgeRoot $bridgeRoot -Stage watcher_seen -Request $event -Target $Agent -Reason $pairedRouteReason }
         catch { Write-Warning ('Watcher latency observation unavailable: ' + $_.Exception.Message) }
     }
-    Write-BridgeWakeObservation -Path $wakePath -Events $Events
+    Write-BridgeWakeObservation -Path $wakePath -Events $Events -Reason $pairedRouteReason
 }
 
 $waiter = $null
-if ($PSCmdlet.ParameterSetName -ceq 'Indexed') {
+$pairedRouteReason = ''
+$useIndex = $PSCmdlet.ParameterSetName -ceq 'Indexed'
+if ($null -ne $pairedControl) {
+    if (Test-WdWakeWaiterStop $pairedControl) { return }
+    if ($useIndex) {
+        $useIndex = (Test-WdPairedIndexInputsPresent $pairedControl $WakeFleetDirectory $WakeLaneDirectory $WakeFleetRunId $WakeSessionGeneration $WakeFleetRecordSha256 $WakeLogGeneration) -and $pairedWrapperValid
+        if (!$useIndex) {
+            $pairedRouteReason = 'indexed_start_unavailable'
+            Write-Warning 'Using canonical wake observation: indexed_start_unavailable'
+        }
+    }
+    if (!$useIndex) {
+        Open-WdPairedCanonicalReader $pairedControl
+        if (!$pairedRouteReason) {
+            $pairedRouteReason = if ($env:WD_PAIRED_WAKE_REASON -ceq 'indexed_start_unavailable') { 'indexed_start_unavailable' } else { 'paired_canonical' }
+        }
+    }
+}
+if ($useIndex) {
     . (Get-VerifiedWakeWaiterPath)
     $waiterOptions = @{Directory=$WakeLaneDirectory; Agent=$Agent; FleetRunId=$WakeFleetRunId
         SessionGeneration=$WakeSessionGeneration; FleetDirectory=$WakeFleetDirectory}
@@ -277,7 +324,7 @@ try {
         }
         $cursor = $baseline.candidate_cursor
     }
-    if ($WakeFleetRecordSha256) {
+    if ($useIndex -and $WakeFleetRecordSha256) {
         if (!$cursor -and $StartLineCount -lt 0 -and $baseline.status -ceq 'IDLE' -and $baseline.reason -ceq 'no_rows') {
             # A partial first row still has an identity-bound position at offset zero.
             $first = Read-BridgeEventDelta -Path $eventsPath -Cursor $null -MaxRows 1 -AllowLargerWakeRow
@@ -350,6 +397,7 @@ try {
     $seenWakeOrder=New-Object 'Collections.Generic.Queue[string]'
     while ($MaxIterations -le 0 -or $iteration -lt $MaxIterations) {
         $iteration++
+        if ($null -ne $pairedControl -and (Test-WdWakeWaiterStop $pairedControl)) { break }
         if ($null -ne $waiter -and (Test-WdWakeWaiterStop $waiter)) { break }
         Start-Sleep -Milliseconds $PollIntervalMs
 
@@ -402,14 +450,16 @@ try {
         }
         $cursor = $result.candidate_cursor
         if ($published) { Start-Sleep -Milliseconds $DebounceMs }
-        if ($WakeFleetRecordSha256) {
+        if ($useIndex -and $WakeFleetRecordSha256) {
             $leaseCursor.offset = $cursor.offset
             Write-WdWakeWaiterLease -Session $waiter -State waiting -Cursor $leaseCursor -PrintedIds @()
         }
     }
 } catch [OperationCanceledException] {
-    if ($null -eq $waiter -or !(Test-WdWakeWaiterStop $waiter)) { throw }
+    if (($null -eq $pairedControl -or !(Test-WdWakeWaiterStop $pairedControl)) -and
+        ($null -eq $waiter -or !(Test-WdWakeWaiterStop $waiter))) { throw }
 } finally {
+    if ($null -ne $pairedControl -and $null -ne $pairedControl.Lock) { $pairedControl.Lock.Dispose() }
     if ($null -ne $waiter) {
         try { if (!$WakeFleetRecordSha256 -or $null -ne $leaseCursor) {
             Write-WdWakeWaiterLease -Session $waiter -State ended -Cursor $leaseCursor -PrintedIds @()

@@ -38,7 +38,11 @@
     can delay a wake or skip a closed request, never lose a wake. After three
     requests in a row that were not covered in time, this monitor sets the
     index aside and prints bound requests the ordinary way until it ends.
-    The route does not start, and the monitor ends with an error, when its
+    An authenticated paired restore can use the registered canonical cursor,
+    fleet stop marker and an exclusive read-only handle on the original lane
+    lock when optional startup records or the index wrapper are unavailable.
+    A conflicting readable pin, cursor or run identity still ends the monitor.
+    Outside that paired restore the monitor ends with an error when indexed
     inputs cannot be trusted or owned (pins, anchor, fleet record hash, log
     generation, startup cursor, or a lane lease another waiter has): no
     second, unverified reader. With -WakeFleetRecordSha256 the fleet record is bound by
@@ -46,8 +50,8 @@
     startup cursor, so requests written between the fleet start and the
     monitor start are delivered; saved progress on the same log, at or after
     that cursor, is kept. The fleet end marker ends the monitor quietly.
-    Without the -Wake* names nothing of this runs and the monitor behaves as
-    before.
+    An explicitly paired canonical inbox also checks its stop marker and takes
+    the original lane lock. Other monitors retain their existing defaults.
 
     -ExitAfterDelivery makes the agent inbox monitor end with exit 0 after
     the first poll that printed anything: the exiting background command
@@ -127,12 +131,84 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Indexed route. The installed monitor, the waiter library, its guard and the
+# bridge wrapper must be the files the externally anchored manifest pins.
+function Get-VerifiedMonitorWaiterPath {
+    param([switch]$PairedCanonical)
+    $anchor = [string]$env:WD_REBOOT_EXPECTED_MANIFEST_HASH
+    if ($anchor -notmatch '\A[0-9a-f]{64}\z' -or
+        [string]$env:WD_BRIDGE_BUNDLE_ROOT -notmatch '\A[A-Za-z]:[\\/]') {
+        throw 'Indexed monitor requires a launcher bundle and external manifest anchor'
+    }
+    $bundle = [IO.Path]::GetFullPath($env:WD_BRIDGE_BUNDLE_ROOT).TrimEnd('\')
+    if ($PSScriptRoot -ine (Join-Path $bundle 'tools-bootstrap/.agent-bridge/bin') -or
+        (!$PairedCanonical -and $env:WD_BRIDGE_PYTHON_WRAPPER -ine (Join-Path $bundle 'Invoke-WdBridgePython.ps1'))) {
+        throw 'Indexed monitor requires the installed monitor and bridge wrapper'
+    }
+
+    $manifestPath = Join-Path $bundle 'deployment-manifest.json'
+    $stream = [IO.File]::Open($manifestPath, 'Open', 'Read', 'Read')
+    try {
+        $size = $stream.Length
+        if ($size -lt 1 -or $size -gt 4194304) { throw 'Invalid indexed monitor manifest size' }
+        $reader = [IO.BinaryReader]::new($stream)
+        try { $bytes = $reader.ReadBytes([int]$size) } finally { $reader.Dispose() }
+        if ($bytes.Length -ne $size) { throw 'Truncated indexed monitor manifest' }
+    } finally { $stream.Dispose() }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') }
+    finally { $sha.Dispose() }
+    if ($hash -ine $anchor) { throw 'Indexed monitor manifest anchor mismatch' }
+    $manifest = ([Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)) | ConvertFrom-Json
+    if ($manifest.schema_version -ne 1 -or $manifest.files -isnot [pscustomobject]) {
+        throw 'Invalid indexed monitor deployment manifest'
+    }
+
+    $lease = 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1'
+    foreach ($relative in @('tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1',
+            'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1',
+            'tools-bootstrap/.agent-bridge/bin/BridgeEventClassifier.ps1',
+            'tools-bootstrap/.agent-bridge/bin/BridgeRequestContract.ps1',
+            $lease, 'tools-bootstrap/tools/wd_wake_guard.ps1', 'Invoke-WdBridgePython.ps1')) {
+        if ($PairedCanonical -and $relative -ceq 'Invoke-WdBridgePython.ps1') { continue }
+        $pin = $manifest.files.PSObject.Properties[$relative]
+        $item = Join-Path $bundle $relative
+        if ($null -eq $pin -or $pin.Value -isnot [string] -or
+            (Get-FileHash -LiteralPath $item -Algorithm SHA256).Hash -ine $pin.Value) {
+            throw "Indexed monitor pin mismatch for $relative"
+        }
+    }
+    if ($PairedCanonical) {
+        $relative = 'tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1'
+        $pin = $manifest.files.PSObject.Properties[$relative]
+        if ($null -eq $pin -or (Get-FileHash -LiteralPath (Join-Path $bundle $relative)).Hash -ine $pin.Value) {
+            throw 'Paired canonical reader pin mismatch'
+        }
+        $fleetPin = $manifest.files.PSObject.Properties['wd-fleet.json']
+        if ($null -eq $fleetPin -or $fleetPin.Value -notmatch '\A[0-9a-f]{64}\z') { throw 'Paired wake roster pin missing' }
+        $script:pairedFleetPin = [string]$fleetPin.Value
+        $relative = 'Invoke-WdBridgePython.ps1'
+        $expectedWrapper = Join-Path $bundle $relative
+        $wrapperPin = $manifest.files.PSObject.Properties[$relative]
+        $script:pairedWrapperValid = $null -ne $wrapperPin -and $env:WD_BRIDGE_PYTHON_WRAPPER -ieq $expectedWrapper -and
+            [IO.File]::Exists($expectedWrapper) -and (Get-FileHash -LiteralPath $expectedWrapper).Hash -ieq $wrapperPin.Value
+    }
+    return Join-Path $bundle $lease
+}
+
 $bridgeRoot = if ($RuntimeRoot) {
     $RuntimeRoot
 } elseif ($env:AGENT_BRIDGE_RUNTIME_ROOT) {
     [string]$env:AGENT_BRIDGE_RUNTIME_ROOT
 } else {
     Split-Path -Parent $PSScriptRoot
+}
+$pairedControl = $null
+if ($TargetedOnly -and $IncludeWakeRequests -and $env:WD_PAIRED_WAKE_RUN_ID) {
+    . (Get-VerifiedMonitorWaiterPath -PairedCanonical)
+    $pairedControl = Get-WdPairedWakeControl $Agent $bridgeRoot $pairedFleetPin
+    [void](Get-WdWakeDirectory (Join-Path $bridgeRoot 'shared'))
+    if (Test-WdWakeWaiterStop $pairedControl) { return }
 }
 if (-not (Test-Path -LiteralPath $bridgeRoot -PathType Container)) {
     [void](New-Item -ItemType Directory -Path $bridgeRoot -Force -ErrorAction Stop)
@@ -239,7 +315,7 @@ function Format-MonitorLine {
 function Save-Cursor {
     param([Parameter(Mandatory)] $Value)
 
-    Write-BridgeIncrementalState -StatePath $StatePath -Cursor $Value -Metadata @{
+    $metadata = @{
         agent           = $Agent
         from_agent      = $FromAgent
         targeted_only   = [bool]$TargetedOnly
@@ -247,6 +323,8 @@ function Save-Cursor {
         include_wake_requests = [bool]$IncludeWakeRequests
         delivery_scope = if ($agentInbox) { 'agent_inbox' } else { 'dashboard' }
     }
+    if ($pairedRouteReason) { $metadata.wake_route_reason = $pairedRouteReason }
+    Write-BridgeIncrementalState -StatePath $StatePath -Cursor $Value -Metadata $metadata
 }
 
 # Full immutable event identity, never task ID: revisions and late corrections
@@ -262,6 +340,9 @@ function Get-MonitorEventKey {
 
 function Write-MonitorEvent {
     param([Parameter(Mandatory)] [object] $Event)
+    if ($null -ne $pairedControl -and (Test-WdWakeWaiterStop $pairedControl)) {
+        throw [OperationCanceledException]::new('Fleet stop requested')
+    }
     if ($agentInbox -and -not (Add-MonitorSeenEvent (Get-MonitorEventKey $Event))) { return }
     $script:printedThisRun++
     if ($Json) {
@@ -277,54 +358,6 @@ function Add-MonitorSeenEvent {
     $seenOrder.Enqueue($Key)
     if ($seenOrder.Count -gt 4096) { [void]$seenEvents.Remove($seenOrder.Dequeue()) }
     return $true
-}
-
-# Indexed route. The installed monitor, the waiter library, its guard and the
-# bridge wrapper must be the files the externally anchored manifest pins.
-function Get-VerifiedMonitorWaiterPath {
-    $anchor = [string]$env:WD_REBOOT_EXPECTED_MANIFEST_HASH
-    if ($anchor -notmatch '\A[0-9a-f]{64}\z' -or
-        [string]$env:WD_BRIDGE_BUNDLE_ROOT -notmatch '\A[A-Za-z]:[\\/]') {
-        throw 'Indexed monitor requires a launcher bundle and external manifest anchor'
-    }
-    $bundle = [IO.Path]::GetFullPath($env:WD_BRIDGE_BUNDLE_ROOT).TrimEnd('\')
-    if ($PSScriptRoot -ine (Join-Path $bundle 'tools-bootstrap/.agent-bridge/bin') -or
-        $env:WD_BRIDGE_PYTHON_WRAPPER -ine (Join-Path $bundle 'Invoke-WdBridgePython.ps1')) {
-        throw 'Indexed monitor requires the installed monitor and bridge wrapper'
-    }
-
-    $manifestPath = Join-Path $bundle 'deployment-manifest.json'
-    $stream = [IO.File]::Open($manifestPath, 'Open', 'Read', 'Read')
-    try {
-        $size = $stream.Length
-        if ($size -lt 1 -or $size -gt 4194304) { throw 'Invalid indexed monitor manifest size' }
-        $reader = [IO.BinaryReader]::new($stream)
-        try { $bytes = $reader.ReadBytes([int]$size) } finally { $reader.Dispose() }
-        if ($bytes.Length -ne $size) { throw 'Truncated indexed monitor manifest' }
-    } finally { $stream.Dispose() }
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') }
-    finally { $sha.Dispose() }
-    if ($hash -ine $anchor) { throw 'Indexed monitor manifest anchor mismatch' }
-    $manifest = ([Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xFEFF)) | ConvertFrom-Json
-    if ($manifest.schema_version -ne 1 -or $manifest.files -isnot [pscustomobject]) {
-        throw 'Invalid indexed monitor deployment manifest'
-    }
-
-    $lease = 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1'
-    foreach ($relative in @('tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1',
-            'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1',
-            'tools-bootstrap/.agent-bridge/bin/BridgeEventClassifier.ps1',
-            'tools-bootstrap/.agent-bridge/bin/BridgeRequestContract.ps1',
-            $lease, 'tools-bootstrap/tools/wd_wake_guard.ps1', 'Invoke-WdBridgePython.ps1')) {
-        $pin = $manifest.files.PSObject.Properties[$relative]
-        $item = Join-Path $bundle $relative
-        if ($null -eq $pin -or $pin.Value -isnot [string] -or
-            (Get-FileHash -LiteralPath $item -Algorithm SHA256).Hash -ine $pin.Value) {
-            throw "Indexed monitor pin mismatch for $relative"
-        }
-    }
-    return Join-Path $bundle $lease
 }
 
 # A row that waits for the index: a bound request. A control can carry its own request ID
@@ -482,7 +515,28 @@ function Get-MonitorStartupCursor {
 
 $waiter = $null
 $startup = $null
-if ($PSCmdlet.ParameterSetName -ceq 'Indexed') {
+$pairedRouteReason = $null
+$useIndex = $PSCmdlet.ParameterSetName -ceq 'Indexed'
+if ($null -ne $pairedControl) {
+    if ($FromAgent -or $StatePath -ine (Join-Path $sharedDir ("monitor_{0}.cursor.json" -f $Agent))) {
+        throw 'Paired wake requires the canonical lane cursor'
+    }
+    if (Test-WdWakeWaiterStop $pairedControl) { return }
+    if ($useIndex) {
+        $useIndex = (Test-WdPairedIndexInputsPresent $pairedControl $WakeFleetDirectory $WakeLaneDirectory $WakeFleetRunId $WakeSessionGeneration $WakeFleetRecordSha256 $WakeLogGeneration) -and $pairedWrapperValid
+        if (!$useIndex) {
+            $pairedRouteReason = 'indexed_start_unavailable'
+            Write-MonitorFallback $pairedRouteReason
+        }
+    }
+    if (!$useIndex) {
+        Open-WdPairedCanonicalReader $pairedControl
+        if (!$pairedRouteReason) {
+            $pairedRouteReason = if ($env:WD_PAIRED_WAKE_REASON -ceq 'indexed_start_unavailable') { 'indexed_start_unavailable' } else { 'paired_canonical' }
+        }
+    }
+}
+if ($useIndex) {
     if (-not $agentInbox) {
         throw 'Monitor-AgentBridge: the indexed route needs the agent inbox (-TargetedOnly -IncludeWakeRequests)'
     }
@@ -549,6 +603,7 @@ $heldSince = $null
 $script:monitorHoldReason = ''
 while ($MaxIterations -le 0 -or $iteration -lt $MaxIterations) {
     $iteration++
+    if ($null -ne $pairedControl -and (Test-WdWakeWaiterStop $pairedControl)) { break }
     if ($null -ne $waiter -and (Test-WdWakeWaiterStop $waiter)) { break }
 
     $result = Read-BridgeEventDelta -Path $eventsPath -Cursor $cursor -AllowLargerWakeRow
@@ -640,7 +695,10 @@ while ($MaxIterations -le 0 -or $iteration -lt $MaxIterations) {
     if ($MaxIterations -gt 0 -and $iteration -ge $MaxIterations) { break }
     Start-Sleep -Milliseconds $PollIntervalMs
 }
+} catch [OperationCanceledException] {
+    if ($null -eq $pairedControl -or !(Test-WdWakeWaiterStop $pairedControl)) { throw }
 } finally {
+    if ($null -ne $pairedControl -and $null -ne $pairedControl.Lock) { $pairedControl.Lock.Dispose() }
     if ($null -ne $waiter) {
         try { Write-WdWakeWaiterLease -Session $waiter -State ended -Cursor $null -PrintedIds @() }
         catch { Write-Warning -WarningAction Continue 'Indexed monitor waiter lease could not be retired' }

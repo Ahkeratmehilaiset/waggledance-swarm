@@ -145,8 +145,10 @@ def test_follow_other_coverage_failures_remain_failed(tmp_path, monkeypatch, tai
             stop.touch()
 
     monkeypatch.setattr(boot, "_write_state", observe)
-    boot.publish_first(run, log, follow=True)
-    assert [record["state"] for record in states] == ["building", "failed", "stopped"]
+    with pytest.raises(CoverageUnknown):
+        boot.publish_first(run, log, follow=True)
+    assert [record["state"] for record in states] == ["building", "failed"]
+    assert states[1]["failure_kind"] == "unindexable_log"
     assert "boundary" not in states[1]
 
 

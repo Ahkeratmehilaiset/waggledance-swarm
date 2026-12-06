@@ -1437,6 +1437,17 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
                 $wdContext.log_generation -cne (Get-WdWakePublisherGeneration $wdFleetDirectory $targetParameters['RunId'])) {
                 throw 'Restore context does not match the selected fleet run and log generation'
             }
+            # Only the lifecycle's typed result may downgrade an owned publisher.
+            # The wrapper separately validates this run's pinned inputs and cancellation.
+            $wdAvailabilityReason = {
+                param($result, [bool]$afterNativeLaunch)
+                if ($result.CanonicalEligible -isnot [bool] -or !$result.CanonicalEligible) { return }
+                switch -CaseSensitive ($result.State) {
+                    'failed' { return 'coverage_failed' }
+                    'exited' { return 'publisher_exited' }
+                    'pending' { if ($afterNativeLaunch) { return 'readiness_lost' }; return 'publication_timeout' }
+                }
+            }
             if (!$wdCanonicalReason) {
                 $wdPublisher = Start-WdWakePublisherAfterRetirement -HandshakeRoot $wdHandshakeRoot `
                     -BundleRoot $wdBridgeBundleRoot -ExpectedManifestHash $env:WD_REBOOT_EXPECTED_MANIFEST_HASH `
@@ -1449,9 +1460,8 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
                     throw "Wake publisher handoff $($wdPublisher.State): $($wdPublisher.Detail)"
                 } else {
                     $wdReady = Wait-WdWakePublisherReady -Session $wdPublisher.Session -TimeoutMilliseconds $wdFirstPublicationTimeoutMs
-                    if ($wdReady.State -ceq 'pending' -and $wdReady.CanonicalEligible -is [bool] -and $wdReady.CanonicalEligible) {
-                        $wdCanonicalReason = 'publication_timeout'
-                    } elseif ($wdReady.State -cne 'ready' -or $wdReady.Boundary.log.generation -cne $wdContext.log_generation) {
+                    $wdCanonicalReason = & $wdAvailabilityReason $wdReady $false
+                    if (!$wdCanonicalReason -and ($wdReady.State -cne 'ready' -or $wdReady.Boundary.log.generation -cne $wdContext.log_generation)) {
                         throw "Wake index readiness failed for selected generation: $($wdReady.State) $($wdReady.Detail)"
                     }
                 }
@@ -1465,14 +1475,28 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
                     LeaseHash=(Get-WdWakePublisherPin $wdBridgeManifest 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1')
                     GuardHash=(Get-WdWakePublisherPin $wdBridgeManifest 'tools-bootstrap/tools/wd_wake_guard.ps1')
                 }
-                try { [void][IO.File]::GetAttributes($marker); throw 'Fleet stop requested before canonical routing' }
+                try { [void][IO.File]::GetAttributes($marker); throw 'Fleet stop requested before wake routing' }
                 catch [IO.FileNotFoundException] { }
             }
-            if ($wdCanonicalReason) {
+            $wdValidateRun = {
+                [void](Read-WdWrapperPinnedJson -Path $manifestPath -ExpectedHash $env:WD_REBOOT_EXPECTED_MANIFEST_HASH)
+                $current = Read-WdWakePublisherJson $wdContextPath 65536 $wdContextHash
+                if ($current.fleet_run_id -cne $targetParameters['RunId'] -or $current.fleet_directory -ine $wdFleetDirectory -or
+                    $current.log_generation -cne (Get-WdWakePublisherGeneration $wdFleetDirectory $current.fleet_run_id) -or
+                    $current.fleet_record_sha256 -cnotmatch '\A[0-9A-Fa-f]{64}\z') { throw 'Wake restore identity or generation changed' }
+                $fleet = Read-WdWakePublisherJson (Join-Path $wdFleetDirectory 'wake-fleet.json') 65536 $current.fleet_record_sha256
+                if ($fleet.schema -cne 'wd.wake-fleet.v1' -or $fleet.fleet_run_id -cne $current.fleet_run_id) {
+                    throw 'Wake fleet record no longer matches the restore identity'
+                }
                 & $wdCheckStop
+            }
+            if ($wdCanonicalReason) {
+                & $wdValidateRun
                 Write-WdWakeCanonicalRoute @wdRouteStatus -Reason $wdCanonicalReason
                 Write-Warning "Using canonical wake routing for this run ($wdCanonicalReason)."
             }
+            Initialize-WdWakeNativeLocks -Fleet $wdBridgeFleet
+            & $wdCheckStop
             Confirm-WdWakeRestoreReady -Channel $wdChannel -CanonicalWake:([bool]$wdCanonicalReason)
         }
         $restoreWatch = [Diagnostics.Stopwatch]::StartNew()
@@ -1507,18 +1531,24 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
         $wdBridgeSupervisor = Read-WdWrapperPinnedJson -Path $wdBridgeSupervisorConfig -ExpectedHash $wdSupervisorHash
         if (!$wdCanonicalReason) {
             $wdCurrent = Wait-WdWakePublisherReady -Session $wdPublisher.Session -TimeoutMilliseconds 0
-            if ($wdCurrent.State -ceq 'pending' -and $wdCurrent.CanonicalEligible -is [bool] -and $wdCurrent.CanonicalEligible) {
-                $wdCanonicalReason = 'readiness_lost'
-                & $wdCheckStop
-                Write-WdWakeCanonicalRoute @wdRouteStatus -Reason $wdCanonicalReason
-                Write-Warning "Using canonical wake routing for supervised bootstrap ($wdCanonicalReason)."
+            $reason = & $wdAvailabilityReason $wdCurrent $true
+            if ($reason -ceq 'readiness_lost' -and $wdCurrent.Rebuilding -is [bool] -and $wdCurrent.Rebuilding) {
+                # This same owned session already committed a verified boundary for the native launch.
+                # Supervised watchers retain their lease and canonical cursor while the next boundary builds.
+                & $wdValidateRun
+                $wdWakePins = @{WakeWatcherContextPath=$wdContextPath; WakeWatcherContextSha256=$wdContextHash}
+            } elseif ($reason) {
+                $wdCanonicalReason = $reason
+                & $wdValidateRun
+                Write-WdWakeCanonicalRoute @wdRouteStatus -Route mixed -Reason $reason
+                Write-Warning "Native wake launched with indexed routing. Supervised bootstrap uses canonical routing ($reason)."
             } elseif ($wdCurrent.State -cne 'ready' -or $wdCurrent.Boundary.log.generation -cne $wdContext.log_generation) {
                 throw 'Wake publisher lost readiness before supervised bootstrap'
             } else {
                 $wdWakePins = @{WakeWatcherContextPath=$wdContextPath; WakeWatcherContextSha256=$wdContextHash}
             }
         }
-        if ($wdCanonicalReason) { & $wdCheckStop }
+        if ($wdCanonicalReason) { & $wdValidateRun }
         Write-Host 'Starting four supervised bridge watchers and Tools from this non-elevated wrapper (Supervisor OFF); native Lead owns its session producer...'
         $wdBridgeResult = Invoke-WdBridgeWrapperBootstrap `
             -BundleRoot $wdBridgeBundleRoot `

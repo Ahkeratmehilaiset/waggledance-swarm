@@ -299,13 +299,19 @@ $laneStates=@(
     [pscustomobject]@{native_lead=$false; lane=@{agent='fable-5';worktree='C:\fable'}; live=@()}
     [pscustomobject]@{native_lead=$false; lane=@{agent='gemini-build-1';worktree='C:\gemini'}; live=@()}
 )
-foreach ($paired in $true,$false) {
+$manifest=@{lanes=@($laneStates[0].lane,$laneStates[1].lane)}
+foreach ($mode in 'paired-indexed','paired-canonical','direct') {
     $script:commands=@()
-    $nativeWakePins=if ($paired) {$pins}
+    $wdLimitedOwnsPublisher=$mode -ne 'direct'
+    $nativeWakePins=if ($mode -eq 'paired-indexed') {$pins}
     __LOOP__
     $expected='-WakeFleetRecordSha256 '+$pins.FleetRecordSha256+' -WakeLogGeneration '+$pins.LogGeneration
     if ($commands.Count -ne 3 -or $commands[2].Contains('-Wake') -or
-        $commands[0].Contains($expected) -ne $paired -or $commands[1].Contains($expected) -ne $paired) {
+        $commands[2].Contains('-PairedWakeControl') -or
+        $commands[0].Contains('-PairedWakeControl') -ne $wdLimitedOwnsPublisher -or
+        $commands[1].Contains('-PairedWakeControl') -ne $wdLimitedOwnsPublisher -or
+        $commands[0].Contains($expected) -ne [bool]$nativeWakePins -or
+        $commands[1].Contains($expected) -ne [bool]$nativeWakePins) {
         throw 'Terminal passed unexpected wake arguments'
     }
 }

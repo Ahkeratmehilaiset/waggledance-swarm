@@ -4194,6 +4194,9 @@ try {
       '-ExpectedManifestHash', $bundleManifestAnchor
     )
     Write-Host ("Launching {0}..." -f $state.lane.agent) -ForegroundColor Cyan
+    if ($wdLimitedOwnsPublisher -and $manifest.lanes.agent -ccontains $state.lane.agent) {
+      $wtArguments += '-PairedWakeControl'
+    }
     if ($nativeWakePins -and ($state.native_lead -or $nativeWakePins.NativeMonitorAgents -ccontains $state.lane.agent)) {
       $wtArguments += @('-WakeFleetRecordSha256', $nativeWakePins.FleetRecordSha256,
         '-WakeLogGeneration', $nativeWakePins.LogGeneration)

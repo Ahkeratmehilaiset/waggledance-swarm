@@ -118,6 +118,80 @@ function Assert-WdWakeWaiterGeneration {
     }
 }
 
+# The deployed lane and static roster identify the control directory and original
+# lane lock independently of the optional index record. Nothing here creates a file.
+function Get-WdPairedWakeControl {
+    param([string]$Agent, [string]$RuntimeRoot, [string]$FleetPin)
+    $run = [string]$env:WD_PAIRED_WAKE_RUN_ID
+    if ($run -cnotmatch '\A[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}\z' -or
+        $run -cne $env:AGENT_BRIDGE_RUN_ID -or $run -cne $env:AGENT_BRIDGE_SESSION_ID -or
+        $Agent -cne $env:AGENT_BRIDGE_AGENT -or !$env:AGENT_BRIDGE_AGENT_UUID -or
+        $FleetPin -notmatch '\A[0-9a-f]{64}\z') { throw 'Paired wake identity unavailable' }
+    $roster = Read-WdWakeFleetJson (Join-Path $env:WD_BRIDGE_BUNDLE_ROOT 'wd-fleet.json') 1048576 $FleetPin
+    $lane = @($roster.lanes | Where-Object { $_.agent -ceq $Agent })
+    if ($roster.schema_version -ne 2 -or $lane.Count -ne 1 -or
+        $lane[0].agent_uuid -ine $env:AGENT_BRIDGE_AGENT_UUID -or
+        $RuntimeRoot -ine $roster.runtime_root -or $env:AGENT_BRIDGE_RUNTIME_ROOT -ine $RuntimeRoot) {
+        throw 'Paired wake roster does not identify this lane'
+    }
+    [void](Get-WdWakeDirectory $RuntimeRoot)
+    $laneDir = Get-WdWakeDirectory (Join-Path $lane[0].worktree '.codex-audit')
+    if ($env:WD_AGENT_CURRENT_STATE -ine (Join-Path $laneDir 'wd-current-state.json')) {
+        throw 'Paired wake worktree does not match the lane'
+    }
+    $controlDir = Get-WdWakeDirectory (Join-Path $roster.handshake_root $run)
+    return [pscustomobject]@{Agent=$Agent; LaneDirectory=$laneDir; FleetDirectory=$controlDir; RunId=$run
+        StopPath=(Get-WdWakeWaiterStopPath $controlDir $run); Lock=$null}
+}
+
+function Open-WdPairedCanonicalReader {
+    param([Parameter(Mandatory)]$Control)
+    if (Test-WdWakeWaiterStop $Control) { throw [OperationCanceledException]::new('Fleet stop requested') }
+    $lockPath = Join-Path $Control.LaneDirectory 'wake-waiter.lock'
+    if ([IO.File]::GetAttributes($lockPath) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
+        throw 'Paired wake requires the pre-provisioned regular lane lock'
+    }
+    try { $Control.Lock = [IO.File]::Open($lockPath, 'Open', 'Read', 'None') }
+    catch {
+        if ((Test-WdWakeWaiterLock $lockPath) -ceq 'held') {
+            # The OS reports an active byte-range lock. No PID inference is needed.
+            throw 'Paired wake lane already has a live waiter lock'
+        }
+        throw 'Paired wake lock ownership unknown'
+    }
+    try {
+        if (Test-WdWakeWaiterStop $Control) { throw [OperationCanceledException]::new('Fleet stop requested') }
+    } catch { $Control.Lock.Dispose(); $Control.Lock=$null; throw }
+}
+
+function Test-WdPairedIndexInputsPresent {
+    param($Control, [string]$FleetDirectory, [string]$LaneDirectory, [string]$RunId, [string]$SessionId,
+        [string]$FleetPin, [string]$LogGeneration)
+    if ($Control.FleetDirectory -ine $FleetDirectory -or $Control.LaneDirectory -ine $LaneDirectory -or
+        $Control.RunId -cne $RunId -or $Control.RunId -cne $SessionId) {
+        throw 'Indexed wake input conflicts with independent paired control'
+    }
+    $available = $true
+    foreach ($file in 'wake-fleet.json','wake-log-generation.json') {
+        # Only absent optional files or undecodable JSON are availability faults.
+        # Unsafe paths, access failures and conflicting readable pins stay fatal.
+        $pin = if ($file -ceq 'wake-fleet.json') { $FleetPin }
+        try { $record = Read-WdWakeFleetJson (Join-Path $Control.FleetDirectory $file) 65536 $pin }
+        catch [IO.FileNotFoundException] { $available = $false; continue }
+        catch [IO.InvalidDataException] { $available = $false; continue }
+        if ($file -ceq 'wake-log-generation.json') {
+            if ($record.generation -cne $LogGeneration) { throw 'Indexed wake log generation mismatch' }
+        } else {
+            $owners = @($record.lanes | Where-Object { $_.agent -ceq $Control.Agent })
+            if ($record.schema -cne 'wd.wake-fleet.v1' -or $record.fleet_run_id -cne $RunId -or
+                $owners.Count -ne 1 -or $owners[0].folder -ine $LaneDirectory) {
+                throw 'Indexed wake run or lane conflicts with independent paired control'
+            }
+        }
+    }
+    return $available
+}
+
 function Open-WdWakeWaiterLease {
     [CmdletBinding(DefaultParameterSetName='Independent')]
     param(

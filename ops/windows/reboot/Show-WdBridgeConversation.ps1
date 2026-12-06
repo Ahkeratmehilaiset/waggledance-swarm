@@ -565,7 +565,17 @@ function Test-WdConversationAnswerRow {
     # A bound message that opens an addressed request of its own is a new ask, unless it closes one.
     $to = @((Get-WdConversationField $Event 'to').Split(',') | Where-Object { $_.Trim() })
     if (-not (Get-WdConversationField $Event 'request_id') -or $to.Count -eq 0) { return $true }
-    return $status -match '^(done|closed|superseded|merged|abandoned|completed|approved|cancelled|canceled|withdrawn)(_|$)'
+    if ($status -match '^(done|closed|superseded|merged|abandoned|completed|approved|cancelled|canceled|withdrawn)(_|$)') { return $true }
+    if ($status -in @('autonomous_merge_receipt','deferred_with_reason','retracted',
+            'changes_requested_retracted','changes_requested_withdrawn','finding_retracted','finding_withdrawn',
+            'rco_finding_retracted','rco_finding_withdrawn')) { return $true }
+    # Match the response-only tokens in BridgeEventClassifier. A pass can request another
+    # pass, and a missing or required result does not itself close the wait.
+    $tokens = $status.ToLowerInvariant() -csplit '[^a-z0-9]+'
+    if ($tokens -cmatch '^(ack|acknowledged|received|seen)$') { return $true }
+    if ($tokens -cmatch '^(not|required|needed|missing)$') { return $false }
+    if ($tokens -cmatch '^(accepted|answered|approved|closed|done|merged|observed|reported|resolved|superseded|validated|verified)$') { return $true }
+    return ($tokens -ccontains 'pass' -and -not ($tokens -cmatch '^(request|requested)$'))
 }
 
 function Update-WdConversationActionLog {
@@ -1196,7 +1206,7 @@ function Test-WdConversationWakePublisher {
     finally { if ($null -ne $process) { $process.Dispose() } }
 }
 
-function Get-WdConversationCanonicalRoute {
+function Get-WdConversationRoutingStatus {
     param($Fleet, [string] $FleetPath)
     try {
         $fleetFile = [IO.FileInfo]::new([IO.Path]::GetFullPath($FleetPath))
@@ -1213,13 +1223,19 @@ function Get-WdConversationCanonicalRoute {
         $schema = Get-WdConversationWakeField $route 'schema'
         $mode = Get-WdConversationWakeField $route 'route'
         if ($schema -isnot [string] -or $schema -cne 'wd.wake-routing.v1' -or
-            $mode -isnot [string] -or $mode -cne 'canonical' -or
+            $mode -isnot [string] -or $mode -cnotin @('canonical','mixed') -or
             $run -isnot [string] -or $run -cne $Fleet.FleetRunId -or
             $generation -isnot [string] -or $generation -cnotmatch '\A[0-9a-f]{32}\z' -or
             $bound -isnot [string] -or $bound -cne $generation) { return $null }
         $reason = Get-WdConversationWakeField $route 'reason'
-        if ($reason -isnot [string] -or $reason -cnotin @('operator_selected','publisher_busy','retirement_pending','publication_timeout','readiness_lost')) { return $null }
-        return [pscustomobject]@{ State = 'canonical/' + $reason; Text = 'canonical routing: ' + $reason.Replace('_', ' '); Color = 'Gray' }
+        if ($reason -isnot [string]) { return $null }
+        $lost = $reason -cin @('readiness_lost','coverage_failed','publisher_exited')
+        $label = 'canonical routing: '
+        if ($mode -ceq 'mixed') {
+            if (!$lost) { return $null }
+            $label = 'native indexed; supervised canonical: '
+        } elseif (!$lost -and $reason -cnotin @('operator_selected','publisher_busy','retirement_pending','publication_timeout')) { return $null }
+        return [pscustomobject]@{ State = "$mode/$reason"; Text = $label + $reason.Replace('_', ' '); Color = 'Gray' }
     } catch { return $null }
 }
 
@@ -1234,7 +1250,7 @@ function Get-WdConversationWakeIndex {
     # The PID and write time are used for liveness and age checks.
     # Returns $null when the fleet record advertises no index state (older launcher).
     param($Fleet, [string] $FleetPath)
-    $routing = Get-WdConversationCanonicalRoute $Fleet $FleetPath
+    $routing = Get-WdConversationRoutingStatus $Fleet $FleetPath
     if ($null -ne $routing) { return $routing }
     if ($null -eq $Fleet.IndexSchema) { return $null }
     $unknown = [pscustomobject]@{ State = 'unknown'; Text = 'index state not known'; Color = 'Yellow' }

@@ -2,9 +2,8 @@
 # A paired restore sends one bounded frame from the elevated Apply child: the
 # SHA-256 digest of the supervised watcher context, then the generation, fleet and
 # context record bytes. The Limited parent checks them against its own run, writes
-# them with ordinary rights into its fixed run directory, and acknowledges only
-# after its publisher reports the matching run ready. The elevated child never
-# writes into the run directory.
+# them with ordinary rights into its fixed run directory, and signals the
+# authorized indexed or canonical route. The child does not write these records.
 function Initialize-WdWakeRestorePipeType {
     if (-not ('WdWakeRestore.Peer' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -60,6 +59,35 @@ function Assert-WdWakeRestoreDirectory {
             continue
         }
         if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Restore run directory is aliased: $($dir.FullName)" }
+    }
+}
+
+function Initialize-WdWakeNativeLocks {
+    # Called by the Limited parent with its independently hash-verified native fleet roster.
+    # Elevated readers only open an existing lane lock, including on canonical recovery.
+    param([Parameter(Mandatory)] $Fleet)
+    if (!$Fleet.lanes -or @($Fleet.lanes).Count -gt 32) { throw 'Expected a bounded native fleet roster' }
+    foreach ($lane in $Fleet.lanes) {
+        if ($lane.worktree -isnot [string] -or ![IO.Path]::IsPathRooted($lane.worktree)) { throw 'Invalid native lane worktree' }
+        $directory = Join-Path ([IO.Path]::GetFullPath($lane.worktree)) '.codex-audit'
+        Assert-WdWakeRestoreDirectory $directory
+        $lockPath = Join-Path $directory 'wake-waiter.lock'
+        try { $attributes = [IO.File]::GetAttributes($lockPath) }
+        catch [IO.FileNotFoundException] {
+            $stream = $null
+            try {
+                $stream = [IO.File]::Open($lockPath, 'CreateNew', 'Write', 'None')
+            } catch [IO.IOException] {
+                if (![IO.File]::Exists($lockPath)) { throw }
+            }
+            if ($null -ne $stream) {
+                try { $stream.WriteByte(87); $stream.Flush($true) } finally { $stream.Dispose() }
+            }
+            $attributes = [IO.File]::GetAttributes($lockPath)
+        }
+        if ($attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
+            throw 'Native wake lock must be an ordinary file'
+        }
     }
 }
 
@@ -209,12 +237,16 @@ function Write-WdWakeCanonicalRoute {
     param([Parameter(Mandatory)][string] $FleetDirectory,
         [Parameter(Mandatory)][ValidatePattern('\A[A-Za-z0-9._-]{1,128}\z')][string] $FleetRunId,
         [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{32}\z')][string] $LogGeneration,
-        [Parameter(Mandatory)][ValidateSet('operator_selected','publisher_busy','retirement_pending','publication_timeout','readiness_lost')][string] $Reason)
+        [Parameter(Mandatory)][ValidateSet('operator_selected','publisher_busy','retirement_pending','publication_timeout','readiness_lost','coverage_failed','publisher_exited')][string] $Reason,
+        [ValidateSet('canonical','mixed')][string] $Route = 'canonical')
     $directory = [IO.Path]::GetFullPath($FleetDirectory)
     if ([IO.Path]::GetFileName($directory) -cne $FleetRunId) { throw 'Routing status belongs to another run' }
+    if ($Route -ceq 'mixed' -and $Reason -cnotin @('readiness_lost','coverage_failed','publisher_exited')) {
+        throw 'Mixed routing requires a failure after the native launch'
+    }
     Assert-WdWakeRestoreDirectory -Path $directory
     $status = [ordered]@{schema='wd.wake-routing.v1'; fleet_run_id=$FleetRunId; log_generation=$LogGeneration
-        route='canonical'; reason=$Reason}
+        route=$Route; reason=$Reason}
     $bytes = [Text.Encoding]::UTF8.GetBytes(($status | ConvertTo-Json -Compress))
     $temp = Join-Path $directory ([IO.Path]::GetRandomFileName())
     $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')

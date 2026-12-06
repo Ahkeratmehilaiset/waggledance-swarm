@@ -172,7 +172,12 @@ def test_the_answer_rule_matches_the_bridge_classifier_except_ack_receipts(shell
     kinds = ["message", "decision", "done", "finding", "test", "status", "wake_request", "heartbeat", "ack"]
     statuses = ["answered", "Answered", "answered_plus_reminder", "info", "done", "not done", "completed",
                 "accepted", "queued", "in_progress", "requested", "received", "acknowledged", "superseded",
-                "withdrawn_by_requester", "closed_stale", "rco_pass", "changes_requested", "ack", "acked"]
+                "withdrawn_by_requester", "closed_stale", "rco_pass", "changes_requested", "ack", "acked",
+                "RCO-PASS", "pass_requested", "validation_pass_needed", "not_observed", "validation_reported",
+                "ack_required", "autonomous_merge_receipt", "deferred_with_reason", "retracted",
+                "changes_requested_retracted", "changes_requested_resolved", "changes_requested_withdrawn",
+                "finding_retracted", "finding_withdrawn", "rco_finding_retracted", "rco_finding_withdrawn",
+                "withdrawal_requested"]
     rows = []
     for kind in kinds:
         for status in statuses:

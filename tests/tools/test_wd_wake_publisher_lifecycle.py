@@ -31,6 +31,10 @@ if ($env:WD_FIXTURE_MODE -eq 'partial_failure') {
     [void][IO.Directory]::CreateDirectory((Join-Path $env:WD_FIXTURE_RUN 'wake-index'))
     throw 'Fixture child failed after partial startup'
 }
+if ($env:WD_FIXTURE_MODE -eq 'corrupt_private_sqlite') {
+    & $env:WD_FIXTURE_PYTHON -B $env:WD_FIXTURE_FAULT @ToolArguments
+    exit $LASTEXITCODE
+}
 if ($env:WD_FIXTURE_MODE -in @('exit_while_building','exit_after_integrity_failure')) {
     $dir = [IO.Directory]::CreateDirectory((Join-Path $env:WD_FIXTURE_RUN 'wake-index'))
     $state = @{schema='wd.wake-index-state.v1'; state='building'; generation=$env:WD_WAKE_PUBLISHER_GENERATION
@@ -128,6 +132,18 @@ def fleet(tmp_path):
     (run / "wake-log-generation.json").write_text(json.dumps({"generation": "d" * 32}), encoding="utf-8")
     log = base / "operator's log.jsonl"
     log.write_bytes(b'{"type":"fixture"}\n')
+    fault = base / 'synthetic-index-fault.py'
+    fault.write_text(f'''import importlib.util, sys
+spec = importlib.util.spec_from_file_location('fixture_publisher', {str(ROOT / 'tools/wd_wake_first_publication.py')!r})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+real_publish = module.publish
+def corrupt(index, log, generation):
+    index.write_bytes(b'not a sqlite database')
+    return real_publish(index, log, generation)
+module.publish = corrupt
+raise SystemExit(module.main())
+''', encoding='utf-8')
     return {
         **os.environ,
         "AGENT_BRIDGE_AGENT": "unrelated-fixture-lane",
@@ -138,6 +154,7 @@ def fleet(tmp_path):
         "WD_FIXTURE_ANCHOR": hashlib.sha256(manifest.encode("ascii")).hexdigest(),
         "WD_FIXTURE_PYTHON": sys.executable,
         "WD_FIXTURE_PUBLISHER": str(ROOT / "tools/wd_wake_first_publication.py"),
+        "WD_FIXTURE_FAULT": str(fault),
         "WD_FIXTURE_HELPER": str(HELPER),
         "WD_FIXTURE_MODE": "",
     }
@@ -233,6 +250,50 @@ try {
 } finally {
     if (!$run.Process.HasExited) { Stop-WdWakePublisher -Session $session -TimeoutMilliseconds 7000 }
 }
+""")
+
+
+def test_private_sqlite_failure_selects_canonical_without_stopping_fleet(host, fleet):
+    fleet['WD_FIXTURE_MODE'] = 'corrupt_private_sqlite'
+    invoke(host, fleet, r"""
+$session = Start-WdWakePublisher @parameters
+$run = Get-WdWakePublisherOwnedRun $session
+try {
+    $result = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 10000
+    if (!$result.CanonicalEligible -or $result.State -cne 'failed' -or $result.Boundary) {
+        throw 'Verified private SQLite failure did not select canonical routing'
+    }
+    $statePath = Join-Path $run.Directory 'wake-index/state.json'
+    $state = Read-WdWakePublisherJson $statePath 4096
+    if ($state.failure_kind -cne 'index_store_unavailable') { throw 'Missing index-local attestation' }
+    if (Test-Path -LiteralPath $run.StopPath) { throw 'An index-store error stopped the fleet' }
+    $originalState = [IO.File]::ReadAllBytes($statePath)
+    try {
+        foreach ($field in @('fleet_run_id', 'generation', 'publisher_pid', 'failure_kind')) {
+            $bad = [Text.Encoding]::UTF8.GetString($originalState) | ConvertFrom-Json
+            switch ($field) {
+                'fleet_run_id' { $bad.fleet_run_id = 'another-run' }
+                'generation' { $bad.generation = 'a' * 32 }
+                'publisher_pid' { $bad.publisher_pid = 0 }
+                'failure_kind' { $bad.failure_kind = 'unknown_failure' }
+            }
+            [IO.File]::WriteAllText($statePath, ($bad | ConvertTo-Json -Compress -Depth 8))
+            if ((Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 0).CanonicalEligible) {
+                throw ('State conflict bypassed: ' + $field)
+            }
+        }
+    } finally { [IO.File]::WriteAllBytes($statePath, $originalState) }
+    $generationPath = Join-Path $run.Directory 'wake-log-generation.json'
+    $original = [IO.File]::ReadAllBytes($generationPath)
+    try {
+        [IO.File]::WriteAllText($generationPath, '{"generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}')
+        $conflict = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 0
+        if ($conflict.CanonicalEligible) { throw 'Generation conflict bypassed by index failure' }
+    } finally { [IO.File]::WriteAllBytes($generationPath, $original) }
+} finally {
+    if (!$run.Process.HasExited) { $stopResult = Stop-WdWakePublisher -Session $session -TimeoutMilliseconds 7000 }
+}
+if ($stopResult.State -cne 'stopped' -or $stopResult.CanonicalEligible) { throw 'Stop bypassed' }
 """)
 
 

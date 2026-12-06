@@ -267,6 +267,9 @@ at its deadline, reports a verified coverage failure, or exits after a verified 
 The parent rechecks the bundle, authenticated context digest, fleet record, generation and stop
 marker before downgrading. The run record gives the reason as `operator_selected`,
 `publisher_busy`, `retirement_pending`, `publication_timeout`, `coverage_failed` or `publisher_exited`.
+For example, if the private SQLite index runs out of space, the publisher rechecks
+the fleet generation and canonical log before reporting `index_store_unavailable`.
+The parent can then select the canonical reader if its own run and stop checks pass.
 An unrelated or unverifiable publisher is never adopted or killed to obtain a fallback.
 
 After an indexed native launch, ordinary rebuilding or an incomplete tail on the same
@@ -286,6 +289,11 @@ The per-lane cursor and diagnostics record a switch to canonical reading. The fl
 routing record describes the parent's selection at startup.
 The separate per-lane startup attestation written by `start-wd-agent.ps1` predates
 this integration. The paired wake records are written by the Limited parent.
+
+Both reader routes verify the installed bridge files against the bundle manifest. If a
+required file fails that check, restore the verified bundle before starting the lane.
+A filesystem or access error that escapes the waiter's request read ends that watcher.
+Inspect its error and the recorded lane owner before restarting it.
 
 An indexed watcher that loses optional coverage continues from the same verified cursor
 and retains its lane lease and fleet stop marker. The reader retries an oversized first
@@ -337,6 +345,10 @@ or absent; a lane alert together with `ready` and with `building`), the row with
 member, and the row printed again on a plain stream when the state changes.
 
 ## What is tested
+
+Linux CI skips the Windows-only native session and fleet launcher cases. Private
+Windows fixtures exercise the reader and publisher paths. The authenticated outer
+restore also needs a Windows run from an ordinary user session with a Limited token.
 
 `tests/tools/test_wd_wake_guard.py`, on Windows PowerShell 5.1 and PowerShell 7, in strict
 mode, with files only under the test's temporary folder:

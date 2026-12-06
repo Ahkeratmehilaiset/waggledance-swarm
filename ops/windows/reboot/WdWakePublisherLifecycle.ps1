@@ -371,7 +371,8 @@ function Wait-WdWakePublisherReady {
                 }
                 if ($state.state -ceq 'failed') {
                     $kind = $state.PSObject.Properties['failure_kind']
-                    $eligible = $null -ne $kind -and $kind.Value -is [string] -and $kind.Value -ceq 'unindexable_log'
+                    $eligible = $null -ne $kind -and $kind.Value -is [string] -and
+                        $kind.Value -cin @('unindexable_log', 'index_store_unavailable')
                     if ($exited) { return Get-WdWakePublisherExitResult $run -CanonicalEligible:$eligible }
                     if (Test-Path -LiteralPath $run.StopPath) { return New-WdWakePublisherResult $run 'pending' }
                     return New-WdWakePublisherResult $run 'failed' $null $state.error -CanonicalEligible:$eligible

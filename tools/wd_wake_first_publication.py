@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import errno
 import hashlib
 import json
 import os
@@ -75,6 +76,31 @@ def _launcher_generation(run: Path) -> str | None:
     return generation
 
 
+def _index_store_failure(error: BaseException, index: Path) -> bool:
+    """Recognize only private-index I/O failures, never source/identity failures."""
+    cause = error.__cause__ if isinstance(error, CoverageUnknown) else error
+    if isinstance(error, CoverageUnknown) and isinstance(cause, sqlite3.Error):
+        code = getattr(cause, 'sqlite_errorcode', None)
+        return type(code) is int and (code & 0xff) in {
+            sqlite3.SQLITE_PERM, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+            sqlite3.SQLITE_READONLY, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CORRUPT,
+            sqlite3.SQLITE_FULL, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_NOTADB,
+        }
+    if not isinstance(cause, OSError) or cause.errno not in {
+            errno.EACCES, errno.EPERM, errno.ENOSPC, errno.EIO, errno.EROFS, errno.EBUSY}:
+        return False
+    allowed = {os.path.normcase(os.path.abspath(str(index) + suffix))
+               for suffix in ('', '-wal', '-shm', '-journal')}
+    names = (cause.filename, cause.filename2)
+    if names[0] is None:
+        return False
+    try:
+        return all(name is None or os.path.normcase(os.path.abspath(os.fsdecode(name))) in allowed
+                   for name in names)
+    except (TypeError, ValueError, OSError):
+        return False
+
+
 def publish_first(run: Path, log: Path, *, follow: bool = False) -> dict:
     run = run.absolute()
     # The Limited launcher has already read and validated both records. Its
@@ -107,13 +133,32 @@ def publish_first(run: Path, log: Path, *, follow: bool = False) -> dict:
                 _write_state(directory, {**identity, "state": "building"})
                 try:
                     publication = publish(directory / "index.sqlite", log, generation_path)
-                except CoverageUnknown as exc:
-                    if not follow or exc.unindexable_log:
+                except (CoverageUnknown, OSError, sqlite3.Error) as exc:
+                    if not follow or (isinstance(exc, CoverageUnknown) and exc.unindexable_log):
                         raise
                     # Waiting for the rest of a verified partial row is distinct
                     # from other unknown coverage. Neither state exposes a boundary.
                     state = "awaiting_append" if isinstance(exc, IncompleteFinalRow) else "failed"
-                    _write_state(directory, {**identity, "state": state, "error": str(exc)[:512]})
+                    index_failure = _index_store_failure(exc, directory / "index.sqlite")
+                    if not isinstance(exc, CoverageUnknown) and not index_failure:
+                        raise
+                    failed = {**identity, "state": state, "error": str(exc)[:512]}
+                    if index_failure:
+                        # The run and canonical source must still be the same;
+                        # never turn a conflicting source into an index failure.
+                        if stop.exists():
+                            break
+                        if _read_run_generation(run) != generation:
+                            raise ValueError("fleet generation changed after index failure")
+                        with _open_log(log) as stream:
+                            current = os.fstat(stream.fileno())
+                            if (_file_identity(stream) != observed[0] or current.st_size != observed[1]
+                                    or current.st_mtime_ns != observed[2]):
+                                raise ValueError("canonical log identity or extent changed after index failure")
+                        if stop.exists():
+                            break
+                        failed['failure_kind'] = 'index_store_unavailable'
+                    _write_state(directory, failed)
                 else:
                     if publication.boundary.log.generation != generation:
                         raise ValueError("fleet generation changed during publication")

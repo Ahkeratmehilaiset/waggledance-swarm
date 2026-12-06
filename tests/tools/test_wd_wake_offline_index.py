@@ -88,6 +88,28 @@ def _is_closed(rows, request):
                    for row in _open_requests_for_agent(agent=request["to"], events=rows))
 
 
+def test_v2_index_requires_rebuilding_from_log_in_a_fresh_file(tmp_path):
+    paths = _paths(tmp_path)
+    database, log, generation = paths
+    request = _request(LANES[0])
+    log.write_bytes(_wire([request]))
+    boundary = index.publish(*paths).boundary
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("PRAGMA user_version=2")
+
+    with pytest.raises(index.CoverageUnknown, match="unrecognized offline index schema"):
+        _lookup(paths, boundary, request)
+    with pytest.raises(index.CoverageUnknown, match="unrecognized offline index schema"):
+        index.publish(*paths)
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+
+    fresh_paths = (tmp_path / "rebuilt.sqlite", log, generation)
+    rebuilt = index.publish(*fresh_paths)
+    assert rebuilt.indexed_rows == 1
+    assert _lookup(fresh_paths, rebuilt.boundary, request).request.event == request
+
+
 def test_offline_snapshot_byte_bound(tmp_path, monkeypatch):
     assert index.MAX_LOG_BYTES == 1024**3
     paths = _paths(tmp_path)

@@ -9,6 +9,11 @@ changing request IDs, payloads or other event fields remains visible. This is
 noise reduction, not an exactly-once task execution guarantee. Cursor persistence
 prevents historical replay; the hash set is not persisted across restarts.
 
+Before starting work on a wake, read the full request and check the canonical
+Bridge events for controls that apply to the task. For example, a HOLD for the
+same task can be addressed to another lane and therefore be absent from this
+inbox. Keep the task on hold until an authorized release.
+
 Other monitor modes remain suitable for human observation and retain their
 informational rows. The color log viewer is unaffected.
 

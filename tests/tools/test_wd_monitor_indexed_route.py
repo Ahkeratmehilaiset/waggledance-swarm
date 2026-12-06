@@ -270,6 +270,32 @@ def test_a_bound_request_is_printed_once_the_index_covers_it(ps, rig):
 
 
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
+@pytest.mark.parametrize('padding_mb', [4, 8])
+def test_pinned_monitor_handles_a_row_beyond_the_index_bound(ps, rig, padding_mb):
+    sha = rig.pin_startup(ps)
+    options = ['-WakeFleetRecordSha256', sha]
+    code, rows, errors = rig.run(ps, *options, '-MaxIterations', '1')
+    assert code == 0 and not rows, errors
+    before = rig.cursor.read_bytes()
+    with rig.log.open('ab') as stream:
+        stream.write(b' ' * (padding_mb * 1024 * 1024))
+        stream.write(json.dumps(REQUEST).encode('ascii') + b'\n')
+    if padding_mb == 8:
+        # A permanently out-of-bounds row terminates the invocation at once,
+        # without consuming it. A later invocation sees the same checkpoint.
+        code, rows, errors = rig.run(ps, *options)
+        assert code != 0 and not rows and said(errors, 'record_exceeds_max_bytes'), errors
+        assert rig.cursor.read_bytes() == before
+    else:
+        (rig.fleet / 'wake-index/state.json').write_bytes(b'{"unfinished":')
+        code, rows, errors = rig.run(ps, *options, '-MaxIterations', '1')
+        assert code == 0 and rows == [REQUEST] and FALLBACK in errors, errors
+        assert rig.cursor.read_bytes() != before
+        code, rows, errors = rig.run(ps, *options, '-MaxIterations', '1')
+        assert code == 0 and not rows, errors
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
 def test_a_request_the_index_reports_closed_is_not_printed(ps, rig):
     reply = {
         'agent': AGENT, **REQUEST['expected_responders'][AGENT], 'to': REQUEST['agent'],

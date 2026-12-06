@@ -367,7 +367,13 @@ function Test-IndexedMonitorRequest {
     }
     $readOptions = @{Session=$Session; LogPath=$LogPath; RequestId=$id; Revision=$revision
         CoverOffset=$Cursor.offset; DeadlineTimestamp=$DeadlineTimestamp}
-    $read = Wait-WdWakeWaiterRequest @readOptions
+    try { $read = Wait-WdWakeWaiterRequest @readOptions }
+    catch [OperationCanceledException] { throw }
+    catch {
+        # A waiter failure outside its typed availability result can indicate
+        # an invalid owner, path or run. Do not treat it as an ordinary miss.
+        throw [System.Security.SecurityException]::new($_.Exception.Message, $_.Exception)
+    }
     if ($read.Status -cne 'known') {
         if ($read.Expired) { $script:monitorHoldReason = [string]$read.Reason; return 'held' }
         throw "Indexed monitor request unavailable: $($read.Reason)"
@@ -458,7 +464,7 @@ function Get-MonitorStartupCursor {
     $current = $now.candidate_cursor
     if (!$current -and $now.status -ceq 'IDLE' -and $now.reason -ceq 'no_rows') {
         # A partial first row still has an identity-bound position at offset zero.
-        $first = Read-BridgeEventDelta -Path $eventsPath -Cursor $null -MaxRows 1
+        $first = Read-BridgeEventDelta -Path $eventsPath -Cursor $null -MaxRows 1 -AllowLargerWakeRow
         if ($first.status -in 'IDLE','OK') { $current = $first.candidate_cursor }
     }
     if (!$start.valid -or !$current -or $current.file_identity -cne $start.file_identity -or
@@ -467,7 +473,7 @@ function Get-MonitorStartupCursor {
     }
     $begin = New-BridgeLogCandidateCursor -Offset $start.offset -FileIdentity $start.file_identity -Generation $start.generation
     # The position must be a row end of this log, not a byte inside a row.
-    $probe = Read-BridgeEventDelta -Path $eventsPath -Cursor $begin -MaxRows 1
+    $probe = Read-BridgeEventDelta -Path $eventsPath -Cursor $begin -MaxRows 1 -AllowLargerWakeRow
     if ($probe.status -in 'BLOCKED','RETRY') {
         throw "pinned startup cursor does not match the canonical log: $($probe.reason)"
     }
@@ -545,7 +551,7 @@ while ($MaxIterations -le 0 -or $iteration -lt $MaxIterations) {
     $iteration++
     if ($null -ne $waiter -and (Test-WdWakeWaiterStop $waiter)) { break }
 
-    $result = Read-BridgeEventDelta -Path $eventsPath -Cursor $cursor
+    $result = Read-BridgeEventDelta -Path $eventsPath -Cursor $cursor -AllowLargerWakeRow
     if ($result.status -ceq 'RETRY') {
         throw "Monitor-AgentBridge: bridge read retry required: $($result.reason)"
     } elseif ($result.status -ceq 'BLOCKED') {
@@ -563,6 +569,7 @@ while ($MaxIterations -le 0 -or $iteration -lt $MaxIterations) {
         $answer = ''
         if ($null -ne $waiter) {
             # Control precedence: a row that is not a bound request never waits for the index.
+            Assert-WdWakeWaiterGeneration $waiter
             foreach ($event in $rows) {
                 if (-not (Test-MonitorBoundRequest $event)) { Write-MonitorEvent -Event $event }
             }
@@ -582,6 +589,7 @@ while ($MaxIterations -le 0 -or $iteration -lt $MaxIterations) {
                 # A fleet stop during the read ends the monitor like a stop between polls.
                 try { $answer = Test-IndexedMonitorRequest $waiter $event $result.candidate_cursor $eventsPath $deadline }
                 catch [OperationCanceledException] { $answer = 'stopped' }
+                catch [System.Security.SecurityException] { throw }
                 catch { $answer = 'fallback'; $reason = $_.Exception.Message }
                 if ($answer -ceq 'stopped') { $consume = $false; break }
                 if ($answer -ceq 'held') {
@@ -604,7 +612,10 @@ while ($MaxIterations -le 0 -or $iteration -lt $MaxIterations) {
             }
             if ($answer -ceq 'stopped') { break }
             if ($consume) { $heldSince = $null }
-            if ($consume -and (Test-WdWakeWaiterStop $waiter)) { break }
+            if ($consume) {
+                Assert-WdWakeWaiterGeneration $waiter
+                if (Test-WdWakeWaiterStop $waiter) { break }
+            }
         }
         if ($consume) {
             foreach ($event in $rows) {

@@ -188,11 +188,6 @@ try {
         'other run' = { Variant @{fleet_run_id='run-0'} }
         'other generation' = { Variant @{generation=('e' * 32)} }
         'other schema' = { Variant @{schema='wd.wake-index-state.v2'} }
-        'state as a number' = { Variant @{state=7} }
-        'no boundary' = { Variant @{boundary=$null} }
-        'partial row with a boundary' = { Variant @{state='awaiting_append'} }
-        'offset as text' = { $copy = $ready | ConvertFrom-Json; $copy.boundary.log.offset = 'x'; Put $copy }
-        'not JSON' = { Put '{' }
         'a list' = { Put '[1]' }
         'too large' = { Put ('{"pad":"' + ('a' * 5000) + '"}') }
         'boundary of another generation' = { $copy = $ready | ConvertFrom-Json; $copy.boundary.log.generation = 'e' * 32; Put $copy }
@@ -203,6 +198,19 @@ try {
         try { [void](Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 30)) } catch { $thrown = $_.Exception.Message }
         [Console]::Out.WriteLine("$name -> threw: $thrown")
         if ($thrown -notmatch 'does not belong to this fleet run|Unreadable wake index state|generation mismatch') { throw "accepted: $name" }
+    }
+    $malformed = [ordered]@{
+        'not JSON' = { Put '{' }
+        'state as a number' = { Variant @{state=7} }
+        'no boundary' = { Variant @{boundary=$null} }
+        'partial row with a boundary' = { Variant @{state='awaiting_append'} }
+        'offset as text' = { $copy = $ready | ConvertFrom-Json; $copy.boundary.log.offset = 'x'; Put $copy }
+    }
+    foreach ($name in $malformed.Keys) {
+        & $malformed[$name]
+        $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 30)
+        Expect $got $name unavailable $false 0 'Unreadable wake index state'
+        if ($null -ne $got.Wire) { throw 'malformed publication produced index evidence' }
     }
     [IO.File]::Delete($statePath)
     $got = Wait-WdWakeWaiterRequest @wait -RequestId later -Revision '1' -CoverOffset $second -DeadlineTimestamp (Deadline 30)

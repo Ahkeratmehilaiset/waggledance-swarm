@@ -102,9 +102,14 @@ def isolated_session(tmp_path):
 
 @pytest.mark.skipif(os.name != 'nt', reason='Bridge session bootstrap requires the Windows C drive')
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
-@pytest.mark.parametrize('case', ['indexed', 'wrong-generation', 'incomplete', 'legacy', 'skip'])
+@pytest.mark.parametrize('case', ['indexed', 'delayed-publication', 'wrong-generation', 'incomplete', 'legacy', 'skip'])
 def test_session_bootstraps_indexed_watcher_job(ps, isolated_session, case):
     driver, starter, runtime, fleet, lane, generation, env = isolated_session
+    if case == 'delayed-publication':
+        path = fleet / 'wake-fleet.json'
+        record = json.loads(path.read_bytes())
+        record['index_publication'] = 'wd.wake-index-state.v1'
+        path.write_text(json.dumps(record), encoding='ascii')
     expected_markers = []
     if case in ('indexed', 'wrong-generation'):
         old_marker = runtime / ('wake-watcher-ready-' + '0' * 32)
@@ -127,7 +132,7 @@ def test_session_bootstraps_indexed_watcher_job(ps, isolated_session, case):
         assert reply['jobs'] == 0
         return
     assert 'error' not in reply, reply
-    if case == 'indexed':
+    if case in ('indexed', 'delayed-publication'):
         assert reply['ready'] is True
         assert reply['exported_job'] == str(reply['job'])
         assert reply['lease']['state'] == 'waiting'

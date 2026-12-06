@@ -31,6 +31,17 @@ if ($env:WD_FIXTURE_MODE -eq 'partial_failure') {
     [void][IO.Directory]::CreateDirectory((Join-Path $env:WD_FIXTURE_RUN 'wake-index'))
     throw 'Fixture child failed after partial startup'
 }
+if ($env:WD_FIXTURE_MODE -in @('exit_while_building','exit_after_integrity_failure')) {
+    $dir = [IO.Directory]::CreateDirectory((Join-Path $env:WD_FIXTURE_RUN 'wake-index'))
+    $state = @{schema='wd.wake-index-state.v1'; state='building'; generation=$env:WD_WAKE_PUBLISHER_GENERATION
+               fleet_run_id=$env:WD_WAKE_PUBLISHER_RUN_ID; publisher_pid=$PID}
+    if ($env:WD_FIXTURE_MODE -ceq 'exit_after_integrity_failure') {
+        $state.state = 'failed'
+        $state.error = 'Previously verified prefix changed'
+    }
+    [IO.File]::WriteAllText((Join-Path $dir.FullName 'state.json'), ($state | ConvertTo-Json -Compress))
+    exit 1
+}
 if ($env:WD_FIXTURE_MODE -eq 'cold') {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while (!(Test-Path -LiteralPath (Join-Path $env:WD_FIXTURE_RUN 'release-test-gate'))) {
@@ -189,6 +200,42 @@ Assert-Refused { Start-WdWakePublisher @parameters } 'fresh run directory'
     assert json.loads((run / "wake-index/state.json").read_text())["state"] == "stopped"
 
 
+@pytest.mark.parametrize("stage", ["exit_while_building", "exit_after_integrity_failure"])
+def test_owned_publisher_exit_checks_provenance_and_stop(host, fleet, stage):
+    fleet["WD_FIXTURE_MODE"] = stage
+    invoke(host, fleet, r"""
+$session = Start-WdWakePublisher @parameters
+$run = Get-WdWakePublisherOwnedRun $session
+if (!$run.Process.WaitForExit(10000)) { throw 'Fixture process did not exit' }
+$result = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 0
+$expected = $env:WD_FIXTURE_MODE -ceq 'exit_while_building'
+if ($result.State -cne 'exited' -or $result.CanonicalEligible -ne $expected) { throw 'Exit classification differs' }
+[IO.File]::WriteAllText($run.StopPath, '')
+if ((Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 0).CanonicalEligible) { throw 'Stop bypassed' }
+""")
+
+
+def test_invalid_interior_row_can_select_canonical_without_stopping_fleet(host, fleet):
+    log = Path(fleet["WD_FIXTURE_LOG"])
+    log.write_bytes(b'{"type":"liveness"}\ninvalid\n{"type":"liveness"}\n')
+    invoke(host, fleet, r"""
+$session = Start-WdWakePublisher @parameters
+$run = Get-WdWakePublisherOwnedRun $session
+try {
+    $result = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 10000
+    if (!$result.CanonicalEligible -or $result.State -notin @('failed','exited') -or $result.Boundary) {
+        throw 'Verified malformed interior row did not select canonical routing'
+    }
+    if (!$run.Process.WaitForExit(7000)) { throw 'Publisher stayed alive after permanent coverage failure' }
+    $afterExit = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 0
+    if (!$afterExit.CanonicalEligible -or $afterExit.State -cne 'exited') { throw 'Coverage reason lost on publisher exit' }
+    if (Test-Path -LiteralPath $run.StopPath) { throw 'A publisher error stopped the fleet' }
+} finally {
+    if (!$run.Process.HasExited) { Stop-WdWakePublisher -Session $session -TimeoutMilliseconds 7000 }
+}
+""")
+
+
 def test_partial_row_stays_pending_until_completed(host, fleet):
     log = Path(fleet["WD_FIXTURE_LOG"])
     log.write_bytes(b'{"type":"fixture"')
@@ -202,7 +249,7 @@ try {
         if ($clock.ElapsedMilliseconds -gt 10000) { throw 'No partial-row observation' }
     } until ((Test-Path -LiteralPath $path) -and (Read-WdWakePublisherJson $path 4096).state -ceq 'awaiting_append')
     $observed = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 100
-    if ($observed.State -cne 'pending' -or $observed.Boundary -or !$observed.CanonicalEligible) { throw "Partial row reported $($observed.State)" }
+    if ($observed.State -cne 'pending' -or $observed.Boundary -or !$observed.CanonicalEligible -or !$observed.Rebuilding) { throw "Partial row reported $($observed.State)" }
     [IO.File]::AppendAllText($env:WD_FIXTURE_LOG, "}`n")
     $complete = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 10000
     if ($complete.State -cne 'ready' -or $complete.Boundary.log.offset -ne (Get-Item $env:WD_FIXTURE_LOG).Length) {
@@ -218,7 +265,7 @@ def test_can_request_stop_during_cold_setup(host, fleet):
 $session = Start-WdWakePublisher @parameters
 try {
     $observed = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 20
-    if ($observed.State -cne 'pending' -or !$observed.CanonicalEligible) { throw 'Valid cold timeout should permit canonical reading' }
+    if ($observed.State -cne 'pending' -or !$observed.CanonicalEligible -or $observed.Rebuilding) { throw 'Valid cold timeout should permit canonical reading' }
     $generationPath = Join-Path $env:WD_FIXTURE_RUN 'wake-log-generation.json'
     $original = [IO.File]::ReadAllBytes($generationPath)
     try {

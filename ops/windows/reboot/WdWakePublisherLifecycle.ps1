@@ -309,29 +309,32 @@ function Get-WdWakePublisherNotInvoked {
 }
 
 function New-WdWakePublisherResult {
-    param($Run, [string]$State, $Boundary, [string]$Detail, [switch]$CanonicalEligible)
+    param($Run, [string]$State, $Boundary, [string]$Detail, [switch]$CanonicalEligible, [switch]$Rebuilding)
     return [pscustomobject]@{
         State = $State
         ExitCode = if ($Run.Process.HasExited) { $Run.Process.ExitCode } else { $null }
         Boundary = $Boundary
         Detail = $Detail
         CanonicalEligible = [bool]$CanonicalEligible
+        Rebuilding = [bool]$Rebuilding
         StdoutPath = $Run.StdoutPath
         StderrPath = $Run.StderrPath
     }
 }
 
 function Get-WdWakePublisherExitResult {
-    param($Run)
-    if ($Run.Process.ExitCode -eq 0 -and (Test-Path -LiteralPath $Run.StopPath)) {
-        return New-WdWakePublisherResult $Run 'stopped'
+    param($Run, [switch]$CanonicalEligible)
+    if (Test-Path -LiteralPath $Run.StopPath) {
+        if ($Run.Process.ExitCode -eq 0) { return New-WdWakePublisherResult $Run 'stopped' }
+        return New-WdWakePublisherResult $Run 'exited'
     }
     # An exit code says nothing about a publisher. The child's own receipt does.
     $end = Get-WdWakePublisherNotInvoked $Run
     if ($null -ne $end) {
         return New-WdWakePublisherResult $Run 'exited' $null ('the child ended before it invoked the wrapper: ' + $end.reason)
     }
-    return New-WdWakePublisherResult $Run 'exited'
+    $eligible = $CanonicalEligible -and !(Test-Path -LiteralPath $Run.ReceiptPath)
+    return New-WdWakePublisherResult $Run 'exited' -CanonicalEligible:$eligible
 }
 
 function Wait-WdWakePublisherReady {
@@ -344,8 +347,13 @@ function Wait-WdWakePublisherReady {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $path = Join-Path $run.Directory 'wake-index/state.json'
     do {
-        if ($run.Process.HasExited) { return Get-WdWakePublisherExitResult $run }
-        if (Test-Path -LiteralPath $run.StopPath) { return New-WdWakePublisherResult $run 'pending' }
+        # If the child exits during this read, read its final state before classifying the exit.
+        $exited = $run.Process.HasExited
+        if (Test-Path -LiteralPath $run.StopPath) {
+            if ($exited) { return Get-WdWakePublisherExitResult $run }
+            return New-WdWakePublisherResult $run 'pending'
+        }
+        $rebuilding = $false
         try {
             if ((Get-WdWakePublisherGeneration $run.Directory $run.RunId) -cne $run.Generation) {
                 throw 'Publisher fleet generation changed'
@@ -357,10 +365,17 @@ function Wait-WdWakePublisherReady {
                     $state.publisher_pid -le 0 -or $state.state -cnotin @('building','awaiting_append','ready','failed','stopped')) {
                     throw 'Invalid publisher state identity'
                 }
-                if ($state.state -ceq 'awaiting_append' -and $state.PSObject.Properties['boundary']) {
-                    throw 'Incomplete log row cannot carry a published boundary'
+                if (!$exited -and $run.Process.HasExited) { continue }
+                if ($state.state -cne 'ready' -and $state.PSObject.Properties['boundary']) {
+                    throw 'Unready publisher state cannot carry a published boundary'
                 }
-                if ($state.state -ceq 'failed') { return New-WdWakePublisherResult $run 'failed' $null $state.error }
+                if ($state.state -ceq 'failed') {
+                    $kind = $state.PSObject.Properties['failure_kind']
+                    $eligible = $null -ne $kind -and $kind.Value -is [string] -and $kind.Value -ceq 'unindexable_log'
+                    if ($exited) { return Get-WdWakePublisherExitResult $run -CanonicalEligible:$eligible }
+                    if (Test-Path -LiteralPath $run.StopPath) { return New-WdWakePublisherResult $run 'pending' }
+                    return New-WdWakePublisherResult $run 'failed' $null $state.error -CanonicalEligible:$eligible
+                }
                 if ($state.state -ceq 'stopped') { return New-WdWakePublisherResult $run 'stopped' }
                 if ($state.state -ceq 'ready') {
                     $boundary = $state.boundary
@@ -372,17 +387,19 @@ function Wait-WdWakePublisherReady {
                         $boundary.log.offset -lt 0 -or $boundary.log.prefix_sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
                         throw 'Invalid publisher boundary'
                     }
-                    if ($run.Process.HasExited) { return Get-WdWakePublisherExitResult $run }
+                    if ($exited) { return Get-WdWakePublisherExitResult $run -CanonicalEligible }
                     if (Test-Path -LiteralPath $run.StopPath) { return New-WdWakePublisherResult $run 'pending' }
                     return New-WdWakePublisherResult $run 'ready' $boundary
                 }
+                $rebuilding = $state.state -cin @('building','awaiting_append')
             }
         } catch { return New-WdWakePublisherResult $run 'failed' $null $_.Exception.Message }
+        if ($exited) { return Get-WdWakePublisherExitResult $run -CanonicalEligible:$rebuilding }
+        if ($run.Process.HasExited) { continue }
         $remaining = $TimeoutMilliseconds - $clock.ElapsedMilliseconds
         if ($remaining -le 0) {
-            if ($run.Process.HasExited) { return Get-WdWakePublisherExitResult $run }
             if (Test-Path -LiteralPath $run.StopPath) { return New-WdWakePublisherResult $run 'pending' }
-            return New-WdWakePublisherResult $run 'pending' $null 'publication_timeout' -CanonicalEligible
+            return New-WdWakePublisherResult $run 'pending' $null 'publication_timeout' -CanonicalEligible -Rebuilding:$rebuilding
         }
         Start-Sleep -Milliseconds ([Math]::Min(50, $remaining))
     } while ($true)

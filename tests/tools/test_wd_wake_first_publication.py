@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BUSL-1.1
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -56,6 +57,45 @@ def test_invalid_run_identity_creates_no_index_directory(tmp_path):
     with pytest.raises(ValueError, match="invalid run identity"):
         boot.publish_first(run, log)
     assert not (run / "wake-index").exists()
+
+
+@pytest.mark.parametrize("record_name", ["wake-fleet.json", "wake-log-generation.json"])
+def test_private_launcher_records_failure_before_index_build(tmp_path, record_name):
+    run, log = fleet(tmp_path)
+    (run / record_name).unlink()
+    result = subprocess.run(
+        [sys.executable, boot.__file__, "--follow", "--run-directory", str(run), "--log", str(log)],
+        env={**os.environ, "WD_WAKE_PUBLISHER_RUN": str(run), "WD_WAKE_PUBLISHER_RUN_ID": run.name,
+             "WD_WAKE_PUBLISHER_GENERATION": "d" * 32},
+        capture_output=True, timeout=15,
+    )
+    assert result.returncode == 1
+    state = json.loads((run / "wake-index/state.json").read_bytes())
+    assert (state["state"], state["fleet_run_id"], state["generation"]) == ("failed", run.name, "d" * 32)
+    assert state["publisher_pid"] > 0
+    assert "boundary" not in state
+
+
+def test_stale_launcher_identity_cannot_create_index(tmp_path, monkeypatch):
+    run, log = fleet(tmp_path)
+    monkeypatch.setenv("WD_WAKE_PUBLISHER_RUN", str(run))
+    monkeypatch.setenv("WD_WAKE_PUBLISHER_RUN_ID", "older-run")
+    monkeypatch.setenv("WD_WAKE_PUBLISHER_GENERATION", "d" * 32)
+    with pytest.raises(ValueError, match="launch identity"):
+        boot.publish_first(run, log, follow=True)
+    assert not (run / "wake-index").exists()
+
+
+def test_generation_changed_after_launch_records_failure(tmp_path, monkeypatch):
+    run, log = fleet(tmp_path)
+    monkeypatch.setenv("WD_WAKE_PUBLISHER_RUN", str(run))
+    monkeypatch.setenv("WD_WAKE_PUBLISHER_RUN_ID", run.name)
+    monkeypatch.setenv("WD_WAKE_PUBLISHER_GENERATION", "a" * 32)
+    with pytest.raises(ValueError, match="generation changed"):
+        boot.publish_first(run, log, follow=True)
+    state = json.loads((run / "wake-index/state.json").read_bytes())
+    assert (state["state"], state["generation"]) == ("failed", "a" * 32)
+    assert "boundary" not in state
 
 
 def test_unfinished_build_cannot_publish_ready(tmp_path, monkeypatch):

@@ -54,14 +54,35 @@ def _write_state(directory: Path, state: dict) -> None:
         pending.unlink(missing_ok=True)
 
 
-def publish_first(run: Path, log: Path, *, follow: bool = False) -> dict:
-    run = run.absolute()
+def _read_run_generation(run: Path) -> str:
     fleet = _record(run / "wake-fleet.json", 65536)
-    generation_path = run / "wake-log-generation.json"
-    generation = _record(generation_path, 4096).get("generation")
+    generation = _record(run / "wake-log-generation.json", 4096).get("generation")
     if (fleet.get("schema") != "wd.wake-fleet.v1" or fleet.get("fleet_run_id") != run.name
             or not isinstance(generation, str) or not re.fullmatch(r"[a-f0-9]{32}", generation)):
         raise ValueError("invalid run identity or private log generation")
+    return generation
+
+
+def _launcher_generation(run: Path) -> str | None:
+    directory = os.environ.get("WD_WAKE_PUBLISHER_RUN")
+    run_id = os.environ.get("WD_WAKE_PUBLISHER_RUN_ID")
+    generation = os.environ.get("WD_WAKE_PUBLISHER_GENERATION")
+    if directory is None and run_id is None and generation is None:
+        return None
+    if (not directory or Path(directory) != run or run.resolve(strict=True) != run
+            or run_id != run.name or not re.fullmatch(r"[a-f0-9]{32}", generation or "")):
+        raise ValueError("private publisher launch identity does not match the run directory")
+    return generation
+
+
+def publish_first(run: Path, log: Path, *, follow: bool = False) -> dict:
+    run = run.absolute()
+    # The Limited launcher has already read and validated both records. Its
+    # identity lets the child report a later read failure, never publish ready
+    # without independently validating the records.
+    expected = _launcher_generation(run) if follow else None
+    generation = expected if expected is not None else _read_run_generation(run)
+    generation_path = run / "wake-log-generation.json"
     # Each launch has a fresh run directory. Only its first caller may create
     # the index. A repeated call cannot overwrite a result or race the writer.
     directory = run / "wake-index"
@@ -71,6 +92,8 @@ def publish_first(run: Path, log: Path, *, follow: bool = False) -> dict:
     stop = run / ("wake-stop-" + hashlib.sha256(run.name.encode()).hexdigest().upper())
     previous = None
     try:
+        if expected is not None and _read_run_generation(run) != expected:
+            raise ValueError("fleet generation changed since private publisher launch")
         log = log.resolve(strict=True)
         if not log.is_file() or log.is_relative_to(run):
             raise ValueError("expected a canonical log outside the fleet run directory")

@@ -202,7 +202,7 @@ try {
         if ($clock.ElapsedMilliseconds -gt 10000) { throw 'No partial-row observation' }
     } until ((Test-Path -LiteralPath $path) -and (Read-WdWakePublisherJson $path 4096).state -ceq 'awaiting_append')
     $observed = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 100
-    if ($observed.State -cne 'pending' -or $observed.Boundary) { throw "Partial row reported $($observed.State)" }
+    if ($observed.State -cne 'pending' -or $observed.Boundary -or !$observed.CanonicalEligible) { throw "Partial row reported $($observed.State)" }
     [IO.File]::AppendAllText($env:WD_FIXTURE_LOG, "}`n")
     $complete = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 10000
     if ($complete.State -cne 'ready' -or $complete.Boundary.log.offset -ne (Get-Item $env:WD_FIXTURE_LOG).Length) {
@@ -218,9 +218,18 @@ def test_can_request_stop_during_cold_setup(host, fleet):
 $session = Start-WdWakePublisher @parameters
 try {
     $observed = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 20
-    if ($observed.State -cne 'pending') { throw 'Cold setup should report pending' }
+    if ($observed.State -cne 'pending' -or !$observed.CanonicalEligible) { throw 'Valid cold timeout should permit canonical reading' }
+    $generationPath = Join-Path $env:WD_FIXTURE_RUN 'wake-log-generation.json'
+    $original = [IO.File]::ReadAllBytes($generationPath)
+    try {
+        [IO.File]::WriteAllText($generationPath, '{"generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}')
+        $changed = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 0
+        if ($changed.State -cne 'failed' -or $changed.CanonicalEligible) { throw 'Changed generation must fail closed' }
+    } finally { [IO.File]::WriteAllBytes($generationPath, $original) }
     $requested = Stop-WdWakePublisher -Session $session -TimeoutMilliseconds 0
-    if ($requested.State -cne 'stop_pending') { throw 'Stop should still be pending in cold setup' }
+    if ($requested.State -cne 'stop_pending' -or $requested.CanonicalEligible) { throw 'Stop should still be pending in cold setup' }
+    $afterStop = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 0
+    if ($afterStop.CanonicalEligible) { throw 'Stop must take precedence over a readiness timeout' }
 } finally {
     [IO.File]::WriteAllText((Join-Path $env:WD_FIXTURE_RUN 'release-test-gate'), '')
     $stopped = Stop-WdWakePublisher -Session $session -TimeoutMilliseconds 10000
@@ -235,7 +244,7 @@ def test_failed_child_is_observable_and_not_reused(host, fleet, stage):
     invoke(host, fleet, r"""
 $session = Start-WdWakePublisher @parameters
 $result = Wait-WdWakePublisherReady -Session $session -TimeoutMilliseconds 10000
-if ($result.State -cne 'exited' -or $result.ExitCode -ne 1) { throw 'Expected failed child exit' }
+if ($result.State -cne 'exited' -or $result.ExitCode -ne 1 -or $result.CanonicalEligible) { throw 'Expected failed child exit' }
 if ((Get-Content -LiteralPath $result.StderrPath -Raw) -notlike '*Fixture child*failed*') {
     throw 'Missing setup diagnostics'
 }

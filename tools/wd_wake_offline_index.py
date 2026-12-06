@@ -3,7 +3,7 @@
 
 The index is derived. A single writer validates and indexes an append-only
 capture; readers seek only the selected evidence in the canonical capture.
-The capture needs a matching generation record and must be at most 256 MiB.
+The capture needs a matching generation record and must be at most 1 GiB.
 The index and its queue capture provide evidence only. They authorize no
 wake or reply.
 """
@@ -17,7 +17,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-from typing import Any, BinaryIO, Iterator, Mapping
+from typing import Any, BinaryIO, Iterator, Mapping, TypeGuard
 
 from tools.bridge_next_action import (
     _addressed_to,
@@ -32,6 +32,7 @@ from tools.bridge_next_action import (
     _task_id,
 )
 from waggledance.core.bridge_log_reader import (
+    DEFAULT_MAX_BYTES,
     _GenerationError,
     _file_identity,
     _open_log,
@@ -41,9 +42,10 @@ from waggledance.core.bridge_log_reader import (
 from waggledance.core.bridge_request_contract import _CONFLICT, field, request_content
 
 
-MAX_LOG_BYTES = 256 * 1024**2
+MAX_LOG_BYTES = 1024**3
 SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
-MAX_ROW_BYTES = 2 * 1024**2
+# A complete row, including its line terminator, must fit a default canonical read.
+MAX_ROW_BYTES = DEFAULT_MAX_BYTES
 MAX_EVIDENCE_ROWS = 1024
 MAX_EVIDENCE_BYTES = 8 * 1024**2
 MAX_ACCEPTED_ROWS = 4096
@@ -94,6 +96,10 @@ SCHEMA = (
 
 class CoverageUnknown(ValueError):
     """The indexed evidence cannot prove what was in the requested capture."""
+
+
+class IncompleteFinalRow(CoverageUnknown):
+    """The verified frozen EOF ends in a row still missing its LF terminator."""
 
 
 @dataclass(frozen=True)
@@ -163,26 +169,31 @@ def _revision(value: Any) -> str:
     return key
 
 
+def _valid_key(value: Any) -> TypeGuard[str]:
+    return isinstance(value, str) and 0 < len(value) <= 512
+
+
 def _key(value: Any) -> str:
-    if not isinstance(value, str) or not value or len(value) > 512:
+    if not _valid_key(value):
         raise CoverageUnknown("missing, conflicting, or oversized request key")
     return value
 
 
-def _index_key(event: Mapping[str, Any], name: str, conflicts: set[str]) -> str | None:
+def _index_key(
+    event: Mapping[str, Any], name: str, conflicts: set[str],
+) -> tuple[str | None, bool]:
+    """Return a usable key and whether this row carries ambiguity."""
     value = field(event, name)
+    if value is _CONFLICT:
+        # Keep valid spellings solely for scoping the ambiguous evidence.
+        candidates = (event[name], event["payload"][name])
+        conflicts.update(candidate for candidate in candidates if _valid_key(candidate))
+        return None, True
     if value is None:
-        return None
-    try:
-        if value is _CONFLICT:
-            # Keep both spellings as evidence of ambiguity, without making either a target.
-            payload = event["payload"]
-            candidates = (_key(event[name]), _key(payload[name]))
-            conflicts.update(candidates)
-            return None
-        return _key(value)
-    except CoverageUnknown as exc:
-        raise CoverageUnknown(f"invalid canonical {name}: {exc}") from exc
+        return None, False
+    if not _valid_key(value):
+        return None, True
+    return value, False
 
 
 def _is_control(event: Mapping[str, Any]) -> bool:
@@ -190,7 +201,7 @@ def _is_control(event: Mapping[str, Any]) -> bool:
     decision = str(event.get("decision_status", "")).lower()
     return (
         _is_control_signal(event)
-        or field(event, "replaces") is not None
+        or _valid_key(field(event, "replaces"))
         or status in CONTROL_STATUSES
         or decision in CONTROL_STATUSES
         or event.get("type") == "finding"
@@ -265,35 +276,51 @@ def _begin_publication(db: sqlite3.Connection) -> None:
 def _index_row(db: sqlite3.Connection, offset: int, raw: bytes) -> bool:
     event = _parse_row(raw, offset)
     conflicts: set[str] = set()
-    request_id = _index_key(event, "request_id", conflicts)
-    reply_id = _index_key(event, "in_reply_to_request_id", conflicts)
-    replaces_id = _index_key(event, "replaces", conflicts)
+    request_id, request_ambiguous = _index_key(event, "request_id", conflicts)
+    reply_id, reply_ambiguous = _index_key(event, "in_reply_to_request_id", conflicts)
+    replaces_id, replaces_ambiguous = _index_key(event, "replaces", conflicts)
+    ambiguous = request_ambiguous or reply_ambiguous or replaces_ambiguous
     task = _task_id(event)
     pr = _pr_closure_key_for_event(event)
     control = _is_control(event)
     request_like = _is_request_like(event)
+    targets: list[tuple[str, str, str, int]] = []
+    if not ambiguous and request_id is not None and request_like:
+        try:
+            if not isinstance(event.get("to"), str):
+                raise CoverageUnknown("invalid request recipient metadata")
+            revision = _revision(field(event, "task_revision"))
+            targets = [
+                (request_id, revision, _key(lane), offset)
+                for lane in set(_event_recipients(event))
+            ]
+        except CoverageUnknown:
+            ambiguous = True
+
     # Keep every kind of row consumed by the canonical closure classifier, at every offset.
     decision_evidence = bool(
-        conflicts or control or request_like or _is_answer_like(event) or _is_correlated_bound_message(event)
+        ambiguous or control or request_like or _is_answer_like(event) or _is_correlated_bound_message(event)
     )
+    # Extra correlation evidence below must not widen a refusal to global scope.
     global_control = int(not task and not pr and bool(control or conflicts))
+    if ambiguous:
+        # Identifiable correlation keys scope the refusal but cannot act as
+        # request, reply or replacement evidence for this row.
+        conflicts.update(key for key in (request_id, reply_id, replaces_id) if key is not None)
+        request_id = reply_id = replaces_id = None
+
     db.execute(
         "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (offset, len(raw), hashlib.sha256(raw).hexdigest(),
          request_id, reply_id, replaces_id, task, pr, global_control,
-         int(decision_evidence), int(bool(conflicts))),
+         int(decision_evidence), int(ambiguous)),
     )
     if conflicts:
         db.executemany("INSERT INTO conflict_keys VALUES (?, ?)",
                        ((key, offset) for key in sorted(conflicts)))
-    elif request_id is not None and request_like:
-        revision = _revision(field(event, "task_revision"))
-        db.executemany(
-            "INSERT INTO targets VALUES (?, ?, ?, ?)",
-            ((request_id, revision, _key(lane), offset)
-             for lane in set(_event_recipients(event))),
-        )
-    return bool(conflicts)
+    if targets:
+        db.executemany("INSERT INTO targets VALUES (?, ?, ?, ?)", targets)
+    return ambiguous
 
 
 def _log_boundary(row: sqlite3.Row) -> LogBoundary:
@@ -337,7 +364,7 @@ def publish(
     The writer hashes the prior prefix without parsing it and rechecks the
     frozen prefix before commit. Appends after the frozen EOF are for the next
     publication. A rotated log or an older index schema needs a new, empty index.
-    Conflicting text keys are recorded separately and counted among newly indexed rows.
+    Rows with ambiguous keys are counted, and usable candidate keys are kept as evidence.
     """
     resolved = index.resolve()
     # Use the database name SQLite will open, including its derived side paths.
@@ -373,16 +400,25 @@ def publish(
                 raise CoverageUnknown("previously verified prefix was rewritten")
             rows = 0
             conflicting_rows = 0
+            incomplete_tail = False
             while offset < end:
                 raw = stream.readline(min(MAX_ROW_BYTES + 1, end - offset))
-                conflicting_rows += _index_row(db, offset, raw)
                 digest.update(raw)
+                if (0 < len(raw) < MAX_ROW_BYTES and offset + len(raw) == end
+                        and not raw.endswith(b"\n")):
+                    # Only this row reached the frozen EOF with room for its LF.
+                    # Recheck the frozen bytes and identity before allowing a retry.
+                    incomplete_tail = True
+                    break
+                conflicting_rows += _index_row(db, offset, raw)
                 offset += len(raw)
                 rows += 1
             log_boundary = LogBoundary(identity, generation, end, digest.hexdigest())
             if _digest_prefix(stream, end).hexdigest() != log_boundary.prefix_sha256:
                 raise CoverageUnknown("frozen prefix changed during publication")
         _require_same_log(log, generation_path, log_boundary)
+        if incomplete_tail:
+            raise IncompleteFinalRow("partial canonical row at frozen EOF")
         publication = db.execute(
             "INSERT INTO boundaries VALUES (NULL, ?, ?, ?, ?, ?)",
             (identity, generation, end, log_boundary.prefix_sha256, int(accepted is not None)),

@@ -216,7 +216,7 @@ def _launch(source_path: Path, ps: str, tmp_path: Path) -> dict:
     launch_start = text.rindex("$launchArguments = @()")
     launch = text[launch_start:text.index("$previousPreference = $ErrorActionPreference", launch_start)]
     selection = _between(source_path, "$supersededThread = ''", "if ($script:WdScrubbedClaudeMarkers.Count)")
-    prompt = _between(source_path, "if ($FreshSession) {\n  # Only the validated", "if (-not $HandshakeDirectory)")
+    prompt = _between(source_path, "if ($FreshSession) {\n  # Only the validated", "\nWrite-Host ''\n")
     script = "$ErrorActionPreference='Stop'\nSet-StrictMode -Version Latest\nfunction Write-Host { param($Object) }\n"
     for name in ("Assert-LanePathWithoutReparse", "Get-WdClaudeResumeState", "Resolve-WdClaudeFreshSession"):
         script += load(source_path, name)
@@ -263,7 +263,7 @@ def test_fresh_launch_starts_new_conversation_with_full_prompt_and_default_still
 def test_operator_reason_never_reaches_the_cli_and_note_follows_the_continuation_split():
     text = SOURCE.read_text(encoding="utf-8")
     prompt_start = text.index("$startupPrompt = (")
-    prompt_end = text.index("if (-not $HandshakeDirectory)")
+    prompt_end = text.index("\nWrite-Host ''\n", prompt_start)
     launch_start = text.rindex("$launchArguments = @()")
     launch_end = text.index("$previousPreference = $ErrorActionPreference", launch_start)
     assert "$FreshSessionReason" not in text[prompt_start:prompt_end]

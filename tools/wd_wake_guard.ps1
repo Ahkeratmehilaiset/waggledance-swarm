@@ -3,7 +3,8 @@
 Wake guard for the operator's monitor window: one row that says, per lane, whether the
 lane can be woken right now. Step 4 of the "heratysvahti" plan (final v4, 2026-12-03).
 
-This file is a library and is not wired into any installed program yet. It runs no model,
+This file is a library. Its one caller is the monitor window, and only when that window is
+started with -WakeFleetPath (see docs/operations/WAKE_GUARD.md). It runs no model,
 makes no network call, writes no bridge event and never opens or closes a window. It reads
 two small files per lane that the lane's own waiter writes, and it takes the lane's open
 work as an input from the shared wake state machine. It keeps no second rule for what

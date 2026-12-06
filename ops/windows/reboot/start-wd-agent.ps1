@@ -11,6 +11,10 @@
   reboot bundle. The local handshake proves that bridge bootstrap and the
   target-state event completed before the CLI was invoked; it does not claim
   that the model completed any work.
+
+  The paired fleet launcher can opt native Lead or a reserved Claude Monitor into indexed wake with
+  WakeFleetRecordSha256 and WakeLogGeneration. Supply the same explicit
+  RunId, HandshakeDirectory, and ExpectedManifestHash as the paired fleet run.
 #>
 [CmdletBinding()]
 param(
@@ -33,11 +37,27 @@ param(
   [string] $RetirementReason = '',
   [switch] $FreshSession,
   [string] $SupersededThreadId = '',
-  [string] $FreshSessionReason = ''
+  [string] $FreshSessionReason = '',
+  [string] $WakeFleetRecordSha256 = '',
+  [string] $WakeLogGeneration = ''
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+$indexedWakeRequested = $PSBoundParameters.ContainsKey('WakeFleetRecordSha256') -or
+  $PSBoundParameters.ContainsKey('WakeLogGeneration')
+if ($indexedWakeRequested) {
+  if ($Agent -cnotin @('codex-lead-1','fable-5','claude-rco-1','claude-rco-2')) { throw 'Unsupported indexed wake lane' }
+  if ($CheckManagedAdmission -or $RecoverInteractive -or $RetireManagedAttempt) {
+    throw 'Indexed wake requires a normal interactive startup'
+  }
+  if (-not $RunId -or $HandshakeDirectory -notmatch '\A[A-Za-z]:[\\/]' -or
+      $ExpectedManifestHash -notmatch '\A[0-9a-f]{64}\z' -or
+      -not $WakeFleetRecordSha256 -or -not $WakeLogGeneration) {
+    throw 'Paired indexed wake requires explicit RunId, HandshakeDirectory, ExpectedManifestHash, WakeFleetRecordSha256, and WakeLogGeneration'
+  }
+}
 
 # A previous session's Mind context is never a new startup read.
 foreach ($mindName in @([Environment]::GetEnvironmentVariables('Process').Keys)) {
@@ -177,9 +197,22 @@ function Assert-LanePathWithoutReparse {
 }
 
 function Read-Utf8LaneSnapshot {
-  param([Parameter(Mandatory)] [string] $Path)
+  param([Parameter(Mandatory)] [string] $Path, [ValidateRange(0, 1048576)] [int] $MaxBytes = 0)
 
-  $bytes = [IO.File]::ReadAllBytes($Path)
+  if ($MaxBytes -eq 0) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+  } else {
+    $stream = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
+    try {
+      $length = $stream.Length
+      if ($length -lt 1 -or $length -gt $MaxBytes) { throw "Invalid lane snapshot length: $Path" }
+      $reader = [IO.BinaryReader]::new($stream)
+      try {
+        $bytes = $reader.ReadBytes([int]$length)
+        if ($bytes.Length -ne $length) { throw "Incomplete lane snapshot: $Path" }
+      } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+  }
   $sha = [Security.Cryptography.SHA256]::Create()
   try {
     $hash = [BitConverter]::ToString(
@@ -193,6 +226,93 @@ function Read-Utf8LaneSnapshot {
     $text = $text.Substring(1)
   }
   return [pscustomobject]@{ Hash = $hash; Text = $text }
+}
+
+function Get-WdIndexedLaneWakeArguments {
+  param(
+    [switch] $Requested,
+    [string] $Agent,
+    [switch] $NativeLead,
+    [switch] $NativeMonitor,
+    [switch] $AnchoredDeployment,
+    [string] $RunId,
+    [string] $HandshakeRoot,
+    [string] $HandshakeDirectory,
+    [string] $Worktree,
+    [string] $FleetRecordSha256,
+    [string] $LogGeneration
+  )
+
+  if (-not $Requested) { return @{} }
+  $lead = $NativeLead -and $Agent -ceq 'codex-lead-1'
+  $monitor = $NativeMonitor -and $Agent -cin @('fable-5','claude-rco-1','claude-rco-2')
+  if (-not ($lead -or $monitor) -or -not $AnchoredDeployment) {
+    throw 'Indexed wake requires a deployed native Lead or Claude Monitor lane'
+  }
+  if ($FleetRecordSha256 -notmatch '\A[0-9a-f]{64}\z' -or
+      $LogGeneration -cnotmatch '\A[0-9a-f]{32}\z') {
+    throw 'Indexed wake requires the fleet record SHA-256 and exact log generation'
+  }
+  $expectedDirectory = Join-Path $HandshakeRoot $RunId
+  if ($HandshakeDirectory -ine $expectedDirectory) { throw 'Indexed wake handshake directory belongs to another run' }
+  $fleetDirectory = Assert-LanePathWithoutReparse -Path $HandshakeDirectory `
+    -TrustedRoot ([IO.Path]::GetPathRoot($HandshakeDirectory)) -ExpectedType Directory
+  $fleetPath = Assert-LanePathWithoutReparse -Path (Join-Path $fleetDirectory 'wake-fleet.json') `
+    -TrustedRoot $fleetDirectory -ExpectedType Leaf
+  $snapshot = Read-Utf8LaneSnapshot -Path $fleetPath -MaxBytes 65536
+  if ($snapshot.Hash -ine $FleetRecordSha256) { throw 'Indexed wake fleet record SHA-256 mismatch' }
+  $fleet = ConvertFrom-Json -InputObject $snapshot.Text -ErrorAction Stop
+  if ($fleet.schema -isnot [string] -or $fleet.schema -cne 'wd.wake-fleet.v1' -or
+      $fleet.fleet_run_id -isnot [string] -or $fleet.fleet_run_id -cne $RunId -or
+      [IO.Path]::GetFileName($fleetDirectory) -cne $RunId -or
+      $fleet.lanes -isnot [array] -or $fleet.lanes.Count -gt 32) {
+    throw 'Indexed wake fleet record belongs to another run or schema'
+  }
+
+  $laneDirectory = Assert-LanePathWithoutReparse -Path (Join-Path $Worktree '.codex-audit') `
+    -TrustedRoot ([IO.Path]::GetPathRoot($Worktree)) -ExpectedType Directory
+  $owner = @($fleet.lanes | Where-Object { $_.agent -is [string] -and $_.agent -ceq $Agent })
+  if ($owner.Count -ne 1 -or $owner[0].folder -isnot [string] -or $owner[0].folder -ine $laneDirectory) {
+    throw 'Indexed wake requires the exact registered lane worktree directory'
+  }
+  if ($monitor -and (
+      -not $owner[0].PSObject.Properties['wake_owner'] -or $owner[0].wake_owner -isnot [string] -or
+      $owner[0].wake_owner -cne 'native_monitor' -or
+      -not $fleet.PSObject.Properties['startup_cursor'] -or $fleet.startup_cursor -isnot [pscustomobject] -or
+      -not $fleet.PSObject.Properties['index_publication'] -or $fleet.index_publication -cne 'wd.wake-index-state.v1'
+    )) { throw 'Paired startup requires a native Monitor owner and pinned startup cursor' }
+  $generationPath = Assert-LanePathWithoutReparse -Path (Join-Path $fleetDirectory 'wake-log-generation.json') `
+    -TrustedRoot $fleetDirectory -ExpectedType Leaf
+  $generation = Read-Utf8LaneSnapshot -Path $generationPath -MaxBytes 4096
+  $epoch = ConvertFrom-Json -InputObject $generation.Text -ErrorAction Stop
+  if ($epoch.generation -isnot [string] -or $epoch.generation -cne $LogGeneration) {
+    throw 'Indexed wake log generation mismatch'
+  }
+
+  $options = @{
+    WakeFleetDirectory = $fleetDirectory
+    WakeLaneDirectory = $laneDirectory
+    WakeFleetRunId = $RunId
+    WakeLogGeneration = $LogGeneration
+    WakeSessionGeneration = $RunId
+  }
+  if ($fleet.PSObject.Properties['startup_cursor']) { $options.WakeFleetRecordSha256 = $snapshot.Hash }
+  return $options
+}
+
+function Get-WdClaudeMonitorInboxArguments {
+  param([string] $Agent, [hashtable] $WakeOptions, [string] $MonitorPath)
+  $inbox = "-Agent $Agent -TargetedOnly -IncludeWakeRequests -Json -PollIntervalMs 1000"
+  if (-not $WakeOptions.Count) { return $inbox }
+  $command = Get-Command -Name $MonitorPath -CommandType ExternalScript -ErrorAction Stop
+  if (-not $command.Parameters.ContainsKey('WakeFleetRecordSha256')) {
+    throw 'The packaged Monitor lacks the pinned startup cursor parameter'
+  }
+  foreach ($name in 'WakeFleetDirectory','WakeLaneDirectory','WakeFleetRunId','WakeLogGeneration','WakeSessionGeneration','WakeFleetRecordSha256') {
+    $value = [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($WakeOptions[$name])
+    $inbox += " -$name '$value'"
+  }
+  return $inbox
 }
 
 function Read-NonEmptyFile {
@@ -2385,6 +2505,29 @@ $visualBootstrapPrompt = if ($cliName -ieq 'claude.cmd') {
     'current capability, and grants no authority. '
   )
 }
+$nativeMonitor = $cliName -ieq 'claude.cmd' -and $turnMode -ceq 'interactive'
+if (-not $HandshakeDirectory) {
+  $HandshakeDirectory = Join-Path ([string]$manifest.handshake_root) $RunId
+}
+$handshakeDirectoryFull = Resolve-NormalizedPath -Path $HandshakeDirectory
+$handshakeRootFull = Resolve-NormalizedPath -Path ([string]$manifest.handshake_root)
+if (-not (
+    $handshakeDirectoryFull.Equals(
+      $handshakeRootFull,
+      [System.StringComparison]::OrdinalIgnoreCase
+    ) -or
+    $handshakeDirectoryFull.StartsWith(
+      ($handshakeRootFull + '\'),
+      [System.StringComparison]::OrdinalIgnoreCase
+    )
+  )) {
+  throw "handshake directory escapes the configured root: $handshakeDirectoryFull"
+}
+$indexedWakeSessionArgs = Get-WdIndexedLaneWakeArguments `
+  -Requested:$indexedWakeRequested -Agent $Agent -NativeMonitor:$nativeMonitor -NativeLead:$nativeLead -AnchoredDeployment:(-not $sourceTreeMode) `
+  -RunId $RunId -HandshakeRoot $handshakeRootFull -HandshakeDirectory $handshakeDirectoryFull `
+  -Worktree $worktree -FleetRecordSha256 $WakeFleetRecordSha256 -LogGeneration $WakeLogGeneration
+
 $startupPrompt = (
   $visualBootstrapPrompt +
   "Read the current reboot pointer: {0}. Then read the compact lane state " +
@@ -2420,7 +2563,9 @@ $startupPrompt = (
 $startupPrompt += (' The authoritative lane checkpoint is ' + $laneCurrentStatePath +
   '. Reconcile it at startup and write it after each bounded slice using the pinned writer with -Worktree ' +
   $worktree + '; task-specific worktree copies do not replace this lane checkpoint. Record a concrete next action and bounded next wake when work remains.')
-if ($cliName -ieq 'claude.cmd' -and $turnMode -ceq 'interactive') {
+if ($nativeMonitor) {
+  $inboxArguments = Get-WdClaudeMonitorInboxArguments -Agent $Agent -WakeOptions $indexedWakeSessionArgs `
+    -MonitorPath (Join-Path $bootstrapRoot 'Monitor-AgentBridge.ps1')
   $startupPrompt += (
     ' These startup instructions supersede only legacy self-pacing requirements in external role, lane prompt, and handoff files; ' +
     'role permissions, task scope, claims, and merge authority remain unchanged. ' +
@@ -2431,7 +2576,7 @@ if ($cliName -ieq 'claude.cmd' -and $turnMode -ceq 'interactive') {
     'On EVERY cron, Monitor and dynamic wake, check new addressed bridge requests BEFORE deciding no-op. ' +
     'A pending future one-shot never covers unread incoming work and must not defer a new request. ' +
     'Keep exactly one native Monitor tool watching the pinned Monitor-AgentBridge.ps1 with ' +
-    "-Agent $Agent -TargetedOnly -IncludeWakeRequests -Json -PollIntervalMs 1000. " +
+    ($inboxArguments + '. ') +
     'Start the Monitor before the initial inbox read to close the startup race. ' +
     'Monitor output must trigger a bounded inbox turn even while idle; a detached shell process alone is not this transport. ' +
     'If the Monitor exits or fails, report the error and re-establish it; never silently substitute periodic model polling. ' +
@@ -2541,23 +2686,6 @@ if ($FreshSession) {
   )
 }
 
-if (-not $HandshakeDirectory) {
-  $HandshakeDirectory = Join-Path ([string]$manifest.handshake_root) $RunId
-}
-$handshakeDirectoryFull = Resolve-NormalizedPath -Path $HandshakeDirectory
-$handshakeRootFull = Resolve-NormalizedPath -Path ([string]$manifest.handshake_root)
-if (-not (
-    $handshakeDirectoryFull.Equals(
-      $handshakeRootFull,
-      [System.StringComparison]::OrdinalIgnoreCase
-    ) -or
-    $handshakeDirectoryFull.StartsWith(
-      ($handshakeRootFull + '\'),
-      [System.StringComparison]::OrdinalIgnoreCase
-    )
-  )) {
-  throw "handshake directory escapes the configured root: $handshakeDirectoryFull"
-}
 
 Write-Host ''
 Write-Host ("WD lane: {0}" -f $Agent) -ForegroundColor Cyan
@@ -2708,6 +2836,11 @@ $sessionArgs = @{
 }
 if ([bool]$lane.require_dedicated_worktree) {
   $sessionArgs.RequireDedicatedWorktree = $true
+}
+if ($nativeLead) {
+  foreach ($key in $indexedWakeSessionArgs.Keys) {
+    $sessionArgs[$key] = $indexedWakeSessionArgs[$key]
+  }
 }
 
 Set-Location -LiteralPath $worktree

@@ -4,9 +4,11 @@
 **can this lane be woken right now, and if not, why?** It is step 4 of the wake watch
 ("heratysvahti") plan, final v4 of 2026-12-03.
 
-Status: a library with tests. **It is not wired into any installed program.** Showing its row
-in the monitor window is a change to `ops/windows/reboot/Show-WdBridgeConversation.ps1` and
-belongs to the later integration change, with its own review.
+Status: a library with tests, and one caller. The monitor window
+(`ops/windows/reboot/Show-WdBridgeConversation.ps1`) shows its row **only when it is started with
+`-WakeFleetPath`**; without that parameter the window loads no guard and reads none of the files
+below. Passing the parameter is the coordinating launcher's part of the wake integration, and so
+are the waiter that writes the two files and the bundling of this file with the window.
 
 ## What it does and does not do
 
@@ -143,6 +145,125 @@ width cannot hide how many there are.
 Lanes that need the operator come first, in full words; lanes that are fine are only counted.
 Text that comes from a lease is shown as printable ASCII with a length cap, and only at that
 point: the stored values stay as they were read.
+
+## The row in the monitor window
+
+`Show-WdBridgeConversation.ps1 -WakeFleetPath <file> [-WakeWorkPath <file>] [-WakeGuardPath <file>]`
+shows the row below the FOR YOU strip, in red when a lane has an alert, yellow for a warning.
+A plain stream prints the row when a lane's state or grade changes, not when only the ages move.
+The window makes one pass over the lanes at most every five seconds.
+
+The guard runs inside the operator's window, so the window loads it only from a place it can
+vouch for, and an explicit `-WakeGuardPath` is held to the same rule:
+
+* **Installed bundle** (a `deployment-manifest.json` beside the window's script): the manifest's
+  own bytes must have the SHA-256 that the launcher handed down in
+  `WD_REBOOT_EXPECTED_MANIFEST_HASH`; the file must lie inside the bundle folder, by default at
+  `tools-bootstrap/tools/wd_wake_guard.ps1`; and its SHA-256 must be the one that manifest lists
+  for the path. Manifest (at most 4 MiB) and guard (at most 1 MiB) are each read once, with the
+  size checked first, and the bytes that were hashed are the bytes that are loaded. A guard
+  that is missing, changed or not listed is not loaded, and neither is any guard when the
+  anchor is absent or does not match: a window started by hand from a bundle folder shows
+  `wake guard not loaded`.
+* **Source tree** (the script at `ops/windows/reboot` of a git checkout): the file must lie
+  inside that checkout, by default at `tools/wd_wake_guard.ps1`.
+* Anywhere else nothing is loaded. In particular an installed window never looks three folders
+  above its bundle, where a source tree would have its root; the same now holds for the
+  window's reader fallback.
+
+So the bundle definition must carry `tools/wd_wake_guard.ps1` as a hashed component, or the row
+will say `wake guard not loaded`.
+
+The window reads two records and writes nothing:
+
+| Record | Written by | Content |
+| --- | --- | --- |
+| fleet record, `wd.wake-fleet.v1`, at most 64 KiB | the coordinating launcher, once per fleet start | `fleet_run_id` (1 to 128 printable characters without blanks), `boot_started_utc`, `lanes` (1 to 32 entries of `agent` and `folder`), optionally `closed_on_purpose` (agent names) and `index_publication` (see the index part below) |
+| work record, `wd.wake-work.v1`, at most 256 KiB | the shared wake state machine, replaced atomically | `written_utc` and `by_agent`: agent name to `open_count`, `oldest_open_utc`, `turn_begun_utc`, `turn_completed_utc`, `turn_records_complete` |
+
+A fleet record that is missing, too large, malformed or of another schema gives the one row
+`WAKE cannot tell, <reason>`. A lane entry with a bad name or folder is passed on and gets the
+guard's own "cannot tell" row. A work record that is not given, not readable, older than 120 s
+or dated more than 60 s ahead counts as not given: every row then says "open work not known",
+and a missing waiter is a warning instead of an alert. A guard file that is not found, or a
+guard that throws, is shown as `WAKE cannot tell, wake guard not loaded` or `... wake guard
+failed`; the conversation below the row goes on.
+
+Tested in `tests/tools/test_wd_bridge_conversation_wake_row.py` on both PowerShell versions: no
+parameter means no row and no guard; the row from a real lock and lease; fifteen fleet records
+that cannot be used; work records that are fresh, stale, from the future, of another schema or
+broken; a missing and a failing guard; outside text in a lane name; the whole window as a plain
+stream with writes and process starts turned into errors; the row's place in the frame; and the
+lookup of the guard: an installed layout with decoy files where a walk above the bundle would
+look, a guard that is missing, changed by one byte, replaced, not listed or listed without a
+hash, an anchor that is absent, malformed or of another manifest, a manifest rewritten to list
+a replaced guard, a guard and a manifest over their size caps, explicit paths inside and outside
+the bundle, and a source tree with and without a git checkout.
+
+## The index part of the row
+
+Status: on the wake integration branch, exercised with staged bundles and private fixtures
+only. Nothing here says that a fleet runs with it, that a lane was woken through it, or that
+a reply was written through it.
+
+A lane's waiter verifies a request through the wake index, and the index covers the log only
+up to a published point. So the row first says whether that point exists for this fleet
+start. The part is shown only when the fleet record carries
+`"index_publication": "wd.wake-index-state.v1"`; a fleet record without the member gives the
+row exactly as described above.
+
+**Run and generation.** The launcher's private folder for one fleet start is named with the
+`fleet_run_id` and holds three things the window reads:
+
+| File | Written by | Content |
+| --- | --- | --- |
+| `wake-fleet.json` | the launcher | the fleet record above |
+| `wake-log-generation.json` | the launcher, new for every fleet start | `generation`, 32 hex characters. It lives here and not beside the canonical log, where a generation file would make the Mind reads refuse. |
+| `wake-index/state.json` | the publisher (`tools/wd_wake_first_publication.py`), replaced atomically | schema `wd.wake-index-state.v1`: `fleet_run_id`, `generation`, `publisher_pid`, `state`, and with `ready` a `boundary` |
+
+A state record counts only when its schema, its `fleet_run_id` and its `generation` are those
+of this folder. A record of another run or generation, a record that is missing, too large
+(64 KiB) or not readable, or an advertised schema the window does not know is shown as not
+known, never as ready.
+
+**The committed boundary.** `boundary` is `snapshot_id` plus `log`: `file_identity`,
+`generation`, `offset` and `prefix_sha256`. It says: the rows in the first `offset` bytes of
+that log file, whose bytes have that hash, are in the index as one committed snapshot. A read
+at that boundary answers for requests whose rows lie before `offset`; a request written after
+it reads as coverage unknown until a later boundary covers it. The boundary says nothing
+about rows after it and nothing about whether a publisher is running.
+
+| Row starts with | Colour | When |
+| --- | --- | --- |
+| `first index published` | none | `state` is `ready` and the boundary carries this run's generation. A snapshot: it does not say that later rows are indexed. |
+| `index building, wake not ready yet` | yellow | `state` is `building` and a process with the recorded `publisher_pid` is alive and did not start later than the record was written (2 s allowed). An observation, not proof that this process is the publisher. |
+| `last row incomplete, index coverage pending` | yellow | `state` is `awaiting_append`, the record omits the boundary, and the named process is alive and started by the record's write time. The follow publisher retries when the log changes. |
+| `INDEX FAILED, lanes cannot be woken through it` | red | `state` is `failed` |
+| `index state not known` | yellow | everything else, including `building` with no such process, a state word the window does not know (the publisher's `stopped` is one), and any identity that does not match |
+
+The index part can only make the row's colour graver; the lanes' own alerts stay. A plain
+stream prints the row again when the index state changes. The window draws no conclusion from
+the age of a record or from a publisher that has ended.
+
+**Publication during paired restore.** The Limited parent starts a publisher in `--follow`
+mode after checking the preceding publisher's ownership and retirement. It acknowledges
+readiness only when the publisher has committed a boundary for the selected generation.
+A failed handoff or readiness timeout leaves paired startup incomplete.
+
+The publisher checks the log for changes and publishes a new boundary when it grows or
+changes identity. During publication the state is `building`. A partial final row yields
+`awaiting_append` until the next change. Both states omit the boundary. The monitor text
+`first index published` means the state record carries a committed boundary, which can
+advance while this publisher runs. The run's stop marker, written by
+`Request-WdWakeWaiterStop` in `tools/wd_wake_waiter_lease.ps1`, ends the follow loop.
+On orderly shutdown the publisher records `stopped`.
+
+Tested in the same file on both PowerShell versions: 28 state records (each state; a boundary
+of another generation or none; no such process, an ended publisher, a process number given to
+a later process, a number as text or absent; an unknown state word; another run, generation
+or schema; not JSON, a list, oversized, absent; a local generation that differs, is malformed
+or absent; a lane alert together with `ready` and with `building`), the row without the
+member, and the row printed again on a plain stream when the state changes.
 
 ## What is tested
 

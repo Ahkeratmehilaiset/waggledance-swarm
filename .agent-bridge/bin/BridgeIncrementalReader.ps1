@@ -145,6 +145,22 @@ function Get-BridgeEventGenerationPath {
     }
 }
 
+function Resolve-BridgeWakeGenerationPath {
+    param([string] $Path, [AllowNull()] [AllowEmptyString()] [string] $WakeGenerationPath)
+
+    $log = Resolve-BridgeFileSystemPath -Path $Path
+    $wake = Resolve-BridgeFileSystemPath -Path $WakeGenerationPath
+    if (-not $log.valid -or -not $wake.valid) { throw 'Invalid wake generation path' }
+
+    . (Join-Path $PSScriptRoot 'BridgeResourceScope.ps1')
+    $logPath = Resolve-BridgeUnaliasedPath $log.path
+    $wakePath = Resolve-BridgeUnaliasedPath $wake.path
+    if ((Split-Path -Parent $logPath) -ceq (Split-Path -Parent $wakePath)) {
+        throw 'Wake generation path must be outside the canonical log directory'
+    }
+    return $wake.path
+}
+
 function Read-BridgeEventDelta {
     <#
     .SYNOPSIS
@@ -155,7 +171,9 @@ function Read-BridgeEventDelta {
         [string] $Path,
         [AllowNull()] $Cursor = $null,
         [int64] $MaxBytes = 4194304,
-        [int] $MaxRows = 10000
+        [int] $MaxRows = 10000,
+        [switch] $RequireGeneration,
+        [AllowNull()] [AllowEmptyString()] [string] $WakeGenerationPath
     )
 
     $pathResult = Resolve-BridgeFileSystemPath -Path $Path
@@ -164,11 +182,24 @@ function Read-BridgeEventDelta {
             -Reason 'log_path_invalid' -RequestedOffset 0
     }
     $Path = $pathResult.path
-    $generationPath = Get-BridgeEventGenerationPath -Path $Path
+    $useWakeGeneration = $PSBoundParameters.ContainsKey('WakeGenerationPath')
+    if ($useWakeGeneration) {
+        try {
+            $generationPath = Resolve-BridgeWakeGenerationPath -Path $Path -WakeGenerationPath $WakeGenerationPath
+        } catch {
+            $offset = (Get-BridgeCursorValidation -Cursor $Cursor).offset
+            return New-BridgeLogReadResult -Status 'BLOCKED' -Reason 'wake_generation_path_invalid' -RequestedOffset $offset
+        }
+    } else {
+        $generationPath = Get-BridgeEventGenerationPath -Path $Path
+    }
+    if ($RequireGeneration -and -not $generationPath) {
+        $offset = (Get-BridgeCursorValidation -Cursor $Cursor).offset
+        return New-BridgeLogReadResult -Status 'BLOCKED' -Reason 'generation_required' -RequestedOffset $offset
+    }
     $result = Read-BridgeLogSnapshotDelta -Path $Path -Cursor $Cursor `
         -MaxBytes $MaxBytes -MaxRows $MaxRows -GenerationPath $generationPath
-    $generationPathAfter = Get-BridgeEventGenerationPath -Path $Path
-    if ($generationPathAfter -cne $generationPath) {
+    if (-not $useWakeGeneration -and (Get-BridgeEventGenerationPath -Path $Path) -cne $generationPath) {
         return New-BridgeLogReadResult -Status 'RETRY' `
             -Reason 'generation_configuration_changed' `
             -RequestedOffset $result.requested_offset `

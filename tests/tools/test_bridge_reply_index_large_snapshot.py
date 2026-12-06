@@ -340,12 +340,15 @@ function Get-FixtureCacheHashes {
 # after_call returns; $FixtureHook.replace answers every page from replace_from on instead of the reader.
 DELTA_WRAPPER = _Code(r"""
 function Read-BridgeEventDelta {
-    param([AllowNull()][AllowEmptyString()][string]$Path,[AllowNull()]$Cursor=$null,[int64]$MaxBytes=4194304,[int]$MaxRows=10000)
+    param([AllowNull()][AllowEmptyString()][string]$Path,[AllowNull()]$Cursor=$null,[int64]$MaxBytes=4194304,
+        [int]$MaxRows=10000,[switch]$RequireGeneration,[string]$WakeGenerationPath)
     $FixtureHook.calls++
     if ($FixtureHook.ContainsKey('replace') -and $FixtureHook.calls -ge $FixtureHook.replace_from) {
         return (& $FixtureHook.replace $Path $Cursor)
     }
-    $page=& $FixtureOriginalDelta -Path $Path -Cursor $Cursor -MaxBytes $MaxBytes -MaxRows $MaxRows
+    $readOptions=@{}
+    if ($PSBoundParameters.ContainsKey('WakeGenerationPath')) { $readOptions.WakeGenerationPath=$WakeGenerationPath }
+    $page=& $FixtureOriginalDelta -Path $Path -Cursor $Cursor -MaxBytes $MaxBytes -MaxRows $MaxRows -RequireGeneration:$RequireGeneration @readOptions
     if ($FixtureHook.ContainsKey('after') -and $FixtureHook.calls -eq $FixtureHook.after_call) { [void](& $FixtureHook.after) }
     return $page
 }
@@ -356,8 +359,9 @@ def _small_pages(rows, page_bytes=67108864):
     # Read-BridgeReplyIndex has no page-size parameter; this case-scoped wrapper forces small real pages.
     return _Code(r"""
 function Read-BridgeReplyIndexPages {
-    param([string]$Path,$Cursor=$null,[int64]$MaxBytes=268435456,[int]$PageBytes=67108864,[int]$PageRows=100000)
-    & $FixtureOriginalPages -Path $Path -Cursor $Cursor -MaxBytes $MaxBytes -PageBytes %d -PageRows %d
+    param([string]$Path,$Cursor=$null,[int64]$MaxBytes=(Get-BridgeReplySnapshotMaxBytes),[int]$PageBytes=67108864,
+        [int]$PageRows=100000,[switch]$RequireGeneration)
+    & $FixtureOriginalPages -Path $Path -Cursor $Cursor -MaxBytes $MaxBytes -PageBytes %d -PageRows %d -RequireGeneration:$RequireGeneration
 }
 """ % (page_bytes, rows))
 
@@ -581,6 +585,69 @@ $FixtureHook=@{calls=0;after_call=1;after={ Remove-FixtureFile %%GEN%% }}
 $pages=Read-BridgeReplyIndexPages -Path %%LOG%% -PageRows 3
 [ordered]@{pages=(ConvertTo-FixtureSummary $pages)}
 """,
+    'generation_required': r"""
+$legacy=Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%CACHE%%
+$strictMissing=Invoke-FixtureIndex { Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%CACHE%% -RequireGeneration }
+Set-FixtureGeneration %%GEN%% 'gen-a'
+$strict=Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%CACHE%% -RequireGeneration
+$FixtureHook=@{calls=0;after_call=1;after={ Remove-FixtureFile %%GEN%% }}
+%%DELTA_WRAPPER%%
+$removed=Read-BridgeReplyIndexPages -Path %%LOG%% -PageRows 3 -RequireGeneration
+[ordered]@{legacy=(ConvertTo-FixtureSummary $legacy);missing=$strictMissing;
+    strict=(ConvertTo-FixtureSummary $strict);removed=(ConvertTo-FixtureSummary $removed)}
+""",
+    'wake_private_generation': r"""
+Set-FixtureGeneration %%GEN%% 'canonical'
+[void][IO.Directory]::CreateDirectory((Split-Path -Parent %%WAKE1%%))
+[void][IO.Directory]::CreateDirectory((Split-Path -Parent %%WAKE2%%))
+$canonical=Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%CACHE%%
+$invalidPrivate=Read-BridgeEventDelta -Path %%LOG%% -WakeGenerationPath %%GEN%%
+$absent=Read-BridgeEventDelta -Path %%LOG%% -WakeGenerationPath %%WAKE1%%
+Set-FixtureGeneration %%WAKE1%% 'wake-a'
+Set-FixtureGeneration %%WAKE2%% 'wake-a'
+$private=Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%CACHE%% -WakeGenerationPath %%WAKE1%%
+$privateWarm=Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%CACHE%% -WakeGenerationPath %%WAKE1%%
+$otherPrivate=Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%CACHE%% -WakeGenerationPath %%WAKE2%%
+$FixtureHook=@{calls=0;after_call=1;after={ Set-FixtureGeneration %%WAKE1%% 'wake-b' }}
+%%DELTA_WRAPPER%%
+$changedPages=Read-BridgeReplyIndexPages -Path %%LOG%% -PageRows 3 -WakeGenerationPath %%WAKE1%%
+$changedCursor=Read-BridgeEventDelta -Path %%LOG%% -Cursor $private.candidate_cursor -WakeGenerationPath %%WAKE1%%
+Remove-FixtureFile %%WAKE1%%
+$missingWarm=Invoke-FixtureIndex { Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%CACHE%% -WakeGenerationPath %%WAKE1%% }
+Set-FixtureGeneration %%WAKE1%% 'wake-b'
+Remove-FixtureFile %%GEN%%
+$generationless=Read-BridgeReplyIndex -Path %%LOG%% -NoCache
+$wakeWithoutCanonical=Read-BridgeReplyIndex -Path %%LOG%% -NoCache -WakeGenerationPath %%WAKE1%%
+[ordered]@{
+    canonical=(ConvertTo-FixtureSummary $canonical);invalid=(ConvertTo-FixtureSummary $invalidPrivate);
+    absent=(ConvertTo-FixtureSummary $absent);private=(ConvertTo-FixtureSummary $private);
+    private_warm=(ConvertTo-FixtureSummary $privateWarm);other_private=(ConvertTo-FixtureSummary $otherPrivate);
+    changed_pages=(ConvertTo-FixtureSummary $changedPages);changed_cursor=(ConvertTo-FixtureSummary $changedCursor);
+    missing_warm=$missingWarm;generationless=(ConvertTo-FixtureSummary $generationless);
+    wake_without_canonical=(ConvertTo-FixtureSummary $wakeWithoutCanonical);
+    cache_paths=@($canonical.cache_path,$private.cache_path,$otherPrivate.cache_path)
+}
+""",
+    'canonical_byte_ceiling': r"""
+$FixtureHook=@{calls=0;replace_from=1;replace={
+    $cursor=[pscustomobject]@{offset=$FixtureLength;file_identity='fixture';generation=$null}
+    [pscustomobject]@{status='OK';reason='fixture';rows=@();candidate_cursor=$cursor;snapshot_length=$FixtureLength}
+}}
+%%DELTA_WRAPPER%%
+$FixtureLength=256MB+1L
+$aboveOld=Read-BridgeReplyIndexPages -Path %%LOG%%
+$FixtureLength=1GB+1L
+$aboveNew=Read-BridgeReplyIndexPages -Path %%LOG%%
+$stream=[IO.MemoryStream]::new([byte[]]@(1))
+try {
+    try { $null=Get-BridgeReplyStreamPrefixHash -Stream $stream -Length (256MB+1L) }
+    catch { $oldPrefix=$_.Exception.Message }
+    try { $null=Get-BridgeReplyStreamPrefixHash -Stream $stream -Length (1GB+1L) }
+    catch { $newPrefix=$_.Exception.Message }
+} finally { $stream.Dispose() }
+[ordered]@{above_old=(ConvertTo-FixtureSummary $aboveOld);above_new=(ConvertTo-FixtureSummary $aboveNew);
+    old_prefix=$oldPrefix;new_prefix=$newPrefix;cache_max=Get-BridgeReplyCacheMaxBytes}
+""",
     'generation_changed_on_warm_cache': r"""
 %%PAGES2%%
 $first=Read-BridgeReplyIndex -Path %%LOG%% -CachePath %%CACHE%%
@@ -668,6 +735,12 @@ def small(ps, tmp_path_factory):
             base, 1, None, {'ROTATED': (base + _jsonl([_filler(seq) for seq in range(10, 16)])).decode('ascii')}),
         'generation_changed_between_pages': (base, 2, 'gen-a', {}),
         'generation_removed_between_pages': (base, 1, 'gen-a', {}),
+        'generation_required': (base, 1, None, {}),
+        'wake_private_generation': (base, 1, None, {
+            'WAKE1': root / 'wake_private_generation' / 'wake1' / 'generation.json',
+            'WAKE2': root / 'wake_private_generation' / 'wake2' / 'generation.json',
+        }),
+        'canonical_byte_ceiling': (base, 1, None, {}),
         'generation_changed_on_warm_cache': (base, 1, 'gen-a', {}),
         'no_progress': (base, 1, None, {}),
         'null_cursor_after_first_page': (base, 1, None, {}),
@@ -884,6 +957,67 @@ def test_changed_generation_is_refused(small, case):
         second = _completed(value['second'])
         assert (second['cache_status'], second['generation']) == ('rebuilt', 'gen-b')
         assert _keys(second) == _keys(value['reference']) == BASE
+
+
+def test_required_generation_refuses_missing_or_removed_sidecar(small):
+    value = _value(small, 'generation_required')
+    assert _keys(value['legacy']) == BASE
+    assert value['legacy']['generation'] is None
+    assert value['missing']['threw']
+    assert 'generation_required' in value['missing']['error']
+    assert _keys(value['strict']) == BASE
+    assert (value['strict']['cache_status'], value['strict']['generation']) == ('rebuilt', 'gen-a')
+    assert (value['removed']['status'], value['removed']['reason']) == ('BLOCKED', 'generation_required')
+    assert not _keys(value['removed'])
+
+
+def test_snapshot_and_stream_hash_admit_past_the_old_byte_limit(small):
+    value = _value(small, 'canonical_byte_ceiling')
+    assert value['above_old']['status'] == 'OK'
+    assert value['above_old']['offset'] == 256 * 1024**2 + 1
+    assert (value['above_new']['status'], value['above_new']['reason']) == ('BLOCKED', 'snapshot_exceeds_bounds')
+    assert value['old_prefix'] == 'Canonical prefix truncated during index verification'
+    assert value['new_prefix'] == 'Reply index prefix exceeds bounds'
+    assert value['cache_max'] == 128 * 1024**2
+
+
+def test_wake_private_generation_has_strict_reads_and_separate_caches(small):
+    value = _value(small, 'wake_private_generation')
+    assert value['canonical']['generation'] == 'canonical'
+    assert (value['invalid']['status'], value['invalid']['reason']) == ('BLOCKED', 'wake_generation_path_invalid')
+    assert (value['absent']['status'], value['absent']['reason']) == ('RETRY', 'generation_unavailable')
+    for key in ('private', 'private_warm', 'other_private'):
+        assert value[key]['generation'] == 'wake-a'
+        assert _keys(value[key]) == BASE
+    assert value['private_warm']['cache_status'] == 'incremental'
+    assert value['other_private']['cache_status'] == 'rebuilt'
+    assert len(set(value['cache_paths'])) == 3
+    for key in ('changed_pages', 'changed_cursor'):
+        assert (value[key]['status'], value[key]['reason']) == ('RETRY', 'generation_changed')
+        assert value[key]['offset'] is None
+        assert not _keys(value[key])
+    assert value['missing_warm']['threw']
+    assert 'generation_unavailable' in value['missing_warm']['error']
+    assert value['generationless']['generation'] is None
+    assert value['wake_without_canonical']['generation'] == 'wake-b'
+
+
+def test_wake_private_generation_leaves_the_same_log_readable_to_mind(small):
+    from tools.bridge_compact_view import event_id
+    from tools.wd_mind_absent_generation_prefix_readonly import read_complete_generationless_prefix_rows
+    from waggledance.core.bridge_log_reader import BridgeCursor, _file_identity, _open_log
+
+    value = _value(small, 'wake_private_generation')
+    assert value['wake_without_canonical']['generation'] == 'wake-b'
+    log = Path(small['meta']['paths']['wake_private_generation'])
+    canonical = log.with_name('events.generation.json')
+    assert not canonical.exists()
+    assert (log.parent.parent / 'wake1' / 'generation.json').is_file()
+    raw = log.read_bytes()
+    with _open_log(log) as stream:
+        cursor = BridgeCursor(len(raw), _file_identity(stream), None)
+    rows = read_complete_generationless_prefix_rows(str(log), str(canonical), cursor, hashlib.sha256(raw).hexdigest())
+    assert rows == {event_id(row): row for row in map(json.loads, raw.splitlines())}
 
 
 def test_page_without_progress_is_blocked_and_the_index_throws(small):

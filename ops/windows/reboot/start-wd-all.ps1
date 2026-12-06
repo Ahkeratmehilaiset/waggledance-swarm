@@ -124,7 +124,7 @@ function Initialize-WdFleetWakeGeneration {
     }
     $monitorRelative = 'tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1'
     $libraries = @('tools-bootstrap/tools/wd_wake_guard.ps1', 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1',
-      'WdWorkerLanes.ps1', 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1',
+      'WdWakeFleetRoster.ps1', 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1',
       'WdWakeRestoreChannel.ps1', 'tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1',
       'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1', $monitorRelative)
     foreach ($relative in $libraries) {
@@ -140,8 +140,9 @@ function Initialize-WdFleetWakeGeneration {
       if ($digest -ine $pin.Value) { throw "Deployment hash mismatch for $relative" }
     }
     . (Join-Path $BundleRoot 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1')
-    . (Join-Path $BundleRoot 'WdWorkerLanes.ps1')
-    $bundle = Get-WdWorkerLaneBundle -BundleRoot $BundleRoot -ExpectedManifestHash $ExpectedManifestHash
+    . (Join-Path $BundleRoot 'WdWakeFleetRoster.ps1')
+    $streams.Add((Open-WdWakeRosterAuxiliaryPin -BundleRoot $BundleRoot -FilePins $FilePins))
+    $bundle = Get-WdWakeFleetRoster -BundleRoot $BundleRoot -ExpectedManifestHash $ExpectedManifestHash
     # Tools starts separately, but its waiter consumes the same fleet record.
     $lanes = @($bundle.fleet.lanes) + @($bundle.fleet.tools_supervisor)
     if ($bundle.enabled) { $lanes += @($bundle.lanes) }

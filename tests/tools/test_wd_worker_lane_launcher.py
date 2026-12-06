@@ -150,6 +150,7 @@ class Package:
         if edit:
             edit(self.config)
         self.put("WdWorkerLanes.ps1", LIBRARY.read_bytes())
+        self.put("WdWakeFleetRoster.ps1", (REBOOT / "WdWakeFleetRoster.ps1").read_bytes())
         self.put("start-wd-worker-lane.ps1", ENTRY.read_bytes())
         self.put("wd-worker-lanes.json", json.dumps(self.config).encode("utf-8"))
         self.put("wd-fleet.json", (REBOOT / "wd-fleet.json").read_bytes())
@@ -329,7 +330,7 @@ def test_a_worker_that_cannot_open_is_named_and_never_raises(tmp_path, shell, ca
         ]
 
 
-CHANGED = ["deployment-manifest.json", "WdWorkerLanes.ps1", "start-wd-worker-lane.ps1", "wd-worker-lanes.json",
+CHANGED = ["deployment-manifest.json", "WdWorkerLanes.ps1", "WdWakeFleetRoster.ps1", "start-wd-worker-lane.ps1", "wd-worker-lanes.json",
            "wd-fleet.json", f"wd-worker-role-{GROK}.md", f"wd-worker-role-{GEMINI}.md"]
 
 
@@ -937,6 +938,29 @@ def test_the_library_only_defines_functions(tmp_path):
     assert result.returncode == 0, result.stderr
     errors, no_parameters, other, functions = result.stdout.strip().split("|")
     assert (errors, no_parameters, other) == ("0", "True", "0") and int(functions) >= 10
+
+
+@needs_powershell
+def test_fleet_roster_helper_contains_only_read_only_validation_functions():
+    helper = REBOOT / "WdWakeFleetRoster.ps1"
+    script = f"""
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile({quote(helper)}, [ref]$tokens, [ref]$errors)
+$other = @($ast.EndBlock.Statements | Where-Object {{ $_ -isnot [Management.Automation.Language.FunctionDefinitionAst] }})
+$functions = @($ast.EndBlock.Statements | ForEach-Object {{ $_.Name }} | Sort-Object)
+$commands = @($ast.FindAll({{ param($n) $n -is [Management.Automation.Language.CommandAst] }}, $true) |
+    ForEach-Object {{ $_.GetCommandName() }} | Sort-Object -Unique)
+@{{ errors=$errors.Count; other=$other.Count; functions=$functions; commands=$commands }} | ConvertTo-Json -Compress
+"""
+    result = subprocess.run([SHELLS[0], "-NoProfile", "-NonInteractive", "-Command", script],
+                            capture_output=True, text=True, timeout=60, check=True)
+    parsed = json.loads(result.stdout)
+    assert parsed["errors"] == 0 and parsed["other"] == 0
+    assert set(parsed["functions"]) == {"Open-WdWakeRosterAuxiliaryPin", "Get-WdWorkerSha256", "ConvertFrom-WdWorkerJsonBytes",
+                                         "Read-WdWorkerPinnedBytes", "Get-WdWakeFleetRoster"}
+    assert set(parsed["commands"]) <= {"ConvertFrom-Json", "ForEach-Object", "Get-WdWorkerSha256",
+                                       "ConvertFrom-WdWorkerJsonBytes", "Read-WdWorkerPinnedBytes",
+                                       "Join-Path", "Test-Path", "Assert-WdFleetPathWithoutReparse"}
 
 
 def _parameters(path: Path, function: str | None = None) -> set[str]:

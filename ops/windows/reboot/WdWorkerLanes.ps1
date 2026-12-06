@@ -81,12 +81,10 @@ function Read-WdWorkerPinnedBytes {
 }
 
 function Get-WdWorkerLaneBundle {
-    # Reads and checks the installed package. Throws on any mismatch; never repairs.
     param(
         [Parameter(Mandatory)] [string] $BundleRoot,
         [AllowEmptyString()] [string] $ExpectedManifestHash = ''
     )
-
     if ($ExpectedManifestHash -cnotmatch '^[0-9A-Fa-f]{64}$') {
         throw 'worker lane deployment manifest is not externally anchored'
     }
@@ -102,80 +100,10 @@ function Get-WdWorkerLaneBundle {
     if ($null -eq $deployment.PSObject.Properties['files']) {
         throw 'worker lane deployment manifest has no file hashes'
     }
-    foreach ($name in @('WdWorkerLanes.ps1', 'start-wd-worker-lane.ps1')) {
-        [void](Read-WdWorkerPinnedBytes -BundleRoot $BundleRoot -Deployment $deployment -RelativeName $name)
-    }
-    $config = ConvertFrom-WdWorkerJsonBytes -Bytes (
-        Read-WdWorkerPinnedBytes -BundleRoot $BundleRoot -Deployment $deployment -RelativeName 'wd-worker-lanes.json'
-    )
-    $fleet = ConvertFrom-WdWorkerJsonBytes -Bytes (
-        Read-WdWorkerPinnedBytes -BundleRoot $BundleRoot -Deployment $deployment -RelativeName 'wd-fleet.json'
-    )
-
-    $enabled = $config.PSObject.Properties['enabled']
-    if (
-        [string]$config.schema -cne 'wd.worker-lanes.v1' -or
-        $null -eq $enabled -or $enabled.Value -isnot [bool]
-    ) {
-        throw 'unsupported worker lane configuration'
-    }
-    $fleetAgents = @($fleet.lanes | ForEach-Object { [string]$_.agent })
-    $lanes = @($config.lanes)
-    if ($lanes.Count -eq 0) {
-        throw 'worker lane configuration names no lane'
-    }
-    $seen = @{}
-    foreach ($lane in $lanes) {
-        $agent = [string]$lane.agent
-        if ($agent -cnotmatch '^[a-z][a-z0-9-]{1,32}$' -or $seen.ContainsKey($agent)) {
-            throw "worker lane configuration has a malformed or repeated lane name: $agent"
-        }
-        $seen[$agent] = $true
-        if ($fleetAgents -ccontains $agent) {
-            throw "worker lane name belongs to a fleet lane: $agent"
-        }
-        $worktree = [string]$lane.worktree
-        if (
-            [string]$lane.agent_uuid -cnotmatch
-                '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' -or
-            [string]$lane.role -cne 'worker' -or
-            [string]$lane.start -cne 'launcher' -or
-            [string]$lane.cli -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' -or
-            [string]$lane.role_file -cne ('wd-worker-role-{0}.md' -f $agent) -or
-            -not ($worktree -cmatch '^[A-Za-z]:[\\/]' -or [IO.Path]::IsPathRooted($worktree)) -or
-            @($worktree -split '[\\/]')[-1] -cne $agent
-        ) {
-            throw "worker lane configuration is malformed for $agent"
-        }
-        foreach ($variable in @($lane.environment.PSObject.Properties)) {
-            if (
-                [string]$variable.Name -cnotmatch '^[A-Z][A-Z0-9_]{1,63}$' -or
-                [string]$variable.Name -cmatch '^(AGENT_BRIDGE_|WD_|GIT_)' -or
-                $variable.Value -isnot [string]
-            ) {
-                throw "worker lane configuration sets a refused variable for $agent"
-            }
-        }
-        foreach ($argument in @($lane.arguments)) {
-            # Windows PowerShell 5.1 does not escape a double quote for a native program, drops
-            # an empty argument, and lets a final backslash swallow the closing quote.
-            if (
-                $argument -isnot [string] -or $argument.Length -eq 0 -or
-                $argument.Contains('"') -or $argument.EndsWith('\')
-            ) {
-                throw "worker lane configuration has a refused program argument for $agent"
-            }
-        }
-    }
-
-    return [pscustomobject]@{
-        root          = $BundleRoot
-        manifest_hash = $ExpectedManifestHash.ToUpperInvariant()
-        deployment    = $deployment
-        fleet         = $fleet
-        enabled       = [bool]$enabled.Value
-        lanes         = $lanes
-    }
+    # Execute only the verified helper bytes, not a second path read after hashing.
+    $helperBytes = Read-WdWorkerPinnedBytes -BundleRoot $BundleRoot -Deployment $deployment -RelativeName 'WdWakeFleetRoster.ps1'
+    . ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($helperBytes)))
+    return Get-WdWakeFleetRoster -BundleRoot $BundleRoot -ExpectedManifestHash $ExpectedManifestHash
 }
 
 function Get-WdWorkerRolePath {

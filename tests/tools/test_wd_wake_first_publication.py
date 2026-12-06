@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: BUSL-1.1
 import hashlib
+import errno
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import time
@@ -112,6 +114,150 @@ def test_unfinished_build_cannot_publish_ready(tmp_path, monkeypatch):
     failed = json.loads(state.read_bytes())
     assert failed["state"] == "failed"
     assert "boundary" not in failed
+
+
+def test_follow_corrupt_private_sqlite_is_attested_for_canonical_fallback(tmp_path, monkeypatch):
+    run, log = fleet(tmp_path)
+    original_publish = boot.publish
+    original_write = boot._write_state
+    states = []
+    stop = run / ('wake-stop-' + hashlib.sha256(run.name.encode()).hexdigest().upper())
+
+    def corrupt_index(index, source, generation):
+        index.write_bytes(b'not a sqlite database')
+        return original_publish(index, source, generation)
+
+    def observe(directory, record):
+        original_write(directory, record)
+        states.append(record)
+        if record['state'] == 'failed':
+            stop.touch()
+
+    monkeypatch.setattr(boot, 'publish', corrupt_index)
+    monkeypatch.setattr(boot, '_write_state', observe)
+    assert boot.publish_first(run, log, follow=True)['state'] == 'stopped'
+    assert states[1]['state'] == 'failed'
+    assert states[1]['failure_kind'] == 'index_store_unavailable'
+    assert 'boundary' not in states[1]
+
+
+def test_follow_canonical_io_failure_is_not_attested_as_index_local(tmp_path, monkeypatch):
+    from tools import wd_wake_offline_index as index
+    run, log = fleet(tmp_path)
+    original_write = boot._write_state
+    states = []
+    stop = run / ('wake-stop-' + hashlib.sha256(run.name.encode()).hexdigest().upper())
+
+    def reject_canonical(path):
+        raise PermissionError(13, 'fixture source denied', str(log))
+
+    def observe(directory, record):
+        original_write(directory, record)
+        states.append(record)
+        if record['state'] == 'failed':
+            stop.touch()
+
+    monkeypatch.setattr(index, '_open_log', reject_canonical)
+    monkeypatch.setattr(boot, '_write_state', observe)
+    assert boot.publish_first(run, log, follow=True)['state'] == 'stopped'
+    failed = states[1]
+    assert failed['state'] == 'failed'
+    assert 'failure_kind' not in failed
+    assert 'boundary' not in failed
+
+
+def test_unknown_sqlite_failure_is_not_attested_as_index_local(tmp_path, monkeypatch):
+    run, log = fleet(tmp_path)
+    states = []
+    original_write = boot._write_state
+    stop = run / ('wake-stop-' + hashlib.sha256(run.name.encode()).hexdigest().upper())
+
+    def failed_publish(*args):
+        try:
+            with sqlite3.connect(':memory:') as db:
+                db.execute('NOT VALID SQL')
+        except sqlite3.Error as error:
+            raise CoverageUnknown('fixture unknown') from error
+
+    def observe(directory, record):
+        original_write(directory, record)
+        states.append(record)
+        if record['state'] == 'failed':
+            stop.touch()
+
+    monkeypatch.setattr(boot, 'publish', failed_publish)
+    monkeypatch.setattr(boot, '_write_state', observe)
+    assert boot.publish_first(run, log, follow=True)['state'] == 'stopped'
+    assert 'failure_kind' not in states[1]
+    assert 'boundary' not in states[1]
+
+
+@pytest.mark.parametrize('which', ['index', 'wal', 'source', 'unknown'])
+def test_follow_os_failure_requires_explicit_private_index_path(tmp_path, monkeypatch, which):
+    run, log = fleet(tmp_path)
+    states = []
+    original_write = boot._write_state
+    stop = run / ('wake-stop-' + hashlib.sha256(run.name.encode()).hexdigest().upper())
+
+    def failed_publish(index, source, generation):
+        path = {'index': str(index), 'wal': str(index) + '-wal', 'source': str(source), 'unknown': None}[which]
+        raise PermissionError(errno.EACCES, 'fixture permission denied', path)
+
+    def observe(directory, record):
+        original_write(directory, record)
+        states.append(record)
+        if record['state'] == 'failed' and record.get('failure_kind'):
+            stop.touch()
+
+    monkeypatch.setattr(boot, 'publish', failed_publish)
+    monkeypatch.setattr(boot, '_write_state', observe)
+    if which in ('index', 'wal'):
+        assert boot.publish_first(run, log, follow=True)['state'] == 'stopped'
+        assert states[1]['failure_kind'] == 'index_store_unavailable'
+    else:
+        with pytest.raises(PermissionError):
+            boot.publish_first(run, log, follow=True)
+        assert 'failure_kind' not in states[-1]
+
+
+@pytest.mark.parametrize('conflict', ['generation', 'source_replaced', 'source_rewritten', 'source_append', 'stop'])
+def test_index_failure_does_not_override_source_run_or_stop(tmp_path, monkeypatch, conflict):
+    run, log = fleet(tmp_path)
+    states = []
+    original_write = boot._write_state
+    stop = run / ('wake-stop-' + hashlib.sha256(run.name.encode()).hexdigest().upper())
+
+    def failed_publish(index, source, generation):
+        if conflict == 'generation':
+            generation.write_text(json.dumps({'generation': 'a' * 32}))
+        elif conflict == 'source_replaced':
+            replacement = source.with_name('replacement.jsonl')
+            replacement.write_bytes(source.read_bytes())
+            os.replace(replacement, source)
+        elif conflict == 'source_rewritten':
+            previous = source.stat()
+            source.write_bytes(b'x' * previous.st_size)
+            os.utime(source, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
+        elif conflict == 'source_append':
+            with source.open('ab') as stream:
+                stream.write(b'{"type":"fixture-append"}\n')
+        else:
+            stop.touch()
+        raise PermissionError(errno.EACCES, 'fixture index denied', str(index))
+
+    def observe(directory, record):
+        original_write(directory, record)
+        states.append(record)
+
+    monkeypatch.setattr(boot, 'publish', failed_publish)
+    monkeypatch.setattr(boot, '_write_state', observe)
+    if conflict == 'stop':
+        assert boot.publish_first(run, log, follow=True)['state'] == 'stopped'
+    else:
+        with pytest.raises(ValueError):
+            boot.publish_first(run, log, follow=True)
+    assert all(record.get('failure_kind') != 'index_store_unavailable' for record in states)
+    assert all('boundary' not in record for record in states)
 
 
 def test_one_shot_partial_row_remains_failed(tmp_path):

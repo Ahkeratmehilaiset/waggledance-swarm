@@ -25,6 +25,21 @@
     referral of the older one; a merge
     commit named by a verified lane clears the PR; a complete PR with no row for 12h
     of bridge time folds to maybe merged. Agent and type filters never hide it.
+    With -WakeFleetPath (passed by the coordinating launcher) one WAKE row below the
+    strip says per lane whether the lane can be woken right now. The row is computed by
+    tools/wd_wake_guard.ps1 from the fleet record the launcher wrote (fleet run id, boot
+    start, lanes with their waiter folders) and from each lane's waiter lock and lease;
+    -WakeWorkPath optionally names the open-work record of the shared wake state
+    machine. Whatever cannot be read is shown as "cannot tell", never as listening.
+    When the fleet record advertises an index state record (newer launchers), the row
+    starts with the state of the wake index: first index published (the first snapshot of
+    this fleet start, not a claim that later rows are indexed), index building, a
+    partial last row with coverage pending, index failed, or index state not known.
+    The guard is loaded only from inside the installed bundle with the SHA-256 that the
+    deployment manifest lists for it, and only when that manifest is the one the launcher
+    vouched for (WD_REBOOT_EXPECTED_MANIFEST_HASH); or in a source tree from inside the git
+    checkout.
+    Without -WakeFleetPath there is no row and nothing of this is read.
     This script never starts processes, consumes queues, or writes runtime files.
 #>
 [CmdletBinding()]
@@ -36,6 +51,9 @@ param(
     [ValidateRange(0, 1000)] [int] $InitialTail = 40,
     [ValidateLength(0, 128)] [string] $AgentFilter = '',
     [ValidateLength(0, 128)] [string] $TypeFilter = '',
+    [ValidateLength(0, 260)] [string] $WakeFleetPath = '',
+    [ValidateLength(0, 260)] [string] $WakeWorkPath = '',
+    [ValidateLength(0, 260)] [string] $WakeGuardPath = '',
     [switch] $PlainText
 )
 
@@ -547,7 +565,17 @@ function Test-WdConversationAnswerRow {
     # A bound message that opens an addressed request of its own is a new ask, unless it closes one.
     $to = @((Get-WdConversationField $Event 'to').Split(',') | Where-Object { $_.Trim() })
     if (-not (Get-WdConversationField $Event 'request_id') -or $to.Count -eq 0) { return $true }
-    return $status -match '^(done|closed|superseded|merged|abandoned|completed|approved|cancelled|canceled|withdrawn)(_|$)'
+    if ($status -match '^(done|closed|superseded|merged|abandoned|completed|approved|cancelled|canceled|withdrawn)(_|$)') { return $true }
+    if ($status -in @('autonomous_merge_receipt','deferred_with_reason','retracted',
+            'changes_requested_retracted','changes_requested_withdrawn','finding_retracted','finding_withdrawn',
+            'rco_finding_retracted','rco_finding_withdrawn')) { return $true }
+    # Match the response-only tokens in BridgeEventClassifier. A pass can request another
+    # pass, and a missing or required result does not itself close the wait.
+    $tokens = $status.ToLowerInvariant() -csplit '[^a-z0-9]+'
+    if ($tokens -cmatch '^(ack|acknowledged|received|seen)$') { return $true }
+    if ($tokens -cmatch '^(not|required|needed|missing)$') { return $false }
+    if ($tokens -cmatch '^(accepted|answered|approved|closed|done|merged|observed|reported|resolved|superseded|validated|verified)$') { return $true }
+    return ($tokens -ccontains 'pass' -and -not ($tokens -cmatch '^(request|requested)$'))
 }
 
 function Update-WdConversationActionLog {
@@ -996,6 +1024,361 @@ function Write-WdConversationEvent {
     Write-WdConversationHostLine $line.Text $line.Color
 }
 
+# The WAKE row: per lane, can the lane be woken right now. It exists only when the coordinating
+# launcher passes -WakeFleetPath. The decision is the wake guard's (tools/wd_wake_guard.ps1); this
+# file only finds the guard, reads the two small records and shows the row. Every failure here
+# is a visible "cannot tell" on the row and never reaches the conversation loop.
+function Get-WdConversationOwnFolder {
+    param([string] $Path)
+    $full = [IO.Path]::GetFullPath($Path)
+    # A drive root keeps its separator: "C:" alone would mean the current folder of that drive.
+    if ($full.Length -gt 3) { $full = $full.TrimEnd([char[]]@('\', '/')) }
+    return $full
+}
+
+function Get-WdConversationSourceRoot {
+    # The repository root, and only when this script really sits at <root>/ops/windows/reboot.
+    # An installed bundle sits elsewhere, and three folders above it is nobody's source tree:
+    # there the answer is '' and no fallback file is taken from above the bundle.
+    $here = Get-WdConversationOwnFolder $PSScriptRoot
+    $root = Get-WdConversationOwnFolder (Join-Path $here '../../..')
+    if ((Get-WdConversationOwnFolder (Join-Path $root 'ops/windows/reboot')) -ine $here) { return '' }
+    return $root
+}
+
+function Resolve-WdConversationWakeGuard {
+    # The guard runs inside the operator's window, so only a file this window can vouch for is
+    # taken, and that holds for an explicit -WakeGuardPath as well:
+    #   installed bundle (a deployment-manifest.json beside this script): the manifest's own bytes
+    #     have the SHA-256 the launcher handed down in WD_REBOOT_EXPECTED_MANIFEST_HASH, the file
+    #     occupies the designated guard path and its SHA-256 is the one that manifest lists for the
+    #     path. Manifest and guard are each read once, within a size cap that is checked before
+    #     any buffer is made, and the verified guard bytes themselves are returned as a script
+    #     block, so what was checked is what is loaded. A window without the launcher's anchor
+    #     (started by hand from a bundle folder) loads no guard;
+    #   source tree (this script at <root>/ops/windows/reboot of a git checkout): return the
+    #     designated guard under <root>/tools.
+    # Everything else returns $null and the row says that the guard is not loaded.
+    param([string] $Requested)
+    try {
+        $here = Get-WdConversationOwnFolder $PSScriptRoot
+        $manifestPath = Join-Path $here 'deployment-manifest.json'
+        $installed = Test-Path -LiteralPath $manifestPath -PathType Leaf
+        if ($installed) {
+            $default = Join-Path $here 'tools-bootstrap/tools/wd_wake_guard.ps1'
+        } else {
+            $root = Get-WdConversationSourceRoot
+            if (-not $root -or -not (Test-Path -LiteralPath (Join-Path $root '.git'))) { return $null }
+            $default = Join-Path $root 'tools/wd_wake_guard.ps1'
+        }
+        $candidate = [IO.Path]::GetFullPath($default)
+        if ($Requested -and -not $candidate.Equals([IO.Path]::GetFullPath($Requested), [StringComparison]::OrdinalIgnoreCase)) { return $null }
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $null }
+        if (-not $installed) { return $candidate }
+        $anchor = [string]$env:WD_REBOOT_EXPECTED_MANIFEST_HASH
+        if ($anchor -cnotmatch '\A[0-9A-Fa-f]{64}\z') { return $null }
+        $manifestBytes = Read-WdConversationWakeBytes $manifestPath 2 4194304
+        if ($null -eq $manifestBytes -or (Get-WdConversationWakeSha256 $manifestBytes) -ine $anchor) { return $null }
+        $files = Get-WdConversationWakeField (ConvertFrom-WdConversationWakeJsonBytes $manifestBytes) 'files'
+        $listed = Get-WdConversationWakeField $files 'tools-bootstrap/tools/wd_wake_guard.ps1'
+        if ($listed -isnot [string] -or $listed -cnotmatch '\A[0-9A-Fa-f]{64}\z') { return $null }
+        $bytes = Read-WdConversationWakeBytes $candidate 1 1048576
+        if ($null -eq $bytes -or (Get-WdConversationWakeSha256 $bytes) -ine $listed) { return $null }
+        $start = 0
+        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3 }
+        $text = (New-Object Text.UTF8Encoding($false, $true)).GetString($bytes, $start, $bytes.Length - $start)
+        return [scriptblock]::Create($text)
+    } catch { return $null }
+}
+
+function Get-WdConversationWakeSha256 {
+    param([byte[]] $Bytes)
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($hasher.ComputeHash($Bytes)).Replace('-', '') }
+    finally { $hasher.Dispose() }
+}
+
+function Read-WdConversationWakeBytes {
+    # A whole file, read once and shared with its writer, or $null for a file that is missing or
+    # outside the size range. The length is checked before the buffer is made.
+    param([string] $Path, [int] $MinBytes, [int] $MaxBytes, [ref] $WriteTimeUtc)
+    try {
+        $fullPath = [IO.Path]::GetFullPath($Path)
+        $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+        if ($null -ne $WriteTimeUtc) {
+            # Keep the name and bytes stable while taking the timestamp.
+            $share = [IO.FileShare]::Read
+        }
+        $stream = [IO.File]::Open($fullPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+        try {
+            if ($stream.Length -lt $MinBytes -or $stream.Length -gt $MaxBytes) { return $null }
+            $bytes = New-Object byte[] ([int]$stream.Length)
+            $done = 0
+            while ($done -lt $bytes.Length) {
+                $read = $stream.Read($bytes, $done, $bytes.Length - $done)
+                if ($read -le 0) { return $null }
+                $done += $read
+            }
+            if ($null -ne $WriteTimeUtc) { $WriteTimeUtc.Value = [IO.File]::GetLastWriteTimeUtc($fullPath) }
+        } finally { $stream.Dispose() }
+        return , $bytes
+    } catch { return $null }
+}
+
+function ConvertFrom-WdConversationWakeJsonBytes {
+    # Strict UTF-8 JSON; $null for anything malformed and for anything that is not an object.
+    param([byte[]] $Bytes)
+    try {
+        if ($null -eq $Bytes) { return $null }
+        $start = 0
+        if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) { $start = 3 }
+        $text = (New-Object Text.UTF8Encoding($false, $true)).GetString($Bytes, $start, $Bytes.Length - $start)
+        $parsed = ConvertFrom-Json -InputObject $text
+        if ($parsed -is [Management.Automation.PSCustomObject]) { return $parsed }
+        return $null
+    } catch { return $null }
+}
+
+function Read-WdConversationWakeJson {
+    # One small JSON object, read whole within a byte cap and shared with its writer.
+    # $null for a missing, empty, oversized or malformed file and for anything that is not an object.
+    param([string] $Path, [int] $MaxBytes = 65536)
+    return ConvertFrom-WdConversationWakeJsonBytes (Read-WdConversationWakeBytes $Path 2 $MaxBytes)
+}
+
+function Get-WdConversationWakeField {
+    param($Object, [string] $Name)
+    if ($Object -isnot [Management.Automation.PSCustomObject]) { return $null }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    # The comma keeps a list of one entry a list on its way out of the function.
+    return , $property.Value
+}
+
+function Read-WdConversationWakeFleet {
+    # The launcher's record of this fleet start, schema wd.wake-fleet.v1: fleet_run_id,
+    # boot_started_utc, lanes (agent, folder) and optionally closed_on_purpose (agent names) and
+    # index_publication (the schema name of the index state record a newer launcher keeps).
+    # Lane entries are passed on as they are: the guard gives a bad one its own "cannot tell" row.
+    param([string] $Path)
+    $bad = { param($why) [pscustomobject]@{ Ok = $false; Reason = $why } }
+    $record = Read-WdConversationWakeJson $Path
+    if ($null -eq $record) { return & $bad 'fleet record not readable' }
+    $schema = Get-WdConversationWakeField $record 'schema'
+    if ($schema -isnot [string] -or $schema -cne 'wd.wake-fleet.v1') { return & $bad 'fleet record schema not known' }
+    $run = Get-WdConversationWakeField $record 'fleet_run_id'
+    if ($run -isnot [string] -or $run -cnotmatch '\A[\x21-\x7E]{1,128}\z') { return & $bad 'fleet run id not valid' }
+    $boot = ConvertTo-WdWakeGuardUtc (Get-WdConversationWakeField $record 'boot_started_utc')
+    if ($null -eq $boot) { return & $bad 'boot start time not valid' }
+    $rawLanes = Get-WdConversationWakeField $record 'lanes'
+    if ($rawLanes -isnot [array] -or $rawLanes.Count -lt 1 -or $rawLanes.Count -gt 32) { return & $bad 'lane list not valid' }
+    $lanes = foreach ($lane in $rawLanes) {
+        [pscustomobject]@{ agent = (Get-WdConversationWakeField $lane 'agent'); folder = (Get-WdConversationWakeField $lane 'folder') }
+    }
+    $closed = @()
+    $rawClosed = Get-WdConversationWakeField $record 'closed_on_purpose'
+    if ($null -ne $rawClosed) {
+        if ($rawClosed -isnot [array] -or $rawClosed.Count -gt 32 -or @($rawClosed | Where-Object { $_ -isnot [string] }).Count -gt 0) {
+            return & $bad 'closed lane list not valid'
+        }
+        $closed = @($rawClosed)
+    }
+    # Absent in records of older launchers: then there is no index part on the row at all.
+    $index = Get-WdConversationWakeField $record 'index_publication'
+    if ($null -ne $index -and $index -isnot [string]) { $index = '?' }
+    [pscustomobject]@{ Ok = $true; Reason = ''; FleetRunId = $run; BootStartedUtc = $boot; Lanes = @($lanes); Closed = [string[]]$closed
+        IndexSchema = $index }
+}
+
+function Test-WdConversationWakePublisher {
+    # Is the process that the index state record names alive, and is it the process that wrote
+    # the record? A process that started after the record was last written got its number later
+    # and is somebody else. Anything that cannot be observed counts as not alive.
+    param($ProcessId, [DateTime] $RecordWrittenUtc, [int] $ClockSlackSeconds = 2)
+    if ($ProcessId -isnot [int] -and $ProcessId -isnot [long]) { return $false }
+    if ($ProcessId -lt 1 -or $ProcessId -gt [int]::MaxValue) { return $false }
+    $process = $null
+    try {
+        $process = [Diagnostics.Process]::GetProcessById([int]$ProcessId)
+        if ($process.HasExited) { return $false }
+        return ($process.StartTime.ToUniversalTime() -le $RecordWrittenUtc.AddSeconds($ClockSlackSeconds))
+    } catch { return $false }
+    finally { if ($null -ne $process) { $process.Dispose() } }
+}
+
+function Get-WdConversationRoutingStatus {
+    param($Fleet, [string] $FleetPath)
+    try {
+        $fleetFile = [IO.FileInfo]::new([IO.Path]::GetFullPath($FleetPath))
+        if ($fleetFile.Name -cne 'wake-fleet.json' -or $fleetFile.Directory.Name -cne $Fleet.FleetRunId) { return $null }
+        $routePath = Join-Path $fleetFile.DirectoryName 'wake-routing.json'
+        $generationPath = Join-Path $fleetFile.DirectoryName 'wake-log-generation.json'
+        foreach ($path in @($fleetFile.DirectoryName, $fleetFile.FullName, $routePath, $generationPath)) {
+            if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { return $null }
+        }
+        $route = Read-WdConversationWakeJson $routePath 4096
+        $generation = Get-WdConversationWakeField (Read-WdConversationWakeJson $generationPath 4096) 'generation'
+        $run = Get-WdConversationWakeField $route 'fleet_run_id'
+        $bound = Get-WdConversationWakeField $route 'log_generation'
+        $schema = Get-WdConversationWakeField $route 'schema'
+        $mode = Get-WdConversationWakeField $route 'route'
+        if ($schema -isnot [string] -or $schema -cne 'wd.wake-routing.v1' -or
+            $mode -isnot [string] -or $mode -cnotin @('canonical','mixed') -or
+            $run -isnot [string] -or $run -cne $Fleet.FleetRunId -or
+            $generation -isnot [string] -or $generation -cnotmatch '\A[0-9a-f]{32}\z' -or
+            $bound -isnot [string] -or $bound -cne $generation) { return $null }
+        $reason = Get-WdConversationWakeField $route 'reason'
+        if ($reason -isnot [string]) { return $null }
+        $lost = $reason -cin @('readiness_lost','coverage_failed','publisher_exited')
+        $label = 'canonical routing: '
+        if ($mode -ceq 'mixed') {
+            if (!$lost) { return $null }
+            $label = 'native indexed; supervised canonical: '
+        } elseif (!$lost -and $reason -cnotin @('operator_selected','publisher_busy','retirement_pending','publication_timeout')) { return $null }
+        return [pscustomobject]@{ State = "$mode/$reason"; Text = $label + $reason.Replace('_', ' '); Color = 'Gray' }
+    } catch { return $null }
+}
+
+function Get-WdConversationWakeIndex {
+    # Whether lookups through the wake index can answer yet, from the record a newer launcher
+    # advertises in the fleet record (index_publication = wd.wake-index-state.v1): beside the
+    # fleet record, wake-index/state.json with fleet_run_id, generation, publisher_pid and state
+    # building, awaiting_append, ready or failed. Transient states require a matching
+    # run and log generation and an observed live publisher whose start time fits the record.
+    # awaiting_append carries no boundary. A ready boundary must match the generation.
+    # "first index published" describes that boundary, including after its publisher exits.
+    # The PID and write time are used for liveness and age checks.
+    # Returns $null when the fleet record advertises no index state (older launcher).
+    param($Fleet, [string] $FleetPath)
+    $routing = Get-WdConversationRoutingStatus $Fleet $FleetPath
+    if ($null -ne $routing) { return $routing }
+    if ($null -eq $Fleet.IndexSchema) { return $null }
+    $unknown = [pscustomobject]@{ State = 'unknown'; Text = 'index state not known'; Color = 'Yellow' }
+    try {
+        if ($Fleet.IndexSchema -cne 'wd.wake-index-state.v1') { return $unknown }
+        $parent = Split-Path -Parent ([IO.Path]::GetFullPath($FleetPath))
+        $local = Get-WdConversationWakeField (Read-WdConversationWakeJson (Join-Path $parent 'wake-log-generation.json') 4096) 'generation'
+        if ($local -isnot [string] -or $local -cnotmatch '\A[A-Za-z0-9._:-]{1,128}\z') { return $unknown }
+        $statePath = Join-Path $parent 'wake-index\state.json'
+        $written = [DateTime]::MinValue
+        $record = ConvertFrom-WdConversationWakeJsonBytes (Read-WdConversationWakeBytes $statePath 2 65536 -WriteTimeUtc ([ref]$written))
+        if ($null -eq $record) { return $unknown }
+        $schema = Get-WdConversationWakeField $record 'schema'
+        if ($schema -isnot [string] -or $schema -cne 'wd.wake-index-state.v1') { return $unknown }
+        $run = Get-WdConversationWakeField $record 'fleet_run_id'
+        $generation = Get-WdConversationWakeField $record 'generation'
+        if ($run -isnot [string] -or $run -cne $Fleet.FleetRunId) { return $unknown }
+        if ($generation -isnot [string] -or $generation -cne $local) { return $unknown }
+        $state = Get-WdConversationWakeField $record 'state'
+        if ($state -isnot [string]) { return $unknown }
+        if ($state -ceq 'ready') {
+            $published = Get-WdConversationWakeField (Get-WdConversationWakeField (Get-WdConversationWakeField $record 'boundary') 'log') 'generation'
+            if ($published -isnot [string] -or $published -cne $local) { return $unknown }
+            return [pscustomobject]@{ State = 'ready'; Text = 'first index published'; Color = '' }
+        }
+        if ($state -ceq 'failed') {
+            return [pscustomobject]@{ State = 'failed'; Text = 'INDEX FAILED, lanes cannot be woken through it'; Color = 'Red' }
+        }
+        if ($state -cin @('building', 'awaiting_append')) {
+            $slack = if ($state -ceq 'building') { 2 } else { 0 }
+            if (-not (Test-WdConversationWakePublisher (Get-WdConversationWakeField $record 'publisher_pid') $written $slack)) { return $unknown }
+            if ($state -ceq 'awaiting_append') {
+                if ($null -ne $record.PSObject.Properties['boundary']) { return $unknown }
+                return [pscustomobject]@{ State = 'awaiting_append'; Text = 'last row incomplete, index coverage pending'; Color = 'Yellow' }
+            }
+            return [pscustomobject]@{ State = 'building'; Text = 'index building, wake not ready yet'; Color = 'Yellow' }
+        }
+        return $unknown
+    } catch { return $unknown }
+}
+
+function Read-WdConversationWakeWork {
+    # The open-work record of the shared wake state machine, schema wd.wake-work.v1: written_utc and
+    # by_agent (agent -> open_count, oldest_open_utc, turn_begun_utc, turn_completed_utc,
+    # turn_records_complete). No path, an unreadable file or a record older than MaxAgeSeconds
+    # gives an empty table, which the guard shows as "open work not known" on every row.
+    param([string] $Path, [DateTime] $NowUtc, [int] $MaxAgeSeconds = 120)
+    $table = @{}
+    if (-not $Path) { return $table }
+    $record = Read-WdConversationWakeJson $Path 262144
+    if ($null -eq $record -or (Get-WdConversationWakeField $record 'schema') -cne 'wd.wake-work.v1') { return $table }
+    $written = ConvertTo-WdWakeGuardUtc (Get-WdConversationWakeField $record 'written_utc')
+    if ($null -eq $written) { return $table }
+    $age = ($NowUtc - $written).TotalSeconds
+    if ($age -gt $MaxAgeSeconds -or $age -lt -60) { return $table }
+    $byAgent = Get-WdConversationWakeField $record 'by_agent'
+    if ($byAgent -isnot [Management.Automation.PSCustomObject]) { return $table }
+    foreach ($property in $byAgent.PSObject.Properties) {
+        if ($table.Count -ge 32) { break }
+        if ($property.Name -cmatch '\A[a-z][a-z0-9_-]{1,32}\z' -and $property.Value -is [Management.Automation.PSCustomObject]) {
+            $table[$property.Name] = $property.Value
+        }
+    }
+    return $table
+}
+
+function New-WdConversationWake {
+    param([string] $FleetPath, [string] $WorkPath)
+    [pscustomobject]@{
+        Enabled = [bool]$FleetPath; FleetPath = $FleetPath; WorkPath = $WorkPath
+        Tracker = $null; RunId = ''; NextAt = [DateTime]::MinValue
+        Text = ''; Color = 'Gray'; Mark = ''; PrintedMark = $null
+    }
+}
+
+function Update-WdConversationWake {
+    # One pass over the lanes at most every IntervalSeconds. Mark holds the states and grades
+    # without the ages, so a plain stream can print the row only when something really changed.
+    param($Wake, [DateTime] $NowUtc, [int] $IntervalSeconds = 5)
+    if (-not $Wake.Enabled -or $NowUtc -lt $Wake.NextAt) { return }
+    $Wake.NextAt = $NowUtc.AddSeconds($IntervalSeconds)
+    $text = ''
+    $color = 'Yellow'
+    $mark = ''
+    try {
+        if ($null -eq (Get-Command Get-WdWakeGuardSnapshot -CommandType Function -ErrorAction SilentlyContinue)) {
+            $text = 'WAKE cannot tell, wake guard not loaded'
+        } else {
+            $fleet = Read-WdConversationWakeFleet $Wake.FleetPath
+            if (-not $fleet.Ok) { $text = 'WAKE cannot tell, ' + $fleet.Reason }
+            else {
+                # The guard's memory of who was missing since when belongs to one fleet start.
+                if ($null -eq $Wake.Tracker -or $Wake.RunId -cne $fleet.FleetRunId) {
+                    $Wake.Tracker = New-WdWakeGuardTracker
+                    $Wake.RunId = $fleet.FleetRunId
+                }
+                $work = Read-WdConversationWakeWork $Wake.WorkPath $NowUtc
+                # The guard returns its rows as one array; taking it into a variable keeps it whole.
+                $rows = Get-WdWakeGuardSnapshot -Tracker $Wake.Tracker -Lanes $fleet.Lanes -NowUtc $NowUtc `
+                    -FleetRunId $fleet.FleetRunId -BootStartedUtc $fleet.BootStartedUtc -WorkByAgent $work `
+                    -ClosedOnPurpose $fleet.Closed
+                $rows = @($rows)
+                $text = Get-WdWakeGuardLine -Rows $rows -Width 400
+                $grades = @($rows | ForEach-Object { [string]$_.grade })
+                $color = if ($grades -ccontains 'alert') { 'Red' } elseif ($grades -ccontains 'warn') { 'Yellow' }
+                    elseif ($grades -ccontains 'info') { 'Gray' } else { 'DarkGray' }
+                $mark = @($rows | ForEach-Object { "$($_.agent):$($_.state)/$($_.grade)" }) -join ','
+                # The lanes' rows stay as the guard gave them; the index part goes in front,
+                # where a narrow window still shows it, and can only make the colour graver.
+                $index = Get-WdConversationWakeIndex $fleet $Wake.FleetPath
+                if ($null -ne $index) {
+                    if ($text.StartsWith('WAKE ', [StringComparison]::Ordinal)) { $text = 'WAKE ' + $index.Text + ' | ' + $text.Substring(5) }
+                    else { $text = 'WAKE ' + $index.Text + ' | ' + $text }
+                    if ($index.Color -ceq 'Red' -or ($index.Color -ceq 'Yellow' -and $color -cne 'Red')) { $color = $index.Color }
+                    $mark = 'index:' + $index.State + ',' + $mark
+                }
+            }
+        }
+    } catch {
+        $text = 'WAKE cannot tell, wake guard failed'
+        $color = 'Yellow'
+    }
+    if (-not $mark) { $mark = $text }
+    $Wake.Text = ConvertTo-WdConversationText $text 400
+    $Wake.Color = $color
+    $Wake.Mark = $mark
+}
+
 function New-WdConversationView {
     $interactive = $false
     if (-not $PlainText) {
@@ -1017,6 +1400,7 @@ function New-WdConversationView {
         ForYou = New-WdConversationForYou $registry
         ActionLog = New-WdConversationActionLog $registry; ShowActions = $true
         ForYouText = 'FOR YOU 0 | from decision rows only'
+        Wake = New-WdConversationWake $WakeFleetPath $WakeWorkPath
     }
 }
 
@@ -1190,6 +1574,9 @@ function Show-WdConversationFrame {
         $frame.Add([pscustomobject]@{ Text=$reason; Color=$View.DiagnosticColor })
         $strip = @(Get-WdConversationForYouLines $View.ForYou ([DateTime]::UtcNow))
         foreach ($line in @($strip | Select-Object -First ($height - 5))) { $frame.Add($line) }
+        if ($View.Wake.Enabled -and $View.Wake.Text -and $frame.Count -lt $height - 1) {
+            $frame.Add([pscustomobject]@{ Text = $View.Wake.Text; Color = $View.Wake.Color })
+        }
         if ($View.ShowActions) {
             # The action log is drawn whole or not at all, and never takes more rows than the
             # conversation keeps below it: on a short window the stream wins. While the stream
@@ -1240,11 +1627,12 @@ function Resolve-WdConversationReader {
         }
         return $candidate
     }
-    $sourceRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-    foreach ($candidate in @(
-        (Join-Path $PSScriptRoot 'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1'),
-        (Join-Path $sourceRoot '.agent-bridge/bin/BridgeIncrementalReader.ps1')
-    )) {
+    # The source copy is a fallback only in a source tree; from an installed bundle three folders
+    # up is outside the bundle, and a reader found there is not ours.
+    $candidates = @((Join-Path $PSScriptRoot 'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1'))
+    $sourceRoot = Get-WdConversationSourceRoot
+    if ($sourceRoot) { $candidates += (Join-Path $sourceRoot '.agent-bridge/bin/BridgeIncrementalReader.ps1') }
+    foreach ($candidate in $candidates) {
         if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
     }
     throw 'conversation reader is unavailable; supply -ReaderPath'
@@ -1285,6 +1673,11 @@ function Invoke-WdConversationLoop {
         if ($view.Quit) { break }
         # A turn that only takes keys: the viewer is paused, or a key ended the last wait early
         # and the rest of the poll interval is still owed before the log is read again.
+        Update-WdConversationWake $view.Wake ([DateTime]::UtcNow)
+        if (-not $view.Interactive -and $view.Wake.Enabled -and $view.Wake.Mark -cne $view.Wake.PrintedMark) {
+            Write-WdConversationHostLine $view.Wake.Text $view.Wake.Color
+            $view.Wake.PrintedMark = $view.Wake.Mark
+        }
         if ($view.Paused -or $owed -gt 0) {
             Show-WdConversationFrame $view
             $wait = if ($owed -gt 0) { $owed } else { $PollMs }
@@ -1410,6 +1803,12 @@ function Start-WdBridgeConversation {
         catch { Write-WdConversationHostLine '[viewer] Window title unavailable in this host.' 'Gray' }
         $resolvedReader = Resolve-WdConversationReader $ReaderPath
         . $resolvedReader
+        if ($WakeFleetPath) {
+            # A guard that is missing or that this window cannot vouch for is not an error of
+            # the window: the row then says that the guard is not loaded.
+            $resolvedGuard = Resolve-WdConversationWakeGuard $WakeGuardPath
+            if ($null -ne $resolvedGuard) { . $resolvedGuard }
+        }
         Invoke-WdConversationLoop -EventsPath (Join-Path $normalizedRoot 'shared/events.jsonl') `
             -Tail $InitialTail -PollMs $PollIntervalMs -Iterations $MaxIterations
     } finally {

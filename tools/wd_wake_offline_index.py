@@ -97,6 +97,10 @@ SCHEMA = (
 class CoverageUnknown(ValueError):
     """The indexed evidence cannot prove what was in the requested capture."""
 
+    def __init__(self, *args: object, unindexable_log: bool = False):
+        super().__init__(*args)
+        self.unindexable_log = unindexable_log
+
 
 class IncompleteFinalRow(CoverageUnknown):
     """The verified frozen EOF ends in a row still missing its LF terminator."""
@@ -210,11 +214,11 @@ def _is_control(event: Mapping[str, Any]) -> bool:
 
 def _parse_row(raw: bytes, offset: int) -> dict[str, Any]:
     if not raw.endswith(b"\n") or len(raw) > MAX_ROW_BYTES or raw.count(b"\n") != 1:
-        raise CoverageUnknown("partial or oversized canonical row")
+        raise CoverageUnknown("partial or oversized canonical row", unindexable_log=True)
     try:
         return _parse_rows(raw, starts_at_zero=offset == 0)[0]
     except (UnicodeError, ValueError, RecursionError) as exc:
-        raise CoverageUnknown(f"invalid canonical row at byte {offset}") from exc
+        raise CoverageUnknown(f"invalid canonical row at byte {offset}", unindexable_log=True) from exc
 
 
 def _digest_prefix(stream: BinaryIO, size: int) -> Any:
@@ -385,7 +389,7 @@ def publish(
             identity = _file_identity(stream)
             end = os.fstat(stream.fileno()).st_size
             if not 0 <= end <= MAX_LOG_BYTES:
-                raise CoverageUnknown("canonical capture exceeds byte bound")
+                raise CoverageUnknown("canonical capture exceeds byte bound", unindexable_log=True)
             offset = 0
             if previous is not None:
                 old = _log_boundary(previous)

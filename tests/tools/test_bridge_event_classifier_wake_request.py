@@ -25,6 +25,8 @@ import subprocess
 
 import pytest
 
+from tools import bridge_next_action
+
 ROOT = Path(__file__).resolve().parents[2]
 CLASSIFIER = ROOT / ".agent-bridge" / "bin" / "BridgeEventClassifier.ps1"
 NEXT_ACTION = ROOT / ".agent-bridge" / "bin" / "Get-BridgeNextAction.ps1"
@@ -160,6 +162,44 @@ def test_directed_message_request_still_routes() -> None:
     verdict = _classify(_event("message", "request"))
     assert verdict["request_like"] is True
     assert verdict["answer"] is False
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("pass", False),
+        ("accepted", False),
+        ("reported", False),
+        ("observed", False),
+        ("RCO-PASS", False),
+        ("requested_and_reported", False),
+        ("ack_required", False),
+        ("pass_requested", True),
+        ("not_observed", True),
+        ("validation_pass_needed", True),
+        ("reported_missing", True),
+        ("review_required", True),
+        ("review_requested", True),
+        ("changes_requested", True),
+        ("bypass_requested", True),
+        ("autonomous_merge_receipt", False),
+        ("changes_requested_retracted", False),
+        ("changes_requested_resolved", False),
+        ("changes_requested_withdrawn", False),
+        ("deferred_with_reason", False),
+        ("finding_retracted", False),
+        ("finding_withdrawn", False),
+        ("retracted", False),
+        ("rco_finding_retracted", False),
+        ("rco_finding_withdrawn", False),
+        ("withdrawn", False),
+        ("withdrawal_requested", True),
+    ],
+)
+def test_finding_request_id_status_parity(status: str, expected: bool) -> None:
+    event = {**_event("finding", status), "request_id": "test-request"}
+    assert bridge_next_action._is_request_like(event) is expected
+    assert _classify(event)["request_like"] is expected
 
 
 @pytest.mark.parametrize(

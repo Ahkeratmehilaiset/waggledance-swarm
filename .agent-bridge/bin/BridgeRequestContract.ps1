@@ -52,6 +52,23 @@ function Get-BridgeRequestContent {
     return ConvertTo-BridgeContractJson $content
 }
 
+function Test-BridgeSameIndexedRequest {
+    param($IndexedRequest, $ObservedRequest)
+    if ($IndexedRequest -isnot [pscustomobject] -or $ObservedRequest -isnot [pscustomobject]) { return $false }
+    if ((Get-BridgeContractField $IndexedRequest 'request_binding_conflict') -or
+        (Get-BridgeContractField $ObservedRequest 'request_binding_conflict')) { return $false }
+    # A retry can carry another transport timestamp. The content and the typed
+    # binding must still identify the same request as the earliest indexed row.
+    foreach ($key in 'request_id','request_digest','task_revision','nonce') {
+        if ((Test-BridgeContractFieldConflict $IndexedRequest $key) -or
+            (Test-BridgeContractFieldConflict $ObservedRequest $key)) { return $false }
+        $indexed = ConvertTo-BridgeContractJson (Get-BridgeContractField $IndexedRequest $key)
+        $observed = ConvertTo-BridgeContractJson (Get-BridgeContractField $ObservedRequest $key)
+        if ($indexed -cne $observed) { return $false }
+    }
+    return (Get-BridgeRequestContent $IndexedRequest) -ceq (Get-BridgeRequestContent $ObservedRequest)
+}
+
 function Get-BridgeRequestViewKey {
     param($Request, [string]$Target='')
     $rid = Get-BridgeContractField $Request 'request_id'

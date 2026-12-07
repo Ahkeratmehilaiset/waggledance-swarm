@@ -4,6 +4,11 @@
 . (Join-Path $PSScriptRoot 'BridgeIncrementalReader.ps1')
 . (Join-Path $PSScriptRoot 'BridgeRequestContract.ps1')
 
+function Get-BridgeReplySnapshotMaxBytes {
+    # Bound the canonical prefix separately from each page and the derived JSON cache.
+    return [int64]1GB
+}
+
 function Get-BridgeReplyCacheMaxBytes {
     # Bound both reader admission and writer publication by the serialized
     # UTF-8 envelope, including JSON escaping.
@@ -26,7 +31,7 @@ function Get-BridgeReplyPrefixHash {
 
 function Get-BridgeReplyStreamPrefixHash {
     param([IO.Stream]$Stream,[int64]$Length)
-    if ($Length -lt 0 -or $Length -gt 268435456) { throw 'Reply index prefix exceeds bounds' }
+    if ($Length -lt 0 -or $Length -gt (Get-BridgeReplySnapshotMaxBytes)) { throw 'Reply index prefix exceeds bounds' }
     $sha=[Security.Cryptography.SHA256]::Create()
     try {
         [void]$Stream.Seek(0,[IO.SeekOrigin]::Begin)
@@ -44,10 +49,15 @@ function Get-BridgeReplyStreamPrefixHash {
 }
 
 function Assert-BridgeReplySnapshotStable {
-    param([string]$Path,$Cursor,[string]$PrefixHash)
+    param([string]$Path,$Cursor,[string]$PrefixHash,[switch]$RequireGeneration,
+        [AllowNull()] [AllowEmptyString()] [string]$WakeGenerationPath)
     $state=Get-BridgeCursorValidation -Cursor $Cursor
     if ($null -eq $Cursor -or -not $state.valid) { throw 'Invalid reply snapshot cursor' }
-    $generationPath=Get-BridgeEventGenerationPath -Path $Path
+    $useWakeGeneration=$PSBoundParameters.ContainsKey('WakeGenerationPath')
+    $generationPath=if ($useWakeGeneration) {
+        Resolve-BridgeWakeGenerationPath -Path $Path -WakeGenerationPath $WakeGenerationPath
+    } else { Get-BridgeEventGenerationPath -Path $Path }
+    if ($RequireGeneration -and -not $generationPath) { throw 'Reply snapshot requires a generation record' }
     if ($generationPath) {
         $generation=Read-BridgeGenerationToken -Path $generationPath
         if ($generation.status -cne 'OK' -or $generation.generation -cne $state.generation) {
@@ -70,7 +80,9 @@ function Assert-BridgeReplySnapshotStable {
                 throw 'Canonical identity changed during reply snapshot verification'
             }
         } finally { $current.Dispose() }
-        if ((Get-BridgeEventGenerationPath -Path $Path) -cne $generationPath) { throw 'Canonical generation configuration changed' }
+        if (-not $useWakeGeneration -and (Get-BridgeEventGenerationPath -Path $Path) -cne $generationPath) {
+            throw 'Canonical generation configuration changed'
+        }
         if ($generationPath) {
             $after=Read-BridgeGenerationToken -Path $generationPath
             if ($after.status -cne 'OK' -or $after.generation -cne $state.generation) { throw 'Canonical generation changed during reply snapshot verification' }
@@ -91,8 +103,12 @@ function Read-BridgeReplyIndexPages {
     # Every page keeps the reader's identity, generation and JSON checks; any
     # refusal, truncation below the frozen EOF or missing progress fails the
     # whole snapshot. Only request and reply rows are retained.
-    param([string]$Path,$Cursor=$null,[int64]$MaxBytes=268435456,
-        [ValidateRange(1,67108864)][int]$PageBytes=67108864,[ValidateRange(1,100000)][int]$PageRows=100000)
+    param([string]$Path,$Cursor=$null,[int64]$MaxBytes=(Get-BridgeReplySnapshotMaxBytes),
+        [ValidateRange(1,67108864)][int]$PageBytes=67108864,[ValidateRange(1,100000)][int]$PageRows=100000,
+        [switch]$RequireGeneration,[AllowNull()] [AllowEmptyString()] [string]$WakeGenerationPath)
+    $readOptions=@{}
+    if ($RequireGeneration) { $readOptions.RequireGeneration=$true }
+    if ($PSBoundParameters.ContainsKey('WakeGenerationPath')) { $readOptions.WakeGenerationPath=$WakeGenerationPath }
     $rows=[Collections.Generic.List[object]]::new()
     $parsedRows=0
     $pages=0
@@ -100,7 +116,7 @@ function Read-BridgeReplyIndexPages {
     while ($true) {
         $offset=if ($null -eq $Cursor) { 0L } else { [int64]$Cursor.offset }
         $limit=if ($snapshotLength -lt 0) { [int64]$PageBytes } else { [Math]::Min([int64]$PageBytes,$snapshotLength-$offset) }
-        $page=Read-BridgeEventDelta -Path $Path -Cursor $Cursor -MaxBytes $limit -MaxRows $PageRows
+        $page=Read-BridgeEventDelta -Path $Path -Cursor $Cursor -MaxBytes $limit -MaxRows $PageRows @readOptions
         $pages++
         if ($page.status -cin @('BLOCKED','RETRY')) {
             if ($page.reason -ceq 'record_exceeds_max_bytes' -and $limit -lt $PageBytes) {
@@ -143,7 +159,8 @@ function Read-BridgeReplyIndexPages {
 }
 
 function Read-BridgeReplyIndex {
-    param([string]$Path,[string]$CachePath,[switch]$NoCache)
+    param([string]$Path,[string]$CachePath,[switch]$NoCache,[switch]$RequireGeneration,
+        [AllowNull()] [AllowEmptyString()] [string]$WakeGenerationPath)
     # Validate the canonical source before creating any derived cache artifact.
     # In particular an unset runtime root must not pollute a pinned code bundle
     # with shared/cache lock files before reporting its missing canonical log.
@@ -153,7 +170,14 @@ function Read-BridgeReplyIndex {
     $cache=$null
     $cacheStatus='disabled'
     $cacheMaxBytes=Get-BridgeReplyCacheMaxBytes
+    $readOptions=@{}
+    if ($RequireGeneration) { $readOptions.RequireGeneration=$true }
     $parserStamp='date-strings-v1:'+ $PSVersionTable.PSVersion.ToString()
+    if ($PSBoundParameters.ContainsKey('WakeGenerationPath')) {
+        $readOptions.WakeGenerationPath=Resolve-BridgeWakeGenerationPath -Path $Path -WakeGenerationPath $WakeGenerationPath
+        # A cache derived under one generation source cannot be reused under another.
+        $parserStamp += ':wake-generation:' + $readOptions.WakeGenerationPath
+    }
     if (-not $NoCache) {
         # A different JSON parser must neither overwrite nor lock our cache.
         # Keep the stamp check inside the envelope as a second independent guard.
@@ -200,7 +224,7 @@ function Read-BridgeReplyIndex {
             # in the delta after its page was parsed is never cached as complete.
             $length=(Get-Item -LiteralPath $Path).Length
             $beforeHash=Get-BridgeReplyPrefixHash $Path $length
-            $snapshot=Read-BridgeReplyIndexPages -Path $Path -Cursor $cache.cursor
+            $snapshot=Read-BridgeReplyIndexPages -Path $Path -Cursor $cache.cursor @readOptions
             # Rotation/truncation/generation changes invalidate the derived index.
             if ($snapshot.status -cin @('BLOCKED','RETRY')) { $cache=$null; $rows.Clear(); $cacheStatus='rebuilt' }
             elseif ((Get-BridgeReplyPrefixHash $Path $length) -cne $beforeHash) { throw 'Canonical prefix changed while reading the reply delta' }
@@ -208,7 +232,7 @@ function Read-BridgeReplyIndex {
         if ($null -eq $cache) {
             $length=(Get-Item -LiteralPath $Path).Length
             $beforeHash=Get-BridgeReplyPrefixHash $Path $length
-            $snapshot=Read-BridgeReplyIndexPages -Path $Path
+            $snapshot=Read-BridgeReplyIndexPages -Path $Path @readOptions
             if ((Get-BridgeReplyPrefixHash $Path $length) -cne $beforeHash) { throw 'Canonical prefix changed while rebuilding reply index' }
         }
         if ($snapshot.status -cin @('BLOCKED','RETRY') -or $null -eq $snapshot.candidate_cursor -or
@@ -225,7 +249,7 @@ function Read-BridgeReplyIndex {
         $unchanged=$null -ne $cache -and $cache.snapshot_length -eq $snapshot.snapshot_length
         $prefixHash=if ($unchanged) { $verifiedOldHash } else { Get-BridgeReplyPrefixHash $Path $snapshot.snapshot_length }
         # Recheck identity/generation after hashing, without reading later appends.
-        Assert-BridgeReplySnapshotStable -Path $Path -Cursor $snapshot.candidate_cursor -PrefixHash $prefixHash
+        Assert-BridgeReplySnapshotStable -Path $Path -Cursor $snapshot.candidate_cursor -PrefixHash $prefixHash @readOptions
         if ($null -ne $lock -and -not $unchanged) {
             $content=[ordered]@{schema='wd.reply-index.v1';parser_stamp=$parserStamp;path=[IO.Path]::GetFullPath($Path);complete=$true;
                 cursor=$snapshot.candidate_cursor;snapshot_length=$snapshot.snapshot_length;prefix_sha256=$prefixHash;

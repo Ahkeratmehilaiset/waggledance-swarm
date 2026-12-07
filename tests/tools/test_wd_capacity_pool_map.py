@@ -33,8 +33,8 @@ def test_require_roster_coverage():
     assert {p["pool_ref"]: (p["provider"], p["external_use"]) for p in pools} == {
         "codex-account-1": ("codex", True),
         "claude-account-1": ("claude", True),
-        "gemini-account-1": ("gemini", False),
-        "grok-account-1": ("grok", False),
+        "gemini-account-1": ("gemini", True),
+        "grok-account-1": ("grok", True),
     }
 
 

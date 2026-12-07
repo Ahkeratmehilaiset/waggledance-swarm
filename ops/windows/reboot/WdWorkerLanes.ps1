@@ -280,8 +280,10 @@ function Open-WdWorkerLanes {
 
 function Initialize-WdWorkerLaneBridge {
     # Binds this window to the lane's bridge identity from the pinned package: the same code
-    # context and session starter as a fleet lane, with no wake watcher, no heartbeat job and
-    # no liveness event. The launcher writes nothing on the bridge; the lane reports itself.
+    # context and session starter as a fleet lane, with no wake watcher and no heartbeat job.
+    # The session starter publishes one liveness event for this new session, so a request
+    # written after this start binds the live worker session and not an older one
+    # (operator, 2026-12-07: build the worker wake; Phase 0).
     param(
         [Parameter(Mandatory)] [object] $Bundle,
         [Parameter(Mandatory)] [object] $Lane,
@@ -342,7 +344,6 @@ function Initialize-WdWorkerLaneBridge {
         AgentUuid                = [string]$Lane.agent_uuid
         Capabilities             = @($Lane.capabilities | ForEach-Object { [string]$_ })
         SkipBridgeRead           = $true
-        SkipLiveness             = $true
         SkipWakeWatcher          = $true
         SkipHeartbeatJob         = $true
         RequireDedicatedWorktree = $true

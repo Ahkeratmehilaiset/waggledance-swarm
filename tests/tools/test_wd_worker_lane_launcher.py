@@ -555,7 +555,7 @@ def bind_bridge(agent=GROK):
 BRIDGE = bind_bridge()
 
 
-def test_bridge_binding_uses_the_pinned_package_with_no_watcher_heartbeat_or_liveness(tmp_path, shell):
+def test_bridge_binding_uses_the_pinned_package_and_publishes_the_live_session_without_watcher_or_heartbeat(tmp_path, shell):
     package = Package(tmp_path, with_bridge=True)
     fleet = json.loads((REBOOT / "wd-fleet.json").read_text(encoding="utf-8"))
     lane = package.lane(GROK)
@@ -566,7 +566,7 @@ def test_bridge_binding_uses_the_pinned_package_with_no_watcher_heartbeat_or_liv
         "PrimaryRepoRoot": fleet["primary_repo_root"], "RepoRoot": lane["worktree"], "Role": "worker",
         "RunId": "run-9", "RuntimeRoot": fleet["runtime_root"],
         "RequireDedicatedWorktree": {"IsPresent": True}, "SkipBridgeRead": {"IsPresent": True},
-        "SkipHeartbeatJob": {"IsPresent": True}, "SkipLiveness": {"IsPresent": True},
+        "SkipHeartbeatJob": {"IsPresent": True},
         "SkipWakeWatcher": {"IsPresent": True},
     }
     assert report["context"] == {
@@ -977,15 +977,18 @@ def test_the_bridge_binding_passes_only_parameters_the_pinned_scripts_have():
     binding = library[library.index("function Initialize-WdWorkerLaneBridge"):library.index("function Start-WdWorkerLane")]
     session = set(re.findall(r"^\s{8}([A-Za-z]+)\s+=", binding, re.M))
     assert session == {"Agent", "RuntimeRoot", "RepoRoot", "RunId", "Role", "AgentUuid", "Capabilities",
-                       "SkipBridgeRead", "SkipLiveness", "SkipWakeWatcher", "SkipHeartbeatJob",
+                       "SkipBridgeRead", "SkipWakeWatcher", "SkipHeartbeatJob",
                        "RequireDedicatedWorktree", "PrimaryRepoRoot"}
     assert session <= _parameters(BIN / "Start-AgentBridgeSession.ps1")
     call = binding[binding.index("[void](Initialize-WdBridgeCodeContext"):binding.index("$env:WD_REBOOT_EXPECTED")]
     context = set(re.findall(r"^\s{12}-([A-Za-z]+) ", call, re.M))
     assert context == {"BundleRoot", "Deployment", "DefinitionPath", "PythonExecutable", "Generation", "RuntimeRoot"}
     assert context <= _parameters(REBOOT / "BridgeCodeContext.ps1", "Initialize-WdBridgeCodeContext")
-    for switch in ("SkipBridgeRead", "SkipLiveness", "SkipWakeWatcher", "SkipHeartbeatJob", "RequireDedicatedWorktree"):
+    for switch in ("SkipBridgeRead", "SkipWakeWatcher", "SkipHeartbeatJob", "RequireDedicatedWorktree"):
         assert re.search(rf"^\s{{8}}{switch}\s+= \$true$", binding, re.M), switch
+    # Phase 0 (operator 2026-12-07): the starter publishes the live worker session, so a
+    # request binds this session and not an older one. Nothing may switch that off again.
+    assert "SkipLiveness" not in binding
 
 
 def test_worker_lane_code_does_not_start_a_watcher_or_write_on_the_bridge():

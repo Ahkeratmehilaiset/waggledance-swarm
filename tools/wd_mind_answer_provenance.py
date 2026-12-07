@@ -18,17 +18,21 @@ Verdicts, in this order:
 
 Explicit replacement links (a newer row in the same task is NOT one: two independent
 decisions in one task both stay admissible):
-  re_answer       the same agent answers the same request again (same in_reply_to_request_id;
-                  closeout rows excluded).
+  re_answer       the same agent answers the same request again: a later row with status
+                  "answered" and the same in_reply_to_request_id (progress, acknowledgement and
+                  closeout rows are not answers and replace nothing).
   closeout        the requester closes its own request: status "superseded" with
                   in_reply_to_request_id equal to the cited row's request_id.
-  retraction      the same agent posts a retraction status (ending in _retracted or containing
-                  _resolved) on the same task and the same PR (both rows name no PR also counts as
-                  the same); it replaces only that agent's earlier OBJECTIONS (type finding, or
-                  status changes_requested, rco_fail, rco_reject, review_failed), never a pass.
+  retraction      the same agent posts a clearing status from a closed list (exact match, so
+                  negated forms such as changes_requested_not_resolved never count; the list is
+                  the CLEAR set of tools/bridge_event_taxonomy.py plus changes_requested_retracted)
+                  on the same task and the same PR (both rows name no PR also counts as the same);
+                  it replaces only that agent's earlier OBJECTIONS (type finding or blocked, or a
+                  blocking status), never a pass.
   newer_head      the same agent posts a decision on the same PR at a different head.
 A decision's PR is payload.pr or payload.pr_number and its head payload.head or payload.exact_head;
-when both spellings are present and differ, or a value is malformed, the row is unknown.
+when both spellings are present and differ, or a value is malformed, the row is unknown. A row
+that would be unknown can never replace another row.
 Only visible rows can replace, and superseded_by lists only visible row IDs. A stale row is
 still the right evidence for a question about the earlier state; that use is the scorer's call.
 
@@ -54,8 +58,12 @@ VERDICTS = ("admissible", "stale", "denied", "unknown")
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _HEAD = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _UTC = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(?:Z|\+00:00)\Z")
-_RETRACTION = re.compile(r"[a-z_]*(?:_retracted\Z|_resolved)[a-z_]*\Z")
-_OBJECTIONS = frozenset({"changes_requested", "rco_fail", "rco_reject", "review_failed"})
+# Exact sets, no pattern matching, so a negated status can never read as a retraction.
+_CLEARING = frozenset({"changes_requested_retracted", "changes_requested_resolved",
+                       "changes_requested_cleared", "block_retracted"})
+_OBJECTIONS = frozenset({"changes_requested", "finding", "veto", "hold", "rco_fail", "rco_reject",
+                         "review_failed"})
+_OBJECTION_TYPES = frozenset({"finding", "blocked"})
 
 
 class ProvenanceError(ValueError):
@@ -154,29 +162,39 @@ def _links(visible):
     """Lookup tables of the later rows that can carry an explicit replacement link."""
     answers, closeouts, retractions, decisions = {}, {}, {}, {}  # keyed for later-row lookups
     for position, ident, row in visible:
+        if _malformed(row) is not None:
+            continue  # a row the checker cannot read never replaces anything
         agent, status, task = row["agent"], _text(row, "status"), _text(row, "task_id")
         reply_to = _text(row, "in_reply_to_request_id")
         if reply_to is not None and status == "superseded":
             closeouts.setdefault((agent, reply_to), []).append((position, ident))
-        elif reply_to is not None:
+        elif reply_to is not None and status == "answered":
             answers.setdefault((agent, reply_to), []).append((position, ident))
         pr, head, ok = _binding(row)
-        if ok and task is not None and status is not None and _RETRACTION.fullmatch(status):
+        if task is not None and status in _CLEARING:
             retractions.setdefault((agent, task), []).append((position, ident, pr))
-        if ok and row.get("type") == "decision" and pr is not None and head is not None:
+        if row.get("type") == "decision" and pr is not None and head is not None:
             decisions.setdefault((agent, pr), []).append((position, ident, head))
     return answers, closeouts, retractions, decisions
+
+
+def _malformed(row):
+    """The reason token when a link field the rules read is malformed, else None."""
+    for key in ("in_reply_to_request_id", "request_id", "task_id", "status"):
+        if key in row and row[key] is not None and _text(row, key) is None:
+            return "link_field_malformed"
+    if not _binding(row)[2]:
+        return "decision_binding_malformed"
+    return None
 
 
 def _verdict(position, row, links):
     answers, closeouts, retractions, decisions = links
     agent, status, task = row["agent"], row.get("status"), row.get("task_id")
-    for key in ("in_reply_to_request_id", "request_id", "task_id", "status"):
-        if key in row and row[key] is not None and _text(row, key) is None:
-            return "unknown", "link_field_malformed", []
-    pr, head, ok = _binding(row)
-    if not ok:
-        return "unknown", "decision_binding_malformed", []
+    reason = _malformed(row)
+    if reason is not None:
+        return "unknown", reason, []
+    pr, head, _ = _binding(row)
     later = set()
     reply_to = _text(row, "in_reply_to_request_id")
     if reply_to is not None and status != "superseded":
@@ -184,7 +202,7 @@ def _verdict(position, row, links):
     request = _text(row, "request_id")
     if request is not None:
         later.update((p, i) for p, i in closeouts.get((agent, request), ()) if p > position)
-    if task is not None and (row.get("type") == "finding" or status in _OBJECTIONS):
+    if task is not None and (row.get("type") in _OBJECTION_TYPES or status in _OBJECTIONS):
         later.update((p, i) for p, i, other in retractions.get((agent, task), ()) if p > position and other == pr)
     if row.get("type") == "decision" and pr is not None and head is not None:
         later.update((p, i) for p, i, other in decisions.get((agent, pr), ()) if p > position and other != head)

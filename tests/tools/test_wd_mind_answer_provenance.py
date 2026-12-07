@@ -283,3 +283,28 @@ def test_a_retraction_only_reaches_objections_on_the_same_pr():
     result, ids = check(rows, [0, 1, 2])
     assert [v["verdict"] for v in result] == ["admissible", "stale", "admissible"]
     assert result[1]["superseded_by"] == [ids[4]]
+
+
+@pytest.mark.parametrize("status", ["changes_requested_not_resolved", "veto_not_retracted", "changes_requested_unresolved",
+                                    "retracted", "changes_requested_resolved_not"])
+def test_negated_or_unlisted_clearing_statuses_never_retract(status):
+    rows = [row(0, B, type="decision", status="changes_requested", task_id="br", payload={"pr": 8, "head": HEAD1}),
+            row(1, B, type="decision", status=status, task_id="br", payload={"pr": 8, "head": HEAD1})]
+    result, _ = check(rows, [0])
+    assert result[0]["verdict"] == "admissible"
+
+
+@pytest.mark.parametrize("status", ["progress", "received", "acknowledged", "notice"])
+def test_a_correlated_follow_up_that_is_not_an_answer_replaces_nothing(status):
+    rows = [row(0, A, type="message", status="answered", task_id="t", in_reply_to_request_id="r"),
+            row(1, A, type="message", status=status, task_id="t", in_reply_to_request_id="r")]
+    result, _ = check(rows, [0])
+    assert result[0]["verdict"] == "admissible"
+
+
+@pytest.mark.parametrize("damage", [{"task_id": ["malformed"]}, {"payload": {"pr": 8, "head": HEAD2, "pr_number": 9}}])
+def test_a_replacement_row_with_malformed_link_fields_replaces_nothing(damage):
+    rows = [row(0, B, type="decision", status="rco_pass", task_id="br", payload={"pr": 8, "head": HEAD1}),
+            {**row(1, B, type="decision", status="rco_pass", task_id="br", payload={"pr": 8, "head": HEAD2}), **damage}]
+    result, _ = check(rows, [0, 1])
+    assert result[0]["verdict"] == "admissible" and result[1]["verdict"] == "unknown"

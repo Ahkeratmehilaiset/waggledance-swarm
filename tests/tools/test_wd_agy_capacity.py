@@ -6,9 +6,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -385,6 +387,51 @@ def test_collect_gemini_usage_enforces_streaming_byte_limit_and_kills_child() ->
     assert proc.killed is True
     assert stream.closed is True
     assert stream.bytes_read == MAX_PAYLOAD_BYTES + 1
+
+
+def test_collect_gemini_usage_timeout_returns_while_real_pipe_writer_open() -> None:
+    """Regression: caller must not block in stdout.close() when a descendant keeps the pipe open."""
+    r_fd, w_fd = os.pipe()
+    writer_open = True
+    reader_pipe = os.fdopen(r_fd, "rb")
+
+    class _FinishedProcWithOpenWriter:
+        def __init__(self, stdout: object) -> None:
+            self.stdout = stdout
+            self.returncode = 0
+            self.killed = False
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self.returncode
+
+        def kill(self) -> None:
+            # Simulates a grandchild holding w_fd open even after child kill.
+            self.killed = True
+
+    proc = _FinishedProcWithOpenWriter(reader_pipe)
+    try:
+        t0 = time.monotonic()
+        res = collect_gemini_usage(
+            agy_executable="agy.exe",
+            timeout_seconds=0.05,
+            clock=lambda: RECEIVED_AT,
+            popen=lambda cmd, **kwargs: proc,
+        )
+        elapsed = time.monotonic() - t0
+
+        assert res["windows"] == []
+        assert res["execution_allowed"] is False
+        assert res["reason"] == "agy_timeout"
+        assert proc.killed is True
+        # Writer is still open right now; call must have returned within timeout + join grace.
+        assert writer_open is True
+        assert elapsed < 0.5
+    finally:
+        os.close(w_fd)
+        writer_open = False
 
 
 def test_parse_agy_stream_init_reads_model_and_leaves_effort_null() -> None:

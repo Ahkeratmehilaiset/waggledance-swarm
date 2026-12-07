@@ -37,6 +37,7 @@ MAX_PAYLOAD_BYTES = 256 * 1024
 READ_CHUNK_BYTES = 8192
 MAX_STREAM_LINES = 4096
 MAX_TIMEOUT_SECONDS = 60.0
+READER_JOIN_GRACE_SECONDS = 0.05
 
 # Epoch 0 sentinel emitted by agy usage --json when a bucket has not been
 # activated yet. Never treated as an expired reset or an error.
@@ -501,26 +502,26 @@ def collect_gemini_usage(
                     state["exceeded"] = True
                     break
                 chunks.append(chunk_bytes)
-        except OSError:
+        except (OSError, ValueError):
             state["read_error"] = True
         finally:
             try:
                 stdout_pipe.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
     deadline = time.monotonic() + timeout_f
     reader_thread = threading.Thread(target=_reader, daemon=True)
-    reader_thread.start()
+    reader_started = False
     try:
+        reader_thread.start()
+        reader_started = True
         reader_thread.join(timeout=timeout_f)
         if reader_thread.is_alive():
             _kill_and_reap(proc)
-            try:
-                stdout_pipe.close()
-            except OSError:
-                pass
-            reader_thread.join(timeout=1.0)
+            # Reader is the sole closer once started: never close a buffered
+            # pipe from the calling thread while read() may still hold its lock.
+            reader_thread.join(timeout=READER_JOIN_GRACE_SECONDS)
             return _failed_usage(_format_utc(_now()), "agy_timeout")
 
         if state["exceeded"]:
@@ -541,10 +542,11 @@ def collect_gemini_usage(
             _kill_and_reap(proc)
             return _failed_usage(_format_utc(_now()), "agy_exec_error")
     finally:
-        try:
-            stdout_pipe.close()
-        except OSError:
-            pass
+        if not reader_started or not reader_thread.is_alive():
+            try:
+                stdout_pipe.close()
+            except (OSError, ValueError):
+                pass
         try:
             if proc.poll() is None:
                 _kill_and_reap(proc)

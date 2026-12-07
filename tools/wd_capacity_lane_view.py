@@ -33,6 +33,30 @@ def profile(model=None, effort=None, source=None, observed_at=None, age="unknown
                 freshness=age, reason=reason)
 
 
+def lifecycle_states(row, now):
+    """Report what was observed in this session at the latest fresh lifecycle event."""
+    if row.get("freshness") != "fresh" or freshness(row.get("observed_at"), now) != "fresh":
+        return "unknown", "unknown"
+    activity = row.get("activity_state")
+    auth = row.get("auth_state")
+    if row["provider"] == "codex":
+        activity = {"turn_started": "active", "turn_completed": "idle",
+                    "turn_aborted": "idle"}.get(activity, activity)
+    elif row["provider"] == "claude":
+        # The hook carries auth and availability forward through subsequent prompts
+        # and failures. Only the event which observed authentication can attest it.
+        if (activity == "idle_observed" and auth == "authenticated_at_successful_turn"
+                and row.get("availability_state") == "successful_turn_observed"
+                and instant(row.get("last_successful_turn_at")) == instant(row["observed_at"])):
+            auth = "authenticated"
+        elif activity == "blocked" and auth == "auth_required" and row.get("availability_state") == "auth_required":
+            auth = "unauthenticated"
+        if activity == "idle_observed":
+            activity = "idle"
+    return (activity if activity in ("active", "idle") else "unknown",
+            auth if auth in ("authenticated", "unauthenticated") else "unknown")
+
+
 def native_windows(row, source, now):
     stamp = row.get("quota_observed_at")
     age = freshness(stamp, now)
@@ -125,8 +149,7 @@ def project(data, roster, declarations, agent=None):
         seen = profile(model, effort, source, profile_stamp, session_age) if session_age != "unknown" and (model or effort) else unknown
         declared = profile(config.get("model"), config.get("effort", config.get("reasoning_effort")),
                            "launcher_configuration", reason="startup_policy")
-        activity = row.get("activity_state")
-        auth = row.get("auth_state")
+        activity, auth = lifecycle_states(row, now)
         accounts = bound_accounts.get((provider, row.get("native_thread_id")))
         conflict = bool(ref and accounts and accounts != {ref})
         if conflict:
@@ -136,8 +159,7 @@ def project(data, roster, declarations, agent=None):
                           declared_profile=declared, requested=unknown, read_back=seen,
                           effective=seen if seen["freshness"] == "fresh" else unknown,
                           controllable_boundary="unknown",
-                          auth_state=auth if row.get("freshness") == "fresh" and auth in ("authenticated", "unauthenticated") else "unknown",
-                          activity_state=activity if row.get("freshness") == "fresh" and activity in ("active", "idle") else "unknown"))
+                          auth_state=auth, activity_state=activity))
         windows = native_windows(row, source, now)
         if ref and windows and instant(stamp) and instant(stamp) <= now:
             candidates[ref].append((instant(stamp), windows))

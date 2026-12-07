@@ -1,9 +1,11 @@
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
 
+from tools import bridge_capacity_collector as collector
 from tools.wd_capacity_lane_view import project, roster_from
 
 
@@ -90,3 +92,48 @@ def test_worker_failure_is_visible_only_for_its_matching_lane():
     assert pools["grok"]["reason"] == "plan_read_failed"
     assert pools["gemini"]["reason"] == "no_observation"
     assert all(lane["effective"]["model"] is None for lane in result["lanes"])
+
+
+def lifecycle_view(native, lane, freshness="fresh"):
+    # Fields passed through by Get-CapacityLaneSummary after it binds a native process.
+    fields = ("provider", "native_thread_id", "activity_state", "auth_state", "availability_state",
+              "observed_at", "last_successful_turn_at")
+    row = {key: native.get(key) for key in fields}
+    row.update(agent=lane, identity_state="observed_process_ancestry", freshness=freshness)
+    result = view(row, lane=lane)
+    assert result["execution_allowed"] is False
+    return result["lanes"][0]
+
+
+@pytest.mark.parametrize(("event", "expected"), [
+    ("task_started", "active"), ("task_complete", "idle"), ("turn_aborted", "idle")])
+def test_codex_rollout_activity_does_not_establish_authentication(tmp_path, event, expected):
+    thread = "11111111-2222-3333-4444-555555555555"
+    folder = tmp_path / "sessions/2026/12/07"
+    folder.mkdir(parents=True)
+    records = [dict(type="session_meta", payload=dict(id=thread, model_provider="openai")),
+               dict(type="event_msg", timestamp=NOW, payload=dict(type=event))]
+    (folder / f"rollout-{thread}.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    native = collector.read_native_codex(tmp_path, thread, now=datetime.fromisoformat(NOW))
+    row = lifecycle_view(native, "codex-lead-1")
+    assert (row["activity_state"], row["auth_state"]) == (expected, "unknown")
+    assert lifecycle_view(native, "codex-lead-1", "stale_or_future")["activity_state"] == "unknown"
+
+
+def test_claude_native_hook_evidence_is_scoped_to_the_observed_turn(tmp_path, monkeypatch):
+    stamp = PAST
+    monkeypatch.setattr(collector, "utcnow", lambda: stamp)
+    def hook(event, **fields):
+        native = collector.record_claude_hook(tmp_path / "observer.sqlite", dict(
+            session_id="claude-session", hook_event_name=event, **fields))
+        row = lifecycle_view(native, "fable-5")
+        return row["activity_state"], row["auth_state"]
+
+    assert hook("Stop") == ("unknown", "unknown")
+    stamp = NOW
+    assert hook("UserPromptSubmit") == ("unknown", "unknown")
+    assert hook("Stop") == ("idle", "authenticated")
+    assert hook("StopFailure", error="rate_limit") == ("unknown", "unknown")
+    assert hook("StopFailure", error="authentication_failed") == ("unknown", "unauthenticated")
+    assert hook("UserPromptSubmit") == ("unknown", "unknown")

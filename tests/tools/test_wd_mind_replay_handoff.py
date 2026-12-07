@@ -136,7 +136,68 @@ def test_empty_citations_are_no_evidence():
     assert seen == {}
 
 
-def test_integrate_without_fleet_modules_is_missing_route():
+def test_absolute_reference_cap_beats_a_looser_top_k():
+    third = "ef" * 32
+    fourth = "12" * 32
+    calls = {"n": 0}
+
+    def check(*_args, **_kwargs):
+        calls["n"] += 1
+        return []
+
+    over, _seen = _call(citations=[DIGEST, OTHER, third, fourth], top_k=10, check_citations=check)
+    assert over["outcome"] == "no_evidence"
+    assert over["source_event_sha256"] == []
+    assert calls["n"] == 0
+    within, _seen = _call(citations=[DIGEST, OTHER, third], top_k=10)
+    assert within["outcome"] == "candidates"
+    assert within["source_event_sha256"] == [DIGEST, OTHER, third]
+    raw = json.dumps(within, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+    assert len(raw) <= 8192
+
+
+def test_duplicate_ids_are_refused():
+    result, seen = _call(citations=[DIGEST, DIGEST])
+    assert result["outcome"] == "no_evidence"
+    assert result["source_event_sha256"] == []
+    assert seen == {}
+
+
+def test_upstream_empty_outcomes_stay_distinct():
+    for route, outcome in (("ABSTAIN", "abstain"), ("unknown", "unknown"),
+                           ("unmeasured", "unmeasured"), ("refusal", "refusal")):
+        result, seen = _call(citations=[], route=route)
+        assert result["outcome"] == outcome
+        assert result["source_event_sha256"] == []
+        assert seen == {}
+    carried, _seen = _call(citations=[DIGEST], route="ABSTAIN")
+    assert carried["outcome"] == "no_evidence"
+    assert carried["source_event_sha256"] == []
+
+
+def test_unknown_verdict_is_not_no_evidence():
+    def check(citations, index, *, as_of, allowed_authors):
+        return [{"source_event_sha256": citations[0], "verdict": "unknown",
+                 "reason": TOKEN, "superseded_by": []}]
+
+    result, _seen = _call(check_citations=check)
+    assert result["outcome"] == "unknown"
+    assert result["source_event_sha256"] == []
+    assert TOKEN not in _dump(result)
+
+
+def test_checker_failure_is_not_a_scope_mismatch():
+    def check(*_args, **_kwargs):
+        raise RuntimeError(TOKEN)
+
+    result, _seen = _call(check_citations=check)
+    assert result["outcome"] == "checker_failed"
+    assert result["source_event_sha256"] == []
+    assert TOKEN not in _dump(result)
+
+
+def test_integrate_without_fleet_modules_is_missing_route(monkeypatch):
+    monkeypatch.setattr("tools.wd_mind_replay_handoff.bind_fleet", lambda: None)
     result = integrate(b"", [DIGEST], recipient=RECIPIENT, scope=dict(SCOPE), as_of=AS_OF,
                        top_k=3, max_bytes=8192)
     assert result["outcome"] == "missing_route"
@@ -158,6 +219,24 @@ def test_integrate_uses_injected_prefix_and_drops_row_text():
     assert seen["prefix"] == prefix
     assert result["outcome"] == "candidates"
     assert result["source_event_sha256"] == [DIGEST]
+    assert TOKEN not in _dump(result)
+
+
+def test_integrate_abstain_does_not_need_the_fleet():
+    result = integrate(b"", [], recipient=RECIPIENT, scope=dict(SCOPE), as_of=AS_OF,
+                       top_k=3, max_bytes=8192, route="ABSTAIN")
+    assert result["outcome"] == "abstain"
+    assert result["source_event_sha256"] == []
+
+
+def test_bound_index_failure_is_checker_failed():
+    def index_prefix(_raw):
+        raise RuntimeError(TOKEN)
+
+    result = integrate(b"\n", [DIGEST], recipient=RECIPIENT, scope=dict(SCOPE), as_of=AS_OF,
+                       top_k=3, max_bytes=8192, index_prefix=index_prefix,
+                       check_citations=_admissible)
+    assert result["outcome"] == "checker_failed"
     assert TOKEN not in _dump(result)
 
 

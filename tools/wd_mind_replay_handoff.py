@@ -1,0 +1,147 @@
+"""Offline handoff of admissible Mind references.
+
+The copy names a recipient and source ids. It does not carry row text, a
+question, an answer, a query file, or a parent's allowed-author list. Fable's
+``index_prefix`` and ``check_citations`` and Tools' ``top_k`` / ``max_bytes``
+budgets are used with their public signatures. When either route cannot be
+imported, the outcome is ``missing_route``, not a score.
+
+This module does not read a path, start a Mind owner, or call a provider.
+Production use stays held.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+SCHEMA = "wd.mind-replay-handoff.v1"
+REPLAY_SCHEMA = "wd.mind-paired-replay.v1"
+BUDGET_UNIT = "utf8_evidence_context_bytes"
+_LANE = re.compile(r"[a-z][a-z0-9-]{0,63}\Z")
+_HASH = re.compile(r"[0-9a-f]{64}\Z")
+_UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|\+00:00)\Z")
+
+
+def _lane(value):
+    if type(value) is str and _LANE.fullmatch(value) is not None:
+        return value
+    return None
+
+
+def _budget_int(value):
+    return value if type(value) is int else None
+
+
+def _result(recipient, outcome, sources, top_k, max_bytes, copy_bytes):
+    return {
+        "schema": SCHEMA,
+        "authority": "none",
+        "recipient": _lane(recipient),
+        "outcome": outcome,
+        "source_event_sha256": list(sources),
+        "budget": {
+            "unit": BUDGET_UNIT,
+            "top_k": _budget_int(top_k),
+            "max_bytes": _budget_int(max_bytes),
+            "copy_bytes": copy_bytes,
+        },
+    }
+
+
+def _none(recipient, top_k, max_bytes):
+    return _result(recipient, "no_evidence", [], top_k, max_bytes, 0)
+
+
+def _missing(recipient, top_k, max_bytes):
+    return _result(recipient, "missing_route", [], top_k, max_bytes, 0)
+
+
+def _authors(scope):
+    authors = scope.get("allowed_authors")
+    if type(authors) not in (list, tuple, set, frozenset):
+        return None
+    if not all(type(author) is str and author for author in authors):
+        return None
+    return list(authors)
+
+
+def handoff(citations, index, *, recipient, scope, as_of, top_k, max_bytes, check_citations):
+    """Copy admissible source ids, or return no_evidence / missing_route.
+
+    ``check_citations`` is Fable's function. ``index`` is the dict returned by
+    ``index_prefix``. ``top_k`` and ``max_bytes`` are the pinned replay budgets.
+    The byte budget counts the canonical JSON array of source ids, which is the
+    only evidence context this handoff passes on.
+    """
+    if (check_citations is None or not callable(check_citations) or index is None
+            or scope is None or citations is None or as_of is None
+            or top_k is None or max_bytes is None):
+        return _missing(recipient, top_k, max_bytes)
+    if (type(index) is not dict or type(top_k) is not int or top_k < 1
+            or type(max_bytes) is not int or max_bytes < 1
+            or _lane(recipient) is None or type(scope) is not dict
+            or scope.get("recipient_id") != recipient or _authors(scope) is None
+            or type(as_of) is not str or _UTC.fullmatch(as_of) is None
+            or type(citations) not in (list, tuple)):
+        return _none(recipient, top_k, max_bytes)
+    if len(citations) > top_k or any(type(cited) is not str or _HASH.fullmatch(cited) is None
+                                     for cited in citations):
+        return _none(recipient, top_k, max_bytes)
+    if not citations:
+        return _none(recipient, top_k, max_bytes)
+    try:
+        verdicts = check_citations(list(citations), index, as_of=as_of,
+                                   allowed_authors=_authors(scope))
+    except Exception:
+        return _none(recipient, top_k, max_bytes)
+    if type(verdicts) is not list or len(verdicts) != len(citations):
+        return _none(recipient, top_k, max_bytes)
+    kept = []
+    for cited, verdict in zip(citations, verdicts):
+        if (type(verdict) is not dict or verdict.get("verdict") != "admissible"
+                or verdict.get("source_event_sha256") != cited):
+            return _none(recipient, top_k, max_bytes)
+        kept.append(cited)
+    body = json.dumps(kept, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    if len(body) > max_bytes:
+        return _none(recipient, top_k, max_bytes)
+    return _result(recipient, "candidates", kept, top_k, max_bytes, len(body))
+
+
+def bind_fleet():
+    """Return Fable's two callables when both public modules import and the replay schema matches.
+
+    Import failure is the missing route. This does not call ``score`` or read a manifest.
+    """
+    try:
+        from tools.wd_mind_answer_provenance import check_citations, index_prefix
+        from tools.wd_mind_paired_replay import SCHEMA as replay_schema
+    except ImportError:
+        return None
+    if replay_schema != REPLAY_SCHEMA:
+        return None
+    return index_prefix, check_citations
+
+
+def integrate(prefix, citations, *, recipient, scope, as_of, top_k, max_bytes,
+              index_prefix=None, check_citations=None):
+    """Lead's one offline entry. Prefix bytes stay in the index call and never enter the result.
+
+    Pass the two callables in tests. Omit them to bind the fleet modules. A missing
+    module, or a prefix that is not bytes, does not open a file and does not guess a scope.
+    """
+    if index_prefix is None or check_citations is None:
+        bound = bind_fleet()
+        if bound is None:
+            return _missing(recipient, top_k, max_bytes)
+        index_prefix, check_citations = bound
+    if type(prefix) is not bytes or not callable(index_prefix):
+        return _missing(recipient, top_k, max_bytes) if not callable(index_prefix) else _none(
+            recipient, top_k, max_bytes)
+    try:
+        index = index_prefix(prefix)
+    except Exception:
+        return _none(recipient, top_k, max_bytes)
+    return handoff(citations, index, recipient=recipient, scope=scope, as_of=as_of,
+                   top_k=top_k, max_bytes=max_bytes, check_citations=check_citations)

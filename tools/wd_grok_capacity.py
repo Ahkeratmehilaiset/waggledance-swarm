@@ -3,9 +3,11 @@
 """Read-only Grok usage probe. Records a plan read and one session. Never shells out itself.
 
 ``read_grok_usage`` asks the injected ``runner`` for ``grok usage --json`` and
-``grok usage <session-id>``. A non-zero plan read is stored as
-``quota_state=unreadable``, ``windows=None`` and ``reason=plan_read_failed``.
-Session token totals stay activity fields. They never become ``used_percent``.
+``grok usage <session-id>``. A non-zero plan read is
+``reason=plan_read_failed``. An exit-0 body that does not parse is
+``plan_unparseable``. A percent outside 0 to 100, or a non-finite percent,
+is ``plan_unreadable``. All three store ``windows=None``. Session token
+totals stay activity fields. They never become ``used_percent``.
 ``effort_observed`` stays None: this CLI does not expose effort.
 
 ``normalize_usage`` is the contract the collector imports. It returns
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import math
 import re
 from typing import Any, Callable
 
@@ -23,6 +26,7 @@ SCHEMA = "wd.grok-usage-probe.v1"
 PLAN_ARGV = ("grok", "usage", "--json")
 SESSION_ID = re.compile(r"^[A-Za-z0-9._:-]+\Z")
 WINDOW_KEYS = frozenset({"used_percent", "resets_at"})
+REASONS = frozenset({"ok", "plan_read_failed", "plan_unparseable", "plan_unreadable"})
 Runner = Callable[[list[str]], tuple[int, str, str]]
 
 
@@ -41,8 +45,7 @@ def read_grok_usage(session_id: str, *, runner: Runner, now: datetime) -> dict[s
     plan_code, plan_out, plan_err = _run(runner, list(PLAN_ARGV))
     session_code, session_out, _session_err = _run(runner, ["grok", "usage", session_id])
     session = _session_fields(session_code, session_out)
-    failed = plan_code != 0
-    windows = None if failed else _parsed_windows(plan_out)
+    windows, quota_state, reason = _classify_plan(plan_code, plan_out)
     return {
         "schema": SCHEMA,
         "observed_at": now.isoformat(),
@@ -51,7 +54,7 @@ def read_grok_usage(session_id: str, *, runner: Runner, now: datetime) -> dict[s
             "command": "grok usage --json",
             "exit_code": plan_code,
             "stderr": plan_err,
-            "quota_state": "unreadable" if windows is None else "parsed",
+            "quota_state": quota_state,
             "windows": windows,
         },
         "session": {
@@ -64,7 +67,7 @@ def read_grok_usage(session_id: str, *, runner: Runner, now: datetime) -> dict[s
             "cost_usd_ticks": session.get("cost_usd_ticks"),
         },
         "effort_observed": None,
-        "reason": "plan_read_failed" if failed else "ok",
+        "reason": reason,
     }
 
 
@@ -75,7 +78,7 @@ def normalize_usage(payload: dict, *, received_at: datetime) -> dict[str, Any]:
     if not isinstance(received_at, datetime) or received_at.tzinfo is None or received_at.utcoffset() is None:
         raise GrokUsageError("received_at must be timezone-aware")
     reason = payload.get("reason")
-    if reason not in ("plan_read_failed", "ok"):
+    if reason not in REASONS:
         raise GrokUsageError("reason is not a probe reason")
     plan = payload.get("plan")
     if not isinstance(plan, dict):
@@ -121,18 +124,35 @@ def _session_fields(exit_code: int, stdout: str) -> dict[str, Any]:
     }
 
 
-def _parsed_windows(stdout: str) -> list[dict[str, Any]] | None:
-    """Copy an explicit window list. Token totals and any other shape are not windows."""
+def _classify_plan(exit_code: int, stdout: str) -> tuple[list[dict[str, Any]] | None, str, str]:
+    """Return windows, quota_state and reason. Invalid percents are not ok."""
+    if exit_code != 0:
+        return None, "unreadable", "plan_read_failed"
     try:
-        body = json.loads(stdout) if stdout.strip() else None
+        body = json.loads(stdout, parse_constant=_json_constant) if stdout.strip() else None
     except json.JSONDecodeError:
-        return None
-    if not isinstance(body, dict) or not isinstance(body.get("windows"), list):
-        return None
+        return None, "unreadable", "plan_unparseable"
+    if not isinstance(body, dict):
+        return None, "unreadable", "plan_unparseable"
+    raw = body.get("windows")
+    if not isinstance(raw, list):
+        return None, "unreadable", "ok"
     try:
-        return _public_windows(body.get("windows"))
+        windows = _public_windows(raw)
     except GrokUsageError:
-        return None
+        return None, "unreadable", "plan_unreadable"
+    return windows, "parsed", "ok"
+
+
+def _json_constant(text: str) -> float:
+    """Let NaN and infinity reach the percent check instead of failing the parse."""
+    if text == "NaN":
+        return float("nan")
+    if text == "Infinity":
+        return float("inf")
+    if text == "-Infinity":
+        return float("-inf")
+    raise json.JSONDecodeError("unsupported JSON constant", text, 0)
 
 
 def _public_windows(value: Any) -> list[dict[str, Any]] | None:
@@ -148,6 +168,8 @@ def _public_windows(value: Any) -> list[dict[str, Any]] | None:
         reset = item.get("resets_at")
         if isinstance(used, bool) or not isinstance(used, (int, float)) or not isinstance(reset, str):
             raise GrokUsageError("a window needs a number and a reset time")
+        if not math.isfinite(used) or used < 0 or used > 100:
+            raise GrokUsageError("used_percent must be finite and from 0 to 100")
         copied.append({"used_percent": used, "resets_at": reset})
     return copied
 

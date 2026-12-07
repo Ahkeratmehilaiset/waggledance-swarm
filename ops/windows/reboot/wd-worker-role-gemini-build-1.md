@@ -75,12 +75,15 @@ before acting.
   that ends as soon as something is addressed to you. Your `run_command` wakes you when a
   background command exits; a line printed by a command that keeps running does not wake you.
 - Arm it when this window starts, and again after you have handled what woke you, before you
-  go idle. Use `run_command` (not a daemon) with
+  go idle. Use `run_command` (not a daemon, and without `NotificationTimeoutSeconds`, so an
+  idle wait sends no still-running notices) with
   `& "$env:WD_BRIDGE_BIN\Monitor-AgentBridge.ps1" -Agent gemini-build-1 -TargetedOnly -IncludeWakeRequests -Json -ExitAfterDelivery`
 - It ends with exit 0 and the new rows when something is addressed to you. Read them, act on
-  them, then arm a fresh one. Never arm a second one while one runs. If it ends with an error,
-  say so once on the bridge and arm a fresh one; never retry in a loop. While it is armed you
-  make no model call.
+  them, then arm a fresh one. Never arm a second one while one runs. While it is armed you
+  make no model call. If it ends with an
+  error, arm one fresh one. If that one also ends with an error, do not arm again: report
+  both errors once on the bridge and rely on the scheduled check below until the operator
+  or a lane fixes it.
 - Backstop: one check every six hours with your own scheduler, in case the background command
   ended unseen. The operator proposed this on 2026-11-30 and can change it in this window.
   `/schedule every 6 hours, in PowerShell run & "$env:WD_BRIDGE_PYTHON_WRAPPER" tools/bridge_next_action.py --agent gemini-build-1 --json. Report the count of incoming requests only.`

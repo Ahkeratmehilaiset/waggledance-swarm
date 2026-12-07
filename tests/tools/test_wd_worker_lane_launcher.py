@@ -46,6 +46,23 @@ $global:session = [ordered]@{}
 foreach ($key in @($PSBoundParameters.Keys | Sort-Object)) { $global:session[$key] = $PSBoundParameters[$key] }
 """
 
+FAKE_READER = r"""
+function Read-BridgeIncrementalState {
+    param($StatePath)
+    $global:calls.Add('cursor-read|' + $StatePath)
+    return [pscustomobject]@{ status = $env:FAKE_CURSOR_STATUS; cursor = $null }
+}
+function Read-BridgeEventTail {
+    param($Path, $MaxLines)
+    $global:calls.Add('log-end|' + $Path + '|' + $MaxLines)
+    return [pscustomobject]@{ status = 'OK'; candidate_cursor = 'end-cursor' }
+}
+function Write-BridgeIncrementalState {
+    param($StatePath, $Cursor, $Metadata)
+    $global:calls.Add('cursor-pin|' + $StatePath + '|' + $Cursor + '|session-published=' + ($null -ne $global:session) + '|' + $Metadata.delivery_scope)
+}
+"""
+
 FAKE_MIND_STARTUP = r"""
 function Invoke-WdMindStartupRead {
     param($BundleRoot, $ExpectedManifestHash, $Lane, $Worktree)
@@ -165,6 +182,7 @@ class Package:
             self.put("Invoke-WdBridgePython.ps1", b"# fake\n")
             self.put(BIN_PREFIX + "Start-AgentBridgeSession.ps1", FAKE_SESSION.encode("utf-8"))
             self.put(BIN_PREFIX + "Write-AgentEvent.ps1", b"# fake\n")
+            self.put(BIN_PREFIX + "BridgeIncrementalReader.ps1", FAKE_READER.encode("utf-8"))
             self.put(REGISTRY, json.dumps(registry).encode("utf-8"))
         self.seal()
 
@@ -575,6 +593,29 @@ def test_bridge_binding_uses_the_pinned_package_and_publishes_the_live_session_w
         "RuntimeRoot": fleet["runtime_root"],
     }
     assert report["env"]["WD_REBOOT_EXPECTED_MANIFEST_HASH"] == package.anchor
+
+
+@pytest.mark.parametrize("status,pinned", [("MISSING", True), ("OK", False), ("LEGACY", False)])
+def test_a_first_start_pins_the_inbox_cursor_before_the_session_is_published(tmp_path, shell, status, pinned):
+    # Worker wake (operator 2026-12-07): a request written between the session start and the
+    # lane's first monitor must not be skipped, so the cursor is pinned before the liveness row.
+    package = Package(tmp_path, with_bridge=True)
+    fleet = json.loads((REBOOT / "wd-fleet.json").read_text(encoding="utf-8"))
+    shared = fleet["runtime_root"] + "\shared"
+    state = shared + "\monitor_" + GROK + ".cursor.json"
+    report = run(shell, package, BRIDGE, extra_env={"FAKE_CURSOR_STATUS": status})
+    assert report["error"] is None
+    cursor_calls = [call for call in report["calls"] if call[0] in ("cursor-read", "log-end", "cursor-pin")]
+    if pinned:
+        assert cursor_calls == [
+            ["cursor-read", state],
+            ["log-end", shared + "\events.jsonl", "1"],
+            ["cursor-pin", state, "end-cursor", "session-published=False", "agent_inbox"],
+        ]
+    else:
+        # A cursor the lane already has is kept: what came while it was away is still delivered.
+        assert cursor_calls == [["cursor-read", state]]
+    assert report["session"]["Agent"] == GROK
 
 
 @pytest.mark.parametrize("agent", [GROK, GEMINI])
@@ -991,7 +1032,7 @@ def test_the_bridge_binding_passes_only_parameters_the_pinned_scripts_have():
     assert "SkipLiveness" not in binding
 
 
-def test_worker_lane_code_does_not_start_a_watcher_or_write_on_the_bridge():
+def test_worker_lane_code_starts_no_watcher_and_writes_on_the_bridge_only_through_the_session_starter():
     for path in (LIBRARY, ENTRY):
         text = path.read_text(encoding="utf-8")
         for needle in ("Get-WdMindReadConfig", "wd_mind", "Watch-Bridge",

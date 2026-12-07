@@ -278,6 +278,36 @@ function Open-WdWorkerLanes {
     return $lines.ToArray()
 }
 
+function Initialize-WdWorkerInboxCursor {
+    # Worker wake, operator 2026-12-07. The lane arms its own inbox monitor after the window
+    # starts. A monitor with no saved cursor starts at the end of the log, so a request written
+    # between the session start and the first arm would wait for the scheduled fallback check.
+    # This pins the monitor's default cursor at the current end BEFORE the session is published;
+    # a cursor the lane already has is kept. The caller has verified the bridge folder.
+    param(
+        [Parameter(Mandatory)] [string] $BridgeBin,
+        [Parameter(Mandatory)] [string] $RuntimeRoot,
+        [Parameter(Mandatory)] [string] $Agent
+    )
+
+    . (Join-Path $BridgeBin 'BridgeIncrementalReader.ps1')
+    $shared = Join-Path $RuntimeRoot 'shared'
+    $statePath = Join-Path $shared ('monitor_{0}.cursor.json' -f $Agent)
+    $state = Read-BridgeIncrementalState -StatePath $statePath
+    if ($state.status -cne 'MISSING') {
+        return [string]$state.status
+    }
+    $tail = Read-BridgeEventTail -Path (Join-Path $shared 'events.jsonl') -MaxLines 1
+    if ($tail.status -cin @('BLOCKED', 'RETRY') -or $null -eq $tail.candidate_cursor) {
+        throw 'worker inbox cursor: the log end is not readable'
+    }
+    Write-BridgeIncrementalState -StatePath $statePath -Cursor $tail.candidate_cursor -Metadata @{
+        agent = $Agent; from_agent = ''; targeted_only = $true; replay_existing = $false
+        include_wake_requests = $true; delivery_scope = 'agent_inbox'
+    }
+    return 'PINNED'
+}
+
 function Initialize-WdWorkerLaneBridge {
     # Binds this window to the lane's bridge identity from the pinned package: the same code
     # context and session starter as a fleet lane, with no wake watcher and no heartbeat job.
@@ -348,6 +378,14 @@ function Initialize-WdWorkerLaneBridge {
         SkipHeartbeatJob         = $true
         RequireDedicatedWorktree = $true
         PrimaryRepoRoot          = [string]$Bundle.fleet.primary_repo_root
+    }
+    try {
+        $cursorState = Initialize-WdWorkerInboxCursor -BridgeBin $bridgeBin `
+            -RuntimeRoot ([string]$Bundle.fleet.runtime_root) -Agent $agent
+        Write-Host ("Inbox cursor for {0}: {1}" -f $agent, $cursorState)
+    } catch {
+        # The window still starts; the lane's scheduled check covers a missed first request.
+        Write-Host ("Inbox cursor for {0}: refused ({1})" -f $agent, $_.Exception.Message) -ForegroundColor Yellow
     }
     . (Join-Path $bridgeBin 'Start-AgentBridgeSession.ps1') @session | Out-Null
     if (@($Lane.capabilities) -ccontains 'mind_read') {

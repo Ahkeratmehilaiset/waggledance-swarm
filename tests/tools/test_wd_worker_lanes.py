@@ -223,6 +223,8 @@ def test_grok_role_checks_hourly_and_is_never_the_review_fallback():
     assert "-Agent grok-build-1 -TargetedOnly -IncludeWakeRequests -Json`" in text
     assert "36000000 (the tool maximum, 10 hours)" in text
     assert "Never arm a second one while one runs." in text
+    assert "If that one also ends with an error, do not arm again:" in text
+    assert "never retry in a loop" not in text
     assert "Your program has no event wake" not in text
     # Trusted as every lane is: no deny list, the same shared rules and merge consensus.
     assert "No deny list fences you in" in text
@@ -249,7 +251,10 @@ def test_gemini_role_checks_every_six_hours_and_nothing_reaches_into_it():
     assert "/schedule every 6 hours, " in text
     # Worker wake, option 1 (operator 2026-12-07): a background command that exits on delivery.
     assert "-Agent gemini-build-1 -TargetedOnly -IncludeWakeRequests -Json -ExitAfterDelivery" in text
+    assert "without `NotificationTimeoutSeconds`" in text
     assert "Never arm a second one while one runs." in text
+    assert "If that one also ends with an error, do not arm again:" in text
+    assert "never retry in a loop" not in text
     assert "Your program has no event wake" not in text
     assert "The operator proposed this on 2026-11-30 and can change it in this window." in text
     assert "Answer every round of a brainstorm that is addressed to you." in text

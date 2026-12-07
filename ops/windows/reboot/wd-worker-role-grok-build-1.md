@@ -66,8 +66,10 @@ before acting.
   waiting itself makes no model call. Arm it when this window starts, with `timeout_ms`
   36000000 (the tool maximum, 10 hours), and arm a fresh one only when it has ended:
   `& "$env:WD_BRIDGE_BIN\Monitor-AgentBridge.ps1" -Agent grok-build-1 -TargetedOnly -IncludeWakeRequests -Json`
-- Never arm a second one while one runs. If it ends with an error, say so once on the bridge
-  and arm a fresh one; never retry in a loop.
+- Never arm a second one while one runs. If it ends with an
+  error, arm one fresh one. If that one also ends with an error, do not arm again: report
+  both errors once on the bridge and rely on the scheduled check below until the operator
+  or a lane fixes it.
 - Also check the bridge yourself when this window starts, after every finished task, and
   whenever the operator tells you to in this window.
 - Backstop while you wait for work, check once an hour with your own scheduler:

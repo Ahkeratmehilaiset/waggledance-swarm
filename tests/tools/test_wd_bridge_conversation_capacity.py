@@ -13,7 +13,10 @@ from pathlib import Path
 
 import pytest
 
-from test_wd_bridge_conversation import ROOT, quote, run_view, run_view_functions, runtime, write_rows  # noqa: F401
+from test_wd_bridge_conversation import SHELLS, ROOT, quote, run_view, run_view_functions, runtime, write_rows  # noqa: F401
+
+# The same guard as test_wd_bridge_conversation.py: without a PowerShell host these tests skip.
+pytestmark = pytest.mark.skipif(not SHELLS, reason="PowerShell required")
 
 LANE_VIEW_SCHEMA = ROOT / "ops/windows/reboot/wd-capacity-lane-view.schema.json"
 NOW = "2026-12-07T15:00:00Z"

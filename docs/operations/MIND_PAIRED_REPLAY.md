@@ -54,6 +54,30 @@ The manifest identifies the source prefix, recipient scope and provenance files 
 
 To pass a recorded result to another lane offline, call `tools.wd_mind_replay_handoff.integrate` with the source-prefix bytes, candidate IDs, the upstream outcome, and the receiving lane's own scope and cutoff. Its `route` argument accepts the ranker's outcome directly. The function checks every reference for that recipient and applies the tighter of the caller's budget and the transport limits of three references and 8192 serialized bytes. A denied or stale reference withholds the whole list. The public integration test exercises two recipients with different access to the same ranked result.
 
+## Record retrieval outcomes for scoring
+
+For each case in an `expected` arm, record the ranker's outcome and reason and the recipient handoff outcome in the offline capture. For retrieval-only rows, use the following mapping from the handoff's `outcome` to the scorer's `outcome` when writing `runs.jsonl`.
+
+```json
+{
+  "candidates": "candidates",
+  "abstain": "abstain",
+  "no_answer": "nonresponse",
+  "unmeasured": "unavailable",
+  "refusal": "refused",
+  "unknown": "nonresponse",
+  "no_evidence": "nonresponse",
+  "missing_route": "unavailable",
+  "checker_failed": "unavailable"
+}
+```
+
+The ranker emits `NO_ANSWER` when upstream supplied no candidates, `UNMEASURED` when vector scores were unavailable, and `REFUSED` for rejected input. Their handoff outcomes are `no_answer`, `unmeasured` and `refusal`, respectively. Only an evaluated `ABSTAIN` earns credit on a negative control. An observed timeout has its own scorer outcome, `timeout`. Keep the original reason so an unavailable checker can be distinguished from missing vector scores.
+
+Set `answer` to null for each mapped row. Copy only the recipient-approved references on a `candidates` row. Record `answered` only when a subsequent answer stage actually produced an answer. Measure the evidence bytes that stage received independently of the serialized handoff size.
+
+Each planned case in an expected arm stays in its answerable source denominator or negative-control denominator. Missing case rows count as `nonresponse`. On answerable cases, `unavailable`, `refused`, `nonresponse`, `timeout` and `abstain` earn zero strict passes. A candidates-only result can establish a source hit while its strict answer grade is unknown. If an entire optional arm had no authorized capture, declare the arm `unmeasured` in the manifest and omit its run rows. Its rates are then unmeasured.
+
 ## Interpret the result
 
 - A source hit means an admissible reference matches a labelled source. A strict answer pass also requires a correct answer. A valid-looking identifier alone cannot establish either.

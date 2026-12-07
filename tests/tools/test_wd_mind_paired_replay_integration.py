@@ -200,3 +200,51 @@ def test_ranked_reference_rechecked_in_each_recipient_scope():
     )
     assert copy["outcome"] == "unmeasured"
     assert copy["source_event_sha256"] == []
+
+
+def test_recorded_ranker_failures_and_abstention_keep_planned_denominators(tmp_path):
+    from tools import wd_mind_bilingual_rank as ranker
+    from tools import wd_mind_paired_replay as scorer
+    from tools.wd_mind_replay_handoff import integrate
+
+    # Exercise the conversion that an offline producer can copy from the usage note.
+    note = (REPLAY.parents[1] / "docs/operations/MIND_PAIRED_REPLAY.md").read_text(encoding="utf-8")
+    section = note.split("## Record retrieval outcomes for scoring", 1)[1]
+    outcome_map = json.loads(section.split("```json\n", 1)[1].split("\n```", 1)[0])
+    assert set(outcome_map.values()) <= set(scorer.RUN_OUTCOMES)
+    cases = {
+        "absent-upstream": ([], "NO_ANSWER", "nonresponse"),
+        "missing-score": ([{"doc_id": "a", "text": "harbour", "score": None}], "UNMEASURED", "unavailable"),
+        "refused": ([{"doc_id": "a", "text": "harbour", "score": 2.0}], "REFUSED", "refused"),
+        "abstained": ([{"doc_id": "a", "text": " ", "score": 0.1}], "ABSTAIN", "abstain"),
+    }
+    manifest = {"arms": {"mind": "expected"}, "top_k": 3, "max_bytes": 1024}
+    replay = scorer.Replay(manifest, "", dict.fromkeys(cases), frozenset(), tmp_path)
+    observed = {}
+    for case_id, (candidates, rank_outcome, run_outcome) in cases.items():
+        ranked = ranker.rank_bilingual_candidates("harbour", candidates)
+        assert ranked["outcome"] == rank_outcome
+        copy = integrate(
+            b"", ranked["ranked_doc_ids"], route=ranked["outcome"], recipient="reader",
+            scope={"recipient_id": "reader", "allowed_authors": ["planning"]},
+            as_of="2026-01-10T12:00:00Z", top_k=3, max_bytes=1024,
+        )
+        run = {
+            "case_id": case_id, "arm": "mind", "outcome": outcome_map[copy["outcome"]],
+            "answer": None, "source_event_sha256": copy["source_event_sha256"],
+            "delivered_bytes": 0, "elapsed_ms": None, "timing_kind": "unknown",
+        }
+        assert run["outcome"] == run_outcome
+        observed[case_id, "mind"] = (case_id, run, scorer.validate_run(replay, run))
+
+    for expected in ("answer", "abstain"):
+        gold = ["f" * 64] if expected == "answer" else []
+        labels = {key: {"expected": expected, "gold_source_ids": gold} for key in cases}
+        rows = {key: scorer.evaluate(replay, key, "mind", observed, labels[key], {}) for key in cases}
+        counts = scorer.summarize(rows, labels, list(cases), measured=True)
+        assert counts["outcomes"] == {"nonresponse": 1, "unavailable": 1, "refused": 1, "abstain": 1}
+        if expected == "answer":
+            assert (counts["strict_pass"], counts["strict_denominator"]) == (0, 4)
+            assert (counts["source_hit"], counts["source_denominator"]) == (0, 4)
+        else:
+            assert (counts["negative_pass"], counts["negative_denominator"]) == (1, 4)

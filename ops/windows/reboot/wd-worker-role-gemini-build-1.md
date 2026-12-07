@@ -84,6 +84,10 @@ before acting.
   error, arm one fresh one. If that one also ends with an error, do not arm again: report
   both errors once on the bridge and rely on the scheduled check below until the operator
   or a lane fixes it.
+- Right after you arm it when this window starts, check the bridge yourself once: the command
+  only sees rows written after your session started, and a request that was already waiting
+  is found only by that check. Check again after every finished task and whenever the
+  operator tells you to in this window.
 - Backstop: one check every six hours with your own scheduler, in case the background command
   ended unseen. The operator proposed this on 2026-11-30 and can change it in this window.
   `/schedule every 6 hours, in PowerShell run & "$env:WD_BRIDGE_PYTHON_WRAPPER" tools/bridge_next_action.py --agent gemini-build-1 --json. Report the count of incoming requests only.`

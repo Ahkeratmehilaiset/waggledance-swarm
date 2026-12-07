@@ -224,6 +224,8 @@ def test_grok_role_checks_hourly_and_is_never_the_review_fallback():
     assert "36000000 (the tool maximum, 10 hours)" in text
     assert "Never arm a second one while one runs." in text
     assert "If that one also ends with an error, do not arm again:" in text
+    assert "Right after you arm it when this window starts, check the bridge yourself once:" in text
+    assert "is found only by that check." in text
     assert "never retry in a loop" not in text
     assert "Your program has no event wake" not in text
     # Trusted as every lane is: no deny list, the same shared rules and merge consensus.
@@ -254,6 +256,8 @@ def test_gemini_role_checks_every_six_hours_and_nothing_reaches_into_it():
     assert "without `NotificationTimeoutSeconds`" in text
     assert "Never arm a second one while one runs." in text
     assert "If that one also ends with an error, do not arm again:" in text
+    assert "Right after you arm it when this window starts, check the bridge yourself once:" in text
+    assert "is found only by that check." in text
     assert "never retry in a loop" not in text
     assert "Your program has no event wake" not in text
     assert "The operator proposed this on 2026-11-30 and can change it in this window." in text

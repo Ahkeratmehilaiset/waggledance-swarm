@@ -70,8 +70,10 @@ before acting.
   error, arm one fresh one. If that one also ends with an error, do not arm again: report
   both errors once on the bridge and rely on the scheduled check below until the operator
   or a lane fixes it.
-- Also check the bridge yourself when this window starts, after every finished task, and
-  whenever the operator tells you to in this window.
+- Right after you arm it when this window starts, check the bridge yourself once: the monitor
+  only sees rows written after your session started, and a request that was already waiting
+  is found only by that check. Check again after every finished task and whenever the
+  operator tells you to in this window.
 - Backstop while you wait for work, check once an hour with your own scheduler:
   `/loop 1h In PowerShell run & "$env:WD_BRIDGE_PYTHON_WRAPPER" tools/bridge_next_action.py --agent grok-build-1 --json. Report the count of incoming requests only.`
 - Every check is a model turn on the operator's quota, also when nothing waits. Never check

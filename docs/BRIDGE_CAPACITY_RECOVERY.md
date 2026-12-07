@@ -38,6 +38,14 @@ All lanes use the same installed discovery command:
 powershell -NoProfile -NonInteractive -File C:\Python\Get-WdCapacityStatus.ps1
 ```
 
+For the shared lane view, append `-View Lanes -Json`. Each lane reads its own
+row and its shared pool by adding `-Agent <lane-name>` at the start or resumption
+of a task. Codex Lead and Tools share one declared pool. Fable and both RCOs
+share the Claude pool. Gemini and Grok each have a separate declared pool.
+Use the window's freshness, remaining percentage and UTC reset together.
+An observed profile carries its own timestamp, independent of the quota sample.
+When the provider supplies no session model or effort, the corresponding value is null.
+
 It verifies the current observer pointer, manifest, source files, reader and native
 Python before reading the shared store. It never invokes a provider. Invalid or
 missing installation evidence produces unknown, not fabricated empty capacity.
@@ -67,6 +75,29 @@ task. Release directories bind the source commit and executable hashes, so a CLI
 upgrade does not overwrite an existing manifest. Interrupted registration is
 retryable against the same exact package. A stale observation
 does not remain usable while the observer is stopped.
+
+### Optional Grok and Gemini worker quota
+
+For an observer release that includes worker collection, the installer accepts
+`-GrokExecutable` and `-AgyExecutable` as absolute native executable paths.
+Supply a path only after confirming that the Limited task user and that CLI's
+sign-in use the account pool declared for the corresponding worker. Each
+option pins the binary hash. Omitting a path disables that provider's poll.
+
+The existing scheduled observer runs `grok.exe usage --json` and
+`agy.exe usage --json` for the configured providers. Each has a separate
+five-minute budget, a 20-second deadline and a 256 KiB output limit. The
+read-only lane view uses the saved observations. The timestamp is when the
+observer received the command output. A failed read or changed executable pin
+leaves prior evidence dated and stale. A worker with no successful sample has
+unknown remaining quota and reset time.
+
+Worker plan output describes the CLI account used by the task. Its association
+with a lane comes from the operator's pool declaration. Model, effort, session
+identity, and authenticated pool identity require separate evidence. Gemini's
+`Gemini Models` windows exclude other product groups. Grok windows carry an
+ordinal when the plan supplies no duration or label. A failed Grok plan read
+reports `plan_read_failed`.
 
 The Codex account API currently exposes an account type and plan/email, but not
 an authoritative quota-pool-to-lane mapping. The collector stores only a digest of

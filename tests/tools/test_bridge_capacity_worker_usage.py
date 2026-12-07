@@ -1,0 +1,144 @@
+"""Worker quota reads through the shared installed observer. No provider processes."""
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+from tools import bridge_capacity_collector as collector
+from tools import wd_agy_capacity
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURE = ROOT / 'tests/tools/fixtures/wd_agy_capacity/usage_live_20261207.json'
+NOW = datetime(2026, 12, 7, 11, 5, tzinfo=timezone.utc)
+
+
+def test_worker_capture_budget_failure_and_expiry(tmp_path, monkeypatch):
+    stamp = NOW
+    monkeypatch.setattr(collector, '_utc_now', lambda: stamp)
+    path = tmp_path / 'observer.sqlite'
+    grok = str(tmp_path / 'grok.exe')
+    agy = str(tmp_path / 'agy.exe')
+    commands = []
+    error = None
+
+    def usage(executable):
+        commands.append(executable)
+        if executable == agy:
+            return FIXTURE.read_bytes(), None
+        assert executable == grok
+        return b'{"windows":[{"used_percent":10,"resets_at":"2026-12-07T12:05:00Z"}]}', error
+
+    monkeypatch.setattr(wd_agy_capacity, 'read_usage_json', usage)
+    assert collector.poll_worker_usage(path, 'gemini', agy) == 'observed'
+    assert collector.poll_worker_usage(path, 'grok', grok) == 'observed'
+    assert collector.poll_worker_usage(path, 'gemini', agy) == 'not_due'
+    view = collector.status(path, now=NOW)
+    gemini, grok_result = view['worker_observations']
+    assert view['observations'] == []
+    assert [w['remaining_percent'] for w in gemini['windows']] == [98.6335, 80.5679]
+    assert grok_result['windows'][0]['remaining_percent'] == 90
+    assert grok_result['windows'][0]['duration_minutes'] is None
+    assert 'session' not in grok_result and 'account_pool' not in grok_result
+    assert commands == [agy, grok]
+    assert collector.poll_worker_usage(path, 'gemini', None) == 'executable_pin_unavailable'
+    invalidated = collector.status(path, now=stamp)['worker_observations'][0]
+    assert all(w['freshness'] == 'stale' for w in invalidated['windows'])
+    stamp += timedelta(minutes=5)
+    error = 'nonzero_exit'
+    assert collector.poll_worker_usage(path, 'grok', grok) == 'plan_read_failed'
+    assert collector.poll_worker_usage(path, 'gemini', None) == 'executable_pin_unavailable'
+    assert commands == [agy, grok, grok]
+    gemini, grok_result = collector.status(path, now=stamp)['worker_observations']
+    for row in (gemini, grok_result):
+        assert row['observed_at'] == NOW.isoformat()
+        assert row['last_attempt'] == stamp.isoformat()
+        assert all(w['freshness'] == 'stale' for w in row['windows'])
+    assert grok_result['reason'] == 'plan_read_failed'
+    assert gemini['reason'] == 'executable_pin_unavailable'
+    assert not list(tmp_path.glob('*-wal'))
+
+
+def test_worker_failure_has_no_invented_windows_or_success_time(tmp_path, monkeypatch):
+    monkeypatch.setattr(collector, '_utc_now', lambda: NOW)
+    monkeypatch.setattr(wd_agy_capacity, 'read_usage_json', lambda _: (
+        b'{"windows":[{"used_percent":10,"resets_at":"unknown"}]}', None))
+    path = tmp_path / 'observer.sqlite'
+    assert collector.poll_worker_usage(path, 'grok', str(tmp_path / 'grok.exe')) == 'plan_unreadable'
+    row, = collector.status(path, now=NOW)['worker_observations']
+    assert row['reason'] == 'plan_unreadable' and not row['windows']
+    assert row['observed_at'] is None and row['received_at'] is None
+    assert row['last_attempt'] == NOW.isoformat()
+
+
+def test_isolated_worker_cli_round_trip(tmp_path):
+    # A local executable fixture serves captured JSON for the exact usage argv.
+    # Python on Windows takes the adjacent "usage" file as its fixture program.
+    program = ("import sys\nassert sys.argv[1:] == ['--json']\n"
+               "print(" + repr(FIXTURE.read_text(encoding='utf-8')) + ")\n")
+    if os.name == 'nt':
+        executable = sys.executable
+        (tmp_path / 'usage').write_text(program, encoding='utf-8')
+    else:
+        script = tmp_path / 'agy.exe'
+        script.write_text('#!' + sys.executable + '\nimport sys\nassert sys.argv.pop(1) == "usage"\n' + program)
+        script.chmod(0o700)
+        executable = str(script)
+    base = [sys.executable, '-E', '-s', '-S', '-B', str(ROOT / 'tools/bridge_capacity_collector.py'),
+            '--store', str(tmp_path / 'observer.sqlite')]
+    capture = subprocess.run(base + ['--worker-usage', 'gemini', '--worker-executable', executable],
+                             cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert capture.returncode == 0, (capture.stdout, capture.stderr)
+    read = subprocess.run(base + ['--status'], cwd=tmp_path, capture_output=True, text=True, timeout=15)
+    assert read.returncode == 0, read.stderr
+    row, = json.loads(read.stdout)['worker_observations']
+    assert row['lane'] == 'gemini-build-1' and row['execution_allowed'] is False
+    assert sorted(w['remaining_percent'] for w in row['windows']) == [80.5679, 98.6335]
+    assert 'Claude and GPT' not in read.stdout
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows installed runner')
+@pytest.mark.parametrize('bad_pin', [False, True])
+def test_installed_runner_keeps_pins_and_other_probes_independent(tmp_path, bad_pin):
+    host = shutil.which('powershell')
+    if not host:
+        pytest.skip('PowerShell unavailable')
+    python = Path(sys.executable)
+    if 'WindowsApps' in str(python):
+        python = Path(os.environ['LOCALAPPDATA']) / 'Programs/Python/Python313/python.exe'
+    if not python.is_file():
+        pytest.skip('native Python executable unavailable')
+    def sha(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    runner = tmp_path / 'observer.ps1'
+    shutil.copyfile(ROOT / 'ops/windows/reboot/Invoke-WdCapacityObserver.ps1', runner)
+    files = {}
+    for name in ('bridge_capacity_collector', 'bridge_capacity_advisor', 'wd_agy_capacity', 'wd_grok_capacity'):
+        tool = tmp_path / 'tools' / (name + '.py')
+        tool.parent.mkdir(exist_ok=True)
+        tool.write_text("import json,sys\nprint(json.dumps(sys.argv[1:]))\n")
+        files[str(tool.relative_to(tmp_path))] = sha(tool)
+    manifest = dict(schema='wd.capacity-observer-install.v1', execution_mode='metadata_only',
+                    store=str(tmp_path / 'observer.sqlite'), files=files)
+    for name in ('python', 'codex', 'grok', 'agy'):
+        manifest[name] = str(python)
+        manifest[name + '_sha256'] = sha(python)
+    if bad_pin:
+        manifest['agy_sha256'] = '0' * 64
+    pin = tmp_path / 'manifest.json'
+    pin.write_text(json.dumps(manifest), encoding='utf-8')
+    proc = subprocess.run([host, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                           '-File', str(runner), '-ManifestPath', str(pin), '-ManifestSha256', sha(pin)],
+                          capture_output=True, text=True, timeout=45)
+    assert proc.returncode == (2 if bad_pin else 0), proc.stderr
+    gemini, grok, codex = map(json.loads, proc.stdout.splitlines())
+    assert gemini[gemini.index('--worker-usage')+1] == 'gemini'
+    assert ('--worker-executable' in gemini) is (not bad_pin)
+    assert grok[-4:] == ['--worker-usage', 'grok', '--worker-executable', str(python)]
+    assert '--scheduled' in codex and '--codex-executable' in codex

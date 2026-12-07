@@ -7,7 +7,8 @@ param(
     # Opt-in only. Absent, the emitted status is byte-identical to today and
     # nothing about models, schedules or default output changes.
     [switch]$Attribution,
-    [ValidateSet('codex-lead-1','codex-tools-1','claude-rco-1','claude-rco-2','claude-rco-3','fable-5')]
+    [ValidateSet('Lanes')][string]$View,
+    [ValidateSet('codex-lead-1','codex-tools-1','claude-rco-1','claude-rco-2','claude-rco-3','fable-5','gemini-build-1','grok-build-1')]
     [string]$Agent='',
     [switch]$Json
 )
@@ -51,7 +52,7 @@ function Get-CapacityLaneSummary($Status) {
     }
     $now=[datetimeoffset]::Parse([string]$Status.observed_at,[Globalization.CultureInfo]::InvariantCulture)
     foreach($lane in @('codex-lead-1','codex-tools-1','claude-rco-1','claude-rco-2','claude-rco-3','fable-5')) {
-        if($Agent -and $Agent -cne $lane){continue}
+        if(!$View -and $Agent -and $Agent -cne $lane){continue}
         $provider=if($lane -like 'codex-*'){'codex'}else{'claude'}
         $candidates=@()
         foreach($native in $processes) {
@@ -93,6 +94,7 @@ function Get-CapacityLaneSummary($Status) {
             $null -ne $binding -and (Get-CapacityField $_ 'native_thread_id') -ceq $binding.thread -and $_.provider -ceq $provider
         })
         $quota=if($quotaRows.Count -eq 1){$quotaRows[0]}else{$null}
+        $profileRow=$quota
         $nativeReason=$null
         if($provider -ceq 'codex' -and $binding -and $binding.cwd){
             try {
@@ -104,6 +106,10 @@ function Get-CapacityLaneSummary($Status) {
                    -not ([IO.Path]::GetFullPath([string]$nativeRow.cwd).Equals([IO.Path]::GetFullPath($binding.cwd),[StringComparison]::OrdinalIgnoreCase))){throw 'Native telemetry identity unavailable'}
                 $nativeReason=Get-CapacityField $nativeRow 'reason'
                 $start=[datetimeoffset]::Parse($binding.start,[Globalization.CultureInfo]::InvariantCulture)
+                $profileStamp=Get-CapacityField $nativeRow 'profile_observed_at'
+                if($profileStamp -and [datetimeoffset]::Parse($profileStamp,[Globalization.CultureInfo]::InvariantCulture) -ge $start){
+                    $profileRow=[pscustomobject]@{model=$nativeRow.model;effort=$nativeRow.effort;observed_at=$profileStamp}
+                }
                 if($nativeRow.observed_at -and [datetimeoffset]::Parse($nativeRow.observed_at,[Globalization.CultureInfo]::InvariantCulture) -ge $start){$activity=$nativeRow}
                 if($nativeRow.quota_observed_at -and [datetimeoffset]::Parse($nativeRow.quota_observed_at,[Globalization.CultureInfo]::InvariantCulture) -ge $start){
                     $quota=[pscustomobject]@{model=$nativeRow.model;effort=$nativeRow.effort;quota_state=$nativeRow.quota_state;quota_windows=$nativeRow.quota_windows;freshness=$nativeRow.quota_freshness;observed_at=$nativeRow.quota_observed_at}
@@ -123,7 +129,7 @@ function Get-CapacityLaneSummary($Status) {
         $quotaState=Get-CapacityField $quota 'quota_state'
         $resets=@($windows|Where-Object {$null -ne $_ -and $_.used_percent -is [valuetype] -and $_.used_percent -isnot [bool] -and $_.used_percent -ge 100 -and $_.resets_at -is [valuetype] -and $_.resets_at -isnot [bool] -and $_.resets_at -gt $now.ToUnixTimeSeconds() -and $_.resets_at -le 253402300799}|ForEach-Object {[long]$_.resets_at})
         $recheck=if($resets.Count){[datetimeoffset]::FromUnixTimeSeconds(($resets|Measure-Object -Maximum).Maximum).ToString('o')}else{$null}
-        [pscustomobject]@{
+        $summary=[pscustomobject]@{
             agent=$lane;provider=$provider;native_thread_id=$(if($binding){$binding.thread}else{$null});
             native_pid=$(if($binding){$binding.pid}else{$null});
             native_process_start_utc=$(if($binding){$binding.start}else{$null});
@@ -150,6 +156,12 @@ function Get-CapacityLaneSummary($Status) {
             next_action=$(if($blocked -or $quotaState -ceq 'exhausted'){'preserve_work_and_reconcile_capacity'}elseif($fresh -and $quotaState -ceq 'observed_headroom'){'consider_existing_lane_at_safe_boundary'}else{'verify_before_dispatch'});
             automatic_handoff_allowed=$false;execution_allowed=$false
         }
+        if($View){
+            $summary.observed_model=Get-CapacityField $profileRow 'model'
+            $summary.observed_effort=Get-CapacityField $profileRow 'effort'
+            $summary|Add-Member -NotePropertyName profile_observed_at -NotePropertyValue (Get-CapacityField $profileRow 'observed_at')
+        }
+        $summary
     }
 }
 $reason='unverified_capacity_locator'
@@ -167,6 +179,11 @@ try {
     $release=Split-Path $manifestPath -Parent
     $requiredLeaves=@('tools\bridge_capacity_collector.py','tools\bridge_capacity_advisor.py','ops\windows\reboot\Get-WdCapacityStatus.ps1')
     if($Attribution){$requiredLeaves+='tools\bridge_capacity_attribution.py'}
+    if($View){
+        $requiredLeaves+=@('tools\wd_capacity_lane_view.py','tools\wd_capacity_pool_map.py',
+            'ops\windows\reboot\wd-fleet.json','ops\windows\reboot\wd-worker-lanes.json',
+            'ops\windows\reboot\wd-capacity-pools.json')
+    }
     foreach($leaf in $requiredLeaves){
         $field=$m.files.PSObject.Properties[$leaf]
         if($null -eq $field){throw 'Required reader file is not pinned'}
@@ -191,23 +208,34 @@ try {
     $result|Add-Member -NotePropertyName installation -NotePropertyValue ([ordered]@{
         source_commit=$current.source_commit;manifest=$manifestPath;manifest_sha256=$current.manifest_sha256;
         status_command=$PSCommandPath;store=$store;source_verified=$true;agent_quota_binding='unverified'})
-    if($Summary -or $Agent) {
+    if($View){
+        if($code -ne 0){throw 'Capacity snapshot unavailable'}
+        $reason='lane_view_unavailable'
+        $projection=[ordered]@{status=$result;summaries=@(Get-CapacityLaneSummary $result)}
+        $projectArgs=@($m.files.'ops\windows\reboot\wd-capacity-pools.json')
+        if($Agent){$projectArgs+=$Agent}
+        $OutputEncoding=New-Object System.Text.UTF8Encoding($false)
+        $document=$projection|ConvertTo-Json -Compress -Depth 32 |
+            & $m.python -E -s -S -B (Join-Path $release 'tools\wd_capacity_lane_view.py') @projectArgs
+        if($LASTEXITCODE -ne 0){throw 'Cannot form lane view'}
+        Write-Output $document
+    }elseif($Summary -or $Agent) {
         $lanes=@(Get-CapacityLaneSummary $result)
-        $view=[ordered]@{schema='wd.capacity-summary.v1';observed_at=$result.observed_at;
+        $summaryResult=[ordered]@{schema='wd.capacity-summary.v1';observed_at=$result.observed_at;
             installation=$result.installation;agents=$lanes;collection=(Get-CapacityField $result 'collection');
             execution_allowed=$false;note='Process identity, authentication history, quota and activity are separate. Pool bindings remain unverified: never sum same-provider lanes as independent capacity. Reset times are recheck times, not readiness promises. No next-turn success or automatic handoff is established.'}
         if($Attribution){
-            $view['attribution']=$result.attribution
-            $view['attribution_scope']='all_observations_not_agent_entitlement'
+            $summaryResult['attribution']=$result.attribution
+            $summaryResult['attribution_scope']='all_observations_not_agent_entitlement'
         }
-        if($Json){$view|ConvertTo-Json -Depth 32}
+        if($Json){$summaryResult|ConvertTo-Json -Depth 32}
         else {
             Write-Output ('WD CAPACITY | observed='+$result.observed_at+' | source='+$current.source_commit+' | read-only')
             $lanes|Select-Object agent,identity_state,auth_state,quota_state,observed_quota_state,activity_state,freshness,observation_age_seconds,quota_pool_binding|Format-Table -AutoSize -Wrap|Out-String -Width 240|Write-Output
-            Write-Output $view.note
+            Write-Output $summaryResult.note
             if($Attribution){
                 Write-Output 'ATTRIBUTION | all observations, not agent entitlement'
-                $view.attribution|ConvertTo-Json -Depth 32|Write-Output
+                $summaryResult.attribution|ConvertTo-Json -Depth 32|Write-Output
             }
         }
     }else{$result|ConvertTo-Json -Depth 32}

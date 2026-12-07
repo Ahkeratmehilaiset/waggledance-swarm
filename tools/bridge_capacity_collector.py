@@ -923,9 +923,12 @@ def main(argv=None) -> int:
         try:
             state = poll_worker_usage(args.store, args.worker_usage, args.worker_executable)
         except (OSError, ValueError, sqlite3.Error):
-            state = 'observation_store_unavailable'
+            print(json.dumps(dict(provider=args.worker_usage, state='observation_store_unavailable',
+                                  execution_allowed=False)))
+            return 2
+        # The scheduled job succeeded when it recorded the worker's unavailable state.
         print(json.dumps(dict(provider=args.worker_usage, state=state, execution_allowed=False)))
-        return 0 if state in ('observed', 'not_due') else 2
+        return 0
     if args.claude_hook:
         # A telemetry failure must not make a Stop hook block or prompt a model.
         try:

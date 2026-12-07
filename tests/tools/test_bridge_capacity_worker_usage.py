@@ -103,8 +103,8 @@ def test_isolated_worker_cli_round_trip(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows installed runner')
-@pytest.mark.parametrize('bad_pin', [False, True])
-def test_installed_runner_keeps_pins_and_other_probes_independent(tmp_path, bad_pin):
+@pytest.mark.parametrize('case,expected_exit', [('recorded', 0), ('bad_pin', 0), ('store_failure', 2), ('codex_failure', 7)])
+def test_installed_runner_keeps_pins_and_other_probes_independent(tmp_path, case, expected_exit):
     host = shutil.which('powershell')
     if not host:
         pytest.skip('PowerShell unavailable')
@@ -122,23 +122,38 @@ def test_installed_runner_keeps_pins_and_other_probes_independent(tmp_path, bad_
     for name in ('bridge_capacity_collector', 'bridge_capacity_advisor', 'wd_agy_capacity', 'wd_grok_capacity'):
         tool = tmp_path / 'tools' / (name + '.py')
         tool.parent.mkdir(exist_ok=True)
-        tool.write_text("import json,sys\nprint(json.dumps(sys.argv[1:]))\n")
+        source = (ROOT / 'tools' / (name + '.py')).read_text(encoding='utf-8')
+        if name == 'bridge_capacity_collector':
+            # Exercise real worker collection/storage and substitute only the Codex response.
+            source = source.replace("    raise SystemExit(main())",
+                                    "    if '--scheduled' in sys.argv:\n"
+                                    "        print(json.dumps({'provider': 'codex'}))\n"
+                                    f"        sys.exit({7 if case == 'codex_failure' else 0})\n"
+                                    "    raise SystemExit(main())")
+        tool.write_text(source, encoding='utf-8')
         files[str(tool.relative_to(tmp_path))] = sha(tool)
+    (tmp_path / 'usage').write_text("import sys\nassert sys.argv[1:] == ['--json']\nsys.exit(1)\n")
+    store = (tmp_path / 'missing' if case == 'store_failure' else tmp_path) / 'observer.sqlite'
     manifest = dict(schema='wd.capacity-observer-install.v1', execution_mode='metadata_only',
-                    store=str(tmp_path / 'observer.sqlite'), files=files)
+                    store=str(store), files=files)
     for name in ('python', 'codex', 'grok', 'agy'):
         manifest[name] = str(python)
         manifest[name + '_sha256'] = sha(python)
-    if bad_pin:
+    if case == 'bad_pin':
         manifest['agy_sha256'] = '0' * 64
     pin = tmp_path / 'manifest.json'
     pin.write_text(json.dumps(manifest), encoding='utf-8')
     proc = subprocess.run([host, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
                            '-File', str(runner), '-ManifestPath', str(pin), '-ManifestSha256', sha(pin)],
-                          capture_output=True, text=True, timeout=45)
-    assert proc.returncode == (2 if bad_pin else 0), proc.stderr
+                          cwd=tmp_path, capture_output=True, text=True, timeout=45)
     gemini, grok, codex = map(json.loads, proc.stdout.splitlines())
-    assert gemini[gemini.index('--worker-usage')+1] == 'gemini'
-    assert ('--worker-executable' in gemini) is (not bad_pin)
-    assert grok[-4:] == ['--worker-usage', 'grok', '--worker-executable', str(python)]
-    assert '--scheduled' in codex and '--codex-executable' in codex
+    assert codex == {'provider': 'codex'}
+    if case == 'store_failure':
+        assert gemini['state'] == grok['state'] == 'observation_store_unavailable'
+    else:
+        assert grok['state'] == 'plan_read_failed'
+        assert gemini['state'] == ('executable_pin_unavailable' if case == 'bad_pin' else 'usage_nonzero_exit')
+        for row in collector.status(store)['worker_observations']:
+            assert row['last_attempt'] and not row['windows']
+            assert row['reason'] == (gemini if row['provider'] == 'gemini' else grok)['state']
+    assert proc.returncode == expected_exit, proc.stderr

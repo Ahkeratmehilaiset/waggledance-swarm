@@ -249,8 +249,8 @@ foreach($kind in @('agy','grok')){
         Assert-ObserverExecutable $kind
         $arguments+=@('--worker-executable',[string]$manifest.$kind)
     }catch{
-        # A failed pin records an unavailable observation without starting the executable.
-        $workerFailed=$true
+        # Omit the executable so the collector records the failed pin.
+        # Its exit code reports whether the observation could be persisted.
     }
     & $manifest.python @arguments
     if($LASTEXITCODE -ne 0){$workerFailed=$true}

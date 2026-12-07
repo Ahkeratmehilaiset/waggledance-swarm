@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -162,6 +163,32 @@ def test_normalize_drops_windows_unless_reason_ok():
     view = normalize_usage(probe, received_at=NOW)
     assert view["reason"] == "plan_unreadable"
     assert view["windows"] is None
+
+
+def _overlong_integer() -> str:
+    return "9" * (sys.get_int_max_str_digits() + 1)
+
+
+def test_overlong_integer_plan_is_unparseable():
+    digits = _overlong_integer()
+    body = '{"windows":[{"used_percent":' + digits + ',"resets_at":"2026-12-14T00:00:00Z"}]}'
+    probe = read_grok_usage(
+        SESSION_ID,
+        runner=runner(plan_code=0, plan_out=body, plan_err=""),
+        now=NOW,
+    )
+    assert probe["plan"]["windows"] is None
+    assert probe["reason"] == "plan_unparseable"
+    assert digits not in json.dumps(probe)
+
+
+def test_overlong_integer_session_matches_unparseable_body():
+    digits = _overlong_integer()
+    session_out = '{"updatedAt":"2026-12-07T10:52:57Z","session":{"turnCount":' + digits + "}}"
+    probe = read_grok_usage(SESSION_ID, runner=runner(session_out=session_out), now=NOW)
+    other = read_grok_usage(SESSION_ID, runner=runner(session_out="not-json"), now=NOW)
+    assert probe["session"] == other["session"]
+    assert digits not in json.dumps(probe)
 
 
 def test_unparseable_plan_is_not_ok():

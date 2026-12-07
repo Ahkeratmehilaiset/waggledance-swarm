@@ -4,8 +4,10 @@
 
 ``read_grok_usage`` asks the injected ``runner`` for ``grok usage --json`` and
 ``grok usage <session-id>``. A non-zero plan read is
-``reason=plan_read_failed``. An exit-0 body that does not parse is
-``plan_unparseable``. A percent outside 0 to 100, a non-finite percent, or a
+``reason=plan_read_failed``. An exit-0 body that does not parse, including
+a ``ValueError`` from an integer past the active digit limit, is
+``plan_unparseable``. The same failure on the session body leaves the
+session fields empty. A percent outside 0 to 100, a non-finite percent, or a
 parsed object whose ``windows`` member is missing or not a list, is
 ``plan_unreadable``. Those reasons store ``windows=None``. Plan stderr is
 stored as at most the first 200 characters, with ``stderr_length`` holding
@@ -114,7 +116,7 @@ def _session_fields(exit_code: int, stdout: str) -> dict[str, Any]:
         return {}
     try:
         body = json.loads(stdout)
-    except json.JSONDecodeError:
+    except ValueError:
         return {}
     if not isinstance(body, dict):
         return {}
@@ -137,7 +139,7 @@ def _classify_plan(exit_code: int, stdout: str) -> tuple[list[dict[str, Any]] | 
         return None, "unreadable", "plan_read_failed"
     try:
         body = json.loads(stdout, parse_constant=_json_constant) if stdout.strip() else None
-    except json.JSONDecodeError:
+    except ValueError:
         return None, "unreadable", "plan_unparseable"
     if not isinstance(body, dict):
         return None, "unreadable", "plan_unparseable"

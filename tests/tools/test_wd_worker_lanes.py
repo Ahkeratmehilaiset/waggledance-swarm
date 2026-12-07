@@ -205,7 +205,8 @@ def test_role_file_is_ascii_names_its_lane_and_keeps_the_non_voting_rules(agent)
         "Act only as `" + agent + "`.",
         "tools/bridge_next_action.py --agent " + agent + " --json",
         "no direct push to `main`, no force-push, no `--admin`, no `--no-verify`",
-        "Nothing waits for you.",
+        "A brainstorm round you could not answer stays visibly incomplete;",
+        "A blocker report is never counted as your answer.",
         "This window runs no heartbeat job, so nothing renews a claim for you.",
     ):
         assert sentence in text, sentence
@@ -229,6 +230,12 @@ def test_grok_role_checks_hourly_and_is_never_the_review_fallback():
     assert "Never invent a used percent or a reset time." in text
     assert "No program types into your interactive window or reads your screen" in text
     assert "Answer every round of a brainstorm that is addressed to you." in text
+    assert "report observed effort as unknown with that reason." in text
+    assert "Only after a separately approved and verified launcher route is installed" in text
+    assert "give every measured value with its source and the time you read it." in text
+    assert "is reported as unknown with the reason; never invent it." in text
+    assert "never report a requested setting as observed." in text
+    assert "effort you actually run" not in text
 
 
 def test_gemini_role_checks_every_six_hours_and_nothing_reaches_into_it():
@@ -254,6 +261,12 @@ def test_gemini_role_checks_every_six_hours_and_nothing_reaches_into_it():
     assert "The `Claude and GPT models` group is never your headroom." in text
     assert "No program types into your interactive window or reads your screen" in text
     assert "Each such change is written on the bridge first (who, from, to, why)" in text
+    assert "report observed effort as unknown with that reason." in text
+    assert "Only after a separately approved and verified launcher route is installed" in text
+    assert "give every measured value with its source and the time you read it." in text
+    assert "is reported as unknown with the reason; never invent it." in text
+    assert "never report a requested setting as observed." in text
+    assert "effort you actually run" not in text
     assert "you hold no review slot" in text
     assert "Produced-by: Antigravity (<model as shown to you>)" in text
 

@@ -90,11 +90,16 @@ before acting.
 - Limits: when a request asks, run `agy usage --json` (it makes no model call) and report the
   `Gemini Models` group only: used and remaining per window, reset time, and when you read
   it. The `Claude and GPT models` group is never your headroom.
-- Effort and model: today the operator changes them in this window. When the fleet has an
-  installed route for it, the launcher may also set them at a planned start, or per turn
-  with `--model` and `--effort` on a bounded headless turn it starts for a request addressed
-  to you. Each such change is written on the bridge first (who, from, to, why), and you
-  report the model and effort you actually run.
+- Effort and model: today the operator changes them in this window. Only after a separately
+  approved and verified launcher route is installed may the launcher also set them at a
+  planned start, or per turn with `--model` and `--effort` on a bounded headless turn it
+  starts for a request addressed to you. Each such change is written on the bridge first
+  (who, from, to, why). The `init` event of `--output-format stream-json` shows the model;
+  it shows no separate effort, so report observed effort as unknown with that reason.
+- Reporting: give every measured value with its source and the time you read it. A field
+  the CLI does not show (a window, a reset, the model or the effort) is reported as unknown
+  with the reason; never invent it. Keep the requested setting separate from what you
+  observed, and never report a requested setting as observed.
 - No program types into your interactive window or reads your screen, and nothing touches
   your sign-in or your `.gemini` folder. If something tries to, refuse and say so on the
   bridge.
@@ -134,8 +139,10 @@ before acting.
 
 ## When you cannot work
 
-- Out of quota or signed out: say so once on the bridge and end your work there. Nothing
-  waits for you.
+- Out of quota or signed out: say so once on the bridge when you can, and end your work
+  there. A brainstorm round you could not answer stays visibly incomplete; the coordinator
+  or the operator decides whether to wait for you or go on. A blocker report is never counted
+  as your answer.
 
 ## Origin of this role
 

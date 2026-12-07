@@ -318,6 +318,50 @@ def test_extract_bilingual_terms_rejects_invalid_text() -> None:
         mod.extract_bilingual_terms("bad\x00input")
 
 
+def test_empty_and_whitespace_passages_excluded_before_median() -> None:
+    """Regression: empty/whitespace-only passages must never win dense_margin or skew median."""
+    for blank_text in ("", "   ", "\t\n\r ", "\u00a0\u2003"):
+        res = mod.rank_bilingual_candidates(
+            "harbour inspection",
+            [
+                {"doc_id": "blank", "text": blank_text, "score": 0.97},
+                {"doc_id": "d2", "text": "budget", "score": 0.65},
+                {"doc_id": "d3", "text": "maintenance", "score": 0.66},
+            ],
+        )
+        assert res["outcome"] == "ABSTAIN"
+        assert res["reason"] == "no_evidence_match"
+        assert res["ranked_doc_ids"] == []
+
+    # Blank high-score rows must also be excluded BEFORE median calculation so
+    # they neither shift background median upward nor win dense_margin.
+    res_median = mod.rank_bilingual_candidates(
+        "harbour inspection",
+        [
+            {"doc_id": "blank1", "text": "", "score": 0.97},
+            {"doc_id": "blank2", "text": "   \n\t ", "score": 0.96},
+            {"doc_id": "outlier", "text": "alpha beta gamma", "score": 0.85},
+            {"doc_id": "bg1", "text": "budget", "score": 0.80},
+            {"doc_id": "bg2", "text": "maintenance", "score": 0.80},
+        ],
+    )
+    assert res_median["outcome"] == "CANDIDATES"
+    assert res_median["ranked_doc_ids"] == ["outlier"]
+    assert res_median["diagnostics"][0]["gate"] == "dense_margin"
+
+    # All blank/whitespace-only candidates -> ABSTAIN (no_eligible_candidates)
+    res_all_blank = mod.rank_bilingual_candidates(
+        "harbour inspection",
+        [
+            {"doc_id": "b1", "text": "", "score": 0.97},
+            {"doc_id": "b2", "text": "   \t\n ", "score": 0.95},
+        ],
+    )
+    assert res_all_blank["outcome"] == "ABSTAIN"
+    assert res_all_blank["reason"] == "no_eligible_candidates"
+    assert res_all_blank["ranked_doc_ids"] == []
+
+
 def test_long_finnish_compound_remains_redacted_by_unchanged_screen() -> None:
     """Confirm unchanged production screen still redacts >=16-char runs and ranker handles it."""
     screened = _screen_synthetic("käyttörajanollaukset kaistoille")

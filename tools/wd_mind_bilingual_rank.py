@@ -336,17 +336,24 @@ def rank_bilingual_candidates(
             if score_val is None:
                 return _response(outcome="REFUSED", reason="invalid_score")
 
-        is_generic = is_generic_flag or (text.strip() == GENERIC_REPLY_TEXT)
+        stripped_text = text.strip()
+        is_empty = not stripped_text
+        is_generic = is_generic_flag or (stripped_text == GENERIC_REPLY_TEXT)
         validated.append({
             "doc_id": doc_id,
             "text": text,
             "score": score_val,
             "superseded": superseded,
+            "is_empty": is_empty,
             "is_generic": is_generic,
         })
 
-    # Filter out explicitly superseded rows and empty generic bound-reply lines.
-    eligible = [c for c in validated if not c["superseded"] and not c["is_generic"]]
+    # Filter out superseded rows, empty/whitespace-only passages, and generic
+    # bound-reply placeholders before checking scores or computing median cosine.
+    eligible = [
+        c for c in validated
+        if not c["superseded"] and not c["is_empty"] and not c["is_generic"]
+    ]
     if not eligible:
         return _response(outcome="ABSTAIN", reason="no_eligible_candidates")
 

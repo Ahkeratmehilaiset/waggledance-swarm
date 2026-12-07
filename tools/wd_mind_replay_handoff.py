@@ -7,11 +7,14 @@ list. Fable's ``index_prefix`` and ``check_citations`` and Tools' ``top_k`` /
 ceilings are three references and 8192 serialized bytes; a caller's budget
 can only be tighter. Duplicate ids are refused.
 
-``ABSTAIN``, ``unknown``, ``unmeasured`` and ``refusal`` stay distinct.
-``no_evidence`` is only an evaluated scope, admissibility, or budget
-mismatch. ``checker_failed`` means a bound checker raised or broke its
-result shape, and the result never includes the error text. A missing
-module is ``missing_route``.
+``ABSTAIN``, ``NO_ANSWER``, ``unknown``, ``unmeasured`` and ``refusal``
+stay distinct. ``no_evidence`` is an evaluated scope, admissibility, or
+budget mismatch, and also malformed caller input. One denied or stale
+citation drops the whole copy. One unknown citation returns ``unknown``.
+An upstream empty route whose budget or scope is missing is
+``missing_route``, not that upstream outcome. ``checker_failed`` means a
+bound checker raised or broke its result shape, and the result never
+includes the error text. A missing module is ``missing_route``.
 
 This module does not read a path, start a Mind owner, or call a provider.
 Production use stays held.
@@ -30,14 +33,19 @@ SERIALIZED_CAP = 8192
 _LANE = re.compile(r"[a-z][a-z0-9-]{0,63}\Z")
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|\+00:00)\Z")
-_ROUTES = {
+_EMPTY_ROUTES = {
     "ABSTAIN": "abstain",
     "abstain": "abstain",
-    "unknown": "unknown",
+    "NO_ANSWER": "no_answer",
+    "no_answer": "no_answer",
+    "UNMEASURED": "unmeasured",
     "unmeasured": "unmeasured",
-    "refusal": "refusal",
+    "REFUSED": "refusal",
     "refused": "refusal",
+    "refusal": "refusal",
+    "unknown": "unknown",
 }
+_CANDIDATE_ROUTES = frozenset(("CANDIDATES", "candidates"))
 
 
 def _lane(value):
@@ -102,10 +110,10 @@ def handoff(citations, index, *, recipient, scope, as_of, top_k, max_bytes, chec
             route=None):
     """Copy admissible source ids, or return one explicit empty outcome.
 
-    ``route`` carries an upstream ``ABSTAIN``, ``unknown``, ``unmeasured`` or
-    ``refusal`` (Tools' ``abstain`` and ``refused`` spellings too). Those
-    outcomes carry no ids. ``check_citations`` is Fable's function and
-    ``index`` is the dict from ``index_prefix``.
+    ``route`` accepts the ranker spellings ``CANDIDATES``, ``ABSTAIN``,
+    ``NO_ANSWER``, ``UNMEASURED`` and ``REFUSED``. ``CANDIDATES`` uses
+    ``check_citations``. The other spellings keep that meaning and carry no
+    ids. Omitting ``route`` still evaluates the citations.
     """
     if top_k is None or max_bytes is None or scope is None:
         return _empty(recipient, "missing_route", top_k, max_bytes)
@@ -113,8 +121,8 @@ def handoff(citations, index, *, recipient, scope, as_of, top_k, max_bytes, chec
             or _lane(recipient) is None or type(scope) is not dict
             or scope.get("recipient_id") != recipient or _authors(scope) is None):
         return _empty(recipient, "no_evidence", top_k, max_bytes)
-    if route is not None:
-        mapped = _ROUTES.get(route) if type(route) is str else None
+    if route is not None and route not in _CANDIDATE_ROUTES:
+        mapped = _EMPTY_ROUTES.get(route) if type(route) is str else None
         if mapped is None or citations is None or type(citations) not in (list, tuple) or len(citations) != 0:
             return _empty(recipient, "no_evidence", top_k, max_bytes)
         return _empty(recipient, mapped, top_k, max_bytes)
@@ -181,7 +189,7 @@ def integrate(prefix, citations, *, recipient, scope, as_of, top_k, max_bytes,
     module stays ``missing_route``. A bound ``index_prefix`` that raises is
     ``checker_failed`` and its message is discarded.
     """
-    if route is not None:
+    if route is not None and route not in _CANDIDATE_ROUTES:
         return handoff(citations, index=None, recipient=recipient, scope=scope, as_of=as_of,
                        top_k=top_k, max_bytes=max_bytes, check_citations=None, route=route)
     if index_prefix is None or check_citations is None:

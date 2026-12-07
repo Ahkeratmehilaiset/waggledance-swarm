@@ -164,8 +164,9 @@ def test_duplicate_ids_are_refused():
 
 
 def test_upstream_empty_outcomes_stay_distinct():
-    for route, outcome in (("ABSTAIN", "abstain"), ("unknown", "unknown"),
-                           ("unmeasured", "unmeasured"), ("refusal", "refusal")):
+    for route, outcome in (("ABSTAIN", "abstain"), ("NO_ANSWER", "no_answer"),
+                           ("UNMEASURED", "unmeasured"), ("REFUSED", "refusal"),
+                           ("unknown", "unknown"), ("unmeasured", "unmeasured")):
         result, seen = _call(citations=[], route=route)
         assert result["outcome"] == outcome
         assert result["source_event_sha256"] == []
@@ -173,6 +174,8 @@ def test_upstream_empty_outcomes_stay_distinct():
     carried, _seen = _call(citations=[DIGEST], route="ABSTAIN")
     assert carried["outcome"] == "no_evidence"
     assert carried["source_event_sha256"] == []
+    bogus, _seen = _call(citations=[], route="MAYBE")
+    assert bogus["outcome"] == "no_evidence"
 
 
 def test_unknown_verdict_is_not_no_evidence():
@@ -220,6 +223,27 @@ def test_integrate_uses_injected_prefix_and_drops_row_text():
     assert result["outcome"] == "candidates"
     assert result["source_event_sha256"] == [DIGEST]
     assert TOKEN not in _dump(result)
+
+
+def test_explicit_candidates_route_uses_the_checker():
+    calls = {"n": 0}
+
+    def check(citations, index, *, as_of, allowed_authors):
+        calls["n"] += 1
+        return _admissible(citations, index, as_of=as_of, allowed_authors=allowed_authors)
+
+    prefix = b"{}\n"
+    result = integrate(prefix, [DIGEST], recipient=RECIPIENT, scope=dict(SCOPE), as_of=AS_OF,
+                       top_k=3, max_bytes=8192, route="CANDIDATES",
+                       index_prefix=lambda raw: {"prefix": raw}, check_citations=check)
+    assert calls["n"] == 1
+    assert result["outcome"] == "candidates"
+    assert result["source_event_sha256"] == [DIGEST]
+    empty = integrate(prefix, [], recipient=RECIPIENT, scope=dict(SCOPE), as_of=AS_OF,
+                      top_k=3, max_bytes=8192, route="CANDIDATES",
+                      index_prefix=lambda raw: {}, check_citations=check)
+    assert empty["outcome"] == "no_evidence"
+    assert empty["source_event_sha256"] == []
 
 
 def test_integrate_abstain_does_not_need_the_fleet():

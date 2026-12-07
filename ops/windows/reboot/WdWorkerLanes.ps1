@@ -291,13 +291,15 @@ function Initialize-WdWorkerInboxCursor {
     )
 
     . (Join-Path $BridgeBin 'BridgeIncrementalReader.ps1')
-    $shared = Join-Path $RuntimeRoot 'shared'
-    $statePath = Join-Path $shared ('monitor_{0}.cursor.json' -f $Agent)
+    # Path.Combine, not Join-Path: Join-Path checks that the drive exists, and the fleet
+    # runtime root is a Windows path that the Linux test run must still accept.
+    $shared = [System.IO.Path]::Combine($RuntimeRoot, 'shared')
+    $statePath = [System.IO.Path]::Combine($shared, ('monitor_{0}.cursor.json' -f $Agent))
     $state = Read-BridgeIncrementalState -StatePath $statePath
     if ($state.status -cne 'MISSING') {
         return [string]$state.status
     }
-    $tail = Read-BridgeEventTail -Path (Join-Path $shared 'events.jsonl') -MaxLines 1
+    $tail = Read-BridgeEventTail -Path ([System.IO.Path]::Combine($shared, 'events.jsonl')) -MaxLines 1
     if ($tail.status -cin @('BLOCKED', 'RETRY') -or $null -eq $tail.candidate_cursor) {
         throw 'worker inbox cursor: the log end is not readable'
     }

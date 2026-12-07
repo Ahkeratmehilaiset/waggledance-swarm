@@ -601,15 +601,16 @@ def test_a_first_start_pins_the_inbox_cursor_before_the_session_is_published(tmp
     # lane's first monitor must not be skipped, so the cursor is pinned before the liveness row.
     package = Package(tmp_path, with_bridge=True)
     fleet = json.loads((REBOOT / "wd-fleet.json").read_text(encoding="utf-8"))
-    shared = fleet["runtime_root"] + "\shared"
-    state = shared + "\monitor_" + GROK + ".cursor.json"
+    # The launcher joins with the platform separator (Path.Combine), like os.path.join here.
+    shared = os.path.join(fleet["runtime_root"], "shared")
+    state = os.path.join(shared, "monitor_" + GROK + ".cursor.json")
     report = run(shell, package, BRIDGE, extra_env={"FAKE_CURSOR_STATUS": status})
     assert report["error"] is None
     cursor_calls = [call for call in report["calls"] if call[0] in ("cursor-read", "log-end", "cursor-pin")]
     if pinned:
         assert cursor_calls == [
             ["cursor-read", state],
-            ["log-end", shared + "\events.jsonl", "1"],
+            ["log-end", os.path.join(shared, "events.jsonl"), "1"],
             ["cursor-pin", state, "end-cursor", "session-published=False", "agent_inbox"],
         ]
     else:

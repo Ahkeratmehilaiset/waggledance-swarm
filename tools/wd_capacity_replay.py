@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import pairwise
@@ -36,6 +37,12 @@ WINDOW_MINUTES = {"five_hour": 300, "seven_day": 10080}
 DEFAULT_MAX_AGE = timedelta(minutes=15)
 WEEKLY_REVIEW_RESERVE = 15.0
 RAMP_ORDER = ("normal", "filler-only", "start-nothing")
+FLOOR_DUTIES = frozenset({
+    "bound_reply_to_me", "veto_scan", "retract_own_veto", "rco_row_class_a",
+    "merge_tree_check", "operator_words", "safe_handoff",
+})
+HOLD_SAFE_DUTIES = frozenset({"veto_scan", "retract_own_veto"})
+OPTIONAL_DUTIES = frozenset({"optional_work", "filler_work"})
 
 
 def _text(value: object, name: str) -> str:
@@ -152,6 +159,14 @@ def _history_issues(samples: list[Sample]) -> set[str]:
     return issues
 
 
+def _ramp(allocatable: float | None, remaining: timedelta, duration: timedelta) -> str:
+    if allocatable is None or allocatable == 0 or remaining <= timedelta(minutes=20):
+        return "start-nothing"
+    if remaining <= duration / 4:
+        return "filler-only"
+    return "normal"
+
+
 def _window(
     samples: list[Sample], reservation: Reservation | None, as_of: datetime,
     unverified_family_binding: bool,
@@ -188,12 +203,6 @@ def _window(
     # The label is a time policy. Eligibility additionally requires the
     # numerical allocatable budget, and unknown budgets always stop admission.
     allocatable = None if issues else max(0.0, nominal - reserve)
-    if allocatable is None or allocatable == 0 or remaining_time <= timedelta(minutes=20):
-        ramp = "start-nothing"
-    elif remaining_time <= latest.duration / 4:
-        ramp = "filler-only"
-    else:
-        ramp = "normal"
     return {
         "window": latest.key.window,
         "duration_minutes": latest.duration // timedelta(minutes=1),
@@ -205,9 +214,122 @@ def _window(
         "review_and_renewal_percent": review_and_renewal,
         "in_flight_percent": in_flight,
         "reserve_percent": reserve,
-        "ramp": ramp,
+        "ramp": _ramp(allocatable, remaining_time, latest.duration),
         "issues": sorted(issues),
     }
+
+
+def classify_duty(
+    item: Mapping[str, Any], lane: str, *,
+    recognized_rcos: Collection[str] = (), local_action: bool = False,
+) -> str | None:
+    """Classify a canonical event or a trusted lane-local action for offline replay.
+
+    The caller supplies canonical events after existing Bridge verification. Only
+    set local_action for an action constructed by the lane's own code path.
+    """
+    if local_action:
+        action = item.get("action")
+        if action == "veto_scan":
+            return "veto_scan"
+        if action == "retract_own_veto":
+            prior = item.get("prior_decision")
+            if isinstance(prior, Mapping) and prior.get("agent") == lane:
+                return "retract_own_veto"
+        if action == "rco_row" and item.get("class") == "a" and lane in recognized_rcos:
+            return "rco_row_class_a"
+        if action == "merge_tree_check":
+            passed_by = item.get("passed_by")
+            if isinstance(passed_by, list) and lane in passed_by:
+                return "merge_tree_check"
+        return None
+
+    targets = item.get("to")
+    if not isinstance(targets, str) or lane not in (name.strip() for name in targets.split(",")):
+        return None
+    if item.get("agent") == "operator":
+        return "operator_words"
+    request_id = item.get("request_id")
+    responders = item.get("expected_responders")
+    if (item.get("status") == "requested" and isinstance(request_id, str) and request_id.strip()
+            and isinstance(responders, Mapping) and lane in responders):
+        return "bound_reply_to_me"
+    return None
+
+
+def _replayed_window_scope(window: dict, as_of: datetime) -> str | None:
+    if window.get("issues") != [] or window.get("ramp") not in RAMP_ORDER:
+        return None
+    try:
+        observed = _instant(window.get("observed_at"), "observed_at")
+        reset = _instant(window.get("reset_at"), "reset_at")
+        nominal = _percent(window.get("nominal_remaining_percent"), "nominal_remaining_percent")
+        allocatable = _percent(window.get("verified_allocatable_percent"), "verified_allocatable_percent")
+    except ValueError:
+        return None
+    minutes = window.get("duration_minutes")
+    if type(minutes) is not int or not 1 <= minutes <= 525600:
+        return None
+    duration = timedelta(minutes=minutes)
+    if (not timedelta(0) <= as_of - observed <= DEFAULT_MAX_AGE
+            or reset <= as_of or not timedelta(0) < reset - observed <= duration
+            or allocatable > nominal):
+        return None
+    if nominal == 0:
+        return "exhausted"
+    return max(window["ramp"], _ramp(allocatable, reset - as_of, duration), key=RAMP_ORDER.index)
+
+
+def _replayed_pool_scope(pool_report: object, lane_pool: str | None, as_of: datetime) -> str | None:
+    if not isinstance(pool_report, dict) or not lane_pool or pool_report.get("pool") != lane_pool:
+        return None
+    try:
+        windows = _array(pool_report, "windows", required=True)
+    except ValueError:
+        return None
+    scopes = [_replayed_window_scope(window, as_of) for window in windows]
+    if "exhausted" in scopes:
+        return "exhausted"
+    ramp = pool_report.get("ramp")
+    if ramp not in RAMP_ORDER or not scopes or None in scopes:
+        return None
+    try:
+        nominal = _percent(pool_report.get("nominal_remaining_percent"), "nominal_remaining_percent")
+        allocatable = _percent(pool_report.get("verified_allocatable_percent"), "verified_allocatable_percent")
+    except ValueError:
+        return None
+    if nominal == 0 or allocatable > nominal:
+        return None
+    if allocatable == 0:
+        return "start-nothing"
+    return max(ramp, *scopes, key=RAMP_ORDER.index)
+
+
+def admission(
+    pool_report: object, duty: str, controls: Mapping[str, bool], *,
+    lane_pool: str | None, as_of: datetime,
+) -> dict[str, Any]:
+    """Report quota eligibility for a replay fixture. Existing authorization still applies."""
+    if not isinstance(duty, str) or duty not in FLOOR_DUTIES | OPTIONAL_DUTIES:
+        raise ValueError("unknown capacity duty")
+    if not isinstance(as_of, datetime) or as_of.utcoffset() is None:
+        raise ValueError("as_of must be a datetime with a timezone offset")
+    if any(type(controls.get(name)) is not bool for name in ("provider_refusal", "hold")):
+        raise ValueError("provider_refusal and hold controls must be booleans")
+    if controls["provider_refusal"]:
+        return {"eligible": False, "scope": "start-nothing", "reason": "provider_refusal"}
+    if controls["hold"] and duty not in HOLD_SAFE_DUTIES:
+        return {"eligible": False, "scope": "start-nothing", "reason": "hold"}
+
+    ramp = _replayed_pool_scope(pool_report, lane_pool, as_of)
+    if ramp == "exhausted":
+        return {"eligible": False, "scope": "start-nothing", "reason": "real_exhaustion"}
+    if duty in FLOOR_DUTIES:
+        return {"eligible": True, "scope": "floor", "reason": "quota_unknown" if ramp is None else "ok"}
+    if ramp is None:
+        return {"eligible": False, "scope": "start-nothing", "reason": "quota_unknown"}
+    eligible = ramp == "normal" or (ramp == "filler-only" and duty == "filler_work")
+    return {"eligible": eligible, "scope": ramp, "reason": "ok" if eligible else "ramp"}
 
 
 def replay(fixture: dict) -> dict[str, Any]:

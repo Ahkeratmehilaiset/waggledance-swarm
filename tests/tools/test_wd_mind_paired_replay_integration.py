@@ -160,6 +160,7 @@ def test_blinded_harbour_decisions(tmp_path, scenario):
     assert score["delivery_budget"] == {"unit": "utf8_evidence_context_bytes", "max_bytes": 1024}
     assert direct["delivery_byte_basis_counts"] == {"verified": 3, "declared_only": 0, "no_record": 0}
     assert (direct["source_hit"], direct["source_denominator"]) == (2, 2)
+    assert direct["wrong_but_cited"] == 1
     passing_answers = 0 if with_denied_citations else 1
     assert direct["inadmissible_citations"] == (2 if with_denied_citations else 0)
     assert (direct["strict_pass"], direct["strict_denominator"]) == (passing_answers, 2)
@@ -177,6 +178,16 @@ def test_blinded_harbour_decisions(tmp_path, scenario):
         assert ranked_case["source_precision_denominator"] == 3
         assert ranked_case["inadmissible_citations"] == 1
         assert ranked_case["strict_pass"] is None
+        mixed = score["arms"]["mind"]
+        assert (mixed["strict_eligible"], mixed["strict_graded"], mixed["strict_ungraded"]) == (2, 1, 1)
+        assert mixed["strict_graded_pass"] == 0
+        assert score["source_pairwise"]["direct_vs_mind"] == {
+            "pairs": 2, "candidate_wins": 0, "direct_wins": 1, "ties": 1,
+        }
+        assert score["strict_pairwise_coverage"]["direct_vs_mind"] == {
+            "eligible_pairs": 2, "graded_pairs": 1, "ungraded_pairs": 1,
+            "candidate_wins": 0, "direct_wins": 0, "ties": 1,
+        }
     for arm in (("combined",) if mixed_ranking else ("mind", "combined")):
         unmeasured = score["arms"][arm]
         assert unmeasured["status"] == "unmeasured"

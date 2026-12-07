@@ -83,7 +83,9 @@ Each planned case in an expected arm stays in its answerable source denominator 
 - An explicit correction can supersede an earlier decision. Other participants may send independent answers under the same task. Check the recipient's access again before handing over evidence.
 - Report Finnish and English results separately, with denominators and paired gains and losses. Label timings from recorded or synthetic fixtures as such.
 
-The scorer's paired wins and losses compare strictly graded answers. A recorded arm that returns only candidate references has a source-hit count and an unknown strict result. A comparison of paired source hits, or a decision about using that arm in a pilot, needs additional evidence. The scorer also excludes citations marked stale at the manifest cutoff. For a question about an earlier state, choose the cutoff for the state the question asks about.
+Read `source_pairwise` for answerable cases where the candidate arm gained or lost an admissible source hit relative to direct reading. Read `wrong_but_cited` for answers graded incorrect despite citing an admissible gold source. A candidates-only row can earn a source hit while its strict answer result is unknown.
+
+For incomplete strict grading, report `strict_graded_pass` with `strict_graded`, `strict_ungraded` and the full `strict_eligible` denominator. Divide observed passes by all eligible cases for a conservative rate, and give the number still ungraded. The legacy `strict_pass` and `pairwise` totals require complete grading. `strict_pairwise_coverage` reports wins, losses and ties for the pairs with known results alongside eligible and ungraded pair counts. The scorer excludes citations marked stale at the manifest cutoff. For a question about an earlier state, choose the cutoff for the state the question asks about.
 
 Keep the optional bilingual arm unmeasured until its document frequencies come from the frozen source prefix and its thresholds have been calibrated on separate development data. Record its tuning fingerprint before independent authors create the evaluation questions. The implementation defaults are uncalibrated.
 

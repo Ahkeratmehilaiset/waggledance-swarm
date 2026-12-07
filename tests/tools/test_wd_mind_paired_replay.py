@@ -206,6 +206,8 @@ def test_paired_arms_keep_nonresponse_refusal_timeout_and_replay_timing_distinct
     result = score(paths)
     assert result["arms"]["mind"]["outcomes"] == {"refused": 1, "timeout": 1, "nonresponse": 1}
     assert result["arms"]["mind"]["strict_denominator"] == 2
+    assert result["arms"]["mind"]["strict_graded"] == 2
+    assert result["arms"]["mind"]["strict_ungraded"] == 0
     assert result["arms"]["mind"]["p95_ms"] == 80
     assert result["arms"]["combined"]["p95_ms"] == 10
     assert result["pairwise"]["direct_vs_combined"] == {
@@ -253,6 +255,85 @@ def test_candidates_report_source_metrics_without_imputing_answer_quality(tmp_pa
     assert direct["strict_pass"] is None
     assert direct["strict_denominator"] is None
     assert direct["source_hit"] == 2
+    assert direct["strict_graded_pass"] == 1
+    assert direct["strict_ungraded"] == 1
+
+
+def test_paired_candidate_source_hits_report_gains_and_losses(tmp_path):
+    paths, manifest, runs, (_, reason, restricted, _) = example(tmp_path)
+    manifest["arms"]["mind"] = "expected"
+    paths["manifest.json"].write_bytes(replay.json_bytes(manifest))
+    runs[1] = make_run("q2", "direct", "timeout")
+    runs += [
+        make_run("q1", "mind", "candidates", refs=[reason]),
+        make_run("q2", "mind", "candidates", refs=[reason, restricted]),
+    ]
+    write_jsonl(paths["runs.jsonl"], runs)
+    prepare(paths)
+    grade(paths)
+
+    result = score(paths)
+    assert result["source_pairwise"]["direct_vs_mind"] == {
+        "pairs": 2, "candidate_wins": 1, "direct_wins": 1, "ties": 0}
+    assert result["source_pairwise"]["direct_vs_combined"] is None
+    assert result["pairwise"]["direct_vs_mind"] is None
+    state_pair = result["strata"]["need"]["state"]["source_pairwise"]["direct_vs_mind"]
+    assert state_pair == {"pairs": 1, "candidate_wins": 0, "direct_wins": 1, "ties": 0}
+
+
+def test_wrong_but_cited_requires_a_wrong_grade_and_admissible_gold_source(tmp_path):
+    paths, manifest, runs, (_, reason, restricted, _) = example(tmp_path)
+    manifest["arms"]["mind"] = "expected"
+    paths["manifest.json"].write_bytes(replay.json_bytes(manifest))
+    runs += [
+        make_run("q1", "mind", "answered", "Rain", [reason]),
+        make_run("q2", "mind", "answered", "Rain", [restricted]),
+    ]
+    write_jsonl(paths["runs.jsonl"], runs)
+    prepare(paths)
+    grade(paths)
+
+    result = score(paths)
+    assert result["arms"]["direct"]["wrong_but_cited"] == 1
+    assert result["arms"]["mind"]["wrong_but_cited"] == 0
+    assert result["arms"]["combined"]["wrong_but_cited"] is None
+    assert result["strata"]["need"]["recall"]["arms"]["direct"]["wrong_but_cited"] == 1
+
+
+def test_partial_strict_grades_preserve_passes_and_eligible_denominators(tmp_path):
+    paths, manifest, runs, (window, reason, _, _) = example(tmp_path)
+    manifest["arms"]["mind"] = "expected"
+    paths["manifest.json"].write_bytes(replay.json_bytes(manifest))
+    runs += [
+        make_run("q1", "mind", "answered", "Noon", [window]),
+        make_run("q2", "mind", "answered", "Gauge calibration", [reason]),
+    ]
+    write_jsonl(paths["runs.jsonl"], runs)
+    prepare(paths)
+    grade(paths)
+    ungraded_id = next(row["trial_id"] for row in read_jsonl(paths["prepared"] / "grading.jsonl")
+                       if row["answer"] == "Rain")
+    write_jsonl(paths["grades.jsonl"], [row for row in read_jsonl(paths["grades.jsonl"])
+                                      if row["trial_id"] != ungraded_id])
+
+    result = score(paths)
+    direct = result["arms"]["direct"]
+    assert direct["strict_pass"] is None and direct["strict_denominator"] is None
+    assert direct["strict_eligible"] == 2
+    assert direct["strict_graded"] == 1
+    assert direct["strict_ungraded"] == 1
+    assert direct["strict_graded_pass"] == 1
+    assert direct["wrong_but_cited"] == 0
+    assert result["arms"]["combined"]["strict_eligible"] is None
+    assert result["arms"]["combined"]["strict_graded_pass"] is None
+
+    assert result["pairwise"]["direct_vs_mind"] is None
+    assert result["strict_pairwise_coverage"]["direct_vs_mind"] == {
+        "eligible_pairs": 2, "graded_pairs": 1, "ungraded_pairs": 1,
+        "candidate_wins": 0, "direct_wins": 0, "ties": 1}
+    assert result["strict_pairwise_coverage"]["direct_vs_combined"] is None
+    assert result["strata"]["need"]["recall"]["arms"]["direct"]["strict_graded"] == 0
+    assert result["strata"]["need"]["recall"]["arms"]["direct"]["strict_ungraded"] == 1
 
 
 @pytest.mark.parametrize(("field", "value", "error"), [

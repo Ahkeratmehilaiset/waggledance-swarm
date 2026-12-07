@@ -26,6 +26,16 @@ the replay does not observe delivery to an answer stage.
 Use synthetic fixtures in Git. These commands do not call a live reader or
 retrieve answers. An optional private manifest blind_seed fixes or salts
 trial IDs. The grader returns trial_id and answer_atoms_ok (boolean or null).
+
+Score v1 includes source_pairwise for answerable cases across measured arms
+and wrong_but_cited for wrong answers citing an admissible gold source.
+The original strict totals and pairwise results are available on fully
+graded cohorts. The strict_eligible, strict_graded, strict_ungraded and
+strict_graded_pass counts expose partial results, and strict_pairwise_coverage
+does the same for pairs. Explicit non-answer failures, including missing
+runs on expected arms, are determinate strict failures. Candidate-only runs
+and answers without grades are undetermined. Use the eligible denominator
+with observed passes for a conservative rate across the planned cohort.
 """
 
 from __future__ import annotations
@@ -308,8 +318,8 @@ def load_grades_and_labels(replay, prepared, labels_path, grades_path):
 
 def evaluate(replay, case_id, arm, observed, label, grades):
     if replay.manifest["arms"][arm] == "unmeasured":
-        return {"outcome": "unmeasured", "strict": None, "source_hit": None, "relevant": 0, "citations": 0,
-                "invalid": 0, "elapsed": None, "delivery_basis": "no_record"}
+        return {"outcome": "unmeasured", "strict": None, "source_hit": None, "wrong_but_cited": None,
+                "relevant": 0, "citations": 0, "invalid": 0, "elapsed": None, "delivery_basis": "no_record"}
 
     identity, run, basis = observed.get((case_id, arm), (None, {"outcome": "nonresponse"}, "no_record"))
     refs = run.get("source_event_sha256", [])
@@ -325,6 +335,7 @@ def evaluate(replay, case_id, arm, observed, label, grades):
     elif outcome == "answered":
         strict = hit and atom_grade and invalid == 0
     return {"outcome": outcome, "strict": strict, "source_hit": hit, "relevant": relevant,
+            "wrong_but_cited": outcome == "answered" and atom_grade is False and hit,
             "citations": len(refs), "invalid": invalid, "delivery_basis": basis,
             "elapsed": run.get("elapsed_ms") if run.get("timing_kind") == "measured" else None}
 
@@ -334,7 +345,9 @@ def summarize(arm_rows, labels, case_ids, measured):
     negatives = [arm_rows[key] for key in case_ids if labels[key]["expected"] == "abstain"]
     rows = positives + negatives
     outcomes = dict(Counter(row["outcome"] for row in rows))
-    strict_known = measured and all(row["strict"] is not None for row in positives)
+    strict_graded = [row["strict"] for row in positives if row["strict"] is not None]
+    strict_ungraded = len(positives) - len(strict_graded)
+    strict_known = measured and strict_ungraded == 0
     elapsed = sorted(row["elapsed"] for row in rows if row["elapsed"] is not None)
     citations = sum(row["citations"] for row in rows)
     evidence_counts = Counter(row["delivery_basis"] for row in rows)
@@ -348,8 +361,13 @@ def summarize(arm_rows, labels, case_ids, measured):
         "delivery_byte_basis_counts": {
             basis: evidence_counts[basis] for basis in ("verified", "declared_only", "no_record")
         },
-        "strict_pass": sum(row["strict"] for row in positives) if strict_known else None,
+        "strict_pass": sum(strict_graded) if strict_known else None,
         "strict_denominator": len(positives) if strict_known else None,
+        "strict_eligible": len(positives) if measured else None,
+        "strict_graded": len(strict_graded) if measured else None,
+        "strict_ungraded": strict_ungraded if measured else None,
+        "strict_graded_pass": sum(strict_graded) if measured else None,
+        "wrong_but_cited": sum(row["wrong_but_cited"] for row in positives) if measured else None,
         "source_hit": sum(row["source_hit"] for row in positives) if measured else None,
         "source_denominator": len(positives) if measured else None,
         "source_precision_numerator": sum(row["relevant"] for row in rows) if measured else None,
@@ -365,15 +383,24 @@ def summarize(arm_rows, labels, case_ids, measured):
     }
 
 
-def paired(direct, other, labels, case_ids):
-    pairs = [(direct[key]["strict"], other[key]["strict"]) for key in case_ids
-             if labels[key]["expected"] == "answer"]
-    if not pairs or any(None in pair for pair in pairs):
+def complete_pair_counts(coverage):
+    if coverage is None or not coverage["graded_pairs"] or coverage["ungraded_pairs"]:
         return None
-    wins = pairs.count((False, True))
-    losses = pairs.count((True, False))
-    return {"pairs": len(pairs), "candidate_wins": wins, "direct_wins": losses,
-            "ties": len(pairs) - wins - losses}
+    return {"pairs": coverage["graded_pairs"], "candidate_wins": coverage["candidate_wins"],
+            "direct_wins": coverage["direct_wins"], "ties": coverage["ties"]}
+
+
+def paired(direct, other, labels, case_ids, *, metric="strict", include_coverage=False):
+    pairs = [(direct[key][metric], other[key][metric]) for key in case_ids
+             if labels[key]["expected"] == "answer"]
+    graded = [pair for pair in pairs if None not in pair]
+    wins = graded.count((False, True))
+    losses = graded.count((True, False))
+    coverage = {
+        "eligible_pairs": len(pairs), "graded_pairs": len(graded), "ungraded_pairs": len(pairs) - len(graded),
+        "candidate_wins": wins, "direct_wins": losses, "ties": len(graded) - wins - losses,
+    }
+    return coverage if include_coverage else complete_pair_counts(coverage)
 
 
 def score(manifest, prepared, labels_path, grades_path, out):
@@ -386,11 +413,23 @@ def score(manifest, prepared, labels_path, grades_path, out):
     }
 
     def cohort(case_ids):
+        strict_coverage, source_pairwise = {}, {}
+        for arm, rows in evaluations.items():
+            if arm == "direct":
+                continue
+            comparison = f"direct_vs_{arm}"
+            strict_coverage[comparison] = source_pairwise[comparison] = None
+            if arms[arm] == "expected":
+                strict_coverage[comparison] = paired(evaluations["direct"], rows, labels, case_ids,
+                                                     include_coverage=True)
+                source_pairwise[comparison] = paired(evaluations["direct"], rows, labels, case_ids,
+                                                      metric="source_hit")
         return {
             "arms": {arm: summarize(rows, labels, case_ids, arms[arm] == "expected")
                      for arm, rows in evaluations.items()},
-            "pairwise": {f"direct_vs_{arm}": paired(evaluations["direct"], evaluations[arm], labels, case_ids)
-                         for arm in arms if arm != "direct"},
+            "pairwise": {name: complete_pair_counts(coverage) for name, coverage in strict_coverage.items()},
+            "source_pairwise": source_pairwise,
+            "strict_pairwise_coverage": strict_coverage,
         }
 
     strata = {}

@@ -24,6 +24,8 @@ from datetime import datetime, timedelta, timezone
 import json
 import math
 import subprocess
+import threading
+import time
 from typing import Any, Callable
 
 PROVIDER = "gemini"
@@ -32,6 +34,7 @@ STREAM_INIT_SOURCE = "agy:stream_json_init"
 GEMINI_GROUP_NAME = "Gemini Models"
 
 MAX_PAYLOAD_BYTES = 256 * 1024
+READ_CHUNK_BYTES = 8192
 MAX_STREAM_LINES = 4096
 MAX_TIMEOUT_SECONDS = 60.0
 
@@ -97,7 +100,11 @@ def _parse_iso_utc(value: Any) -> datetime | None:
 
 
 def _is_finite_number(value: Any) -> bool:
-    return type(value) in (int, float) and math.isfinite(value)
+    if type(value) is int:
+        return True
+    if type(value) is float:
+        return math.isfinite(value)
+    return False
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -134,23 +141,31 @@ def _failed_usage(received_at_iso: str, reason: str, *, ignored_groups: list[str
     }
 
 
-def _has_zero_turn_and_tokens(payload: dict[str, Any]) -> bool:
-    """Hard guard: reject any output that indicates a model turn ran."""
-    num_turns = payload.get("num_turns")
-    if type(num_turns) is not int or num_turns != 0:
-        return False
+def _check_zero_turn_and_tokens(payload: dict[str, Any]) -> str | None:
+    """Hard guard: reject unrecognized usage format or any non-zero model turn."""
+    if "num_turns" not in payload:
+        return "usage_format_unrecognized"
+    num_turns = payload["num_turns"]
+    if type(num_turns) is not int:
+        return "usage_format_unrecognized"
+    if num_turns != 0:
+        return "unexpected_model_turn"
     usage = payload.get("usage")
-    if type(usage) is not dict:
-        return False
-    total = usage.get("total_tokens")
-    if type(total) is not int or total != 0:
-        return False
+    if type(usage) is not dict or "total_tokens" not in usage:
+        return "usage_format_unrecognized"
+    total = usage["total_tokens"]
+    if type(total) is not int:
+        return "usage_format_unrecognized"
+    if total != 0:
+        return "unexpected_model_turn"
     for field in _USAGE_TOKEN_FIELDS:
         if field in usage:
             val = usage[field]
-            if type(val) is not int or val != 0:
-                return False
-    return True
+            if type(val) is not int:
+                return "usage_format_unrecognized"
+            if val != 0:
+                return "unexpected_model_turn"
+    return None
 
 
 def _normalize_bucket(bucket: Any, received_at_iso: str) -> tuple[str | None, dict[str, Any] | None, str | None]:
@@ -182,7 +197,7 @@ def _normalize_bucket(bucket: Any, received_at_iso: str) -> tuple[str | None, di
         }, None
 
     frac = bucket.get("remaining_fraction")
-    if not _is_finite_number(frac) or not (0.0 <= float(frac) <= 1.0):
+    if not _is_finite_number(frac) or not (0 <= frac <= 1):
         return bucket_id, {
             "limit_id": PROVIDER,
             "name": name,
@@ -283,8 +298,9 @@ def normalize_usage(payload: dict[str, Any], *, received_at: datetime) -> dict[s
         return _failed_usage(received_at_iso, "invalid_usage_payload")
     if payload.get("status") != "SUCCESS":
         return _failed_usage(received_at_iso, "usage_status_not_success")
-    if not _has_zero_turn_and_tokens(payload):
-        return _failed_usage(received_at_iso, "unexpected_model_turn")
+    turn_err = _check_zero_turn_and_tokens(payload)
+    if turn_err is not None:
+        return _failed_usage(received_at_iso, turn_err)
 
     command = payload.get("command")
     if type(command) is not dict or command.get("name") != "usage":
@@ -404,54 +420,143 @@ def parse_agy_usage_bytes(
     return normalize_usage(decoded, received_at=received_utc)
 
 
+def _kill_and_reap(proc: Any) -> None:
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def collect_gemini_usage(
     *,
     agy_executable: str,
     timeout_seconds: float = 20.0,
+    max_bytes: int = MAX_PAYLOAD_BYTES,
     clock: Callable[[], datetime] | None = None,
-    runner: Callable[..., Any] | None = None,
+    popen: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run read-only ``[agy_executable, 'usage', '--json']`` and normalize output.
 
-    Zero model calls, no shell, no credential or ``.gemini`` file reads, and no
-    raw stderr disclosure on failure.
+    Enforces a streaming byte cap (reads at most ``max_bytes + 1`` bytes in
+    chunks, killing the child immediately if exceeded), discards stderr to
+    ``DEVNULL``, closes stdin, uses ``shell=False``, makes zero model calls,
+    and reads no credentials or ``.gemini`` files.
     """
     if type(agy_executable) is not str or not agy_executable.strip() or "\x00" in agy_executable:
         raise ValueError("agy_executable must be a non-empty string without NUL bytes")
-    if not _is_finite_number(timeout_seconds) or not (0.0 < float(timeout_seconds) <= MAX_TIMEOUT_SECONDS):
+    if not _is_finite_number(timeout_seconds) or not (0 < timeout_seconds <= MAX_TIMEOUT_SECONDS):
         raise ValueError("timeout_seconds must be a finite number in (0, 60]")
+    if type(max_bytes) is not int or max_bytes <= 0 or max_bytes > MAX_PAYLOAD_BYTES:
+        raise ValueError("max_bytes must be a positive integer within MAX_PAYLOAD_BYTES")
+
+    timeout_f = float(timeout_seconds)
 
     def _now() -> datetime:
         return _aware_utc(datetime.now(timezone.utc) if clock is None else clock())
 
-    exec_fn = subprocess.run if runner is None else runner
+    popen_fn = subprocess.Popen if popen is None else popen
     try:
-        completed = exec_fn(
+        proc = popen_fn(
             [agy_executable, "usage", "--json"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             shell=False,
-            timeout=float(timeout_seconds),
-            check=False,
         )
     except FileNotFoundError:
         return _failed_usage(_format_utc(_now()), "agy_not_found")
-    except subprocess.TimeoutExpired:
-        return _failed_usage(_format_utc(_now()), "agy_timeout")
     except OSError:
         return _failed_usage(_format_utc(_now()), "agy_exec_error")
 
+    stdout_pipe = getattr(proc, "stdout", None)
+    if stdout_pipe is None:
+        _kill_and_reap(proc)
+        return _failed_usage(_format_utc(_now()), "agy_exec_error")
+
+    limit_plus_one = max_bytes + 1
+    chunks: list[bytes] = []
+    state = {"exceeded": False, "read_error": False}
+
+    def _reader() -> None:
+        total = 0
+        try:
+            while True:
+                want = min(READ_CHUNK_BYTES, limit_plus_one - total)
+                if want <= 0:
+                    state["exceeded"] = True
+                    break
+                chunk = stdout_pipe.read(want)
+                if not chunk:
+                    break
+                if not isinstance(chunk, (bytes, bytearray)):
+                    state["read_error"] = True
+                    break
+                chunk_bytes = bytes(chunk)
+                total += len(chunk_bytes)
+                if total > max_bytes:
+                    state["exceeded"] = True
+                    break
+                chunks.append(chunk_bytes)
+        except OSError:
+            state["read_error"] = True
+        finally:
+            try:
+                stdout_pipe.close()
+            except OSError:
+                pass
+
+    deadline = time.monotonic() + timeout_f
+    reader_thread = threading.Thread(target=_reader, daemon=True)
+    reader_thread.start()
+    try:
+        reader_thread.join(timeout=timeout_f)
+        if reader_thread.is_alive():
+            _kill_and_reap(proc)
+            try:
+                stdout_pipe.close()
+            except OSError:
+                pass
+            reader_thread.join(timeout=1.0)
+            return _failed_usage(_format_utc(_now()), "agy_timeout")
+
+        if state["exceeded"]:
+            _kill_and_reap(proc)
+            return _failed_usage(_format_utc(_now()), "payload_too_large")
+
+        if state["read_error"]:
+            _kill_and_reap(proc)
+            return _failed_usage(_format_utc(_now()), "agy_exec_error")
+
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            returncode = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _kill_and_reap(proc)
+            return _failed_usage(_format_utc(_now()), "agy_timeout")
+        except OSError:
+            _kill_and_reap(proc)
+            return _failed_usage(_format_utc(_now()), "agy_exec_error")
+    finally:
+        try:
+            stdout_pipe.close()
+        except OSError:
+            pass
+        try:
+            if proc.poll() is None:
+                _kill_and_reap(proc)
+        except OSError:
+            pass
+
     received_utc = _now()
     received_at_iso = _format_utc(received_utc)
-    returncode = getattr(completed, "returncode", None)
     if type(returncode) is not int or returncode != 0:
         return _failed_usage(received_at_iso, "agy_nonzero_exit")
 
-    stdout = getattr(completed, "stdout", b"")
-    if isinstance(stdout, str):
-        stdout = stdout.encode("utf-8", errors="strict")
-    return parse_agy_usage_bytes(stdout, received_at=received_utc)
+    return parse_agy_usage_bytes(b"".join(chunks), received_at=received_utc, max_bytes=max_bytes)
 
 
 def _profile_result(

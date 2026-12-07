@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import io
 import json
 from pathlib import Path
 import subprocess
-from types import SimpleNamespace
+import threading
 
 import pytest
 
@@ -154,6 +155,16 @@ def test_reject_nonzero_turns_or_tokens_guard() -> None:
     assert res_sub["reason"] == "unexpected_model_turn"
 
 
+def test_missing_num_turns_or_usage_returns_format_unrecognized() -> None:
+    res_no_turns = normalize_usage({"status": "SUCCESS"}, received_at=RECEIVED_AT)
+    assert res_no_turns["windows"] == []
+    assert res_no_turns["reason"] == "usage_format_unrecognized"
+
+    res_no_usage = normalize_usage({"status": "SUCCESS", "num_turns": 0}, received_at=RECEIVED_AT)
+    assert res_no_usage["windows"] == []
+    assert res_no_usage["reason"] == "usage_format_unrecognized"
+
+
 def test_reject_duplicate_json_keys_and_oversized_payload() -> None:
     dup_bytes = b'{"status":"SUCCESS","status":"SUCCESS","num_turns":0,"usage":{"total_tokens":0}}'
     dup_res = parse_agy_usage_bytes(dup_bytes, received_at=RECEIVED_AT)
@@ -194,6 +205,25 @@ def test_invalid_fraction_or_nan_or_bool_fails_closed() -> None:
         assert res["reason"] == "window_validation_incomplete"
 
 
+def test_huge_json_integer_fraction_returns_invalid_without_overflow() -> None:
+    for huge_int in (10**400, -(10**400)):
+        payload = json.loads(_fixture_bytes("usage_live_20261207.json"))
+        payload["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = huge_int
+        raw_bytes = json.dumps(payload).encode("utf-8")
+
+        res_bytes = parse_agy_usage_bytes(raw_bytes, received_at=RECEIVED_AT)
+        by_name = {w["name"]: w for w in res_bytes["windows"]}
+        assert by_name["seven_day"]["state"] == "unknown"
+        assert by_name["seven_day"]["freshness"] == "unknown"
+        assert by_name["seven_day"]["used_percent"] is None
+        assert by_name["seven_day"]["remaining_percent"] is None
+        assert by_name["seven_day"]["reason"] == "invalid_remaining_fraction"
+        assert res_bytes["reason"] == "window_validation_incomplete"
+
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        collect_gemini_usage(agy_executable="agy.exe", timeout_seconds=10**400)
+
+
 def test_provider_observed_at_never_fabricated() -> None:
     for fixture_name in ("usage_live_20261207.json", "usage_epoch_inactive.json"):
         res = parse_agy_usage_bytes(_fixture_bytes(fixture_name), received_at=RECEIVED_AT)
@@ -208,61 +238,153 @@ def test_provider_observed_at_never_fabricated() -> None:
         normalize_usage(payload, received_at=datetime(2026, 12, 7, 8, 40, 5))
 
 
+class _CountingStream:
+    """Fake stdout stream that tracks total bytes read without pre-allocating huge buffers."""
+
+    def __init__(self, total_available: int, byte: bytes = b"x") -> None:
+        self.total_available = total_available
+        self.byte = byte
+        self.bytes_read = 0
+        self.closed = False
+
+    def read(self, size: int = -1) -> bytes:
+        if self.closed or self.bytes_read >= self.total_available:
+            return b""
+        remaining = self.total_available - self.bytes_read
+        n = remaining if size < 0 else min(size, remaining)
+        self.bytes_read += n
+        return self.byte * n
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _BlockingStream:
+    """Fake stdout stream that blocks until closed or killed (simulates hung child)."""
+
+    def __init__(self) -> None:
+        self._unblock = threading.Event()
+        self.closed = False
+
+    def read(self, size: int = -1) -> bytes:
+        self._unblock.wait(timeout=5.0)
+        return b""
+
+    def close(self) -> None:
+        self.closed = True
+        self._unblock.set()
+
+
+class _FakePopen:
+    def __init__(self, stdout: object, returncode: int = 0) -> None:
+        self.stdout = stdout
+        self._returncode = returncode
+        self.returncode: int | None = None
+        self.killed = False
+        self.waited = False
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.waited = True
+        if self.returncode is None:
+            self.returncode = -9 if self.killed else self._returncode
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+        close_fn = getattr(self.stdout, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
 def test_collect_gemini_usage_timeout_and_nonzero_exit_fail_closed() -> None:
     calls: list[list[str]] = []
 
-    def ok_runner(cmd, **kwargs):
+    def ok_popen(cmd, **kwargs):
         calls.append(cmd)
         assert kwargs["shell"] is False
         assert kwargs["stdin"] is subprocess.DEVNULL
-        return SimpleNamespace(returncode=0, stdout=_fixture_bytes("usage_live_20261207.json"), stderr=b"")
+        assert kwargs["stderr"] is subprocess.DEVNULL
+        assert kwargs["stdout"] is subprocess.PIPE
+        return _FakePopen(io.BytesIO(_fixture_bytes("usage_live_20261207.json")), returncode=0)
 
     ok = collect_gemini_usage(
         agy_executable="agy.exe",
         timeout_seconds=10.0,
         clock=lambda: RECEIVED_AT,
-        runner=ok_runner,
+        popen=ok_popen,
     )
     assert calls == [["agy.exe", "usage", "--json"]]
     assert ok["reason"] is None
     assert len(ok["windows"]) == 2
 
-    def timeout_runner(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
+    hung_proc = _FakePopen(_BlockingStream(), returncode=0)
+
+    def timeout_popen(cmd, **kwargs):
+        return hung_proc
 
     timed_out = collect_gemini_usage(
         agy_executable="agy.exe",
-        timeout_seconds=5.0,
+        timeout_seconds=0.05,
         clock=lambda: RECEIVED_AT,
-        runner=timeout_runner,
+        popen=timeout_popen,
     )
     assert timed_out["windows"] == []
     assert timed_out["reason"] == "agy_timeout"
+    assert hung_proc.killed is True
 
-    def fail_runner(cmd, **kwargs):
-        return SimpleNamespace(returncode=1, stdout=b"", stderr=b"secret-like-error-text")
+    def fail_popen(cmd, **kwargs):
+        assert kwargs["stderr"] is subprocess.DEVNULL
+        return _FakePopen(io.BytesIO(b""), returncode=1)
 
     failed = collect_gemini_usage(
         agy_executable="agy.exe",
         timeout_seconds=5.0,
         clock=lambda: RECEIVED_AT,
-        runner=fail_runner,
+        popen=fail_popen,
     )
     assert failed["windows"] == []
     assert failed["reason"] == "agy_nonzero_exit"
-    assert "secret" not in json.dumps(failed)
 
-    def missing_runner(cmd, **kwargs):
+    def missing_popen(cmd, **kwargs):
         raise FileNotFoundError("not found")
 
     missing = collect_gemini_usage(
         agy_executable="agy.exe",
         timeout_seconds=5.0,
         clock=lambda: RECEIVED_AT,
-        runner=missing_runner,
+        popen=missing_popen,
     )
     assert missing["windows"] == []
     assert missing["reason"] == "agy_not_found"
+
+
+def test_collect_gemini_usage_enforces_streaming_byte_limit_and_kills_child() -> None:
+    stream = _CountingStream(total_available=MAX_PAYLOAD_BYTES * 8)
+    proc = _FakePopen(stream, returncode=0)
+
+    def runaway_popen(cmd, **kwargs):
+        assert kwargs["stdin"] is subprocess.DEVNULL
+        assert kwargs["stderr"] is subprocess.DEVNULL
+        assert kwargs["stdout"] is subprocess.PIPE
+        assert kwargs["shell"] is False
+        return proc
+
+    res = collect_gemini_usage(
+        agy_executable="agy.exe",
+        timeout_seconds=5.0,
+        clock=lambda: RECEIVED_AT,
+        popen=runaway_popen,
+    )
+    assert res["windows"] == []
+    assert res["execution_allowed"] is False
+    assert res["reason"] == "payload_too_large"
+    assert proc.killed is True
+    assert stream.closed is True
+    assert stream.bytes_read == MAX_PAYLOAD_BYTES + 1
 
 
 def test_parse_agy_stream_init_reads_model_and_leaves_effort_null() -> None:

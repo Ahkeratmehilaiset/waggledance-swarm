@@ -224,6 +224,11 @@ def test_grok_role_checks_hourly_and_is_never_the_review_fallback():
     assert "You are not the Rule 12 Grok fallback." in text
     assert "Never write in `C:\\Python\\grok-scout-reports`." in text
     assert "Produced-by: Grok Build (<model as shown to you>)" in text
+    # Same abilities as every lane (operator 2026-12-07).
+    assert "run `grok usage` (it makes no model call)" in text
+    assert "Never invent a used percent or a reset time." in text
+    assert "No program types into your interactive window or reads your screen" in text
+    assert "Answer every round of a brainstorm that is addressed to you." in text
 
 
 def test_gemini_role_checks_every_six_hours_and_nothing_reaches_into_it():
@@ -231,7 +236,8 @@ def test_gemini_role_checks_every_six_hours_and_nothing_reaches_into_it():
     assert "one check every six hours with your own scheduler" in text
     assert "/schedule every 6 hours, " in text
     assert "The operator proposed this on 2026-11-30 and can change it in this window." in text
-    assert "A brainstorm does not wait for you" in text
+    assert "Answer every round of a brainstorm that is addressed to you." in text
+    assert "A brainstorm does not wait for you" not in text
     # Trusted as every lane is: no deny list, the same shared rules and merge consensus.
     assert "No deny list fences you in" in text
     assert "never hide what you do or what you can do." in text
@@ -241,7 +247,13 @@ def test_gemini_role_checks_every_six_hours_and_nothing_reaches_into_it():
     # The recipient check comes first: a request only for other lanes is never answered.
     assert "A request addressed only to other lanes is theirs: leave it alone and do not answer it." in text
     assert "Any other request you answer" not in text
-    assert "No other program starts you, writes your input, reads your output" in text
+    # Same abilities as every lane (operator 2026-12-07): limits known, effort and model adjustable,
+    # but nothing types into the window or touches the sign-in.
+    assert "No other program starts you" not in text
+    assert "run `agy usage --json` (it makes no model call)" in text
+    assert "The `Claude and GPT models` group is never your headroom." in text
+    assert "No program types into your interactive window or reads your screen" in text
+    assert "Each such change is written on the bridge first (who, from, to, why)" in text
     assert "you hold no review slot" in text
     assert "Produced-by: Antigravity (<model as shown to you>)" in text
 

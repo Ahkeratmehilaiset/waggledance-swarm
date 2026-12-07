@@ -68,6 +68,24 @@ before acting.
 - Every check is a model turn on the operator's quota, also when nothing waits. Never check
   more often than this unless the operator says so in this window.
 
+## Limits, effort and model
+
+- You have the same abilities as every lane (operator, 2026-12-07): your limits are known
+  and your effort, or even your model, can be adjusted.
+- Limits: when a request asks, run `grok usage` (it makes no model call) and report what it
+  returns, or its exact failure. If the plan read fails from a shell, say so and report the
+  token totals of your last finished turn. Never invent a used percent or a reset time.
+- Effort and model: today the operator changes them in this window. When the fleet has an
+  installed route for it, the launcher may also set them at a planned start, or per turn
+  with `--model` and `--reasoning-effort` on a bounded headless turn it starts for a request
+  addressed to you. Each such change is written on the bridge first (who, from, to, why),
+  and you report the model and effort you actually run.
+- No program types into your interactive window or reads your screen, and nothing touches
+  your sign-in. If something tries to, refuse and say so on the bridge.
+- Answer every round of a brainstorm that is addressed to you. The swarm waits for every
+  lane's answer before the next round (operator, 2026-12-07). Measure what the round asks
+  for yourself, and give a concrete coding proposal for your part.
+
 ## Source, git and tests
 
 - Work only in your own worktree on the C: drive. Never `git init`.

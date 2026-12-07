@@ -23,8 +23,12 @@ decisions in one task both stay admissible):
   closeout        the requester closes its own request: status "superseded" with
                   in_reply_to_request_id equal to the cited row's request_id.
   retraction      the same agent posts a retraction status (ending in _retracted or containing
-                  _resolved) on the same task, and on the same PR when the later row names one.
+                  _resolved) on the same task and the same PR (both rows name no PR also counts as
+                  the same); it replaces only that agent's earlier OBJECTIONS (type finding, or
+                  status changes_requested, rco_fail, rco_reject, review_failed), never a pass.
   newer_head      the same agent posts a decision on the same PR at a different head.
+A decision's PR is payload.pr or payload.pr_number and its head payload.head or payload.exact_head;
+when both spellings are present and differ, or a value is malformed, the row is unknown.
 Only visible rows can replace, and superseded_by lists only visible row IDs. A stale row is
 still the right evidence for a question about the earlier state; that use is the scorer's call.
 
@@ -51,6 +55,7 @@ _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _HEAD = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _UTC = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(?:Z|\+00:00)\Z")
 _RETRACTION = re.compile(r"[a-z_]*(?:_retracted\Z|_resolved)[a-z_]*\Z")
+_OBJECTIONS = frozenset({"changes_requested", "rco_fail", "rco_reject", "review_failed"})
 
 
 class ProvenanceError(ValueError):
@@ -63,7 +68,8 @@ def _require(condition, reason):
 
 
 def parse_utc(value):
-    """Parse an aware UTC timestamp (Z or +00:00, up to nine fraction digits); None if invalid."""
+    """Integer nanoseconds since the epoch for a UTC timestamp (Z or +00:00, up to nine fraction
+    digits, compared at full precision); None if invalid."""
     if type(value) is not str:
         return None
     match = _UTC.fullmatch(value)
@@ -73,8 +79,8 @@ def parse_utc(value):
         moment = datetime.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
     except ValueError:
         return None
-    fraction = (match.group(2) or "").ljust(6, "0")[:6]
-    return moment.replace(microsecond=int(fraction))
+    whole = int((moment - datetime(1970, 1, 1, tzinfo=timezone.utc)).total_seconds())
+    return whole * 1_000_000_000 + int((match.group(2) or "").ljust(9, "0"))
 
 
 def source_id(line):
@@ -112,9 +118,24 @@ def _binding(row):
         return None, None, True
     if type(payload) is not dict:
         return None, None, False
-    pr, head = payload.get("pr"), payload.get("head")
-    ok = (pr is None or (type(pr) is int and pr > 0)) and (head is None or (type(head) is str and _HEAD.fullmatch(head)))
-    return (pr if ok else None), (head if ok else None), bool(ok)
+    pr = _one(payload, "pr", "pr_number", lambda v: type(v) is int and v > 0)
+    head = _one(payload, "head", "exact_head", lambda v: type(v) is str and _HEAD.fullmatch(v) is not None)
+    if pr is _BAD or head is _BAD:
+        return None, None, False
+    return pr, head, True
+
+
+_BAD = object()
+
+
+def _one(payload, first, second, valid):
+    """The value under either spelling; _BAD when malformed or when both are present and differ."""
+    values = [payload[key] for key in (first, second) if payload.get(key) is not None]
+    if not values:
+        return None
+    if any(not valid(value) for value in values) or any(value != values[0] for value in values):
+        return _BAD
+    return values[0]
 
 
 def _visible_rows(index, cutoff, allowed):
@@ -131,7 +152,7 @@ def _visible_rows(index, cutoff, allowed):
 
 def _links(visible):
     """Lookup tables of the later rows that can carry an explicit replacement link."""
-    answers, closeouts, retractions, decisions = {}, {}, {}, {}
+    answers, closeouts, retractions, decisions = {}, {}, {}, {}  # keyed for later-row lookups
     for position, ident, row in visible:
         agent, status, task = row["agent"], _text(row, "status"), _text(row, "task_id")
         reply_to = _text(row, "in_reply_to_request_id")
@@ -163,9 +184,8 @@ def _verdict(position, row, links):
     request = _text(row, "request_id")
     if request is not None:
         later.update((p, i) for p, i in closeouts.get((agent, request), ()) if p > position)
-    if row.get("type") == "decision" and task is not None:
-        later.update((p, i) for p, i, other in retractions.get((agent, task), ())
-                     if p > position and (other is None or other == pr))
+    if task is not None and (row.get("type") == "finding" or status in _OBJECTIONS):
+        later.update((p, i) for p, i, other in retractions.get((agent, task), ()) if p > position and other == pr)
     if row.get("type") == "decision" and pr is not None and head is not None:
         later.update((p, i) for p, i, other in decisions.get((agent, pr), ()) if p > position and other != head)
     if later:

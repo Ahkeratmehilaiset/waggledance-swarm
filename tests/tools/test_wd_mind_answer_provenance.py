@@ -117,7 +117,9 @@ def test_cutoff_is_inclusive_and_seven_fraction_digits_parse():
              "in_reply_to_request_id": "r"}]
     result, ids = check(rows, [0, 1])
     assert [v["verdict"] for v in result] == ["stale", "admissible"]
-    assert prov.parse_utc("2026-01-10T09:00:00.1234567Z").microsecond == 123456
+    assert prov.parse_utc("2026-01-10T09:00:00.1234567Z") % 1_000_000_000 == 123_456_700
+    late = [{"agent": A, "ts_utc": "2026-01-10T12:00:00.0000001Z", "type": "message", "status": "progress"}]
+    assert check(late, [0])[0][0]["verdict"] == "denied"
     assert prov.parse_utc("2026-01-10T09:00:00+02:00") is None
     assert prov.parse_utc("2026-02-30T09:00:00Z") is None
 
@@ -238,3 +240,46 @@ def test_cli_refuses_bad_input(tmp_path, damage, capsys):
                       str(tmp_path / "runs.jsonl"), "--out", str(out)])
     assert code == 2 and "refused" in capsys.readouterr().err
     assert out.read_bytes() == b"keep" if damage == "existing_out" else not out.exists()
+
+
+def test_rco1_rows_bind_with_pr_number_and_exact_head():
+    rows = [row(0, A, type="decision", status="rco_pass", task_id="br", payload={"pr_number": 8, "exact_head": HEAD1,
+                                                                                   "head": HEAD1}),
+            row(1, A, type="decision", status="rco_pass", task_id="br", payload={"pr_number": 8, "head": HEAD2})]
+    result, ids = check(rows, [0, 1])
+    assert [v["verdict"] for v in result] == ["stale", "admissible"] and result[0]["superseded_by"] == [ids[1]]
+
+
+@pytest.mark.parametrize("payload", [{"pr": 8, "pr_number": 9, "head": HEAD1}, {"pr": 8, "head": HEAD1, "exact_head": HEAD2}])
+def test_two_spellings_that_disagree_make_the_row_unknown(payload):
+    result, _ = check([row(0, A, type="decision", status="rco_pass", task_id="br", payload=payload)], [0])
+    assert (result[0]["verdict"], result[0]["reason"]) == ("unknown", "decision_binding_malformed")
+
+
+def test_retraction_replaces_the_objection_but_not_an_earlier_pass_at_the_same_head():
+    rows = [row(0, B, type="decision", status="rco_pass", task_id="br", payload={"pr": 8, "head": HEAD1}),
+            row(1, B, type="decision", status="changes_requested", task_id="br", payload={"pr": 8, "head": HEAD1}),
+            row(2, B, type="decision", status="changes_requested_retracted", task_id="br", payload={"pr": 8, "head": HEAD1})]
+    result, ids = check(rows, [0, 1, 2])
+    assert [v["verdict"] for v in result] == ["admissible", "stale", "admissible"]
+    assert result[1]["superseded_by"] == [ids[2]]
+
+
+def test_a_retracted_finding_row_is_stale():
+    rows = [row(0, B, type="finding", status="confirmed_bug", task_id="br", payload={"pr": 8}),
+            row(1, B, type="decision", status="changes_requested_retracted", task_id="br", payload={"pr": 8})]
+    result, ids = check(rows, [0])
+    assert result[0]["verdict"] == "stale" and result[0]["superseded_by"] == [ids[1]]
+
+
+def test_a_retraction_only_reaches_objections_on_the_same_pr():
+    rows = [row(0, B, type="decision", status="changes_requested", task_id="int", payload={"pr": 8}),
+            row(1, B, type="decision", status="changes_requested", task_id="int", payload={"pr": 9}),
+            row(2, B, type="decision", status="rco_pass", task_id="int", payload={"pr": 10, "head": HEAD1}),
+            row(3, B, type="decision", status="changes_requested_retracted", task_id="int")]
+    result, _ = check(rows, [0, 1, 2])
+    assert [v["verdict"] for v in result] == ["admissible", "admissible", "admissible"]
+    rows.append(row(4, B, type="decision", status="changes_requested_retracted", task_id="int", payload={"pr": 9}))
+    result, ids = check(rows, [0, 1, 2])
+    assert [v["verdict"] for v in result] == ["admissible", "stale", "admissible"]
+    assert result[1]["superseded_by"] == [ids[4]]

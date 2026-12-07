@@ -54,6 +54,8 @@ param(
     [ValidateLength(0, 260)] [string] $WakeFleetPath = '',
     [ValidateLength(0, 260)] [string] $WakeWorkPath = '',
     [ValidateLength(0, 260)] [string] $WakeGuardPath = '',
+    [ValidateLength(0, 260)] [string] $CapacityViewPath = '',
+    [ValidateLength(0, 260)] [string] $CapacityReaderPath = '',
     [switch] $PlainText
 )
 
@@ -1379,6 +1381,240 @@ function Update-WdConversationWake {
     $Wake.Mark = $mark
 }
 
+# The CAPACITY strip (capacity train slice H, operator go 2026-12-07): one read-only lane view
+# document (wd.capacity-lane-view.v1). Its source is the installed capacity status reader
+# (-CapacityReaderPath: Get-WdCapacityStatus.ps1 -View Lanes -Json, the contract slice F ships) or a
+# document file (-CapacityViewPath, used by tests). The viewer never asks a provider, never runs the
+# collector and never writes. It asks at most once a minute, waits for the reader without blocking
+# the screen, and ends the reader child after a bounded timeout; a missing, failed, late or invalid
+# document is one line, never a viewer failure. Unknown is shown as '?', a
+# stale value says stale, a conflicting pool mapping says CONFLICT. Advisory only: nothing here
+# allows, blocks or starts any work.
+$script:WdCapacitySchema = 'wd.capacity-lane-view.v1'
+$script:WdCapacityMaxBytes = 262144
+$script:WdCapacityRefreshSeconds = 60
+$script:WdCapacityReaderTimeoutSeconds = 20
+
+function New-WdConversationCapacity {
+    param([string] $Path, [string] $ReaderPath = '')
+    [pscustomobject]@{
+        Enabled = -not ([string]::IsNullOrWhiteSpace($Path) -and [string]::IsNullOrWhiteSpace($ReaderPath))
+        Path = $Path; ReaderPath = $ReaderPath; Pending = $null
+        NextUtc = [DateTime]::MinValue; Lines = @(); Text = ''; PrintedText = ''
+    }
+}
+
+function ConvertFrom-WdConversationCapacityText {
+    # One validation path for the file and the reader output.
+    param([string] $Text)
+    $fail = { param([string] $Reason) [pscustomobject]@{ Document = $null; Reason = $Reason } }
+    try { $document = $Text | ConvertFrom-Json -ErrorAction Stop } catch { return & $fail 'document unreadable' }
+    if ($null -eq $document -or $document -is [string] -or $document -is [ValueType] -or $document -is [array]) {
+        return & $fail 'document is not an object'
+    }
+    if ((Get-WdConversationField $document 'schema') -cne $script:WdCapacitySchema) { return & $fail 'wrong schema' }
+    $allowed = $document.PSObject.Properties['execution_allowed']
+    if ($null -eq $allowed -or -not ($allowed.Value -is [bool]) -or $allowed.Value) {
+        return & $fail 'execution_allowed is not false'
+    }
+    foreach ($name in 'lanes', 'pools') {
+        $member = $document.PSObject.Properties[$name]
+        if ($null -eq $member -or $null -eq $member.Value -or $member.Value -is [string]) { return & $fail "no $name list" }
+    }
+    [pscustomobject]@{ Document = $document; Reason = '' }
+}
+
+function Start-WdConversationCapacityReader {
+    # The reader runs as a child of this viewer's own host, without a window, with both streams
+    # redirected so nothing it prints reaches the screen.
+    param([string] $ReaderPath)
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    $info.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -View Lanes -Json' -f
+        [IO.Path]::GetFullPath($ReaderPath)
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $process = [Diagnostics.Process]::Start($info)
+    $process.StandardInput.Close()
+    [pscustomobject]@{
+        Process = $process; Output = $process.StandardOutput.ReadToEndAsync()
+        Errors = $process.StandardError.ReadToEndAsync()
+        Deadline = [DateTime]::UtcNow.AddSeconds($script:WdCapacityReaderTimeoutSeconds)
+    }
+}
+
+function Complete-WdConversationCapacityReader {
+    # $null while the reader still runs inside its time; otherwise the result, and the child is gone.
+    param($Pending)
+    $process = $Pending.Process
+    if (-not $process.HasExited) {
+        if ([DateTime]::UtcNow -lt $Pending.Deadline) { return $null }
+        try { $process.Kill() } catch { }
+        try { [void]$process.WaitForExit(2000) } catch { }
+        $process.Dispose()
+        return [pscustomobject]@{ Document = $null; Reason = 'reader timed out' }
+    }
+    if (-not $Pending.Output.Wait(2000)) { $process.Dispose(); return [pscustomobject]@{ Document = $null; Reason = 'reader output incomplete' } }
+    $code = $process.ExitCode
+    $process.Dispose()
+    if ($code -ne 0) { return [pscustomobject]@{ Document = $null; Reason = "reader exit $code" } }
+    $text = [string]$Pending.Output.Result
+    if ($text.Length -gt $script:WdCapacityMaxBytes) { return [pscustomobject]@{ Document = $null; Reason = 'document too large' } }
+    return ConvertFrom-WdConversationCapacityText $text
+}
+
+function Read-WdConversationCapacityDocument {
+    # Returns the parsed document, or $null and a short reason. Bounded, shared read; no writes.
+    param([string] $Path)
+    $fail = { param([string] $Reason) [pscustomobject]@{ Document = $null; Reason = $Reason } }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return & $fail 'document missing' }
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+            [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        try {
+            if ($stream.Length -gt $script:WdCapacityMaxBytes) { return & $fail 'document too large' }
+            $bytes = [byte[]]::new([int]$stream.Length)
+            $read = 0
+            while ($read -lt $bytes.Length) {
+                $count = $stream.Read($bytes, $read, $bytes.Length - $read)
+                if ($count -le 0) { break }
+                $read += $count
+            }
+        } finally { $stream.Dispose() }
+        $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes, 0, $read)
+    } catch { return & $fail 'document unreadable' }
+    return ConvertFrom-WdConversationCapacityText $text
+}
+
+function Format-WdCapacityValue {
+    param($Value)
+    if ($null -eq $Value) { return '?' }
+    $text = ConvertTo-WdConversationText ([string]$Value) 64
+    if ([string]::IsNullOrWhiteSpace($text) -or $text -ceq 'unknown') { return '?' }
+    return $text
+}
+
+function Format-WdCapacityPercent {
+    param($Value)
+    if ($null -eq $Value -or $Value -is [string] -or $Value -is [bool]) { return '?' }
+    try { $number = [double]$Value } catch { return '?' }
+    if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) { return '?' }
+    return ('{0:0}%' -f $number)
+}
+
+function ConvertTo-WdCapacityUtc {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    $parsed = [DateTimeOffset]::MinValue
+    if ([DateTimeOffset]::TryParse([string]$Value, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)) { return $parsed.UtcDateTime }
+    return $null
+}
+
+function Get-WdCapacityMember {
+    param($Object, [string] $Name)
+    if ($null -eq $Object -or $Object -is [string] -or $Object -is [ValueType]) { return $null }
+    $member = $Object.PSObject.Properties[$Name]
+    if ($null -eq $member) { return $null }
+    return $member.Value
+}
+
+function Format-WdCapacityFreshness {
+    param($Value)
+    $text = Format-WdCapacityValue $Value
+    if ($text -ceq 'fresh') { return '' }
+    if ($text -ceq 'stale') { return ' STALE' }
+    return ' ?fresh'
+}
+
+function Get-WdConversationCapacityLines {
+    # $Now = MinValue leaves ages out, so a plain stream reprints only when the content changes.
+    param($Result, [DateTime] $Now = [DateTime]::MinValue)
+    if ($null -eq $Result.Document) {
+        return @([pscustomobject]@{ Color = 'Yellow'
+            Text = "CAPACITY unavailable: $($Result.Reason) | read-only view, nothing waits on it" })
+    }
+    $document = $Result.Document
+    $lanes = @(Get-WdCapacityMember $document 'lanes')
+    $pools = @(Get-WdCapacityMember $document 'pools')
+    $observed = ConvertTo-WdCapacityUtc (Get-WdCapacityMember $document 'observed_at')
+    $age = Format-WdConversationAge $observed $Now
+    $when = (Format-WdConversationClock $observed) + $(if ($age) { " ($age ago)" } else { '' })
+    $lines = [Collections.Generic.List[object]]::new()
+    $lines.Add([pscustomobject]@{ Color = 'Cyan'
+        Text = "CAPACITY lanes=$($lanes.Count) pools=$($pools.Count) | observed $when | advisory, starts nothing" })
+    foreach ($lane in $lanes) {
+        $name = Format-WdCapacityValue (Get-WdCapacityMember $lane 'lane')
+        $mapping = Format-WdCapacityValue (Get-WdCapacityMember $lane 'mapping_source')
+        $pool = if ($mapping -ceq 'conflict') { 'CONFLICT' } else { Format-WdCapacityValue (Get-WdCapacityMember $lane 'pool_ref') }
+        $effective = Get-WdCapacityMember $lane 'effective'
+        $model = Format-WdCapacityValue (Get-WdCapacityMember $effective 'model')
+        $effort = Format-WdCapacityValue (Get-WdCapacityMember $effective 'effort')
+        $fresh = Format-WdCapacityFreshness (Get-WdCapacityMember $effective 'freshness')
+        $auth = Format-WdCapacityValue (Get-WdCapacityMember $lane 'auth_state')
+        $activity = Format-WdCapacityValue (Get-WdCapacityMember $lane 'activity_state')
+        $color = if ($mapping -ceq 'conflict' -or $auth -ceq 'unauthenticated') { 'Yellow' } else { 'Gray' }
+        $lines.Add([pscustomobject]@{ Color = $color
+            Text = "  $name pool=$pool model=$model effort=$effort$fresh auth=$auth $activity" })
+    }
+    foreach ($pool in $pools) {
+        $name = Format-WdCapacityValue (Get-WdCapacityMember $pool 'pool_ref')
+        $provider = Format-WdCapacityValue (Get-WdCapacityMember $pool 'provider')
+        $members = @(Get-WdCapacityMember $pool 'lanes').Count
+        $external = Get-WdCapacityMember $pool 'external_use'
+        $shared = if ($external -is [bool]) { if ($external) { 'shared with operator' } else { 'swarm only' } } else { 'use ?' }
+        $mapping = Format-WdCapacityValue (Get-WdCapacityMember $pool 'mapping_source')
+        $parts = [Collections.Generic.List[string]]::new()
+        $low = $false; $stale = $false
+        foreach ($window in @(Get-WdCapacityMember $pool 'windows')) {
+            $label = Format-WdCapacityValue (Get-WdCapacityMember $window 'name')
+            $used = Format-WdCapacityPercent (Get-WdCapacityMember $window 'used_percent')
+            $left = Format-WdCapacityPercent (Get-WdCapacityMember $window 'remaining_percent')
+            $reset = Format-WdConversationClock (ConvertTo-WdCapacityUtc (Get-WdCapacityMember $window 'resets_at_utc'))
+            $freshness = Format-WdCapacityFreshness (Get-WdCapacityMember $window 'freshness')
+            if ($freshness) { $stale = $true }
+            $remaining = Get-WdCapacityMember $window 'remaining_percent'
+            if ($remaining -is [ValueType] -and -not ($remaining -is [bool]) -and [double]$remaining -le 15) { $low = $true }
+            $parts.Add("$label used $used left $left reset $reset$freshness")
+        }
+        $windows = if ($parts.Count) { $parts -join ' | ' } else { 'windows ?' }
+        $conflict = if ($mapping -ceq 'conflict') { ' CONFLICT' } else { '' }
+        $color = if ($conflict -or $low) { 'Yellow' } elseif ($stale -or -not $parts.Count) { 'DarkGray' } else { 'Gray' }
+        $lines.Add([pscustomobject]@{ Color = $color
+            Text = "  $name ($provider, $members lanes, $shared$conflict): $windows" })
+    }
+    return $lines.ToArray()
+}
+
+function Update-WdConversationCapacity {
+    param($Capacity, [DateTime] $Now)
+    if (-not $Capacity.Enabled) { return }
+    $result = $null
+    if ($null -ne $Capacity.Pending) {
+        $result = Complete-WdConversationCapacityReader $Capacity.Pending
+        if ($null -eq $result) { return }
+        $Capacity.Pending = $null
+    } else {
+        if ($Now -lt $Capacity.NextUtc) { return }
+        $Capacity.NextUtc = $Now.AddSeconds($script:WdCapacityRefreshSeconds)
+        if (-not [string]::IsNullOrWhiteSpace($Capacity.Path)) {
+            $result = Read-WdConversationCapacityDocument $Capacity.Path
+        } elseif (-not (Test-Path -LiteralPath $Capacity.ReaderPath -PathType Leaf)) {
+            $result = [pscustomobject]@{ Document = $null; Reason = 'reader missing' }
+        } else {
+            try { $Capacity.Pending = Start-WdConversationCapacityReader $Capacity.ReaderPath; return }
+            catch { $result = [pscustomobject]@{ Document = $null; Reason = 'reader could not start' } }
+        }
+    }
+    $Capacity | Add-Member -Force -NotePropertyName Result -NotePropertyValue $result
+    $Capacity.Lines = @(Get-WdConversationCapacityLines $result)
+    $Capacity.Text = ($Capacity.Lines | ForEach-Object { $_.Text }) -join "`n"
+}
+
 function New-WdConversationView {
     $interactive = $false
     if (-not $PlainText) {
@@ -1401,6 +1637,7 @@ function New-WdConversationView {
         ActionLog = New-WdConversationActionLog $registry; ShowActions = $true
         ForYouText = 'FOR YOU 0 | from decision rows only'
         Wake = New-WdConversationWake $WakeFleetPath $WakeWorkPath
+        Capacity = New-WdConversationCapacity $CapacityViewPath $CapacityReaderPath
     }
 }
 
@@ -1577,6 +1814,17 @@ function Show-WdConversationFrame {
         if ($View.Wake.Enabled -and $View.Wake.Text -and $frame.Count -lt $height - 1) {
             $frame.Add([pscustomobject]@{ Text = $View.Wake.Text; Color = $View.Wake.Color })
         }
+        if ($View.Capacity.Enabled -and $View.Capacity.PSObject.Properties['Result']) {
+            # Drawn whole or as one line, and never more rows than the stream keeps below it.
+            $capacity = @(Get-WdConversationCapacityLines $View.Capacity.Result ([DateTime]::UtcNow))
+            $free = $height - $frame.Count
+            if ($free - $capacity.Count -ge $capacity.Count) {
+                foreach ($line in $capacity) { $frame.Add($line) }
+            } elseif ($free -gt 2) {
+                $frame.Add([pscustomobject]@{ Color = 'DarkGray'
+                    Text = 'CAPACITY hidden: the window is too short for both the capacity rows and the stream' })
+            }
+        }
         if ($View.ShowActions) {
             # The action log is drawn whole or not at all, and never takes more rows than the
             # conversation keeps below it: on a short window the stream wins. While the stream
@@ -1674,6 +1922,11 @@ function Invoke-WdConversationLoop {
         # A turn that only takes keys: the viewer is paused, or a key ended the last wait early
         # and the rest of the poll interval is still owed before the log is read again.
         Update-WdConversationWake $view.Wake ([DateTime]::UtcNow)
+        Update-WdConversationCapacity $view.Capacity ([DateTime]::UtcNow)
+        if (-not $view.Interactive -and $view.Capacity.Enabled -and $view.Capacity.Text -cne $view.Capacity.PrintedText) {
+            foreach ($line in $view.Capacity.Lines) { Write-WdConversationHostLine $line.Text $line.Color }
+            $view.Capacity.PrintedText = $view.Capacity.Text
+        }
         if (-not $view.Interactive -and $view.Wake.Enabled -and $view.Wake.Mark -cne $view.Wake.PrintedMark) {
             Write-WdConversationHostLine $view.Wake.Text $view.Wake.Color
             $view.Wake.PrintedMark = $view.Wake.Mark

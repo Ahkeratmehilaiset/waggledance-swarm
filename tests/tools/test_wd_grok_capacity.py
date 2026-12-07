@@ -49,6 +49,22 @@ def test_plan_read_failure_is_stored():
     }
 
 
+def test_long_stderr_is_capped():
+    long_err = "E" * 1000
+    probe = read_grok_usage(SESSION_ID, runner=runner(plan_err=long_err), now=NOW)
+    assert probe["plan"]["stderr"] == "E" * 200
+    assert len(probe["plan"]["stderr"]) == 200
+    assert probe["plan"]["stderr_length"] == 1000
+    assert long_err not in json.dumps(probe)
+
+
+def test_short_stderr_is_kept():
+    short_err = "plan read failed"
+    probe = read_grok_usage(SESSION_ID, runner=runner(plan_err=short_err), now=NOW)
+    assert probe["plan"]["stderr"] == short_err
+    assert probe["plan"]["stderr_length"] == len(short_err)
+
+
 def test_session_model_without_effort():
     probe = read_grok_usage(SESSION_ID, runner=runner(), now=NOW)
     assert probe["session"]["primary_model_id"] == "grok-4.7-build"

@@ -7,7 +7,9 @@
 ``reason=plan_read_failed``. An exit-0 body that does not parse is
 ``plan_unparseable``. A percent outside 0 to 100, a non-finite percent, or a
 parsed object whose ``windows`` member is missing or not a list, is
-``plan_unreadable``. Those reasons store ``windows=None``. Session token
+``plan_unreadable``. Those reasons store ``windows=None``. Plan stderr is
+stored as at most the first 200 characters, with ``stderr_length`` holding
+the full length. Session token
 totals stay activity fields. They never become ``used_percent``.
 ``effort_observed`` stays None: this CLI does not expose effort.
 
@@ -27,6 +29,7 @@ from typing import Any, Callable
 SCHEMA = "wd.grok-usage-probe.v1"
 PLAN_ARGV = ("grok", "usage", "--json")
 SESSION_ID = re.compile(r"^[A-Za-z0-9._:-]+\Z")
+STDERR_CAP = 200
 WINDOW_KEYS = frozenset({"used_percent", "resets_at"})
 REASONS = frozenset({"ok", "plan_read_failed", "plan_unparseable", "plan_unreadable"})
 Runner = Callable[[list[str]], tuple[int, str, str]]
@@ -55,7 +58,8 @@ def read_grok_usage(session_id: str, *, runner: Runner, now: datetime) -> dict[s
         "plan": {
             "command": "grok usage --json",
             "exit_code": plan_code,
-            "stderr": plan_err,
+            "stderr": plan_err[:STDERR_CAP],
+            "stderr_length": len(plan_err),
             "quota_state": quota_state,
             "windows": windows,
         },

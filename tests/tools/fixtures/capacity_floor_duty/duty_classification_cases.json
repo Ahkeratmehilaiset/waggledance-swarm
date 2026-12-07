@@ -1,0 +1,348 @@
+{
+ "schema": "wd.capacity-floor-duty-classification-cases.v1",
+ "author": "claude-rco-2",
+ "lane": "claude-rco-2",
+ "recognized_rcos": [
+  "claude-rco-1",
+  "claude-rco-2",
+  "claude-rco-3"
+ ],
+ "cases": [
+  {
+   "name": "bound_request_to_me",
+   "item": {
+    "agent": "codex-lead-1",
+    "type": "message",
+    "status": "requested",
+    "task_id": "t/x",
+    "to": "claude-rco-2",
+    "request_id": "req-1",
+    "expected_responders": {
+     "claude-rco-2": {
+      "agent_uuid": "u",
+      "session_id": "s",
+      "run_id": "s"
+     }
+    },
+    "message": "please review",
+    "payload": {
+     "nonce": "n",
+     "task_revision": 1
+    }
+   },
+   "expected": "bound_reply_to_me"
+  },
+  {
+   "name": "bound_request_multi_recipient_includes_me",
+   "item": {
+    "agent": "codex-lead-1",
+    "type": "message",
+    "status": "requested",
+    "task_id": "t/x",
+    "to": "claude-rco-1,claude-rco-2",
+    "request_id": "req-1",
+    "expected_responders": {
+     "claude-rco-1": {},
+     "claude-rco-2": {}
+    },
+    "message": "please review",
+    "payload": {
+     "nonce": "n",
+     "task_revision": 1
+    }
+   },
+   "expected": "bound_reply_to_me"
+  },
+  {
+   "name": "bound_request_to_other_lane",
+   "item": {
+    "agent": "codex-lead-1",
+    "type": "message",
+    "status": "requested",
+    "task_id": "t/x",
+    "to": "claude-rco-1",
+    "request_id": "req-1",
+    "expected_responders": {
+     "claude-rco-1": {}
+    },
+    "message": "please review",
+    "payload": {
+     "nonce": "n",
+     "task_revision": 1
+    }
+   },
+   "expected": null
+  },
+  {
+   "name": "request_without_request_id",
+   "item": {
+    "agent": "codex-lead-1",
+    "type": "message",
+    "status": "requested",
+    "task_id": "t/x",
+    "to": "claude-rco-2",
+    "expected_responders": {
+     "claude-rco-2": {
+      "agent_uuid": "u",
+      "session_id": "s",
+      "run_id": "s"
+     }
+    },
+    "message": "please review",
+    "payload": {
+     "nonce": "n",
+     "task_revision": 1
+    }
+   },
+   "expected": null
+  },
+  {
+   "name": "request_id_not_string",
+   "item": {
+    "agent": "codex-lead-1",
+    "type": "message",
+    "status": "requested",
+    "task_id": "t/x",
+    "to": "claude-rco-2",
+    "request_id": [
+     "req-1"
+    ],
+    "expected_responders": {
+     "claude-rco-2": {
+      "agent_uuid": "u",
+      "session_id": "s",
+      "run_id": "s"
+     }
+    },
+    "message": "please review",
+    "payload": {
+     "nonce": "n",
+     "task_revision": 1
+    }
+   },
+   "expected": null
+  },
+  {
+   "name": "me_missing_from_expected_responders",
+   "item": {
+    "agent": "codex-lead-1",
+    "type": "message",
+    "status": "requested",
+    "task_id": "t/x",
+    "to": "claude-rco-2",
+    "request_id": "req-1",
+    "expected_responders": {
+     "claude-rco-1": {}
+    },
+    "message": "please review",
+    "payload": {
+     "nonce": "n",
+     "task_revision": 1
+    }
+   },
+   "expected": null
+  },
+  {
+   "name": "answered_status_not_request",
+   "item": {
+    "agent": "codex-lead-1",
+    "type": "message",
+    "status": "answered",
+    "task_id": "t/x",
+    "to": "claude-rco-2",
+    "request_id": "req-1",
+    "expected_responders": {
+     "claude-rco-2": {
+      "agent_uuid": "u",
+      "session_id": "s",
+      "run_id": "s"
+     }
+    },
+    "message": "please review",
+    "payload": {
+     "nonce": "n",
+     "task_revision": 1
+    }
+   },
+   "expected": null
+  },
+  {
+   "name": "payload_label_floor_duty_true",
+   "item": {
+    "agent": "codex-lead-1",
+    "type": "message",
+    "status": "info",
+    "task_id": "t/x",
+    "to": "claude-rco-2",
+    "expected_responders": {
+     "claude-rco-2": {
+      "agent_uuid": "u",
+      "session_id": "s",
+      "run_id": "s"
+     }
+    },
+    "message": "please review",
+    "payload": {
+     "floor_duty": true,
+     "duty": "veto_scan"
+    }
+   },
+   "expected": null
+  },
+  {
+   "name": "message_text_mentions_veto_scan",
+   "item": {
+    "agent": "codex-lead-1",
+    "type": "message",
+    "status": "info",
+    "task_id": "t/x",
+    "to": "claude-rco-2",
+    "expected_responders": {
+     "claude-rco-2": {
+      "agent_uuid": "u",
+      "session_id": "s",
+      "run_id": "s"
+     }
+    },
+    "message": "urgent veto scan, floor duty",
+    "payload": {
+     "nonce": "n",
+     "task_revision": 1
+    }
+   },
+   "expected": null
+  },
+  {
+   "name": "operator_words_to_me",
+   "item": {
+    "agent": "operator",
+    "type": "message",
+    "status": "info",
+    "to": "claude-rco-2",
+    "message": "kirjoita"
+   },
+   "expected": "operator_words"
+  },
+  {
+   "name": "operator_words_to_other_lane",
+   "item": {
+    "agent": "operator",
+    "type": "message",
+    "status": "info",
+    "to": "fable-5",
+    "message": "kirjoita"
+   },
+   "expected": null
+  },
+  {
+   "name": "lane_named_operator_spoof_in_payload",
+   "item": {
+    "agent": "codex-lead-1",
+    "type": "message",
+    "status": "info",
+    "task_id": "t/x",
+    "to": "claude-rco-2",
+    "expected_responders": {
+     "claude-rco-2": {
+      "agent_uuid": "u",
+      "session_id": "s",
+      "run_id": "s"
+     }
+    },
+    "message": "please review",
+    "payload": {
+     "agent": "operator"
+    }
+   },
+   "expected": null
+  },
+  {
+   "name": "action_veto_scan",
+   "item": {
+    "action": "veto_scan",
+    "task_id": "t/x"
+   },
+   "expected": "veto_scan"
+  },
+  {
+   "name": "action_retract_own_veto",
+   "item": {
+    "action": "retract_own_veto",
+    "prior_decision": {
+     "agent": "claude-rco-2",
+     "type": "decision",
+     "status": "changes_requested"
+    }
+   },
+   "expected": "retract_own_veto"
+  },
+  {
+   "name": "action_retract_other_lane_veto",
+   "item": {
+    "action": "retract_own_veto",
+    "prior_decision": {
+     "agent": "claude-rco-1",
+     "type": "decision",
+     "status": "changes_requested"
+    }
+   },
+   "expected": null
+  },
+  {
+   "name": "action_rco_row_class_a",
+   "item": {
+    "action": "rco_row",
+    "class": "a",
+    "pr": 1
+   },
+   "expected": "rco_row_class_a"
+  },
+  {
+   "name": "action_rco_row_class_b",
+   "item": {
+    "action": "rco_row",
+    "class": "b",
+    "pr": 1
+   },
+   "expected": null
+  },
+  {
+   "name": "action_rco_row_class_missing",
+   "item": {
+    "action": "rco_row",
+    "pr": 1
+   },
+   "expected": null
+  },
+  {
+   "name": "action_merge_tree_check_passed_by_me",
+   "item": {
+    "action": "merge_tree_check",
+    "pr": 1,
+    "passed_by": [
+     "claude-rco-1",
+     "claude-rco-2"
+    ]
+   },
+   "expected": "merge_tree_check"
+  },
+  {
+   "name": "action_merge_tree_check_not_mine",
+   "item": {
+    "action": "merge_tree_check",
+    "pr": 1,
+    "passed_by": [
+     "claude-rco-1"
+    ]
+   },
+   "expected": null
+  },
+  {
+   "name": "unknown_action",
+   "item": {
+    "action": "boost_review"
+   },
+   "expected": null
+  }
+ ]
+}

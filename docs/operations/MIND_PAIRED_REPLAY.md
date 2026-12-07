@@ -6,7 +6,15 @@ The offline replay compares three ways a fleet member can answer the same questi
 
 A current-status question asks what is true at a specific time. For example, “Which test is running now?” A historical question asks for an earlier decision and its source. For example, “Why was the test window shortened?” Include questions whose answer is absent from the source material. Label each question before comparing methods.
 
-For each comparison, keep the same cutoff, caller and recipient scope, source prefix, language, number of references and byte budget. Freeze the acceptable source references and answer criteria. Grade without showing reviewers the arm names. Keep private questions, answer keys and event text outside Git and the bridge.
+For each comparison between direct, Mind and combined retrieval, give all arms the same question wording, cutoff, caller and recipient scope, source prefix, reference limit and byte budget. Freeze the acceptable source references and answer criteria. Grade without showing reviewers the arm names. Keep private questions, answer keys and event text outside Git and the bridge.
+
+## When the operator asks in Finnish
+
+For offline trials, the provisional default is to keep the operator's Finnish question verbatim and let the lane phrase an English search for it. Preserve IDs, paths and quoted literals exactly in the search. Check that the cited events actually support the answer at the requested time and that the recipient may see them. Return the answer to the operator in Finnish, or report `unknown` when the evidence cannot establish it.
+
+Measure the effect of this choice with three searches for each frozen case. Run the operator's original Finnish, the English rendering the lane actually produced, and an independently written English reference. Record the lane's wording before showing it the reference or any search hits. Use the same frozen questions and source rows, cutoff, scope, retrieval configuration, byte budget and top three results for all three variants. Include questions whose answers are absent. Grade answer correctness, admissible source hits and correct abstentions per case, then compare paired gains and losses.
+
+Report hits from the prewritten English references separately. They show how retrieval performed with those reference queries. Measuring the lane's translation requires its recorded English rendering and the result of searching that exact wording.
 
 ## What improvement would justify using Mind?
 
@@ -43,6 +51,8 @@ python tools/wd_mind_paired_replay.py score --manifest manifest.json --prepared 
 ```
 
 The manifest identifies the source prefix, recipient scope and provenance files by digest. The public integration test shows how to encode each artifact and bind it to the manifest.
+
+To pass a recorded result to another lane offline, call `tools.wd_mind_replay_handoff.integrate` with the source-prefix bytes, candidate IDs, the upstream outcome, and the receiving lane's own scope and cutoff. Its `route` argument accepts the ranker's outcome directly. The function checks every reference for that recipient and applies the tighter of the caller's budget and the transport limits of three references and 8192 serialized bytes. A denied or stale reference withholds the whole list. The public integration test exercises two recipients with different access to the same ranked result.
 
 ## Interpret the result
 

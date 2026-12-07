@@ -133,3 +133,70 @@ def test_blinded_harbour_decisions(tmp_path, with_denied_citations):
         assert unmeasured["strict_pass"] is None
         assert unmeasured["strict_denominator"] is None
         assert score["pairwise"][f"direct_vs_{arm}"] is None
+
+
+def test_ranked_reference_rechecked_in_each_recipient_scope():
+    from collections import Counter
+
+    from tools import wd_mind_bilingual_rank as ranker
+    from tools import wd_mind_content_query_readonly as screen
+    from tools.wd_mind_replay_handoff import integrate
+
+    drill = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    rows = [row for row in drill["sources"] if row["ts_utc"] <= drill["cutoff_utc"]]
+    prefix = b"".join(_encoded(row) + b"\n" for row in rows)
+    synthetic_scores = {"window": 0.95, "reason": 0.60, "unrelated": 0.58}
+    candidates = []
+    frequencies = Counter()
+    for row in rows:
+        if row["agent"] != "planning":
+            continue
+        decision, encoded = screen._classify_with_policy(
+            row["text"], screen.MAX_MESSAGE_CHARS, screen.IdentifierPolicy(("synthetic-blocked-id",))
+        )
+        assert decision == "KEEP"
+        passage = screen.decode_text(encoded)
+        terms = ranker.extract_bilingual_terms(passage)
+        frequencies.update(terms["words"] | terms["glossary_en"])
+        candidates.append({
+            "doc_id": hashlib.sha256(_encoded(row)).hexdigest(),
+            "text": passage,
+            "score": synthetic_scores[row["key"]],
+        })
+
+    result = ranker.rank_bilingual_candidates(
+        drill["cases"][0]["question"], candidates,
+        config={"top_k": 1, "require_sha256_doc_id": True},
+        corpus_term_df=dict(frequencies), corpus_doc_count=len(candidates),
+    )
+    assert result["outcome"] == "CANDIDATES"
+    expected = hashlib.sha256(_encoded(next(row for row in rows if row["key"] == "window"))).hexdigest()
+    assert result["ranked_doc_ids"] == [expected]
+
+    for recipient, author, allowed in (
+        ("planning-reader", "planning", True),
+        ("workshop-reader", "workshop", False),
+    ):
+        copy = integrate(
+            prefix, result["ranked_doc_ids"], recipient=recipient,
+            scope={"recipient_id": recipient, "allowed_authors": [author]},
+            as_of=drill["cutoff_utc"], top_k=3, max_bytes=1024, route=result["outcome"],
+        )
+        assert copy["source_event_sha256"] == ([expected] if allowed else [])
+        assert copy["outcome"] == ("candidates" if allowed else "no_evidence")
+        serialized = _encoded(copy).decode("utf-8")
+        assert all(row["text"] not in serialized for row in rows)
+        assert drill["cases"][0]["question"] not in serialized
+        assert "allowed_authors" not in serialized
+
+    unavailable = ranker.rank_bilingual_candidates(
+        drill["cases"][0]["question"], [dict(candidate, score=None) for candidate in candidates]
+    )
+    assert unavailable["outcome"] == "UNMEASURED"
+    copy = integrate(
+        prefix, unavailable["ranked_doc_ids"], recipient="planning-reader",
+        scope={"recipient_id": "planning-reader", "allowed_authors": ["planning"]},
+        as_of=drill["cutoff_utc"], top_k=3, max_bytes=1024, route=unavailable["outcome"],
+    )
+    assert copy["outcome"] == "unmeasured"
+    assert copy["source_event_sha256"] == []

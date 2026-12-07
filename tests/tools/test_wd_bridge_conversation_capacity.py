@@ -6,7 +6,9 @@ says CONFLICT; a missing or invalid document is one line and never a viewer fail
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -187,6 +189,7 @@ READERS = {
     "failing": "param([string] $View, [switch] $Json)\n[Console]::Error.WriteLine('provider refused')\nexit 3\n",
     "slow": "param([string] $View, [switch] $Json)\nStart-Sleep -Seconds 30\n",
     "garbled": "param([string] $View, [switch] $Json)\n[Console]::Out.Write('not json')\n",
+    "large": "param([string] $View, [switch] $Json)\n[Console]::Out.Write('x' * 300000)\n",
     "old": "[CmdletBinding()]\nparam([switch] $Json)\n'{}'\n",
 }
 
@@ -199,6 +202,9 @@ def read_through_reader(runtime, kind, timeout_seconds=20):
 $script:WdCapacityReaderTimeoutSeconds = {timeout_seconds}
 $c = New-WdConversationCapacity '' {quote(reader)}
 $started = [DateTime]::UtcNow
+# The verified-file rule has its own tests below; here the child is started directly.
+$c.Pending = Start-WdConversationCapacityReader {quote(reader)}
+$c.NextUtc = $started.AddSeconds(60)
 Update-WdConversationCapacity $c $started
 $returnedAt = [DateTime]::UtcNow
 $waiting = ($null -ne $c.Pending) -and -not $c.PSObject.Properties['Result']
@@ -217,7 +223,7 @@ def test_the_reader_runs_without_blocking_the_screen_and_its_document_is_shown(r
 
 
 @pytest.mark.parametrize("kind,reason", [("failing", "reader exit 3"), ("garbled", "document unreadable"),
-                                         ("old", "reader exit 1")])
+                                         ("old", "reader exit 1"), ("large", "document too large")])
 def test_a_failing_or_old_reader_is_one_unavailable_line(runtime, kind, reason):
     result = read_through_reader(runtime, kind)
     assert result["text"] == f"CAPACITY unavailable: {reason} | read-only view, nothing waits on it"
@@ -229,10 +235,98 @@ def test_a_slow_reader_is_ended_at_its_timeout(runtime):
     assert result["seconds"] < 10
 
 
-def test_a_missing_reader_is_one_unavailable_line(runtime):
-    body = f"""
-$c = New-WdConversationCapacity '' {quote(runtime[0] / 'no-such-reader.ps1')}
-Update-WdConversationCapacity $c ([DateTime]::UtcNow)
-@{{ text = $c.Text }} | ConvertTo-Json -Compress
+NOT_VERIFIED = "CAPACITY unavailable: reader not verified | read-only view, nothing waits on it"
+NEVER_START = """
+$global:starts = 0
+function Start-WdConversationCapacityReader { param([string] $ReaderPath) $global:starts++; throw 'must not start' }
 """
-    assert run_capacity_body(runtime, body)["text"] == "CAPACITY unavailable: reader missing | read-only view, nothing waits on it"
+
+
+def test_a_missing_or_unlisted_reader_is_never_started(runtime):
+    reader = runtime[0] / "reader-good.ps1"
+    reader.write_text(READERS["good"], encoding="utf-8")
+    body = NEVER_START + f"""
+$texts = foreach ($path in @({quote(runtime[0] / 'no-such-reader.ps1')}, {quote(reader)})) {{
+    $c = New-WdConversationCapacity '' $path
+    Update-WdConversationCapacity $c ([DateTime]::UtcNow)
+    $c.Text
+}}
+@{{ texts = @($texts); starts = $global:starts }} | ConvertTo-Json -Compress
+"""
+    result = run_capacity_body(runtime, body)
+    assert result == {"texts": [NOT_VERIFIED, NOT_VERIFIED], "starts": 0}
+
+
+def installed_bundle(tmp_path, reader_bytes, *, listed=True):
+    folder = tmp_path / "bundles" / "commit"
+    folder.mkdir(parents=True)
+    script = ROOT / "ops/windows/reboot/Show-WdBridgeConversation.ps1"
+    shutil.copyfile(script, folder / script.name)
+    (folder / "Get-WdCapacityStatus.ps1").write_bytes(reader_bytes)
+    (folder / "lane-view.json").write_text(json.dumps(document()), encoding="utf-8")
+    files = {script.name: hashlib.sha256((folder / script.name).read_bytes()).hexdigest().upper()}
+    if listed:
+        files["Get-WdCapacityStatus.ps1"] = hashlib.sha256(reader_bytes).hexdigest().upper()
+    (folder / "deployment-manifest.json").write_text(json.dumps({"schema_version": "1", "files": files}), encoding="utf-8")
+    return folder, hashlib.sha256((folder / "deployment-manifest.json").read_bytes()).hexdigest().upper()
+
+
+def run_installed(runtime, folder, anchor, body):
+    import subprocess
+    command = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+    if anchor:
+        command += f"$env:WD_REBOOT_EXPECTED_MANIFEST_HASH = '{anchor}'\n"
+    else:
+        command += "Remove-Item Env:WD_REBOOT_EXPECTED_MANIFEST_HASH -ErrorAction SilentlyContinue\n"
+    command += ". " + quote(folder / "Show-WdBridgeConversation.ps1") + " -RuntimeRoot " + quote(runtime[0]) + " -PlainText\n" + body
+    result = subprocess.run([runtime[1], "-NoProfile", "-NonInteractive", "-Command", command],
+                            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+POLL_TO_END = """
+if (-not (Test-Path Variable:global:starts)) { $global:starts = 0 }
+$c = New-WdConversationCapacity '' $requested
+Update-WdConversationCapacity $c ([DateTime]::UtcNow)
+$i = 0
+while ($null -ne $c.Pending -and $i -lt 400) { Start-Sleep -Milliseconds 50; Update-WdConversationCapacity $c ([DateTime]::UtcNow); $i++ }
+@{ text = $c.Text; starts = [int]$global:starts } | ConvertTo-Json -Compress
+"""
+
+
+def test_an_installed_bundle_starts_only_the_listed_reader_with_its_listed_bytes(runtime, tmp_path):
+    good = READERS["good"].encode("utf-8")
+    folder, anchor = installed_bundle(tmp_path / "ok", good)
+    designated = quote(folder / "Get-WdCapacityStatus.ps1")
+    shown = run_installed(runtime, folder, anchor, f"$requested = {designated}\n" + POLL_TO_END)
+    assert shown["text"].startswith("CAPACITY lanes=7 pools=4 | observed 14:58Z")
+    # Same bundle without the launcher anchor, with a wrong anchor, or asked for another file.
+    elsewhere = folder / "other.ps1"
+    elsewhere.write_bytes(good)
+    for anchor_value, requested in ((None, designated), ("0" * 64, designated), (anchor, quote(elsewhere))):
+        refused = run_installed(runtime, folder, anchor_value, NEVER_START + f"$requested = {requested}\n" + POLL_TO_END)
+        assert refused == {"text": NOT_VERIFIED, "starts": 0}
+    # A reader changed after the manifest was written, and a reader the manifest does not list.
+    changed, changed_anchor = installed_bundle(tmp_path / "changed", good)
+    (changed / "Get-WdCapacityStatus.ps1").write_bytes(good + b"\n[Console]::Out.Write('swapped')\n")
+    unlisted, unlisted_anchor = installed_bundle(tmp_path / "unlisted", good, listed=False)
+    for bundle_folder, bundle_anchor in ((changed, changed_anchor), (unlisted, unlisted_anchor)):
+        refused = run_installed(runtime, bundle_folder, bundle_anchor,
+                                NEVER_START + f"$requested = {quote(bundle_folder / 'Get-WdCapacityStatus.ps1')}\n" + POLL_TO_END)
+        assert refused == {"text": NOT_VERIFIED, "starts": 0}
+
+
+def test_a_reader_still_running_is_ended_when_the_viewer_ends(runtime):
+    reader = runtime[0] / "reader-slow.ps1"
+    reader.write_text(READERS["slow"], encoding="utf-8")
+    body = f"""
+$p = Start-WdConversationCapacityReader {quote(reader)}
+$id = $p.Process.Id
+$live = [object]::ReferenceEquals($script:WdCapacityLiveReader, $p)
+Stop-WdConversationCapacityReader $script:WdCapacityLiveReader
+Start-Sleep -Milliseconds 300
+$gone = $null -eq (Get-Process -Id $id -ErrorAction SilentlyContinue)
+@{{ live = $live; gone = $gone; cleared = $null -eq $script:WdCapacityLiveReader }} | ConvertTo-Json -Compress
+"""
+    assert run_capacity_body(runtime, body) == {"live": True, "gone": True, "cleared": True}

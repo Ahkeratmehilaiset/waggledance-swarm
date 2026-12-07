@@ -1383,8 +1383,9 @@ function Update-WdConversationWake {
 
 # The CAPACITY strip (capacity train slice H, operator go 2026-12-07): one read-only lane view
 # document (wd.capacity-lane-view.v1). Its source is the installed capacity status reader
-# (-CapacityReaderPath: Get-WdCapacityStatus.ps1 -View Lanes -Json, the contract slice F ships) or a
-# document file (-CapacityViewPath, used by tests). The viewer never asks a provider, never runs the
+# (-CapacityReaderPath: Get-WdCapacityStatus.ps1 -View Lanes -Json, the contract slice F ships; only
+# the designated file beside this script, hash-checked like the wake guard) or a document file
+# (-CapacityViewPath, used by tests). The viewer never asks a provider, never runs the
 # collector and never writes. It asks at most once a minute, waits for the reader without blocking
 # the screen, and ends the reader child after a bounded timeout; a missing, failed, late or invalid
 # document is one line, never a viewer failure. Unknown is shown as '?', a
@@ -1394,6 +1395,7 @@ $script:WdCapacitySchema = 'wd.capacity-lane-view.v1'
 $script:WdCapacityMaxBytes = 262144
 $script:WdCapacityRefreshSeconds = 60
 $script:WdCapacityReaderTimeoutSeconds = 20
+$script:WdCapacityLiveReader = $null
 
 function New-WdConversationCapacity {
     param([string] $Path, [string] $ReaderPath = '')
@@ -1424,9 +1426,78 @@ function ConvertFrom-WdConversationCapacityText {
     [pscustomobject]@{ Document = $document; Reason = '' }
 }
 
+function Resolve-WdConversationCapacityReader {
+    # The reader runs inside the operator's window session, so only a file this window can vouch
+    # for is started, with the same rule as the wake guard (Resolve-WdConversationWakeGuard): the
+    # designated Get-WdCapacityStatus.ps1 beside this script, and nothing else, also when
+    # -CapacityReaderPath names another file.
+    #   installed bundle (a deployment-manifest.json beside this script): the manifest's own bytes
+    #     have the SHA-256 the launcher handed down in WD_REBOOT_EXPECTED_MANIFEST_HASH, and the
+    #     reader's bytes have the SHA-256 that manifest lists for Get-WdCapacityStatus.ps1;
+    #   source tree (this script at <root>/ops/windows/reboot of a git checkout): the file beside it.
+    # Remaining gap: the child reads the file again after this check (check then run). Starting
+    # the checked bytes themselves would need them on the child's command line, which the size of
+    # the reader does not fit; the window to swap the file is the time between check and start.
+    # Returns the full path, or $null (the strip then says the reader is not verified).
+    param([string] $Requested)
+    try {
+        $here = Get-WdConversationOwnFolder $PSScriptRoot
+        $manifestPath = Join-Path $here 'deployment-manifest.json'
+        $installed = Test-Path -LiteralPath $manifestPath -PathType Leaf
+        if (-not $installed) {
+            $root = Get-WdConversationSourceRoot
+            if (-not $root -or -not (Test-Path -LiteralPath (Join-Path $root '.git'))) { return $null }
+        }
+        $candidate = [IO.Path]::GetFullPath((Join-Path $here 'Get-WdCapacityStatus.ps1'))
+        if ($Requested -and -not $candidate.Equals([IO.Path]::GetFullPath($Requested), [StringComparison]::OrdinalIgnoreCase)) { return $null }
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $null }
+        if (-not $installed) { return $candidate }
+        $anchor = [string]$env:WD_REBOOT_EXPECTED_MANIFEST_HASH
+        if ($anchor -cnotmatch '\A[0-9A-Fa-f]{64}\z') { return $null }
+        $manifestBytes = Read-WdConversationWakeBytes $manifestPath 2 4194304
+        if ($null -eq $manifestBytes -or (Get-WdConversationWakeSha256 $manifestBytes) -ine $anchor) { return $null }
+        $files = Get-WdConversationWakeField (ConvertFrom-WdConversationWakeJsonBytes $manifestBytes) 'files'
+        $listed = Get-WdConversationWakeField $files 'Get-WdCapacityStatus.ps1'
+        if ($listed -isnot [string] -or $listed -cnotmatch '\A[0-9A-Fa-f]{64}\z') { return $null }
+        $bytes = Read-WdConversationWakeBytes $candidate 1 1048576
+        if ($null -eq $bytes -or (Get-WdConversationWakeSha256 $bytes) -ine $listed) { return $null }
+        return $candidate
+    } catch { return $null }
+}
+
+function New-WdCapacityDrain {
+    # One redirected stream, read without blocking. A kept stream holds at most MaxBytes; one more
+    # byte marks it over the limit, so the bound holds while reading, not after.
+    param([IO.Stream] $Stream, [int] $MaxBytes, [bool] $Keep)
+    $size = if ($Keep) { $MaxBytes + 1 } else { 4096 }
+    [pscustomobject]@{ Stream = $Stream; Buffer = [byte[]]::new($size); Count = 0; Keep = $Keep
+        Task = $null; Done = $false; Over = $false }
+}
+
+function Step-WdCapacityDrain {
+    param($Drain)
+    while (-not $Drain.Done) {
+        if ($null -eq $Drain.Task) {
+            $offset = if ($Drain.Keep) { $Drain.Count } else { 0 }
+            $Drain.Task = $Drain.Stream.ReadAsync($Drain.Buffer, $offset, $Drain.Buffer.Length - $offset)
+        }
+        if (-not $Drain.Task.IsCompleted) { return }
+        $task = $Drain.Task
+        $Drain.Task = $null
+        if ($task.IsFaulted -or $task.IsCanceled) { $Drain.Done = $true; return }
+        $read = $task.Result
+        if ($read -le 0) { $Drain.Done = $true; return }
+        if ($Drain.Keep) {
+            $Drain.Count += $read
+            if ($Drain.Count -ge $Drain.Buffer.Length) { $Drain.Over = $true; $Drain.Done = $true; return }
+        }
+    }
+}
+
 function Start-WdConversationCapacityReader {
-    # The reader runs as a child of this viewer's own host, without a window, with both streams
-    # redirected so nothing it prints reaches the screen.
+    # The verified reader runs as a child of this viewer's own host, without a window, with all
+    # three streams redirected so nothing it prints reaches the screen; output is read in bounded
+    # steps on each viewer turn.
     param([string] $ReaderPath)
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
@@ -1437,33 +1508,46 @@ function Start-WdConversationCapacityReader {
     $info.RedirectStandardInput = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
-    $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
     $process = [Diagnostics.Process]::Start($info)
-    $process.StandardInput.Close()
-    [pscustomobject]@{
-        Process = $process; Output = $process.StandardOutput.ReadToEndAsync()
-        Errors = $process.StandardError.ReadToEndAsync()
+    $pending = [pscustomobject]@{
+        Process = $process
+        Output = New-WdCapacityDrain $process.StandardOutput.BaseStream $script:WdCapacityMaxBytes $true
+        Errors = New-WdCapacityDrain $process.StandardError.BaseStream 0 $false
         Deadline = [DateTime]::UtcNow.AddSeconds($script:WdCapacityReaderTimeoutSeconds)
     }
+    $script:WdCapacityLiveReader = $pending
+    try { $process.StandardInput.Close() } catch { }
+    return $pending
+}
+
+function Stop-WdConversationCapacityReader {
+    # Ends and releases a reader child; also called when the viewer itself ends, so the viewer
+    # never leaves a reader behind.
+    param($Pending)
+    if ($null -eq $Pending) { return }
+    try { if (-not $Pending.Process.HasExited) { $Pending.Process.Kill() } } catch { }
+    try { [void]$Pending.Process.WaitForExit(2000) } catch { }
+    try { $Pending.Process.Dispose() } catch { }
+    if ([object]::ReferenceEquals($script:WdCapacityLiveReader, $Pending)) { $script:WdCapacityLiveReader = $null }
 }
 
 function Complete-WdConversationCapacityReader {
     # $null while the reader still runs inside its time; otherwise the result, and the child is gone.
     param($Pending)
-    $process = $Pending.Process
-    if (-not $process.HasExited) {
+    $fail = { param([string] $Reason) Stop-WdConversationCapacityReader $Pending; [pscustomobject]@{ Document = $null; Reason = $Reason } }
+    Step-WdCapacityDrain $Pending.Output
+    Step-WdCapacityDrain $Pending.Errors
+    if ($Pending.Output.Over) { return & $fail 'document too large' }
+    if (-not ($Pending.Process.HasExited -and $Pending.Output.Done -and $Pending.Errors.Done)) {
         if ([DateTime]::UtcNow -lt $Pending.Deadline) { return $null }
-        try { $process.Kill() } catch { }
-        try { [void]$process.WaitForExit(2000) } catch { }
-        $process.Dispose()
-        return [pscustomobject]@{ Document = $null; Reason = 'reader timed out' }
+        return & $fail 'reader timed out'
     }
-    if (-not $Pending.Output.Wait(2000)) { $process.Dispose(); return [pscustomobject]@{ Document = $null; Reason = 'reader output incomplete' } }
-    $code = $process.ExitCode
-    $process.Dispose()
+    $code = $Pending.Process.ExitCode
+    Stop-WdConversationCapacityReader $Pending
     if ($code -ne 0) { return [pscustomobject]@{ Document = $null; Reason = "reader exit $code" } }
-    $text = [string]$Pending.Output.Result
-    if ($text.Length -gt $script:WdCapacityMaxBytes) { return [pscustomobject]@{ Document = $null; Reason = 'document too large' } }
+    try {
+        $text = [Text.UTF8Encoding]::new($false, $true).GetString($Pending.Output.Buffer, 0, $Pending.Output.Count)
+    } catch { return [pscustomobject]@{ Document = $null; Reason = 'document unreadable' } }
     return ConvertFrom-WdConversationCapacityText $text
 }
 
@@ -1603,11 +1687,14 @@ function Update-WdConversationCapacity {
         $Capacity.NextUtc = $Now.AddSeconds($script:WdCapacityRefreshSeconds)
         if (-not [string]::IsNullOrWhiteSpace($Capacity.Path)) {
             $result = Read-WdConversationCapacityDocument $Capacity.Path
-        } elseif (-not (Test-Path -LiteralPath $Capacity.ReaderPath -PathType Leaf)) {
-            $result = [pscustomobject]@{ Document = $null; Reason = 'reader missing' }
         } else {
-            try { $Capacity.Pending = Start-WdConversationCapacityReader $Capacity.ReaderPath; return }
-            catch { $result = [pscustomobject]@{ Document = $null; Reason = 'reader could not start' } }
+            $verified = Resolve-WdConversationCapacityReader $Capacity.ReaderPath
+            if ($null -eq $verified) {
+                $result = [pscustomobject]@{ Document = $null; Reason = 'reader not verified' }
+            } else {
+                try { $Capacity.Pending = Start-WdConversationCapacityReader $verified; return }
+                catch { $result = [pscustomobject]@{ Document = $null; Reason = 'reader could not start' } }
+            }
         }
     }
     $Capacity | Add-Member -Force -NotePropertyName Result -NotePropertyValue $result
@@ -2065,6 +2152,7 @@ function Start-WdBridgeConversation {
         Invoke-WdConversationLoop -EventsPath (Join-Path $normalizedRoot 'shared/events.jsonl') `
             -Tail $InitialTail -PollMs $PollIntervalMs -Iterations $MaxIterations
     } finally {
+        Stop-WdConversationCapacityReader $script:WdCapacityLiveReader
         if ($acquired) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
     }

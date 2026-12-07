@@ -171,7 +171,8 @@ def _public_windows(value: Any) -> list[dict[str, Any]] | None:
         reset = item.get("resets_at")
         if isinstance(used, bool) or not isinstance(used, (int, float)) or not isinstance(reset, str):
             raise GrokUsageError("a window needs a number and a reset time")
-        if not math.isfinite(used) or used < 0 or used > 100:
+        # Range before finiteness: a huge int must not reach float conversion.
+        if not (0 <= used <= 100) or not math.isfinite(used):
             raise GrokUsageError("used_percent must be finite and from 0 to 100")
         copied.append({"used_percent": used, "resets_at": reset})
     return copied

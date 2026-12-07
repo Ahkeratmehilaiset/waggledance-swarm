@@ -103,7 +103,8 @@ def test_percent_bounds_keep_zero_and_one_hundred():
 
 
 def test_percent_outside_zero_to_one_hundred_is_unreadable():
-    for used in (-1, 101, "NaN", "Infinity", "-Infinity"):
+    huge = int("9" * 401)
+    for used in (-1, 101, huge, "NaN", "Infinity", "-Infinity"):
         probe = read_grok_usage(SESSION_ID, runner=runner(plan_code=0, plan_out=_plan(used), plan_err=""), now=NOW)
         assert probe["plan"]["windows"] is None
         assert probe["plan"]["quota_state"] == "unreadable"

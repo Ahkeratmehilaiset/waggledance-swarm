@@ -23,12 +23,37 @@ The public harbour drill in `tests/fixtures/mind_paired_replay_example.json` ill
 3. If the agreed thresholds are met, propose a pilot on one named lane. The existing session entry accepts `--mind-local-candidate-ask` and a question file. A lane-facing pilot would need to call that entry through its approved launcher with the lane's own scoped policy and time budget, then verify the source references before presenting an answer. Obtain the operator's deployment decision for that change.
 4. Compare the pilot's end-to-end response time, source accuracy, abstentions and actual decisions changed with the direct reader. A child agent may receive a bounded reference only when its own scope permits it. Use the direct bridge reader to verify current task state. Expand lane access only after reviewing the pilot evidence.
 
+## Run the public example
+
+From the repository root, run `python -m pytest -q tests/tools/test_wd_mind_paired_replay_integration.py`. The test uses three public harbour questions and prerecorded answers. Two answers cite eligible events. Only one gives the correct answer, and the third question receives the expected abstention. The Mind and combined arms remain unmeasured in this example.
+
+For a frozen replay, first record the references each arm cited. Generate the verdicts using the recipient scope, source prefix and cutoff in the manifest.
+
+```powershell
+python tools/wd_mind_answer_provenance.py verdicts --manifest manifest.json --runs runs.jsonl --out provenance.jsonl
+```
+
+Set `provenance_file` to the output filename and `provenance_sha256` to the digest the command prints. For each recorded context, supply `delivered_context_file`, its SHA-256 digest in `delivered_context_sha256`, and the exact UTF-8 byte length in `delivered_bytes`. The budget covers the evidence shown to the answer stage, including separators. Older records with only a reported byte count appear under `declared_only`.
+
+Prepare the grading packet with the next command. Give the grader only `prepared/grading.jsonl`. Once the grader returns `grades.jsonl`, run the score command to apply the frozen labels and produce aggregate counts.
+
+```powershell
+python tools/wd_mind_paired_replay.py prepare --manifest manifest.json --runs runs.jsonl --out-dir prepared
+python tools/wd_mind_paired_replay.py score --manifest manifest.json --prepared prepared --labels labels.json --grades grades.jsonl --out scorecard.json
+```
+
+The manifest identifies the source prefix, recipient scope and provenance files by digest. The public integration test shows how to encode each artifact and bind it to the manifest.
+
 ## Interpret the result
 
 - A source hit means an admissible reference matches a labelled source. A strict answer pass also requires a correct answer. A valid-looking identifier alone cannot establish either.
 - Keep a genuine abstention, a refusal, a timeout and an arm that never ran distinct. Report an unmeasured arm without a success rate.
 - An explicit correction can supersede an earlier decision. Other participants may send independent answers under the same task. Check the recipient's access again before handing over evidence.
 - Report Finnish and English results separately, with denominators and paired gains and losses. Label timings from recorded or synthetic fixtures as such.
+
+The scorer's paired wins and losses compare strictly graded answers. A recorded arm that returns only candidate references has a source-hit count and an unknown strict result. A comparison of paired source hits, or a decision about using that arm in a pilot, needs additional evidence. The scorer also excludes citations marked stale at the manifest cutoff. For a question about an earlier state, choose the cutoff for the state the question asks about.
+
+Keep the optional bilingual arm unmeasured until its document frequencies come from the frozen source prefix and its thresholds have been calibrated on separate development data. Record its tuning fingerprint before independent authors create the evaluation questions. The implementation defaults are uncalibrated.
 
 ## Historical baseline
 

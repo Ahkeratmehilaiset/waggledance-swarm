@@ -33,11 +33,26 @@ def _store(path, records, *, lines=False):
     return hashlib.sha256(data).hexdigest()
 
 
-@pytest.mark.parametrize("with_denied_citations", [False, True], ids=["ordinary", "restricted-and-future"])
-def test_blinded_harbour_decisions(tmp_path, with_denied_citations):
+def _ranker_run_outcomes():
+    # Exercise the conversion that an offline producer can copy from the usage note.
+    note = (REPLAY.parents[1] / "docs/operations/MIND_PAIRED_REPLAY.md").read_text(encoding="utf-8")
+    section = note.split("## Record retrieval outcomes for scoring", 1)[1]
+    return json.loads(section.split("```json\n", 1)[1].split("\n```", 1)[0])
+
+
+@pytest.mark.parametrize("scenario", ["ordinary", "restricted-and-future", "mixed-ranked-citations"])
+def test_blinded_harbour_decisions(tmp_path, scenario):
     drill = json.loads(EXAMPLE.read_text(encoding="utf-8"))
     cases = drill["cases"]
     cutoff = drill["cutoff_utc"]
+    with_denied_citations = scenario == "restricted-and-future"
+    mixed_ranking = scenario == "mixed-ranked-citations"
+    if mixed_ranking:
+        window = drill["sources"][0]
+        window.update(status="answered", in_reply_to_request_id="harbour-window")
+        previous = dict(window, key="previous", ts_utc="2026-01-10T08:58:00Z",
+                        text="The harbour inspection starts at ten.")
+        drill["sources"].insert(0, previous)
     rows = [row for row in drill["sources"] if row["ts_utc"] <= cutoff]
     refs = {row["key"]: hashlib.sha256(_encoded(row)).hexdigest() for row in drill["sources"]}
     sources = tmp_path / "sources.jsonl"
@@ -65,6 +80,8 @@ def test_blinded_harbour_decisions(tmp_path, with_denied_citations):
                    "need": c["need"], "recipient_id": recipient, "question": c["question"]} for c in cases],
     }
     manifest_path = tmp_path / "manifest.json"
+    if mixed_ranking:
+        manifest["arms"]["mind"] = "expected"
     _store(manifest_path, manifest)
     # The second answer cites the right decision but gives the wrong reason.
     answers = {"q1": "Noon.", "q2": "Sateen vuoksi.", "q3": None}
@@ -83,6 +100,30 @@ def test_blinded_harbour_decisions(tmp_path, with_denied_citations):
             "delivered_context_sha256": hashlib.sha256(payload).hexdigest(),
             "elapsed_ms": None, "timing_kind": "unknown",
         })
+    if mixed_ranking:
+        from tools.wd_mind_bilingual_rank import rank_bilingual_candidates
+        from tools.wd_mind_replay_handoff import integrate
+
+        synthetic_scores = {"previous": 0.85, "window": 0.85, "reason": 0.98}
+        candidates = [{"doc_id": refs[row["key"]], "text": row["text"], "score": synthetic_scores[row["key"]]}
+                      for row in rows if row["key"] in ("previous", "window", "reason")]
+        ranked = rank_bilingual_candidates(cases[0]["question"], candidates,
+                                          config={"top_k": 3, "require_sha256_doc_id": True})
+        assert ranked["outcome"] == "CANDIDATES"
+        assert set(ranked["ranked_doc_ids"]) == {refs[key] for key in ("previous", "window", "reason")}
+        runs.append({
+            "case_id": "q1", "arm": "mind", "answer": None, "outcome": _ranker_run_outcomes()[ranked["outcome"]],
+            "source_event_sha256": ranked["ranked_doc_ids"], "delivered_bytes": 0,
+            "elapsed_ms": None, "timing_kind": "unknown",
+        })
+        delivery = integrate(
+            sources.read_bytes(), ranked["ranked_doc_ids"], recipient=recipient,
+            scope={"recipient_id": recipient, "allowed_authors": ["planning"]},
+            as_of=cutoff, top_k=3, max_bytes=1024, route=ranked["outcome"],
+        )
+        assert delivery["outcome"] == "no_evidence"
+        assert delivery["source_event_sha256"] == []
+        assert delivery["budget"]["copy_bytes"] == 0
     _store(tmp_path / "runs.jsonl", runs, lines=True)
 
     def run(tool, *args):
@@ -98,6 +139,8 @@ def test_blinded_harbour_decisions(tmp_path, with_denied_citations):
     }
     if with_denied_citations:
         expected_verdicts.update({("q1", refs["restricted"], "denied"), ("q1", refs["future"], "denied")})
+    if mixed_ranking:
+        expected_verdicts.update({("q1", refs["previous"], "stale"), ("q1", refs["reason"], "admissible")})
     assert {(row["case_id"], row["source_event_sha256"], row["verdict"]) for row in checked} == expected_verdicts
     manifest["provenance_sha256"] = hashlib.sha256(provenance).hexdigest()
     _store(manifest_path, manifest)
@@ -127,7 +170,14 @@ def test_blinded_harbour_decisions(tmp_path, with_denied_citations):
     assert (english["strict_pass"], english["strict_denominator"]) == (passing_answers, 1)
     assert (finnish["source_hit"], finnish["strict_pass"], finnish["strict_denominator"]) == (1, 0, 1)
     assert (finnish["negative_pass"], finnish["negative_denominator"]) == (1, 1)
-    for arm in ("mind", "combined"):
+    if mixed_ranking:
+        ranked_case = languages["en"]["arms"]["mind"]
+        assert ranked_case["outcomes"] == {"candidates": 1}
+        assert (ranked_case["source_hit"], ranked_case["source_denominator"]) == (1, 1)
+        assert ranked_case["source_precision_denominator"] == 3
+        assert ranked_case["inadmissible_citations"] == 1
+        assert ranked_case["strict_pass"] is None
+    for arm in (("combined",) if mixed_ranking else ("mind", "combined")):
         unmeasured = score["arms"][arm]
         assert unmeasured["status"] == "unmeasured"
         assert unmeasured["strict_pass"] is None
@@ -207,10 +257,7 @@ def test_recorded_ranker_failures_and_abstention_keep_planned_denominators(tmp_p
     from tools import wd_mind_paired_replay as scorer
     from tools.wd_mind_replay_handoff import integrate
 
-    # Exercise the conversion that an offline producer can copy from the usage note.
-    note = (REPLAY.parents[1] / "docs/operations/MIND_PAIRED_REPLAY.md").read_text(encoding="utf-8")
-    section = note.split("## Record retrieval outcomes for scoring", 1)[1]
-    outcome_map = json.loads(section.split("```json\n", 1)[1].split("\n```", 1)[0])
+    outcome_map = _ranker_run_outcomes()
     assert set(outcome_map.values()) <= set(scorer.RUN_OUTCOMES)
     cases = {
         "absent-upstream": ([], "NO_ANSWER", "nonresponse"),
@@ -230,10 +277,11 @@ def test_recorded_ranker_failures_and_abstention_keep_planned_denominators(tmp_p
             as_of="2026-01-10T12:00:00Z", top_k=3, max_bytes=1024,
         )
         run = {
-            "case_id": case_id, "arm": "mind", "outcome": outcome_map[copy["outcome"]],
-            "answer": None, "source_event_sha256": copy["source_event_sha256"],
+            "case_id": case_id, "arm": "mind", "outcome": outcome_map[ranked["outcome"]],
+            "answer": None, "source_event_sha256": ranked["ranked_doc_ids"],
             "delivered_bytes": 0, "elapsed_ms": None, "timing_kind": "unknown",
         }
+        assert copy["source_event_sha256"] == []
         assert run["outcome"] == run_outcome
         observed[case_id, "mind"] = (case_id, run, scorer.validate_run(replay, run))
 

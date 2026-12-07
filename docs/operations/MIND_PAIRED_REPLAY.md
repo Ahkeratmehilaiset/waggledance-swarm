@@ -33,7 +33,7 @@ The public harbour drill in `tests/fixtures/mind_paired_replay_example.json` ill
 
 ## Run the public example
 
-From the repository root, run `python -m pytest -q tests/tools/test_wd_mind_paired_replay_integration.py`. The test uses three public harbour questions and prerecorded answers. Two answers cite eligible events. Only one gives the correct answer, and the third question receives the expected abstention. The Mind and combined arms remain unmeasured in this example.
+From the repository root, run `python -m pytest -q tests/tools/test_wd_mind_paired_replay_integration.py`. The baseline uses three public harbour questions and prerecorded answers. Two answers cite eligible events. Only one gives the correct answer, and the third question receives the expected abstention. The baseline declares the Mind and combined arms unmeasured. A separate synthetic case records three references from the ranker to exercise stale-reference scoring and recipient delivery.
 
 For a frozen replay, first record the references each arm cited. Generate the verdicts using the recipient scope, source prefix and cutoff in the manifest.
 
@@ -56,25 +56,23 @@ To pass a recorded result to another lane offline, call `tools.wd_mind_replay_ha
 
 ## Record retrieval outcomes for scoring
 
-For each case in an `expected` arm, record the ranker's outcome and reason and the recipient handoff outcome in the offline capture. For retrieval-only rows, use the following mapping from the handoff's `outcome` to the scorer's `outcome` when writing `runs.jsonl`.
+For each case in an `expected` arm, freeze the ranker's outcome, reason and complete ordered `ranked_doc_ids` before recipient handoff. Keep this evaluator record within its authorized offline workspace. For retrieval-only rows in `runs.jsonl`, map the ranker's `outcome` as follows.
 
 ```json
 {
-  "candidates": "candidates",
-  "abstain": "abstain",
-  "no_answer": "nonresponse",
-  "unmeasured": "unavailable",
-  "refusal": "refused",
-  "unknown": "nonresponse",
-  "no_evidence": "nonresponse",
-  "missing_route": "unavailable",
-  "checker_failed": "unavailable"
+  "CANDIDATES": "candidates",
+  "ABSTAIN": "abstain",
+  "NO_ANSWER": "nonresponse",
+  "UNMEASURED": "unavailable",
+  "REFUSED": "refused"
 }
 ```
 
-The ranker emits `NO_ANSWER` when upstream supplied no candidates, `UNMEASURED` when vector scores were unavailable, and `REFUSED` for rejected input. Their handoff outcomes are `no_answer`, `unmeasured` and `refusal`, respectively. Only an evaluated `ABSTAIN` earns credit on a negative control. An observed timeout has its own scorer outcome, `timeout`. Keep the original reason so an unavailable checker can be distinguished from missing vector scores.
+The ranker emits `NO_ANSWER` when upstream supplied no candidates, `UNMEASURED` when vector scores were unavailable, and `REFUSED` for rejected input. Only an evaluated `ABSTAIN` earns credit on a negative control. An observed timeout has its own scorer outcome, `timeout`.
 
-Set `answer` to null for each mapped row. Copy only the recipient-approved references on a `candidates` row. Record `answered` only when a subsequent answer stage actually produced an answer. Measure the evidence bytes that stage received independently of the serialized handoff size.
+Set `answer` to null for each retrieval-only row. For `candidates`, put every originally ranked ID in `source_event_sha256` so the offline provenance checker can evaluate it against the frozen recipient scope and cutoff. When grading an actual answer, record `answered`, its text and the references that answer originally cited. Measure the evidence bytes that the answer stage actually received.
+
+Record delivery separately under the same case, arm and recipient, with the handoff outcome, its permitted IDs and the delivery byte count. Send only the recipient-filtered handoff. For example, a three-reference ranking with one stale ID can earn an admissible source hit while registering one inadmissible citation. The recipient handoff returns `no_evidence` and delivers zero IDs. For a pilot decision, report attempted inadmissible citations and actual unauthorized disclosures separately. A withheld or unavailable delivery alone cannot establish that the producer selected zero inadmissible references.
 
 Each planned case in an expected arm stays in its answerable source denominator or negative-control denominator. Missing case rows count as `nonresponse`. On answerable cases, `unavailable`, `refused`, `nonresponse`, `timeout` and `abstain` earn zero strict passes. A candidates-only result can establish a source hit while its strict answer grade is unknown. If an entire optional arm had no authorized capture, declare the arm `unmeasured` in the manifest and omit its run rows. Its rates are then unmeasured.
 

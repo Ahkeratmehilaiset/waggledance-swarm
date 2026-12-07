@@ -117,9 +117,17 @@ def test_seven_lanes_and_four_pools_with_unknown_stale_and_conflict_marked(runti
     ("{not json", "document unreadable"),
     ("[]", "document is not an object"),
     (json.dumps({"schema": "wd.capacity-lane-view.v0", "lanes": [], "pools": []}), "wrong schema"),
-    (json.dumps({"schema": "wd.capacity-lane-view.v1", "execution_allowed": False, "lanes": []}), "no pools list"),
+    (json.dumps({"schema": "wd.capacity-lane-view.v1", "observed_at": "2026-12-07T14:58:00Z", "execution_allowed": False, "lanes": []}), "pools is not a list"),
     ("{\"schema\":\"wd.capacity-lane-view.v1\",\"pad\":\"" + "x" * 262200 + "\"}", "document too large"),
-], ids=["missing", "not-json", "array", "wrong-schema", "no-pools", "too-large"])
+    (json.dumps(dict(document(), lanes={"codex-lead-1": {}})), "lanes is not a list"),
+    (json.dumps(dict(document(), pools=True)), "pools is not a list"),
+    (json.dumps({k: v for k, v in document().items() if k != "observed_at"}), "observed_at is not a date-time"),
+    (json.dumps(dict(document(), observed_at="yesterday")), "observed_at is not a date-time"),
+    (json.dumps(dict(document(), observed_at=1765119480)), "observed_at is not a date-time"),
+    (json.dumps(dict(document(), lanes=["codex-lead-1"])), "lanes entry is not an object"),
+    (json.dumps(dict(document(), pools=[None])), "pools entry is not an object"),
+], ids=["missing", "not-json", "array", "wrong-schema", "no-pools", "too-large", "lanes-object", "pools-bool",
+        "no-observed-at", "observed-at-text", "observed-at-number", "lane-string", "pool-null"])
 def test_a_missing_or_invalid_document_is_one_line_and_never_a_failure(runtime, content, reason):
     path = runtime[0] / "lane-view.json" if content is None else write_document(runtime, content)
     lines = capacity_lines(runtime, path)

@@ -1419,9 +1419,18 @@ function ConvertFrom-WdConversationCapacityText {
     if ($null -eq $allowed -or -not ($allowed.Value -is [bool]) -or $allowed.Value) {
         return & $fail 'execution_allowed is not false'
     }
+    # The top-level shape of the lane view schema: observed_at a date-time, lanes and pools JSON
+    # arrays whose every entry is an object. Fields inside an entry may be missing or null; they
+    # print as '?'.
+    if ($null -eq (ConvertTo-WdCapacityUtc (Get-WdCapacityMember $document 'observed_at'))) {
+        return & $fail 'observed_at is not a date-time'
+    }
     foreach ($name in 'lanes', 'pools') {
         $member = $document.PSObject.Properties[$name]
-        if ($null -eq $member -or $null -eq $member.Value -or $member.Value -is [string]) { return & $fail "no $name list" }
+        if ($null -eq $member -or -not ($member.Value -is [array])) { return & $fail "$name is not a list" }
+        foreach ($entry in $member.Value) {
+            if (-not ($entry -is [Management.Automation.PSCustomObject])) { return & $fail "$name entry is not an object" }
+        }
     }
     [pscustomobject]@{ Document = $document; Reason = '' }
 }
@@ -1591,8 +1600,12 @@ function Format-WdCapacityPercent {
 }
 
 function ConvertTo-WdCapacityUtc {
+    # A JSON date-time string. PowerShell 7 turns such strings into DateTime while parsing; that
+    # value is taken as it is. Anything else (number, bool, object, free text) is not a time.
     param($Value)
-    if ($null -eq $Value) { return $null }
+    if ($Value -is [DateTime]) { return $Value.ToUniversalTime() }
+    if ($Value -is [DateTimeOffset]) { return $Value.UtcDateTime }
+    if (-not ($Value -is [string])) { return $null }
     $parsed = [DateTimeOffset]::MinValue
     if ([DateTimeOffset]::TryParse([string]$Value, [Globalization.CultureInfo]::InvariantCulture,
             [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)) { return $parsed.UtcDateTime }

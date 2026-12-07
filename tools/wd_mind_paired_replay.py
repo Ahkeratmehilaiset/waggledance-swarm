@@ -15,6 +15,14 @@ and cutoff. Only admissible, in-prefix and in-scope citations count.
 
 Run JSONL rows carry case_id, arm, outcome, answer (null unless answered),
 ordered source_event_sha256, delivered_bytes, elapsed_ms and timing_kind.
+The delivery budget counts exact UTF-8 bytes of the evidence context passed
+to the common answer stage, including separators. Answer text has its own field.
+To verify a count, include both delivered_context_file (relative to the
+manifest directory) and delivered_context_sha256 for that exact payload.
+Prepare and score check the digest and byte length without copying those bytes
+into the grading or score output. Legacy counts without a witness remain
+usable and appear as declared_only. Verification binds the supplied artifact;
+the replay does not observe delivery to an answer stage.
 Use synthetic fixtures in Git. These commands do not call a live reader or
 retrieve answers. An optional private manifest blind_seed fixes or salts
 trial IDs. The grader returns trial_id and answer_atoms_ok (boolean or null).
@@ -131,6 +139,7 @@ class Replay:
     manifest_hash: str
     cases: dict
     eligible: frozenset
+    root: Path
 
 
 def load_replay(path):
@@ -189,7 +198,19 @@ def load_replay(path):
         require(status in ("admissible", "stale", "denied", "unknown"), "invalid provenance verdict")
         if status == "admissible" and source_id in visible:
             eligible.add((case_id, source_id))
-    return Replay(manifest, sha256(raw), cases, frozenset(eligible))
+    return Replay(manifest, sha256(raw), cases, frozenset(eligible), path.parent)
+
+
+def delivery_basis(replay, run):
+    if "delivered_context_file" not in run and "delivered_context_sha256" not in run:
+        return "declared_only"
+    payload = pinned_file(replay.root, run.get("delivered_context_file"), run.get("delivered_context_sha256"))
+    require(len(payload) == run["delivered_bytes"], "delivery byte count does not match UTF-8 evidence")
+    try:
+        payload.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ReplayError("delivery evidence is not valid UTF-8") from None
+    return "verified"
 
 
 def validate_run(replay, run):
@@ -216,6 +237,7 @@ def validate_run(replay, run):
     else:
         require(timing_kind != "unknown" and type(elapsed) in (int, float)
                 and math.isfinite(elapsed) and elapsed >= 0, "invalid elapsed time")
+    return delivery_basis(replay, run)
 
 
 def trial_id(replay, run):
@@ -267,11 +289,11 @@ def load_grades_and_labels(replay, prepared, labels_path, grades_path):
     observed = {}
     for identity, entry in entries.items():
         run = entry["run"]
-        validate_run(replay, run)
+        basis = validate_run(replay, run)
         require(identity == trial_id(replay, run), "trial ID does not bind to manifest and run key")
         key = (run["case_id"], run["arm"])
         require(key not in observed, "duplicate prepared case/arm")
-        observed[key] = (identity, run)
+        observed[key] = (identity, run, basis)
 
     grades = keyed((row for _, row in jsonl(grades_path.read_bytes())), lambda grade: grade["trial_id"],
                    "duplicate trial grade")
@@ -287,9 +309,9 @@ def load_grades_and_labels(replay, prepared, labels_path, grades_path):
 def evaluate(replay, case_id, arm, observed, label, grades):
     if replay.manifest["arms"][arm] == "unmeasured":
         return {"outcome": "unmeasured", "strict": None, "source_hit": None, "relevant": 0, "citations": 0,
-                "invalid": 0, "elapsed": None}
+                "invalid": 0, "elapsed": None, "delivery_basis": "no_record"}
 
-    identity, run = observed.get((case_id, arm), (None, {"outcome": "nonresponse"}))
+    identity, run, basis = observed.get((case_id, arm), (None, {"outcome": "nonresponse"}, "no_record"))
     refs = run.get("source_event_sha256", [])
     valid = {source for source in refs if (case_id, source) in replay.eligible}
     relevant = len(valid.intersection(label["gold_source_ids"]))
@@ -303,7 +325,7 @@ def evaluate(replay, case_id, arm, observed, label, grades):
     elif outcome == "answered":
         strict = hit and atom_grade and invalid == 0
     return {"outcome": outcome, "strict": strict, "source_hit": hit, "relevant": relevant,
-            "citations": len(refs), "invalid": invalid,
+            "citations": len(refs), "invalid": invalid, "delivery_basis": basis,
             "elapsed": run.get("elapsed_ms") if run.get("timing_kind") == "measured" else None}
 
 
@@ -315,6 +337,7 @@ def summarize(arm_rows, labels, case_ids, measured):
     strict_known = measured and all(row["strict"] is not None for row in positives)
     elapsed = sorted(row["elapsed"] for row in rows if row["elapsed"] is not None)
     citations = sum(row["citations"] for row in rows)
+    evidence_counts = Counter(row["delivery_basis"] for row in rows)
     # Nearest rank percentiles on measured rows only.
     return {
         "status": "observed" if measured else "unmeasured",
@@ -322,6 +345,9 @@ def summarize(arm_rows, labels, case_ids, measured):
         "planned_answerable": len(positives),
         "planned_negative": len(negatives),
         "outcomes": outcomes,
+        "delivery_byte_basis_counts": {
+            basis: evidence_counts[basis] for basis in ("verified", "declared_only", "no_record")
+        },
         "strict_pass": sum(row["strict"] for row in positives) if strict_known else None,
         "strict_denominator": len(positives) if strict_known else None,
         "source_hit": sum(row["source_hit"] for row in positives) if measured else None,
@@ -374,8 +400,12 @@ def score(manifest, prepared, labels_path, grades_path, out):
             buckets.setdefault(case[field], []).append(key)
         strata[field] = {bucket: cohort(case_ids) for bucket, case_ids in buckets.items()}
 
-    result = {"schema": SCORE_SCHEMA, "dataset_id": replay.manifest["dataset_id"], "authority": "none",
-              "manifest_sha256": replay.manifest_hash, **cohort(list(replay.cases)), "strata": strata}
+    result = {
+        "schema": SCORE_SCHEMA, "dataset_id": replay.manifest["dataset_id"], "authority": "none",
+        "manifest_sha256": replay.manifest_hash,
+        "delivery_budget": {"unit": "utf8_evidence_context_bytes", "max_bytes": replay.manifest["max_bytes"]},
+        **cohort(list(replay.cases)), "strata": strata,
+    }
     out.write_bytes(json_bytes(result))
     return result
 

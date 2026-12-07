@@ -126,6 +126,67 @@ def test_cli_blinds_arms_and_scores_wrong_answer_separately_from_source_hit(tmp_
     assert result["arms"]["mind"]["run_state"] == "NOT_RUN"
     assert result["arms"]["mind"]["strict_denominator"] is None
     assert result["pairwise"]["direct_vs_mind"] is None
+    assert result["arms"]["direct"]["delivery_byte_basis_counts"] == {
+        "verified": 0, "declared_only": 3, "no_record": 0}
+    assert result["arms"]["mind"]["delivery_byte_basis_counts"] == {
+        "verified": 0, "declared_only": 0, "no_record": 3}
+
+
+def test_utf8_context_witness_counts_bytes_separately_from_answer(tmp_path):
+    paths, manifest, runs, _ = example(tmp_path)
+    evidence = "Mökki".encode("utf-8")
+    assert len(evidence) == 6
+    (tmp_path / "context.txt").write_bytes(evidence)
+    runs[0].update(answer="Noon, as stated in the inspection memo.", delivered_bytes=6,
+                   delivered_context_file="context.txt", delivered_context_sha256=replay.sha256(evidence))
+    write_jsonl(paths["runs.jsonl"], runs)
+    prepare(paths)
+    grade(paths)
+    result = score(paths)
+    assert result["delivery_budget"] == {"unit": "utf8_evidence_context_bytes", "max_bytes": manifest["max_bytes"]}
+    assert result["arms"]["direct"]["delivery_byte_basis_counts"] == {
+        "verified": 1, "declared_only": 2, "no_record": 0}
+    assert result["arms"]["direct"]["strict_denominator"] == 2
+    assert evidence not in (paths["prepared"] / "grading.jsonl").read_bytes()
+    assert evidence not in paths["scorecard.json"].read_bytes()
+
+    (tmp_path / "context.txt").write_bytes(b"edited")
+    with pytest.raises(replay.ReplayError, match="artifact digest mismatch"):
+        score(paths)
+
+
+def test_utf8_context_cannot_be_underreported_to_fit_budget(tmp_path):
+    paths, manifest, runs, _ = example(tmp_path)
+    evidence = "Mökki".encode("utf-8")
+    (tmp_path / "context.txt").write_bytes(evidence)
+    manifest["max_bytes"] = 4
+    paths["manifest.json"].write_bytes(replay.json_bytes(manifest))
+    runs[0].update(delivered_bytes=4, delivered_context_file="context.txt",
+                   delivered_context_sha256=replay.sha256(evidence))
+    write_jsonl(paths["runs.jsonl"], runs)
+    with pytest.raises(replay.ReplayError, match="delivery byte count"):
+        prepare(paths)
+
+    runs[0]["delivered_bytes"] = len(evidence)
+    write_jsonl(paths["runs.jsonl"], runs)
+    with pytest.raises(replay.ReplayError, match="run exceeds byte budget"):
+        prepare(paths)
+
+
+@pytest.mark.parametrize(("damage", "reason"), [
+    ("missing_digest", "missing file or digest"),
+    ("invalid_utf8", "delivery evidence is not valid UTF-8"),
+])
+def test_invalid_delivery_witness_cannot_be_treated_as_declared_only(tmp_path, damage, reason):
+    paths, _, runs, _ = example(tmp_path)
+    evidence = b"\xff"
+    (tmp_path / "context.txt").write_bytes(evidence)
+    runs[0].update(delivered_bytes=len(evidence), delivered_context_file="context.txt")
+    if damage == "invalid_utf8":
+        runs[0]["delivered_context_sha256"] = replay.sha256(evidence)
+    write_jsonl(paths["runs.jsonl"], runs)
+    with pytest.raises(replay.ReplayError, match=reason):
+        prepare(paths)
 
 
 def test_paired_arms_keep_nonresponse_refusal_timeout_and_replay_timing_distinct(tmp_path):

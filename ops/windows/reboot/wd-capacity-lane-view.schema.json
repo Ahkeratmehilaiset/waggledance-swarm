@@ -1,0 +1,339 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "wd.capacity-lane-view.v1"
+    },
+    "observed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "execution_allowed": {
+      "const": false
+    },
+    "lanes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/lane"
+      }
+    },
+    "pools": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/pool"
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "observed_at",
+    "execution_allowed",
+    "lanes",
+    "pools"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "profile": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "observed_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "freshness": {
+          "enum": [
+            "fresh",
+            "stale",
+            "unknown"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      },
+      "required": [
+        "model",
+        "effort",
+        "source",
+        "observed_at",
+        "freshness",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "lane": {
+      "type": "object",
+      "properties": {
+        "lane": {
+          "type": "string",
+          "minLength": 1
+        },
+        "provider": {
+          "enum": [
+            "codex",
+            "claude",
+            "gemini",
+            "grok"
+          ]
+        },
+        "session_ref": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "pool_ref": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "mapping_source": {
+          "enum": [
+            "operator_declared",
+            "unknown",
+            "conflict"
+          ]
+        },
+        "declared_profile": {
+          "$ref": "#/$defs/profile"
+        },
+        "requested": {
+          "$ref": "#/$defs/profile"
+        },
+        "read_back": {
+          "$ref": "#/$defs/profile"
+        },
+        "effective": {
+          "$ref": "#/$defs/profile"
+        },
+        "controllable_boundary": {
+          "enum": [
+            "new_thread",
+            "next_turn",
+            "next_process",
+            "unknown"
+          ]
+        },
+        "auth_state": {
+          "enum": [
+            "authenticated",
+            "unauthenticated",
+            "unknown"
+          ]
+        },
+        "activity_state": {
+          "enum": [
+            "active",
+            "idle",
+            "unknown"
+          ]
+        }
+      },
+      "required": [
+        "lane",
+        "provider",
+        "session_ref",
+        "pool_ref",
+        "mapping_source",
+        "declared_profile",
+        "requested",
+        "read_back",
+        "effective",
+        "controllable_boundary",
+        "auth_state",
+        "activity_state"
+      ],
+      "additionalProperties": false
+    },
+    "pool": {
+      "type": "object",
+      "properties": {
+        "pool_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "provider": {
+          "enum": [
+            "codex",
+            "claude",
+            "gemini",
+            "grok"
+          ]
+        },
+        "lanes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "external_use": {
+          "type": "boolean"
+        },
+        "mapping_source": {
+          "enum": [
+            "operator_declared",
+            "unknown",
+            "conflict"
+          ]
+        },
+        "windows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/window"
+          }
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      },
+      "required": [
+        "pool_ref",
+        "provider",
+        "lanes",
+        "external_use",
+        "mapping_source",
+        "windows",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "window": {
+      "type": "object",
+      "properties": {
+        "limit_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "duration_minutes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "used_percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "remaining_percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "resets_at_utc": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "provider_observed_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "received_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "freshness": {
+          "enum": [
+            "fresh",
+            "stale",
+            "unknown"
+          ]
+        },
+        "state": {
+          "enum": [
+            "active",
+            "inactive",
+            "unknown"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      },
+      "required": [
+        "limit_id",
+        "name",
+        "duration_minutes",
+        "used_percent",
+        "remaining_percent",
+        "resets_at_utc",
+        "provider_observed_at",
+        "received_at",
+        "source",
+        "freshness",
+        "state",
+        "reason"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

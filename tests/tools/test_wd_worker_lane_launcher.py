@@ -46,6 +46,23 @@ $global:session = [ordered]@{}
 foreach ($key in @($PSBoundParameters.Keys | Sort-Object)) { $global:session[$key] = $PSBoundParameters[$key] }
 """
 
+FAKE_READER = r"""
+function Read-BridgeIncrementalState {
+    param($StatePath)
+    $global:calls.Add('cursor-read|' + $StatePath)
+    return [pscustomobject]@{ status = $env:FAKE_CURSOR_STATUS; cursor = $null }
+}
+function Read-BridgeEventTail {
+    param($Path, $MaxLines)
+    $global:calls.Add('log-end|' + $Path + '|' + $MaxLines)
+    return [pscustomobject]@{ status = 'OK'; candidate_cursor = 'end-cursor' }
+}
+function Write-BridgeIncrementalState {
+    param($StatePath, $Cursor, $Metadata)
+    $global:calls.Add('cursor-pin|' + $StatePath + '|' + $Cursor + '|session-published=' + ($null -ne $global:session) + '|' + $Metadata.delivery_scope)
+}
+"""
+
 FAKE_MIND_STARTUP = r"""
 function Invoke-WdMindStartupRead {
     param($BundleRoot, $ExpectedManifestHash, $Lane, $Worktree)
@@ -165,6 +182,7 @@ class Package:
             self.put("Invoke-WdBridgePython.ps1", b"# fake\n")
             self.put(BIN_PREFIX + "Start-AgentBridgeSession.ps1", FAKE_SESSION.encode("utf-8"))
             self.put(BIN_PREFIX + "Write-AgentEvent.ps1", b"# fake\n")
+            self.put(BIN_PREFIX + "BridgeIncrementalReader.ps1", FAKE_READER.encode("utf-8"))
             self.put(REGISTRY, json.dumps(registry).encode("utf-8"))
         self.seal()
 
@@ -555,7 +573,7 @@ def bind_bridge(agent=GROK):
 BRIDGE = bind_bridge()
 
 
-def test_bridge_binding_uses_the_pinned_package_with_no_watcher_heartbeat_or_liveness(tmp_path, shell):
+def test_bridge_binding_uses_the_pinned_package_and_publishes_the_live_session_without_watcher_or_heartbeat(tmp_path, shell):
     package = Package(tmp_path, with_bridge=True)
     fleet = json.loads((REBOOT / "wd-fleet.json").read_text(encoding="utf-8"))
     lane = package.lane(GROK)
@@ -566,7 +584,7 @@ def test_bridge_binding_uses_the_pinned_package_with_no_watcher_heartbeat_or_liv
         "PrimaryRepoRoot": fleet["primary_repo_root"], "RepoRoot": lane["worktree"], "Role": "worker",
         "RunId": "run-9", "RuntimeRoot": fleet["runtime_root"],
         "RequireDedicatedWorktree": {"IsPresent": True}, "SkipBridgeRead": {"IsPresent": True},
-        "SkipHeartbeatJob": {"IsPresent": True}, "SkipLiveness": {"IsPresent": True},
+        "SkipHeartbeatJob": {"IsPresent": True},
         "SkipWakeWatcher": {"IsPresent": True},
     }
     assert report["context"] == {
@@ -575,6 +593,30 @@ def test_bridge_binding_uses_the_pinned_package_with_no_watcher_heartbeat_or_liv
         "RuntimeRoot": fleet["runtime_root"],
     }
     assert report["env"]["WD_REBOOT_EXPECTED_MANIFEST_HASH"] == package.anchor
+
+
+@pytest.mark.parametrize("status,pinned", [("MISSING", True), ("OK", False), ("LEGACY", False)])
+def test_a_first_start_pins_the_inbox_cursor_before_the_session_is_published(tmp_path, shell, status, pinned):
+    # Worker wake (operator 2026-12-07): a request written between the session start and the
+    # lane's first monitor must not be skipped, so the cursor is pinned before the liveness row.
+    package = Package(tmp_path, with_bridge=True)
+    fleet = json.loads((REBOOT / "wd-fleet.json").read_text(encoding="utf-8"))
+    # The launcher joins with the platform separator (Path.Combine), like os.path.join here.
+    shared = os.path.join(fleet["runtime_root"], "shared")
+    state = os.path.join(shared, "monitor_" + GROK + ".cursor.json")
+    report = run(shell, package, BRIDGE, extra_env={"FAKE_CURSOR_STATUS": status})
+    assert report["error"] is None
+    cursor_calls = [call for call in report["calls"] if call[0] in ("cursor-read", "log-end", "cursor-pin")]
+    if pinned:
+        assert cursor_calls == [
+            ["cursor-read", state],
+            ["log-end", os.path.join(shared, "events.jsonl"), "1"],
+            ["cursor-pin", state, "end-cursor", "session-published=False", "agent_inbox"],
+        ]
+    else:
+        # A cursor the lane already has is kept: what came while it was away is still delivered.
+        assert cursor_calls == [["cursor-read", state]]
+    assert report["session"]["Agent"] == GROK
 
 
 @pytest.mark.parametrize("agent", [GROK, GEMINI])
@@ -977,18 +1019,21 @@ def test_the_bridge_binding_passes_only_parameters_the_pinned_scripts_have():
     binding = library[library.index("function Initialize-WdWorkerLaneBridge"):library.index("function Start-WdWorkerLane")]
     session = set(re.findall(r"^\s{8}([A-Za-z]+)\s+=", binding, re.M))
     assert session == {"Agent", "RuntimeRoot", "RepoRoot", "RunId", "Role", "AgentUuid", "Capabilities",
-                       "SkipBridgeRead", "SkipLiveness", "SkipWakeWatcher", "SkipHeartbeatJob",
+                       "SkipBridgeRead", "SkipWakeWatcher", "SkipHeartbeatJob",
                        "RequireDedicatedWorktree", "PrimaryRepoRoot"}
     assert session <= _parameters(BIN / "Start-AgentBridgeSession.ps1")
     call = binding[binding.index("[void](Initialize-WdBridgeCodeContext"):binding.index("$env:WD_REBOOT_EXPECTED")]
     context = set(re.findall(r"^\s{12}-([A-Za-z]+) ", call, re.M))
     assert context == {"BundleRoot", "Deployment", "DefinitionPath", "PythonExecutable", "Generation", "RuntimeRoot"}
     assert context <= _parameters(REBOOT / "BridgeCodeContext.ps1", "Initialize-WdBridgeCodeContext")
-    for switch in ("SkipBridgeRead", "SkipLiveness", "SkipWakeWatcher", "SkipHeartbeatJob", "RequireDedicatedWorktree"):
+    for switch in ("SkipBridgeRead", "SkipWakeWatcher", "SkipHeartbeatJob", "RequireDedicatedWorktree"):
         assert re.search(rf"^\s{{8}}{switch}\s+= \$true$", binding, re.M), switch
+    # Phase 0 (operator 2026-12-07): the starter publishes the live worker session, so a
+    # request binds this session and not an older one. Nothing may switch that off again.
+    assert "SkipLiveness" not in binding
 
 
-def test_worker_lane_code_does_not_start_a_watcher_or_write_on_the_bridge():
+def test_worker_lane_code_starts_no_watcher_and_writes_on_the_bridge_only_through_the_session_starter():
     for path in (LIBRARY, ENTRY):
         text = path.read_text(encoding="utf-8")
         for needle in ("Get-WdMindReadConfig", "wd_mind", "Watch-Bridge",

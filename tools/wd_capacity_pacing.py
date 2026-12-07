@@ -225,7 +225,13 @@ def _pace_series(key: tuple, rows: list[dict], now: datetime) -> dict:
     if span < MIN_RATE_SPAN_SECONDS or falls:
         entry["reason"] = "rate_unknown"
         return entry
-    rate = (last["used_percent"] - first["used_percent"]) / (span / 3600)
+    last_used = last["used_percent"]
+    used_delta = last_used - first["used_percent"]
+    # An unchanged integer display may conceal usage within its rounding interval.
+    if used_delta == 0 and float(last_used).is_integer():
+        entry["reason"] = "rate_unknown"
+        return entry
+    rate = used_delta / (span / 3600)
     forecast = newest["used_percent"] + rate * hours_left
     entry.update(rate_percent_per_hour=round(rate, 4), forecast_percent_at_reset=round(forecast, 2))
     if forecast >= OVERRUN_FORECAST_PERCENT:

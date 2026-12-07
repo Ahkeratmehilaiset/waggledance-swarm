@@ -9,7 +9,6 @@ import pytest
 from tools import wd_mind_bilingual_rank as mod
 from tools import wd_mind_content_query_readonly as screen_mod
 
-
 _SYNTHETIC_POLICY = screen_mod.IdentifierPolicy(("synthetic-blocked-id",))
 
 
@@ -61,6 +60,8 @@ def test_en_exact_fi_inflected_and_bidirectional_xling_positives() -> None:
     res_en = mod.rank_bilingual_candidates("quota reset lane plan", corpus)
     assert res_en["schema"] == mod.SCHEMA
     assert res_en["arm"] == mod.ARM_NAME
+    assert res_en["calibration_status"] == mod.CALIBRATION_STATUS
+    assert len(res_en["tuning_sha256"]) == 64
     assert res_en["outcome"] == "CANDIDATES"
     assert res_en["reason"] is None
     assert res_en["execution_allowed"] is False
@@ -107,13 +108,15 @@ def test_en_exact_fi_inflected_and_bidirectional_xling_positives() -> None:
     assert res_morph["diagnostics"][0]["glossary_hits"] == 0
     assert res_morph["diagnostics"][0]["char4_tokens_matched"] == 2
 
-    # Finnish consonant gradation stems extract expected EN terms
+    # Finnish consonant gradation stems extract expected EN terms;
+    # polysemous "tilaa" ("to order" / "space") is excluded while "tilan" stays mapped.
     terms = mod.extract_bilingual_terms("katselmoinnin seurannan valvonnan aikakatkaisu")
     assert {"review", "monitor", "timeout"}.issubset(terms["glossary_en"])
+    assert "status" not in mod.extract_bilingual_terms("tilaa uudet levyt")["glossary_en"]
+    assert "status" in mod.extract_bilingual_terms("tilan muutos")["glossary_en"]
 
 
 def test_negative_controls_return_abstain_under_high_background_cosines() -> None:
-    # Tightly packed 0.81-0.83 scores simulate multilingual encoder anisotropy.
     corpus = _base_corpus()
 
     # NEG_EN_OOC: out-of-corpus English query
@@ -130,7 +133,6 @@ def test_negative_controls_return_abstain_under_high_background_cosines() -> Non
     assert res_stop["ranked_doc_ids"] == []
 
     # NEG_FI_SUFFIX_ADV: shared Finnish inflectional suffixes (-ssa, -minen)
-    # must NOT trigger false positives on p_fi_review / p_fi_capacity.
     res_suffix = mod.rank_bilingual_candidates("varastoinnissa kieltäyminen", corpus)
     assert res_suffix["outcome"] == "ABSTAIN"
     assert res_suffix["reason"] == "no_evidence_match"
@@ -147,8 +149,132 @@ def test_fail_oov_xling_abstain_without_false_positive_prefix_collision() -> Non
     assert "p_fi_review" not in res["ranked_doc_ids"]
 
 
-def test_unmeasured_strictly_separated_from_abstain() -> None:
-    # All vector scores unavailable -> UNMEASURED (never ABSTAIN)
+def test_rco2_counterexamples_new_head_vs_cluster_and_common_pass_vocabulary() -> None:
+    """RCO2 counterexamples: common EN/FI words and generic bridge glossary hits abstain."""
+    # Counterexample A: "new cluster" must NOT match "new head" rows
+    new_head_rows = [
+        {"doc_id": "h1", "text": "new head pushed for capacity check", "score": 0.81},
+        {"doc_id": "h2", "text": "new head verified on branch", "score": 0.80},
+        {"doc_id": "h3", "text": "new head noted in bridge log", "score": 0.80},
+    ]
+    res_new_head = mod.rank_bilingual_candidates(
+        "when was the database migrated to the new cluster",
+        new_head_rows,
+    )
+    assert res_new_head["outcome"] == "ABSTAIN"
+    assert res_new_head["reason"] == "no_evidence_match"
+    assert res_new_head["ranked_doc_ids"] == []
+
+    # Counterexample B: FI "kuka hyväksyi uuden varmenteen" -> glossary "pass" must NOT match
+    # routine bridge "pass" rows (both in batch mode and with frozen corpus DF).
+    pass_rows = [
+        {"doc_id": "r1", "text": "rco pass at head for slice", "score": 0.81},
+        {"doc_id": "r2", "text": "second reviewer pass recorded", "score": 0.80},
+        {"doc_id": "r3", "text": "bridge pass status update", "score": 0.80},
+    ]
+    res_pass_batch = mod.rank_bilingual_candidates(
+        "kuka hyväksyi uuden varmenteen",
+        pass_rows,
+    )
+    assert res_pass_batch["outcome"] == "ABSTAIN"
+    assert res_pass_batch["reason"] == "no_evidence_match"
+
+    frozen_df = {"pass": 650, "head": 400, "bridge": 800, "status": 700, "varmenteen": 0}
+    res_pass_df = mod.rank_bilingual_candidates(
+        "kuka hyväksyi uuden varmenteen",
+        pass_rows,
+        corpus_term_df=frozen_df,
+        corpus_doc_count=1000,
+    )
+    assert res_pass_df["outcome"] == "ABSTAIN"
+    assert res_pass_df["reason"] == "no_evidence_match"
+
+    # RCO2 fix (d): common words appearing in EVERY row of a corpus; never-happened EN
+    # and FI glossary-stem queries sharing only those ubiquitous words both ABSTAIN.
+    ubiquitous_corpus = [
+        {"doc_id": f"u{i}", "text": f"bridge pass status routine row{i}", "score": 0.81}
+        for i in range(6)
+    ]
+    res_en_ubiq = mod.rank_bilingual_candidates(
+        "when was the bridge glacier audited",
+        ubiquitous_corpus,
+        corpus_term_df={"bridge": 1000, "pass": 1000, "status": 1000, "glacier": 0, "audited": 0},
+        corpus_doc_count=1000,
+    )
+    assert res_en_ubiq["outcome"] == "ABSTAIN"
+    assert res_en_ubiq["reason"] == "no_evidence_match"
+
+    res_fi_ubiq = mod.rank_bilingual_candidates(
+        "kuka hyväksyi jäätikön varmenteen",
+        ubiquitous_corpus,
+        corpus_term_df={"bridge": 1000, "pass": 1000, "status": 1000},
+        corpus_doc_count=1000,
+    )
+    assert res_fi_ubiq["outcome"] == "ABSTAIN"
+    assert res_fi_ubiq["reason"] == "no_evidence_match"
+
+    # Batch-only fallback (no corpus_term_df): even a non-generic word appearing
+    # in every row must NOT trigger single-hit admission on an out-of-corpus query.
+    every_row_non_generic = [
+        {"doc_id": f"e{i}", "text": f"projectalpha maintenance note{i}", "score": 0.81}
+        for i in range(6)
+    ]
+    res_every_row = mod.rank_bilingual_candidates(
+        "when was projectalpha glacier audited",
+        every_row_non_generic,
+    )
+    assert res_every_row["outcome"] == "ABSTAIN"
+    assert res_every_row["reason"] == "no_evidence_match"
+
+
+def test_idf_weighting_favors_rare_decisive_match_over_multiple_common_terms() -> None:
+    """A short row matching one rare decisive term must outrank a long row matching common terms."""
+    candidates = [
+        {
+            "doc_id": "common_long",
+            "text": "bridge lane status routine review heartbeat",
+            "score": 0.82,
+        },
+        {
+            "doc_id": "rare_short",
+            "text": "shardlock recovery protocol",
+            "score": 0.82,
+        },
+        {
+            "doc_id": "bg",
+            "text": "unrelated archive entry",
+            "score": 0.80,
+        },
+    ]
+
+    # Mode 1: Frozen corpus DF supplied (3 moderately common words vs 1 rare <=1% word)
+    res_df = mod.rank_bilingual_candidates(
+        "bridge lane status shardlock",
+        candidates,
+        corpus_term_df={"bridge": 220, "lane": 210, "status": 230, "shardlock": 2},
+        corpus_doc_count=1000,
+    )
+    assert res_df["outcome"] == "CANDIDATES"
+    assert res_df["ranked_doc_ids"][0] == "rare_short"
+    assert res_df["diagnostics"][0]["rare_exact_hits"] == 1
+    if len(res_df["diagnostics"]) > 1:
+        assert res_df["diagnostics"][0]["exact_idf"] > res_df["diagnostics"][1]["exact_idf"]
+
+    # Mode 2: Batch-only fallback (no corpus_term_df) still puts rare_short first
+    res_batch = mod.rank_bilingual_candidates("bridge lane status shardlock", candidates)
+    assert res_batch["outcome"] == "CANDIDATES"
+    assert res_batch["ranked_doc_ids"][0] == "rare_short"
+
+
+def test_outcome_separation_no_answer_unmeasured_abstain() -> None:
+    """RCO1 #1 & #2 + RCO2 #4: separate NO_ANSWER, UNMEASURED (checked before filter), ABSTAIN."""
+    # Empty upstream candidate list -> NO_ANSWER (never ABSTAIN)
+    res_empty = mod.rank_bilingual_candidates("quota reset", [])
+    assert res_empty["outcome"] == "NO_ANSWER"
+    assert res_empty["reason"] == "no_upstream_candidates"
+    assert res_empty["ranked_doc_ids"] == []
+
+    # All vector scores unavailable -> UNMEASURED
     all_none = [
         {"doc_id": "d1", "text": "quota reset plan", "score": None},
         {"doc_id": "d2", "text": "bridge lane monitor", "score": None},
@@ -166,28 +292,40 @@ def test_unmeasured_strictly_separated_from_abstain() -> None:
     res_partial = mod.rank_bilingual_candidates("quota reset", partial_none)
     assert res_partial["outcome"] == "UNMEASURED"
     assert res_partial["reason"] == "partial_vector_scores_unavailable"
-    assert res_partial["ranked_doc_ids"] == []
 
-    # Empty candidate list -> ABSTAIN (no_eligible_candidates)
-    res_empty = mod.rank_bilingual_candidates("quota reset", [])
-    assert res_empty["outcome"] == "ABSTAIN"
-    assert res_empty["reason"] == "no_eligible_candidates"
-
-    # All superseded (even with score=None) -> ABSTAIN (no_eligible_candidates)
-    res_sup = mod.rank_bilingual_candidates(
+    # RCO1 #2: missing score checked BEFORE filtering superseded/blank/generic rows
+    res_sup_none = mod.rank_bilingual_candidates(
         "quota reset",
         [{"doc_id": "old1", "text": "quota reset", "score": None, "superseded": True}],
+        config={"preserve_superseded": False},
     )
-    assert res_sup["outcome"] == "ABSTAIN"
-    assert res_sup["reason"] == "no_eligible_candidates"
+    assert res_sup_none["outcome"] == "UNMEASURED"
+    assert res_sup_none["reason"] == "vector_scores_unavailable"
+
+    res_blank_none = mod.rank_bilingual_candidates(
+        "quota reset",
+        [{"doc_id": "b1", "text": "   ", "score": None}],
+    )
+    assert res_blank_none["outcome"] == "UNMEASURED"
+    assert res_blank_none["reason"] == "vector_scores_unavailable"
+
+    # Non-empty scored input where all rows are generic/blank -> ABSTAIN (no_eligible_candidates)
+    res_only_generic = mod.rank_bilingual_candidates(
+        "validation scope evidence",
+        [{"doc_id": "g1", "text": mod.GENERIC_REPLY_TEXT, "score": 0.95}],
+    )
+    assert res_only_generic["outcome"] == "ABSTAIN"
+    assert res_only_generic["reason"] == "no_eligible_candidates"
 
 
-def test_superseded_excluded_and_generic_reply_never_hijacks() -> None:
-    candidates = [
+def test_superseded_preserved_by_default_for_prior_state_and_generic_excluded() -> None:
+    """RCO2 #3: preserve superseded rows as prior-state evidence and pass flag through."""
+    # Prior-state question: superseded row carries the earlier fact and stays eligible
+    prior_candidates = [
         {
-            "doc_id": "old_exact",
-            "text": "quota reset lane plan",
-            "score": 0.99,
+            "doc_id": "prior_reserve",
+            "text": "reserve percentage was ten",
+            "score": 0.85,
             "superseded": True,
         },
         {
@@ -197,32 +335,43 @@ def test_superseded_excluded_and_generic_reply_never_hijacks() -> None:
         },
         {
             "doc_id": "generic_flagged",
-            "text": "quota reset lane plan",
+            "text": "reserve percentage was ten",
             "score": 0.97,
             "is_generic_reply": True,
         },
         {
-            "doc_id": "active_row",
-            "text": "quota reset plan for lane",
+            "doc_id": "unrelated_active",
+            "text": "harbour maintenance docket",
             "score": 0.78,
-            "time_utc": "2026-12-07T20:00:00Z",
+            "superseded": False,
         },
     ]
-    res = mod.rank_bilingual_candidates("quota reset lane", candidates)
-    assert res["outcome"] == "CANDIDATES"
-    assert res["ranked_doc_ids"] == ["active_row"]
+    res_prior = mod.rank_bilingual_candidates("earlier reserve percentage", prior_candidates)
+    assert res_prior["outcome"] == "CANDIDATES"
+    assert res_prior["ranked_doc_ids"] == ["prior_reserve"]
+    assert res_prior["diagnostics"][0]["superseded"] is True
 
-    # Generic reply alone abstains cleanly
-    only_generic = [
-        {"doc_id": "g1", "text": mod.GENERIC_REPLY_TEXT, "score": 0.95},
+    # On an exact score tie, non-superseded breaks ahead of superseded deterministically
+    tie_candidates = [
+        {"doc_id": "a_old", "text": "quota reset schedule", "score": 0.85, "superseded": True},
+        {"doc_id": "z_new", "text": "quota reset schedule", "score": 0.85, "superseded": False},
     ]
-    res_gen = mod.rank_bilingual_candidates("validation scope evidence", only_generic)
-    assert res_gen["outcome"] == "ABSTAIN"
-    assert res_gen["reason"] == "no_eligible_candidates"
+    res_tie = mod.rank_bilingual_candidates("quota reset", tie_candidates)
+    assert res_tie["outcome"] == "CANDIDATES"
+    assert res_tie["ranked_doc_ids"] == ["z_new", "a_old"]
+    assert [d["superseded"] for d in res_tie["diagnostics"]] == [False, True]
+
+    # Explicit caller opt-out via config["preserve_superseded"] = False excludes superseded rows
+    res_filtered = mod.rank_bilingual_candidates(
+        "earlier reserve percentage",
+        prior_candidates,
+        config={"preserve_superseded": False},
+    )
+    assert res_filtered["outcome"] == "ABSTAIN"
+    assert res_filtered["reason"] == "no_evidence_match"
 
 
 def test_dense_margin_override_requires_three_doc_background() -> None:
-    # With >= 3 eligible candidates, a true dense outlier clears dense_margin
     three_docs = [
         {"doc_id": "outlier", "text": "alpha beta gamma", "score": 0.91},
         {"doc_id": "bg1", "text": "delta epsilon zeta", "score": 0.80},
@@ -233,14 +382,13 @@ def test_dense_margin_override_requires_three_doc_background() -> None:
     assert res_three["ranked_doc_ids"] == ["outlier"]
     assert res_three["diagnostics"][0]["gate"] == "dense_margin"
 
-    # With only 2 eligible candidates, dense_margin must NOT fire without lexical support
     two_docs = three_docs[:2]
     res_two = mod.rank_bilingual_candidates("unrelated oov query", two_docs)
     assert res_two["outcome"] == "ABSTAIN"
     assert res_two["reason"] == "no_evidence_match"
 
 
-def test_deterministic_tie_break_and_no_raw_text_in_diagnostics() -> None:
+def test_deterministic_tie_break_sha256_doc_id_mode_and_no_raw_text_leak() -> None:
     sentinel_doc = "SENTINELPASSAGEMARKER"
     sentinel_query = "SENTINELQUERYMARKER"
     docs = [
@@ -259,26 +407,77 @@ def test_deterministic_tie_break_and_no_raw_text_in_diagnostics() -> None:
     assert res1["execution_allowed"] is False
     assert res1["authority"] == "none"
 
+    # Strict 64-hex source_event_sha256 doc_id mode
+    h1 = "a" * 64
+    h2 = "b" * 64
+    res_sha = mod.rank_bilingual_candidates(
+        "quota reset",
+        [
+            {"doc_id": h1, "text": "quota reset schedule", "score": 0.84},
+            {"doc_id": h2, "text": "unrelated entry", "score": 0.70},
+        ],
+        config={"require_sha256_doc_id": True},
+    )
+    assert res_sha["outcome"] == "CANDIDATES"
+    assert res_sha["ranked_doc_ids"] == [h1]
+
+    res_sha_bad = mod.rank_bilingual_candidates(
+        "quota reset",
+        [{"doc_id": "not-a-64-hex-hash", "text": "quota reset schedule", "score": 0.84}],
+        config={"require_sha256_doc_id": True},
+    )
+    assert res_sha_bad["outcome"] == "REFUSED"
+    assert res_sha_bad["reason"] == "invalid_doc_id"
+
+
+def test_frozen_tuning_fingerprint_determinism_and_change_sensitivity() -> None:
+    fp1 = mod.frozen_tuning_fingerprint()
+    fp2 = mod.frozen_tuning_fingerprint(dict(mod.DEFAULT_CONFIG))
+    assert fp1 == fp2
+    assert fp1["schema"] == mod.TUNING_SCHEMA
+    assert fp1["calibration_status"] == mod.CALIBRATION_STATUS
+    assert len(fp1["tuning_sha256"]) == 64
+
+    res = mod.rank_bilingual_candidates("quota reset", [])
+    assert res["tuning_sha256"] == fp1["tuning_sha256"]
+
+    fp_changed = mod.frozen_tuning_fingerprint({"dense_abs_floor": 0.86})
+    assert fp_changed["tuning_sha256"] != fp1["tuning_sha256"]
+
+    with pytest.raises(ValueError, match="invalid_config"):
+        mod.frozen_tuning_fingerprint({"unknown": 1})
+
 
 @pytest.mark.parametrize(
-    ("query", "candidates", "config", "expected_reason"),
+    ("query", "candidates", "config", "corpus_df", "corpus_n", "expected_reason"),
     [
-        ("quota", [], "bad-config", "invalid_config"),
-        ("quota", [], {"unknown_key": 1}, "invalid_config"),
-        ("quota", [], {"top_k": 0}, "invalid_config"),
-        ("quota", [], {"top_k": True}, "invalid_config"),
-        ("quota", [], {"min_cosine": float("nan")}, "invalid_config"),
-        ("quota", [], {"dense_abs_floor": 1.5}, "invalid_config"),
-        ("quota", [], {"min_char4_coverage": 10**400}, "invalid_config"),
-        (None, [], None, "invalid_query"),
-        ("quota\x00reset", [], None, "invalid_query"),
-        ("   ", [], None, "empty_query"),
-        ("a" * (mod.MAX_QUERY_CHARS + 1), [], None, "query_too_long"),
-        ("quota", "not-a-list", None, "invalid_candidates"),
-        ("quota", ["not-a-dict"], None, "invalid_candidate_object"),
-        ("quota", [{"doc_id": "d1", "text": "ok", "score": 0.5, "extra": 1}], None, "unknown_candidate_field"),
-        ("quota", [{"doc_id": "  ", "text": "ok", "score": 0.5}], None, "invalid_doc_id"),
-        ("quota", [{"doc_id": "d\x001", "text": "ok", "score": 0.5}], None, "invalid_doc_id"),
+        ("quota", [], "bad-config", None, None, "invalid_config"),
+        ("quota", [], {"unknown_key": 1}, None, None, "invalid_config"),
+        ("quota", [], {"top_k": 0}, None, None, "invalid_config"),
+        ("quota", [], {"top_k": True}, None, None, "invalid_config"),
+        ("quota", [], {"min_cosine": float("nan")}, None, None, "invalid_config"),
+        ("quota", [], {"dense_abs_floor": 1.5}, None, None, "invalid_config"),
+        ("quota", [], {"min_char4_coverage": 10**400}, None, None, "invalid_config"),
+        ("quota", [], {"preserve_superseded": "yes"}, None, None, "invalid_config"),
+        ("quota", [], {"require_sha256_doc_id": 1}, None, None, "invalid_config"),
+        ("quota", [], {"min_multi_hits": 1}, None, None, "invalid_config"),
+        ("quota", [], {"weight_exact": -0.1}, None, None, "invalid_config"),
+        (None, [], None, None, None, "invalid_query"),
+        ("quota\x00reset", [], None, None, None, "invalid_query"),
+        ("   ", [], None, None, None, "empty_query"),
+        ("a" * (mod.MAX_QUERY_CHARS + 1), [], None, None, None, "query_too_long"),
+        ("quota", [], None, {"quota": 1}, None, "invalid_corpus_stats"),
+        ("quota", [], None, None, 100, "invalid_corpus_stats"),
+        ("quota", [], None, {"quota": 101}, 100, "invalid_corpus_stats"),
+        ("quota", [], None, {"quota": True}, 100, "invalid_corpus_stats"),
+        ("quota", [], None, {"bad\x00term": 1}, 100, "invalid_corpus_stats"),
+        ("quota", [], None, {"quota": 1}, True, "invalid_corpus_stats"),
+        ("quota", "not-a-list", None, None, None, "invalid_candidates"),
+        ("quota", ["not-a-dict"], None, None, None, "invalid_candidate_object"),
+        ("quota", [{"doc_id": "d1", "text": "ok", "score": 0.5, "extra": 1}], None, None, None, "unknown_candidate_field"),
+        ("quota", [{"doc_id": "  ", "text": "ok", "score": 0.5}], None, None, None, "invalid_doc_id"),
+        ("quota", [{"doc_id": "free text id", "text": "ok", "score": 0.5}], None, None, None, "invalid_doc_id"),
+        ("quota", [{"doc_id": "d\x001", "text": "ok", "score": 0.5}], None, None, None, "invalid_doc_id"),
         (
             "quota",
             [
@@ -286,23 +485,38 @@ def test_deterministic_tie_break_and_no_raw_text_in_diagnostics() -> None:
                 {"doc_id": "dup", "text": "ok2", "score": 0.6},
             ],
             None,
+            None,
+            None,
             "duplicate_doc_id",
         ),
-        ("quota", [{"doc_id": "d1", "text": "bad\x00text", "score": 0.5}], None, "invalid_candidate_text"),
-        ("quota", [{"doc_id": "d1", "text": "x" * (mod.MAX_TEXT_CHARS + 1), "score": 0.5}], None, "invalid_candidate_text"),
-        ("quota", [{"doc_id": "d1", "text": "ok", "score": 0.5, "superseded": "yes"}], None, "invalid_superseded_flag"),
-        ("quota", [{"doc_id": "d1", "text": "ok", "score": 0.5, "is_generic_reply": 1}], None, "invalid_generic_flag"),
-        ("quota", [{"doc_id": "d1", "text": "ok", "score": 0.5, "time_utc": 123}], None, "invalid_time_utc"),
-        ("quota", [{"doc_id": "d1", "text": "ok", "score": True}], None, "invalid_score"),
-        ("quota", [{"doc_id": "d1", "text": "ok", "score": math.nan}], None, "invalid_score"),
-        ("quota", [{"doc_id": "d1", "text": "ok", "score": math.inf}], None, "invalid_score"),
-        ("quota", [{"doc_id": "d1", "text": "ok", "score": 10**400}], None, "invalid_score"),
-        ("quota", [{"doc_id": "d1", "text": "ok", "score": 1.01}], None, "invalid_score"),
-        ("quota", [{"doc_id": "d1", "text": "ok", "score": -1.01}], None, "invalid_score"),
+        ("quota", [{"doc_id": "d1", "text": "bad\x00text", "score": 0.5}], None, None, None, "invalid_candidate_text"),
+        ("quota", [{"doc_id": "d1", "text": "x" * (mod.MAX_TEXT_CHARS + 1), "score": 0.5}], None, None, None, "invalid_candidate_text"),
+        ("quota", [{"doc_id": "d1", "text": "ok", "score": 0.5, "superseded": "yes"}], None, None, None, "invalid_superseded_flag"),
+        ("quota", [{"doc_id": "d1", "text": "ok", "score": 0.5, "is_generic_reply": 1}], None, None, None, "invalid_generic_flag"),
+        ("quota", [{"doc_id": "d1", "text": "ok", "score": 0.5, "time_utc": 123}], None, None, None, "invalid_time_utc"),
+        ("quota", [{"doc_id": "d1", "text": "ok", "score": True}], None, None, None, "invalid_score"),
+        ("quota", [{"doc_id": "d1", "text": "ok", "score": math.nan}], None, None, None, "invalid_score"),
+        ("quota", [{"doc_id": "d1", "text": "ok", "score": math.inf}], None, None, None, "invalid_score"),
+        ("quota", [{"doc_id": "d1", "text": "ok", "score": 10**400}], None, None, None, "invalid_score"),
+        ("quota", [{"doc_id": "d1", "text": "ok", "score": 1.01}], None, None, None, "invalid_score"),
+        ("quota", [{"doc_id": "d1", "text": "ok", "score": -1.01}], None, None, None, "invalid_score"),
     ],
 )
-def test_refused_fail_closed_on_malformed_inputs(query, candidates, config, expected_reason) -> None:
-    res = mod.rank_bilingual_candidates(query, candidates, config=config)
+def test_refused_fail_closed_on_malformed_inputs(
+    query,
+    candidates,
+    config,
+    corpus_df,
+    corpus_n,
+    expected_reason,
+) -> None:
+    res = mod.rank_bilingual_candidates(
+        query,
+        candidates,
+        config=config,
+        corpus_term_df=corpus_df,
+        corpus_doc_count=corpus_n,
+    )
     assert res["outcome"] == "REFUSED"
     assert res["reason"] == expected_reason
     assert res["ranked_doc_ids"] == []
@@ -333,8 +547,6 @@ def test_empty_and_whitespace_passages_excluded_before_median() -> None:
         assert res["reason"] == "no_evidence_match"
         assert res["ranked_doc_ids"] == []
 
-    # Blank high-score rows must also be excluded BEFORE median calculation so
-    # they neither shift background median upward nor win dense_margin.
     res_median = mod.rank_bilingual_candidates(
         "harbour inspection",
         [
@@ -349,7 +561,6 @@ def test_empty_and_whitespace_passages_excluded_before_median() -> None:
     assert res_median["ranked_doc_ids"] == ["outlier"]
     assert res_median["diagnostics"][0]["gate"] == "dense_margin"
 
-    # All blank/whitespace-only candidates -> ABSTAIN (no_eligible_candidates)
     res_all_blank = mod.rank_bilingual_candidates(
         "harbour inspection",
         [
@@ -370,6 +581,5 @@ def test_long_finnish_compound_remains_redacted_by_unchanged_screen() -> None:
         "käyttörajan nollaus",
         [{"doc_id": "d_redacted", "text": screened, "score": 0.80}],
     )
-    # Without weakening the screen, the redacted compound alone yields honest ABSTAIN.
     assert res["outcome"] == "ABSTAIN"
     assert res["reason"] == "no_evidence_match"

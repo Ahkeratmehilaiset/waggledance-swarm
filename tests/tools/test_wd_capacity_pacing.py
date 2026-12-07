@@ -157,8 +157,24 @@ def test_a_short_window_blocks_a_raise_but_never_justifies_one():
     busy_5h = world(claude_5h=(10, 90))                          # 5 h window overruns, week underused
     result = lanes(busy_5h)
     assert result["claude-rco-1"]["verdict"] == "park" and "pool_overrun_before_reset" in result["claude-rco-1"]["reasons"]
-    quiet_week = world(claude_week=(40, 44), claude_5h=(0, 0))   # week 44 + 0.4 * 100 = 84: on pace; 5 h idle
+    quiet_week = world(claude_week=(40, 44), claude_5h=(0, 1))   # week forecast 84%; 5 h forecast 3%
     assert lanes(quiet_week)["claude-rco-1"]["verdict"] == "same"
+
+
+def test_a_flat_integer_short_window_parks_its_pool():
+    rows = world(claude_week=(40, 44), claude_5h=(0, 0))
+    short_key = "claude/claude/five_hour"
+
+    window = pace_windows(rows, now=NOW)[short_key]
+    assert (window["verdict"], window["reason"]) == ("unknown", "rate_unknown")
+    assert window["rate_percent_per_hour"] is None
+    assert window["forecast_percent_at_reset"] is None
+
+    result = lanes(rows)
+    for lane in ("fable-5", "claude-rco-1", "claude-rco-2"):
+        assert result[lane]["verdict"] == "park"
+        assert result[lane]["reasons"] == ["capacity_unknown"]
+        assert result[lane]["blocked_by"] == [short_key]
 
 
 def test_unknown_capacity_parks_every_lane_of_that_pool():

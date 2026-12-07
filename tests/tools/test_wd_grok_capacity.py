@@ -114,6 +114,39 @@ def test_percent_outside_zero_to_one_hundred_is_unreadable():
         assert str(used) not in json.dumps(view["windows"])
 
 
+def test_missing_windows_member_is_unreadable():
+    probe = read_grok_usage(
+        SESSION_ID,
+        runner=runner(plan_code=0, plan_out="{}", plan_err=""),
+        now=NOW,
+    )
+    assert probe["plan"]["windows"] is None
+    assert probe["plan"]["quota_state"] == "unreadable"
+    assert probe["reason"] == "plan_unreadable"
+    assert normalize_usage(probe, received_at=NOW)["windows"] is None
+
+
+def test_windows_member_not_a_list_is_unreadable():
+    probe = read_grok_usage(
+        SESSION_ID,
+        runner=runner(plan_code=0, plan_out='{"windows":{"used_percent":1}}', plan_err=""),
+        now=NOW,
+    )
+    assert probe["plan"]["windows"] is None
+    assert probe["plan"]["quota_state"] == "unreadable"
+    assert probe["reason"] == "plan_unreadable"
+    assert normalize_usage(probe, received_at=NOW)["windows"] is None
+
+
+def test_normalize_drops_windows_unless_reason_ok():
+    probe = read_grok_usage(SESSION_ID, runner=runner(), now=NOW)
+    probe["reason"] = "plan_unreadable"
+    probe["plan"]["windows"] = [{"used_percent": 12, "resets_at": "2026-12-14T00:00:00Z"}]
+    view = normalize_usage(probe, received_at=NOW)
+    assert view["reason"] == "plan_unreadable"
+    assert view["windows"] is None
+
+
 def test_unparseable_plan_is_not_ok():
     probe = read_grok_usage(SESSION_ID, runner=runner(plan_code=0, plan_out="not-json", plan_err=""), now=NOW)
     assert probe["plan"]["windows"] is None

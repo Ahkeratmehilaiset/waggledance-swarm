@@ -5,14 +5,16 @@
 ``read_grok_usage`` asks the injected ``runner`` for ``grok usage --json`` and
 ``grok usage <session-id>``. A non-zero plan read is
 ``reason=plan_read_failed``. An exit-0 body that does not parse is
-``plan_unparseable``. A percent outside 0 to 100, or a non-finite percent,
-is ``plan_unreadable``. All three store ``windows=None``. Session token
+``plan_unparseable``. A percent outside 0 to 100, a non-finite percent, or a
+parsed object whose ``windows`` member is missing or not a list, is
+``plan_unreadable``. Those reasons store ``windows=None``. Session token
 totals stay activity fields. They never become ``used_percent``.
 ``effort_observed`` stays None: this CLI does not expose effort.
 
 ``normalize_usage`` is the contract the collector imports. It returns
-``provider``, ``source``, ``received_at``, ``windows`` and ``reason``, and it
-copies no token total into a window.
+``provider``, ``source``, ``received_at``, ``windows`` and ``reason``. It
+copies plan windows only when ``reason`` is ``ok``. Otherwise ``windows`` is
+null. It copies no token total into a window.
 """
 from __future__ import annotations
 
@@ -83,11 +85,12 @@ def normalize_usage(payload: dict, *, received_at: datetime) -> dict[str, Any]:
     plan = payload.get("plan")
     if not isinstance(plan, dict):
         raise GrokUsageError("plan is required")
+    windows = _public_windows(plan.get("windows")) if reason == "ok" else None
     return {
         "provider": "grok",
         "source": "grok-usage-probe",
         "received_at": received_at.isoformat(),
-        "windows": _public_windows(plan.get("windows")),
+        "windows": windows,
         "reason": reason,
     }
 
@@ -136,7 +139,7 @@ def _classify_plan(exit_code: int, stdout: str) -> tuple[list[dict[str, Any]] | 
         return None, "unreadable", "plan_unparseable"
     raw = body.get("windows")
     if not isinstance(raw, list):
-        return None, "unreadable", "ok"
+        return None, "unreadable", "plan_unreadable"
     try:
         windows = _public_windows(raw)
     except GrokUsageError:

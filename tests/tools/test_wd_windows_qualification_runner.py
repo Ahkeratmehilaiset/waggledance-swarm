@@ -1,0 +1,240 @@
+# SPDX-License-Identifier: BUSL-1.1
+"""The tracked qualification runner renews one claim while its child lives.
+
+The historical audit runner is not the subject of this file. A short fake
+executable stands in for pytest so the normal runner path can be checked
+without the suite: tuple pins, pipe draining, RED/GREEN exits, renewal of the
+supplied claim, refusal of a foreign owner, and sweep of that claim after the
+child has exited.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+RUNNER = REPO / "tools" / "windows" / "Run-WdQualificationSuite.ps1"
+BIN = REPO / ".agent-bridge" / "bin"
+SHELLS = [shell for shell in ("powershell.exe", "pwsh.exe") if os.name == "nt" and shutil.which(shell)]
+pytestmark = pytest.mark.skipif(not SHELLS, reason="the qualification runner is Windows PowerShell")
+TOKEN = "e" * 64
+OTHER_TOKEN = "d" * 64
+SESSION = "qualification-runner-session"
+TASK = "qualification-runner-fixture"
+
+FAKE_CS = r"""
+using System;
+using System.IO;
+using System.Threading;
+public class FakeChild {
+    public static int Main() {
+        int sleepMs;
+        if (!int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_SLEEP_MS"), out sleepMs)) sleepMs = 0;
+        if (sleepMs > 0) Thread.Sleep(sleepMs);
+        string line = Environment.GetEnvironmentVariable("WD_FAKE_STDOUT");
+        if (!string.IsNullOrEmpty(line)) Console.WriteLine(line);
+        string report = Environment.GetEnvironmentVariable("WD_D15_HOOK_REPORT");
+        if (!string.IsNullOrEmpty(report))
+            File.WriteAllText(report, "{\"kind\":\"summary\",\"refused\":0}\n");
+        int code;
+        if (!int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_EXIT"), out code)) code = 0;
+        return code;
+    }
+}
+"""
+
+
+def _sha256(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _token_sha(token: str) -> str:
+    return _sha256(token.encode("utf-8"))
+
+
+def _env(extra: dict | None = None) -> dict:
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("AGENT_BRIDGE_", "WD_"))}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _ps(shell: str, args: list[str], env: dict, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [shutil.which(shell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", *args],
+        env=env, capture_output=True, text=True, timeout=timeout,
+    )
+
+
+def _compile_fake(shell: str, directory: Path) -> Path:
+    exe = directory / "fakechild.exe"
+    source = directory / "fakechild.cs"
+    source.write_text(FAKE_CS, encoding="utf-8")
+    command = (
+        f"Add-Type -OutputType ConsoleApplication -OutputAssembly '{exe}' -TypeDefinition "
+        f"([IO.File]::ReadAllText('{source}'))"
+    )
+    compiled = _ps(shell, ["-Command", command], _env(), timeout=120)
+    assert compiled.returncode == 0 and exe.is_file(), compiled.stdout + compiled.stderr
+    return exe
+
+
+def _write(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _claim(root: Path, *, session: str = SESSION, token: str = TOKEN, lease: int = 2) -> Path:
+    now = datetime.now(timezone.utc)
+    body = {
+        "agent": "codex-tools-1",
+        "task_id": TASK,
+        "mode": "read-only",
+        "lease_seconds": lease,
+        "claimed_at_utc": now.isoformat(),
+        "last_heartbeat_utc": now.isoformat(),
+        "claim_lease_expires_utc": (now + timedelta(seconds=lease)).isoformat(),
+        "owner_session_id": session,
+        "owner_token_sha256": _token_sha(token),
+        "pid": 1,
+    }
+    claims = root / "work_queue" / "claims"
+    claims.mkdir(parents=True)
+    (root / "work_queue" / "done").mkdir()
+    (root / "shared").mkdir()
+    path = claims / "codex-tools-1_qualification-runner-fixture.json"
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return path
+
+
+def _load(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def _tuple(tmp: Path, exe: Path, *, test_paths: list[str] | None = None, python_sha: str | None = None) -> Path:
+    tmp.mkdir(parents=True, exist_ok=True)
+    pin = tmp / "pin.txt"
+    hook = tmp / "hook.py"
+    _write(pin, "pin\n")
+    _write(hook, "hook\n")
+    body = {
+        "repo": str(tmp),
+        "head": "fixture",
+        "python": str(exe),
+        "python_sha256": python_sha or _sha256(exe.read_bytes()),
+        "material_files": ["pin.txt"],
+        "expected_hashes": {"pin.txt": _sha256(pin.read_bytes())},
+        "hook_path": str(hook),
+        "hook_sha256": _sha256(hook.read_bytes()),
+        "hook_audit": str(tmp / "audit"),
+        "test_paths": test_paths or ["tests"],
+        "basetemp": str(tmp / "basetemp"),
+        "pythonpath": str(tmp),
+        "pytest_addopts": "-p no:cacheprovider",
+    }
+    (tmp / "audit").mkdir()
+    path = tmp / "TUPLE.json"
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return path
+
+
+def _run(shell: str, tmp: Path, root: Path, exe: Path, phase: str, *, token: str = TOKEN,
+         session: str = SESSION, test_paths: list[str] | None = None, python_sha: str | None = None,
+         extra_env: dict | None = None, interval: int = 1) -> subprocess.CompletedProcess[str]:
+    tuple_path = _tuple(tmp, exe, test_paths=test_paths, python_sha=python_sha)
+    return _ps(shell, [
+        "-File", str(RUNNER),
+        "-Phase", phase,
+        "-RunLabel", "SHORT",
+        "-TupleFile", str(tuple_path),
+        "-ClaimTaskId", TASK,
+        "-OwnerSessionId", session,
+        "-OwnerToken", token,
+        "-RuntimeRoot", str(root),
+        "-BridgeBin", str(BIN),
+        "-RenewIntervalSeconds", str(interval),
+    ], _env(extra_env), timeout=60)
+
+
+def _sweep(shell: str, root: Path) -> subprocess.CompletedProcess[str]:
+    return _ps(shell, ["-File", str(BIN / "Invoke-StaleClaimSweep.ps1"), "-Quiet"],
+               _env({"AGENT_BRIDGE_RUNTIME_ROOT": str(root)}), timeout=60)
+
+
+@pytest.fixture(scope="module")
+def fake_exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _compile_fake(SHELLS[0], tmp_path_factory.mktemp("fake-src"))
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_full_path_renews_while_the_child_lives_and_stops_after_it_exits(tmp_path: Path, shell: str, fake_exe: Path) -> None:
+    root = tmp_path / "bridge"
+    claim = _claim(root)
+    before = _load(claim)["last_heartbeat_utc"]
+    result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", extra_env={
+        "WD_FAKE_SLEEP_MS": "5000", "WD_FAKE_EXIT": "0", "WD_FAKE_STDOUT": "fixture-line",
+    })
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "fixture-line" in result.stdout
+    assert (tmp_path / "run" / "SHORT.stdout.log").read_text(encoding="utf-8").strip() == "fixture-line"
+    renewed = _load(claim)
+    assert renewed["lease_seconds"] == 2
+    assert renewed["last_heartbeat_utc"] != before
+    meta = _load(tmp_path / "run" / "SHORT.json")
+    assert meta["exit_code"] == 0 and meta["renew_count"] >= 1 and meta["renew_stop"] == "child_exited"
+    assert meta["claim_task_id"] == TASK and meta["owner_session_id"] == SESSION
+    running = _load(tmp_path / "run" / "SHORT.running.json")
+    assert running["schema"] == "wd.owned-local-test-run.v1"
+    assert running["child_pid"] > 0 and running["claim_task_id"] == TASK
+    assert not (root / "work_queue" / "heartbeats").exists()
+    stale = datetime.now(timezone.utc) - timedelta(seconds=30)
+    renewed["last_heartbeat_utc"] = stale.isoformat()
+    renewed["claim_lease_expires_utc"] = stale.isoformat()
+    claim.write_text(json.dumps(renewed), encoding="utf-8")
+    swept = _sweep(shell, root)
+    assert swept.returncode == 0, swept.stdout + swept.stderr
+    assert not claim.exists()
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_a_foreign_owner_does_not_renew_the_claim(tmp_path: Path, shell: str, fake_exe: Path) -> None:
+    root = tmp_path / "bridge"
+    claim = _claim(root, session="someone-else", token=OTHER_TOKEN)
+    before = claim.read_text(encoding="utf-8")
+    result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", extra_env={
+        "WD_FAKE_SLEEP_MS": "2500", "WD_FAKE_EXIT": "0", "WD_FAKE_STDOUT": "foreign",
+    })
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert claim.read_text(encoding="utf-8") == before
+    meta = _load(tmp_path / "run" / "SHORT.json")
+    assert meta["renew_count"] == 0 and meta["renew_stop"] == "lost_ownership"
+    assert meta["exit_code"] == 0
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_red_exit_and_tuple_guards_keep_the_historical_contract(tmp_path: Path, shell: str, fake_exe: Path) -> None:
+    root = tmp_path / "bridge"
+    _claim(root)
+    red = _run(shell, tmp_path / "red", root, fake_exe, "RED", extra_env={
+        "WD_FAKE_SLEEP_MS": "300", "WD_FAKE_EXIT": "1", "WD_FAKE_STDOUT": "1 failed",
+    })
+    assert red.returncode == 0, red.stdout + red.stderr
+    assert _load(tmp_path / "red" / "SHORT.json")["exit_code"] == 1
+
+    refused = _run(shell, tmp_path / "bad-scope", root, fake_exe, "FULL", test_paths=["one-file"], extra_env={
+        "WD_FAKE_SLEEP_MS": "0", "WD_FAKE_EXIT": "0",
+    })
+    assert refused.returncode != 0 and "Full suite must target all tests" in refused.stderr
+    assert not (tmp_path / "bad-scope" / "SHORT.running.json").exists()
+
+    changed = _run(shell, tmp_path / "bad-python", root, fake_exe, "FULL", python_sha="0" * 64, extra_env={
+        "WD_FAKE_SLEEP_MS": "0", "WD_FAKE_EXIT": "0",
+    })
+    assert changed.returncode != 0 and "Interpreter changed" in changed.stderr
+    assert not (tmp_path / "bad-python" / "SHORT.running.json").exists()

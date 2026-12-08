@@ -109,7 +109,7 @@ def test_scheduled_update_retains_stale_quota_until_a_successful_due_read(tmp_pa
                str(ROOT / "ops/windows/reboot/Invoke-WdCapacityObserver.ps1"),
                "-ManifestPath", str(pin), "-ManifestSha256", _digest(pin)]
 
-    def tick(minute, gemini_path, expected_state, *, native_unavailable=False):
+    def tick(minute, gemini_path, expected_state, *, grok_state="observed", native_unavailable=False):
         now = NOW + timedelta(minutes=minute)
         (tmp_path / "tick.json").write_text(
             json.dumps(dict(now=now.isoformat(), gemini_unavailable=native_unavailable)),
@@ -125,7 +125,7 @@ def test_scheduled_update_retains_stale_quota_until_a_successful_due_read(tmp_pa
         ]
         assert {row["provider"]: row["state"] for row in rows if "state" in row} == {
             "gemini": expected_state,
-            "grok": "observed" if minute % 5 == 0 else "not_due",
+            "grok": grok_state,
         }
         gemini, = [row for row in collector.status(store, now=now)["worker_observations"]
                    if row["provider"] == "gemini"]
@@ -139,9 +139,24 @@ def test_scheduled_update_retains_stale_quota_until_a_successful_due_read(tmp_pa
     assert tick(5, fallback, "observed") == (observed, {"fresh"})
 
     (tmp_path / fallback).write_bytes(b"damaged fallback")
-    assert tick(6, None, "executable_pin_unavailable") == (observed, {"stale"})
+    assert tick(6, None, "executable_pin_unavailable", grok_state="not_due") == (observed, {"stale"})
     upstream.write_bytes(b"agy")
-    assert tick(7, upstream.name, "not_due") == (observed, {"stale"})
+    assert tick(7, upstream.name, "not_due", grok_state="not_due") == (observed, {"stale"})
     assert tick(10, upstream.name, "usage_nonzero_exit", native_unavailable=True) == (observed, {"stale"})
     recovered = (NOW + timedelta(minutes=15)).isoformat()
     assert tick(15, upstream.name, "observed") == (recovered, {"fresh"})
+
+    # No invocation at minute 20. Reading the store must age the last good sample.
+    missed = collector.status(store, now=NOW + timedelta(minutes=21))["worker_observations"]
+    assert {row["provider"] for row in missed} == {"gemini", "grok"}
+    for row in missed:
+        assert row["observed_at"] == row["last_attempt"] == recovered
+        assert {(w["freshness"], w["reason"]) for w in row["windows"]} == {
+            ("stale", "observation_or_reset_expired")
+        }
+
+    resumed = NOW + timedelta(minutes=22)
+    assert tick(22, upstream.name, "observed") == (resumed.isoformat(), {"fresh"})
+    for row in collector.status(store, now=resumed)["worker_observations"]:
+        assert row["observed_at"] == resumed.isoformat()
+        assert {w["freshness"] for w in row["windows"]} == {"fresh"}

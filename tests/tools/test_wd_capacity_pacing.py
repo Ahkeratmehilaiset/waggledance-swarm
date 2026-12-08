@@ -481,3 +481,331 @@ def test_unbound_samples_are_their_own_series_and_never_join_a_bound_one():
     assert (window["subject"], window["account_pool"]) == ("a" * 64, "codex-pro-a")
     assert series_of(window, None, None)["samples"] == 1
     assert series_of(window, "a" * 64, "codex-pro-a")["samples"] == 2
+
+
+# ---------------------------------------------------------------- all-provider fill-limit & days-to-reset
+
+def _worker_store(path: Path, obs_rows: list[dict], worker_rows: list[tuple]) -> Path:
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE observations (sequence INTEGER PRIMARY KEY, provider TEXT NOT NULL, data TEXT NOT NULL)")
+    db.execute("CREATE TABLE worker_usage (provider TEXT PRIMARY KEY, started REAL NOT NULL, data TEXT, reason TEXT)")
+    for row in obs_rows:
+        db.execute("INSERT INTO observations(provider,data) VALUES (?,?)", (row["provider"], json.dumps(row)))
+    for provider, started, data, reason in worker_rows:
+        raw = None if data is None else json.dumps(data)
+        db.execute("INSERT INTO worker_usage(provider,started,data,reason) VALUES (?,?,?,?)",
+                   (provider, started, raw, reason))
+    db.commit()
+    db.close()
+    return path
+
+
+def _profile(model=None, effort=None, freshness="unknown", reason=None):
+    return {"model": model, "effort": effort, "source": None, "observed_at": None,
+            "freshness": freshness, "reason": reason}
+
+
+def _seven_lane_view(now: datetime) -> dict:
+    return {
+        "schema": "wd.capacity-lane-view.v1",
+        "observed_at": now.isoformat().replace("+00:00", "Z"),
+        "execution_allowed": False,
+        "lanes": [
+            {"lane": "codex-lead-1", "provider": "codex", "session_ref": "SECRET_CODEX_SESS_1",
+             "pool_ref": "pool-codex", "mapping_source": "operator_declared",
+             "declared_profile": _profile("gpt-6.2-sol", "high"), "requested": _profile(),
+             "read_back": _profile("gpt-6.2-sol", "high", "fresh"), "effective": _profile("gpt-6.2-sol", "high", "fresh"),
+             "controllable_boundary": "unknown", "auth_state": "authenticated", "activity_state": "active"},
+            {"lane": "codex-tools-1", "provider": "codex", "session_ref": "SECRET_CODEX_SESS_2",
+             "pool_ref": "pool-codex", "mapping_source": "operator_declared",
+             "declared_profile": _profile("gpt-6.2-sol", "high"), "requested": _profile(),
+             "read_back": _profile("gpt-6.2-sol", "high", "fresh"), "effective": _profile("gpt-6.2-sol", "high", "fresh"),
+             "controllable_boundary": "unknown", "auth_state": "authenticated", "activity_state": "active"},
+            {"lane": "fable-5", "provider": "claude", "session_ref": "SECRET_CLAUDE_SESS_1",
+             "pool_ref": "pool-claude", "mapping_source": "operator_declared",
+             "declared_profile": _profile("claude-opus-5-5", "high"), "requested": _profile(),
+             "read_back": _profile("claude-opus-5-5", "high", "fresh"), "effective": _profile("claude-opus-5-5", "high", "fresh"),
+             "controllable_boundary": "unknown", "auth_state": "authenticated", "activity_state": "active"},
+            {"lane": "claude-rco-1", "provider": "claude", "session_ref": "SECRET_CLAUDE_SESS_2",
+             "pool_ref": "pool-claude", "mapping_source": "operator_declared",
+             "declared_profile": _profile("claude-opus-5-5", "high"), "requested": _profile(),
+             "read_back": _profile("claude-opus-5-5", "high", "fresh"), "effective": _profile("claude-opus-5-5", "high", "fresh"),
+             "controllable_boundary": "unknown", "auth_state": "authenticated", "activity_state": "active"},
+            {"lane": "claude-rco-2", "provider": "claude", "session_ref": "SECRET_CLAUDE_SESS_3",
+             "pool_ref": "pool-claude", "mapping_source": "operator_declared",
+             "declared_profile": _profile("claude-opus-5-5", "high"), "requested": _profile(),
+             "read_back": _profile("claude-opus-5-5", "high", "stale"), "effective": _profile(reason="stale_read_back"),
+             "controllable_boundary": "unknown", "auth_state": "unknown", "activity_state": "idle"},
+            {"lane": "gemini-build-1", "provider": "gemini", "session_ref": "SECRET_GEMINI_SESS_1",
+             "pool_ref": "pool-gemini", "mapping_source": "operator_declared",
+             "declared_profile": _profile(), "requested": _profile("gemini-4-neon", None, "fresh"),
+             "read_back": _profile(), "effective": _profile(),
+             "controllable_boundary": "unknown", "auth_state": "authenticated", "activity_state": "active"},
+            {"lane": "grok-build-1", "provider": "grok", "session_ref": "SECRET_GROK_SESS_1",
+             "pool_ref": "pool-grok", "mapping_source": "operator_declared",
+             "declared_profile": _profile(), "requested": _profile(),
+             "read_back": _profile(), "effective": _profile(),
+             "controllable_boundary": "unknown", "auth_state": "unknown", "activity_state": "active"},
+        ],
+        "pools": [
+            {"pool_ref": "pool-codex", "provider": "codex", "lanes": ["codex-lead-1", "codex-tools-1"],
+             "external_use": True, "mapping_source": "operator_declared", "windows": [],
+             "reason": "executable_pin_unavailable"},
+            {"pool_ref": "pool-claude", "provider": "claude", "lanes": ["fable-5", "claude-rco-1", "claude-rco-2"],
+             "external_use": True, "mapping_source": "operator_declared", "reason": None,
+             "windows": [
+                 {"limit_id": "claude", "name": "five_hour", "duration_minutes": 300,
+                  "used_percent": 15.0, "remaining_percent": 85.0,
+                  "resets_at_utc": (now + timedelta(hours=3, minutes=30)).isoformat().replace("+00:00", "Z"),
+                  "freshness": "fresh", "state": "ok", "reason": None},
+                 {"limit_id": "claude", "name": "seven_day", "duration_minutes": 10080,
+                  "used_percent": 76.0, "remaining_percent": 24.0,
+                  "resets_at_utc": (now + timedelta(days=2, hours=12)).isoformat().replace("+00:00", "Z"),
+                  "freshness": "fresh", "state": "ok", "reason": None},
+             ]},
+            {"pool_ref": "pool-gemini", "provider": "gemini", "lanes": ["gemini-build-1"],
+             "external_use": True, "mapping_source": "operator_declared", "reason": None,
+             "windows": [
+                 {"limit_id": "gemini", "name": "five_hour", "duration_minutes": 300,
+                  "used_percent": 2.61, "remaining_percent": 97.39,
+                  "resets_at_utc": (now + timedelta(hours=4)).isoformat().replace("+00:00", "Z"),
+                  "freshness": "fresh", "state": "ok", "reason": None},
+                 {"limit_id": "gemini", "name": "seven_day", "duration_minutes": 10080,
+                  "used_percent": 31.88, "remaining_percent": 68.12,
+                  "resets_at_utc": (now + timedelta(days=4, hours=6)).isoformat().replace("+00:00", "Z"),
+                  "freshness": "fresh", "state": "ok", "reason": None},
+             ]},
+            {"pool_ref": "pool-grok", "provider": "grok", "lanes": ["grok-build-1"],
+             "external_use": True, "mapping_source": "operator_declared", "windows": [],
+             "reason": "plan_read_failed"},
+        ],
+    }
+
+
+def test_pace_windows_reports_days_to_reset_and_fill_pace_for_all_providers():
+    rows = (
+        world(claude_week=(20, 75), claude_5h=(2, 3), codex=(5, 90), week_reset=102.0, codex_reset=48.0)
+        + [
+            sample("gemini", "seven_day", 31.88, hours_ago=0, reset_in_hours=102.0, duration=10080),
+            sample("gemini", "five_hour", 2.61, hours_ago=0, reset_in_hours=4.0, duration=300),
+            sample("grok", "window_0", 40.0, hours_ago=0, reset_in_hours=120.0, duration=10080),
+        ]
+    )
+    report = pace(approved_catalog(), DIGEST, rows, CURRENT, now=NOW)
+    windows = report["windows"]
+
+    # Single-sample Gemini window keeps verdict=unknown (no guessed burn rate)
+    # while accurately reporting days_to_reset, remaining_percent, and linear fill pace.
+    gem_week = windows["gemini/gemini/seven_day"]
+    assert (gem_week["verdict"], gem_week["reason"]) == ("unknown", "rate_unknown")
+    assert gem_week["remaining_percent"] == 68.12
+    assert gem_week["days_to_reset"] == 4.25
+    assert gem_week["reset_countdown"] == "4d 6h"
+    assert gem_week["fill_status"] == "ok"
+    assert gem_week["window_elapsed_percent"] == 39.29
+    assert gem_week["fill_pace_status"] == "on_pace"
+
+    # Codex critical (>=85%) and Claude warning (>=70%)
+    assert windows["codex/codex/primary"]["fill_status"] == "critical"
+    assert windows["codex/codex/primary"]["days_to_reset"] == 2.0
+    assert windows["codex/codex/primary"]["reset_countdown"] == "2d 0h"
+    assert windows["claude/claude/seven_day"]["fill_status"] == "warning"
+
+    # Provider fill summary covers all four providers, and observed Grok leaves unpaced_providers
+    summary = report["provider_fill_summary"]
+    assert set(summary) == {"codex", "claude", "gemini", "grok"}
+    assert summary["gemini"]["longest_window_reset_days"] == 4.25
+    assert summary["gemini"]["soonest_reset_countdown"] == "4h 0m"
+    assert summary["grok"]["fill_status"] == "ok"
+    assert summary["grok"]["longest_window_reset_days"] == 5.0
+    assert report["unpaced_providers"] == []
+
+
+def test_gemini_epoch_zero_inactive_bucket_is_not_expired():
+    inactive = {
+        "provider": "gemini", "limit_id": "gemini", "window": "five_hour",
+        "used_percent": 0.0, "resets_at": 0.0, "duration_minutes": 300,
+        "observed_at": NOW, "state": "inactive",
+    }
+    entry = pace_windows([inactive], now=NOW)["gemini/gemini/five_hour"]
+    assert entry["verdict"] == "unknown"
+    assert entry["reason"] == "window_inactive"
+    assert entry["fill_status"] == "inactive"
+    assert entry["days_to_reset"] is None
+    assert entry["hours_to_reset"] is None
+    assert entry["reset_countdown"] == "inactive"
+    assert entry["resets_at_utc"] is None
+
+
+def test_read_samples_reads_worker_usage_table_and_skips_failed_polls(tmp_path):
+    now = datetime.now(timezone.utc)
+    week_reset = (now + timedelta(days=4, hours=6)).isoformat().replace("+00:00", "Z")
+    store = _worker_store(
+        tmp_path / "obs.sqlite",
+        [codex_row(12, now - timedelta(minutes=2), int((now + timedelta(days=3)).timestamp()))],
+        [
+            ("gemini", now.timestamp(), {
+                "observed_at": now.isoformat(),
+                "windows": [
+                    {"limit_id": "gemini", "name": "seven_day", "duration_minutes": 10080,
+                     "used_percent": 31.88, "remaining_percent": 68.12,
+                     "resets_at_utc": week_reset, "freshness": "fresh", "state": "ok"},
+                    {"limit_id": "gemini", "name": "five_hour", "duration_minutes": 300,
+                     "used_percent": 0.0, "remaining_percent": 100.0,
+                     "resets_at_utc": None, "freshness": "fresh", "state": "inactive"},
+                    {"limit_id": "gemini", "name": "bad_pair", "duration_minutes": 300,
+                     "used_percent": 20.0, "remaining_percent": 20.0,
+                     "resets_at_utc": week_reset, "freshness": "fresh", "state": "ok"},
+                ],
+            }, None),
+            ("grok", now.timestamp(), {
+                "observed_at": now.isoformat(),
+                "windows": [
+                    {"limit_id": "grok", "name": "window_0", "duration_minutes": 10080,
+                     "used_percent": 50.0, "remaining_percent": 50.0,
+                     "resets_at_utc": week_reset, "freshness": "fresh", "state": "ok"},
+                ],
+            }, "plan_read_failed"),
+        ],
+    )
+    before = hashlib.sha256(store.read_bytes()).hexdigest()
+    samples = read_samples(store)
+    assert hashlib.sha256(store.read_bytes()).hexdigest() == before
+
+    by_key = {(s["provider"], s["window"]): s for s in samples}
+    assert ("codex", "primary") in by_key
+    assert ("gemini", "seven_day") in by_key and by_key[("gemini", "seven_day")]["used_percent"] == 31.88
+    assert ("gemini", "five_hour") in by_key and by_key[("gemini", "five_hour")]["state"] == "inactive"
+    assert ("gemini", "bad_pair") not in by_key
+    assert all(s["provider"] != "grok" for s in samples)
+
+
+def test_summarize_lane_view_fill_reset_covers_all_seven_lanes_and_no_session_leak():
+    view = _seven_lane_view(NOW)
+    summary = pacing.summarize_lane_view_fill_reset(view)
+    assert summary["schema"] == pacing.FILL_RESET_SCHEMA
+    assert summary["execution_allowed"] is False
+    assert summary["authority"] == "none"
+
+    serialized = json.dumps(summary)
+    assert "SECRET_" not in serialized
+
+    by_lane = {row["lane"]: row for row in summary["lanes"]}
+    assert len(by_lane) == 7
+
+    # Codex: missing executable pin -> honest unobserved with preserved reason
+    assert by_lane["codex-lead-1"]["fill_status"] == "unobserved"
+    assert by_lane["codex-lead-1"]["reason"] == "executable_pin_unavailable"
+    assert by_lane["codex-lead-1"]["longest_window_reset_days"] is None
+
+    # Claude: warning on 76% seven_day, distinct soonest (5h) vs longest (7d = 2.50d)
+    assert by_lane["fable-5"]["fill_status"] == "warning"
+    assert by_lane["fable-5"]["limiting_window"] == "seven_day"
+    assert by_lane["fable-5"]["used_percent"] == 76.0
+    assert by_lane["fable-5"]["remaining_percent"] == 24.0
+    assert by_lane["fable-5"]["longest_window_reset_days"] == 2.5
+    assert by_lane["fable-5"]["longest_window_reset_countdown"] == "2d 12h"
+    assert by_lane["fable-5"]["soonest_reset_window"] == "five_hour"
+    assert by_lane["fable-5"]["soonest_reset_countdown"] == "3h 30m"
+
+    # Gemini: ok, 31.88% used / 68.12% left, 4.25d to weekly reset, effective model remains None
+    gem = by_lane["gemini-build-1"]
+    assert gem["fill_status"] == "ok"
+    assert gem["used_percent"] == 31.88
+    assert gem["remaining_percent"] == 68.12
+    assert gem["longest_window_reset_days"] == 4.25
+    assert gem["longest_window_reset_countdown"] == "4d 6h"
+    assert gem["soonest_reset_window"] == "five_hour"
+    assert gem["effective_model"] is None
+    assert gem["requested_model"] == "gemini-4-neon"
+    assert "4.25d (4d 6h)" in gem["summary_line"]
+
+    # Grok: plan read failed -> honest unobserved
+    assert by_lane["grok-build-1"]["fill_status"] == "unobserved"
+    assert by_lane["grok-build-1"]["reason"] == "plan_read_failed"
+
+    table = pacing.format_fill_reset_table(summary)
+    assert "gemini-build-1 | gemini | ok | 31.9% | 68.1%" in table
+    assert "4.25d (4d 6h)" in table
+    assert "executable_pin_unavailable" in table
+    assert "plan_read_failed" in table
+
+
+def test_summarize_lane_view_fail_closed_on_conflicts_stale_unmapped_and_invalid():
+    view = {
+        "schema": "wd.capacity-lane-view.v1",
+        "observed_at": NOW.isoformat().replace("+00:00", "Z"),
+        "execution_allowed": False,
+        "lanes": [
+            {"lane": "lane-conflict", "provider": "codex", "session_ref": None,
+             "pool_ref": "pool-bad", "mapping_source": "conflict",
+             "declared_profile": _profile(), "requested": _profile(),
+             "read_back": _profile(), "effective": _profile(),
+             "controllable_boundary": "unknown", "auth_state": "unknown", "activity_state": "unknown"},
+            {"lane": "lane-unmapped", "provider": "claude", "session_ref": None,
+             "pool_ref": None, "mapping_source": "unknown",
+             "declared_profile": _profile(), "requested": _profile(),
+             "read_back": _profile(), "effective": _profile(),
+             "controllable_boundary": "unknown", "auth_state": "unknown", "activity_state": "unknown"},
+            {"lane": "lane-stale", "provider": "gemini", "session_ref": None,
+             "pool_ref": "pool-stale", "mapping_source": "operator_declared",
+             "declared_profile": _profile(), "requested": _profile(),
+             "read_back": _profile(), "effective": _profile(),
+             "controllable_boundary": "unknown", "auth_state": "authenticated", "activity_state": "idle"},
+        ],
+        "pools": [
+            {"pool_ref": "pool-bad", "provider": "codex", "lanes": ["lane-conflict"],
+             "external_use": True, "mapping_source": "conflict", "reason": "conflicting_pool_binding",
+             "windows": [
+                 {"limit_id": "codex", "name": "primary", "duration_minutes": 10080,
+                  "used_percent": 10.0, "remaining_percent": 90.0,
+                  "resets_at_utc": (NOW + timedelta(days=2)).isoformat().replace("+00:00", "Z"),
+                  "freshness": "fresh", "state": "ok", "reason": None},
+             ]},
+            {"pool_ref": "pool-stale", "provider": "gemini", "lanes": ["lane-stale"],
+             "external_use": True, "mapping_source": "operator_declared", "reason": None,
+             "windows": [
+                 {"limit_id": "gemini", "name": "seven_day", "duration_minutes": 10080,
+                  "used_percent": 40.0, "remaining_percent": 60.0,
+                  "resets_at_utc": (NOW - timedelta(minutes=5)).isoformat().replace("+00:00", "Z"),
+                  "freshness": "fresh", "state": "ok", "reason": None},
+             ]},
+        ],
+    }
+    summary = pacing.summarize_lane_view_fill_reset(view)
+    by_lane = {r["lane"]: r for r in summary["lanes"]}
+    assert by_lane["lane-conflict"]["fill_status"] == "conflict"
+    assert by_lane["lane-conflict"]["windows"] == []
+    assert by_lane["lane-unmapped"]["fill_status"] == "unmapped"
+    assert by_lane["lane-stale"]["fill_status"] == "stale"
+    assert by_lane["lane-stale"]["longest_window_reset_countdown"] == "reset_due"
+
+    with pytest.raises(ValueError, match="now cannot precede"):
+        pacing.summarize_lane_view_fill_reset(view, now=NOW - timedelta(seconds=1))
+    with pytest.raises(ValueError, match="execution_allowed"):
+        pacing.summarize_lane_view_fill_reset(dict(view, execution_allowed=True))
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        pacing.parse_lane_view_bytes(b'{"a":1,"a":2}')
+    with pytest.raises(ValueError, match="invalid JSON constant"):
+        pacing.parse_lane_view_bytes(b'{"a":NaN}')
+
+
+def test_cli_lane_view_mode_json_table_and_refusal(tmp_path, capsys):
+    good = tmp_path / "lane_view.json"
+    good.write_text(json.dumps(_seven_lane_view(NOW)), encoding="utf-8")
+
+    assert main(["--lane-view", str(good), "--format", "json"]) == 0
+    out_json = json.loads(capsys.readouterr().out)
+    assert out_json["schema"] == pacing.FILL_RESET_SCHEMA
+    assert out_json["execution_allowed"] is False
+
+    assert main(["--lane-view", str(good), "--format", "table"]) == 0
+    out_table = capsys.readouterr().out
+    assert "CAPACITY FILL & RESET SUMMARY" in out_table
+    assert "gemini-build-1" in out_table
+
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"schema":"wrong"}', encoding="utf-8")
+    assert main(["--lane-view", str(bad)]) == 2
+    err = json.loads(capsys.readouterr().out)
+    assert err["execution_allowed"] is False and "error" in err

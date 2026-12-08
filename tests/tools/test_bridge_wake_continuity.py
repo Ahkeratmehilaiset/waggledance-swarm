@@ -13,6 +13,15 @@ import pytest
 from test_wd_reboot_bundle import LANE_TEST_SHELLS, ROOT
 
 
+def _synthetic_watcher_environment():
+    # The fixture supplies its own runtime root and any indexed binding.
+    return {
+        key: value for key, value in os.environ.items()
+        if not key.upper().startswith(('WD_BRIDGE_', 'AGENT_BRIDGE_', 'WD_PAIRED_WAKE_'))
+        and key.upper() not in ('PSMODULEPATH', 'WD_REBOOT_EXPECTED_MANIFEST_HASH')
+    }
+
+
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS)
 @pytest.mark.parametrize('kind,status,wakes', [
     ('message', 'full_suite_result', True),
@@ -23,7 +32,8 @@ from test_wd_reboot_bundle import LANE_TEST_SHELLS, ROOT
     ('message', 'received', False),
     ('heartbeat', 'active', False),
 ])
-def test_actual_watcher_informational_result(tmp_path, ps, kind, status, wakes):
+def test_actual_watcher_informational_result(tmp_path, ps, kind, status, wakes, monkeypatch):
+    monkeypatch.setenv('WD_PAIRED_WAKE_RUN_ID', 'unrelated-launcher-run')
     # Original incident envelope: no request binding. Waking is not acceptance.
     event = dict(ts_utc='2026-09-28T22:59:32.1625339Z',
                  agent='claude-rco-2', to='codex-lead-1', type=kind,
@@ -38,7 +48,7 @@ def test_actual_watcher_informational_result(tmp_path, ps, kind, status, wakes):
         '-StartLineCount', '0', '-MaxIterations', '1',
         '-PollIntervalMs', '1', '-DebounceMs', '1',
     ], capture_output=True, text=True, timeout=30,
-        env=dict(os.environ, WAGGLE_BRIDGE_WAKE_ENABLED='1'))
+        env=dict(_synthetic_watcher_environment(), WAGGLE_BRIDGE_WAKE_ENABLED='1'))
     assert result.returncode == 0, result.stderr
     assert (tmp_path / 'wake_codex-lead-1').exists() is wakes
 
@@ -108,9 +118,7 @@ def indexed_watcher(tmp_path):
     with log.open('ab') as stream:
         stream.write(json.dumps(request).encode('ascii') + b'\n')
 
-    environment = {key: value for key, value in os.environ.items()
-                   if not key.upper().startswith(('WD_BRIDGE_', 'AGENT_BRIDGE_'))
-                   and key.upper() != 'PSMODULEPATH'}
+    environment = _synthetic_watcher_environment()
     environment.update(
         WAGGLE_BRIDGE_WAKE_ENABLED='1',
         WD_BRIDGE_BUNDLE_ROOT=str(bundle),

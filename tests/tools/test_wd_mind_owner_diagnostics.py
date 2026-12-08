@@ -737,31 +737,51 @@ def test_postready_v2_clean_stop_emits_no_failure_diagnostic(monkeypatch):
     assert all(row['schema'] == 'wd.mind-local-owner-status.v1' for row in rows)
 
 
-@pytest.mark.parametrize('exit_value,is_failure', [
-    (('serving', None), True), (('UNKNOWN', 99), True), (('UNKNOWN', 2), True),
-    (('UNKNOWN', 0), False), (('UNKNOWN', None), False),
+@pytest.mark.parametrize('exit_value,is_failure,clean_schedule', [
+    (('serving', None), True, None), (('UNKNOWN', 99), True, None), (('UNKNOWN', 2), True, None),
+    (('UNKNOWN', 0), False, 'hold_first'), (('UNKNOWN', None), False, 'hold_first'),
+    (('UNKNOWN', 0), False, 'worker_first'), (('UNKNOWN', None), False, 'worker_first'),
 ])
-def test_postready_v2_detects_worker_exit_during_clean_stop_cleanup(monkeypatch, exit_value, is_failure):
+def test_postready_v2_detects_worker_exit_during_clean_stop_cleanup(
+    monkeypatch, exit_value, is_failure, clean_schedule,
+):
     from tools import wd_mind_runtime_process as process
     control, output, _ = _cli_fixture(monkeypatch, delayed=True, post_ready=True)
     ready, diag = threading.Event(), threading.Event()
+    first_close_entered, hold_emitted, adapter_stopped = (threading.Event() for _ in range(3))
+    control_thread = close_thread = None
+    hold_observed_during_close = cleanup_order_observed = False
     original_write, original_close = output.write, output.owner.close
     frame = io.BytesIO(b'MCL1' + struct.pack('>I', len(b'synthetic-policy-never-in-output'))
                        + b'synthetic-policy-never-in-output')
     def read(size):
+        nonlocal control_thread
         value = frame.read(size)
-        if value: return value
+        if value:
+            return value
+        control_thread = threading.current_thread()
         assert ready.wait(5)
         return b'S'
     def write(data):
         written = original_write(data)
         raw = bytes(data)
-        if b'worker_exit_stage_hint' in raw: diag.set()
+        if b'worker_exit_stage_hint' in raw:
+            diag.set()
+        if clean_schedule == 'hold_first' and json.loads(output.lines[-1]).get('state') == 'HOLD':
+            hold_emitted.set()
         return written
     def close():
+        nonlocal close_thread, hold_observed_during_close
+        if not output.owner.closes and clean_schedule == 'hold_first':
+            first_close_entered.set()
+            hold_observed_during_close = hold_emitted.wait(5)
         if output.owner.closes and is_failure:
             diag.wait(1)
-        return original_close()
+        result = original_close()
+        if clean_schedule == 'worker_first' and result['state'] == 'STOPPED':
+            close_thread = threading.current_thread()
+            adapter_stopped.set()
+        return result
     control.read, output.write, output.owner.close = read, write, close
     output.owner.worker_exit_diagnostic = lambda: (exit_value if output.close_called.is_set()
                                                      else ('UNKNOWN', None))
@@ -771,14 +791,31 @@ def test_postready_v2_detects_worker_exit_during_clean_stop_cleanup(monkeypatch,
             self.status_calls = getattr(self, 'status_calls', 0) + 1
             if self.status_calls == 2: ready.set()  # First RUNNING was already handled internally.
             return {'state':'RUNNING'}
-        def close(self, *, timeout): return {'state':'STOPPED'}
+        def close(self, *, timeout):
+            nonlocal cleanup_order_observed
+            if clean_schedule == 'hold_first':
+                cleanup_order_observed = first_close_entered.wait(5)
+            if clean_schedule == 'worker_first' and adapter_stopped.wait(5):
+                # Join the worker so the adapter completion flag is published.
+                # Joining the control reader also excludes its independent HOLD.
+                for thread in (close_thread, control_thread):
+                    thread.join(timeout=5)
+                cleanup_order_observed = not close_thread.is_alive() and not control_thread.is_alive()
+            return {'state': 'STOPPED'}
     monkeypatch.setattr(process, 'create_local_candidate_service', lambda **kwargs: Service())
     assert child._local_candidate_owner_entry(control_stream=control, output_stream=output,
         bundle_root='synthetic', expected_manifest_sha256='a'*64, policy_sha256='b'*64,
         approval_reference_sha256='c'*64, include_worker_stage_diagnostics=True) == (2 if is_failure else 0)
     rows = [json.loads(raw) for raw in output.lines]
-    assert [row['state'] for row in rows if row['schema'] == 'wd.mind-local-owner-status.v1'] == [
-        'STARTING', 'HOLD', 'STOPPED']
+    states = [row['state'] for row in rows if row['schema'] == 'wd.mind-local-owner-status.v1']
+    if clean_schedule is not None:
+        assert cleanup_order_observed
+    if clean_schedule == 'hold_first':
+        assert hold_observed_during_close
+    if clean_schedule == 'worker_first':
+        assert states == ['STARTING', 'STOPPED']
+    else:
+        assert states == ['STARTING', 'HOLD', 'STOPPED']
     diagnostics = [row for row in rows if row['schema'] == 'wd.mind-local-owner-start-diagnostic.v2']
     assert len(diagnostics) == int(is_failure)
     if is_failure:

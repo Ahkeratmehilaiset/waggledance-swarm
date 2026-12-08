@@ -560,7 +560,8 @@ def save_observation(path: Path, observation: dict, *, poll_token: str | None = 
                     raise InputError('scheduled observation superseded')
             else:
                 # Retire an in-flight poll without resetting the provider's polling budget.
-                db.execute("UPDATE poll_budget SET token='' WHERE id=1")
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='poll_budget'").fetchone():
+                    db.execute("UPDATE poll_budget SET token='' WHERE id=1")
                 prior = db.execute("SELECT data FROM observations WHERE provider='codex' "
                                    "ORDER BY sequence DESC LIMIT 1").fetchone()
                 if prior and json.loads(prior[0]).get('failure_reason') == 'executable_pin_unavailable':

@@ -23,6 +23,16 @@ if sys.platform == 'win32' and 'WindowsApps' in PYTHON:
 INSTALLER_PYTHON = (
     str(Path(sys.base_prefix) / "python.exe") if sys.prefix != sys.base_prefix else PYTHON
 )
+if sys.platform == "win32" and "windowsapps" in [part.lower() for part in Path(INSTALLER_PYTHON).parts]:
+    # The installer fixture needs a standard CPython layout for a Store-backed venv.
+    INSTALLER_PYTHON = None
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        version = f"{sys.version_info.major}{sys.version_info.minor}"
+        candidate = Path(local_appdata) / "Programs" / "Python" / f"Python{version}"
+        runtime_files = ("python.exe", f"python{version}.dll", "Lib/sqlite3/dbapi2.py")
+        if all((candidate / name).is_file() for name in runtime_files):
+            INSTALLER_PYTHON = str(candidate / "python.exe")
 
 
 def sha(path):
@@ -69,6 +79,8 @@ def test_runner_checks_pins_and_invokes_only_scheduled_metadata(tmp_path, host, 
 def test_install_retry_after_registration_failure_reuses_exact_release(tmp_path, host):
     if host is None:
         pytest.skip('Windows PowerShell unavailable')
+    if INSTALLER_PYTHON is None:
+        pytest.skip('standard CPython unavailable for the Store-backed installer fixture')
     repo = tmp_path / 'repo'
     source = repo / 'ops/windows/reboot'
     source.mkdir(parents=True)
@@ -713,6 +725,8 @@ def test_observer_task_starts_through_the_pinned_silent_launcher(tmp_path, host,
     minute; the task must start through the hash-pinned GUI launcher."""
     if host is None:
         pytest.skip('Windows PowerShell unavailable')
+    if INSTALLER_PYTHON is None:
+        pytest.skip('standard CPython unavailable for the Store-backed installer fixture')
     repo = tmp_path / 'repo'
     source = repo / 'ops/windows/reboot'
     source.mkdir(parents=True)

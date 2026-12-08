@@ -38,11 +38,21 @@ if sys.platform == 'win32' and 'WindowsApps' in PYTHON:
 INSTALLER_PYTHON = (
     str(Path(sys.base_prefix) / "python.exe") if sys.prefix != sys.base_prefix else PYTHON
 )
+if sys.platform == "win32" and "windowsapps" in [part.lower() for part in Path(INSTALLER_PYTHON).parts]:
+    # The installer fixture needs a standard CPython layout for a Store-backed venv.
+    INSTALLER_PYTHON = None
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        version = f"{sys.version_info.major}{sys.version_info.minor}"
+        candidate = Path(local_appdata) / "Programs" / "Python" / f"Python{version}"
+        runtime_files = ("python.exe", f"python{version}.dll", "Lib/sqlite3/dbapi2.py")
+        if all((candidate / name).is_file() for name in runtime_files):
+            INSTALLER_PYTHON = str(candidate / "python.exe")
 
 
-def _python_is_hashable() -> bool:
+def _python_is_hashable(executable: str = PYTHON) -> bool:
     try:
-        Path(PYTHON).read_bytes()
+        Path(executable).read_bytes()
         return True
     except OSError:
         return False
@@ -109,8 +119,10 @@ def test_installer_plan_ships_both_new_modules(tmp_path, host):
     """Without -Apply the installer prints its plan, so the file set is testable."""
     if host is None:
         pytest.skip("Windows PowerShell unavailable")
-    if not _python_is_hashable():
-        pytest.skip("interpreter path cannot be hashed on this machine")
+    if INSTALLER_PYTHON is None:
+        pytest.skip("standard CPython unavailable for the Store-backed installer fixture")
+    if not _python_is_hashable(INSTALLER_PYTHON) or not _python_is_hashable(PYTHON):
+        pytest.skip("installer Python or Codex stand-in cannot be hashed on this machine")
     proc = subprocess.run(
         [host, "-NoProfile", "-NonInteractive", "-File", str(INSTALLER),
          "-PythonExecutable", INSTALLER_PYTHON, "-CodexExecutable", PYTHON,

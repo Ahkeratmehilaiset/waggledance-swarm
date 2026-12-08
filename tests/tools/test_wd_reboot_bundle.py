@@ -7467,23 +7467,6 @@ $global:LASTEXITCODE = 7
         encoding="utf-8",
     )
     agent_target = bundle / "agent-target.ps1"
-    agent_target.write_text(
-        """
-[CmdletBinding()]
-param(
-  [Parameter(Mandatory)] [string] $Agent,
-  [string] $RunId = '',
-  [switch] $DryRun
-)
-[pscustomobject]@{
-  agent = $Agent
-  run_id = $RunId
-  dry_run = [bool]$DryRun
-}
-""".strip()
-        + "\n",
-        encoding="utf-8",
-    )
     tools_target = bundle / "tools-target.ps1"
     tools_target.write_text(
         """
@@ -7566,18 +7549,46 @@ $fleetText = New-ForwardingWrapper `
   '{fleet_wrapper}',
   $utf8.GetBytes([string]$fleetText)
 )
-$agentText = New-ForwardingWrapper `
-  -Target '{agent_target_quoted}' `
-  -ExpectedHash (Get-FileHash -LiteralPath '{agent_target_quoted}' -Algorithm SHA256).Hash `
-  -ExpectedManifestHash $manifestHash `
-  -WrapperKind agent `
-  -FixedAgent fable-5 `
-  -ExpectedFinalCommit '{final_commit}' `
-  -ExpectedFinalManifestHash $manifestHash
-[IO.File]::WriteAllBytes(
-  '{agent_wrapper}',
-  $utf8.GetBytes([string]$agentText)
-)
+# Reuse the bundled parameter contract with a body that only reports its inputs.
+$signature = (Get-Command './ops/windows/reboot/start-wd-agent.ps1').ScriptBlock.Ast.ParamBlock
+$probe = @'
+[pscustomobject]@{{
+  agent = $Agent
+  run_id = $RunId
+  dry_run = [bool]$DryRun
+  received = $PSBoundParameters
+}}
+'@
+[IO.File]::WriteAllText('{agent_target_quoted}', "[CmdletBinding()]`n" + $signature.Extent.Text + "`n" + $probe)
+foreach ($fixed in @('', 'fable-5')) {{
+  $agentText = New-ForwardingWrapper `
+    -Target '{agent_target_quoted}' `
+    -ExpectedHash (Get-FileHash -LiteralPath '{agent_target_quoted}' -Algorithm SHA256).Hash `
+    -ExpectedManifestHash $manifestHash `
+    -WrapperKind agent `
+    -FixedAgent $fixed `
+    -ExpectedFinalCommit '{final_commit}' `
+    -ExpectedFinalManifestHash $manifestHash
+  [IO.File]::WriteAllBytes('{agent_wrapper}', $utf8.GetBytes([string]$agentText))
+  $arguments = @{{}}
+  foreach ($parameter in $signature.Parameters) {{
+    $name = $parameter.Name.VariablePath.UserPath
+    if ($name -eq 'Agent') {{
+      if (!$fixed) {{ $arguments[$name] = 'fable-5' }}
+    }} elseif ($parameter.StaticType -eq [switch]) {{
+      $arguments[$name] = $true
+    }} else {{
+      $arguments[$name] = "test value for $name"
+    }}
+  }}
+  $result = & '{agent_wrapper}' @arguments
+  if ($result.agent -cne 'fable-5') {{ throw 'agent identity forwarding failed' }}
+  foreach ($name in $arguments.Keys) {{
+    if (!$result.received.ContainsKey($name) -or $result.received[$name] -ne $arguments[$name]) {{
+      throw "agent wrapper lost parameter $name"
+    }}
+  }}
+}}
 $toolsText = New-ForwardingWrapper `
   -Target '{tools_target_quoted}' `
   -ExpectedHash (Get-FileHash -LiteralPath '{tools_target_quoted}' -Algorithm SHA256).Hash `

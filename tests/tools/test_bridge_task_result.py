@@ -227,9 +227,17 @@ def test_writer_rejects_bad_structured_results_before_canonical_write(tmp_path, 
     assert evidence['native_conversation_id'] is None
 
 
+def _unpaired_watcher_environment():
+    environment = dict(os.environ, WAGGLE_BRIDGE_WAKE_ENABLED='1')
+    # A launcher paired-run ID would select a different mode in the fixture child.
+    environment.pop('WD_PAIRED_WAKE_RUN_ID', None)
+    return environment
+
+
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS, ids=lambda p: Path(p).stem)
 @pytest.mark.parametrize('case', ['informational', 'unknown', 'request', 'late_answer', 'correction', 'ack'])
-def test_watcher_preserves_new_requests_and_late_corrections(tmp_path, ps, case):
+def test_watcher_preserves_new_requests_and_late_corrections(tmp_path, ps, case, monkeypatch):
+    monkeypatch.setenv('WD_PAIRED_WAKE_RUN_ID', 'unrelated-launcher-run')
     event = dict(ts_utc='2026-09-18T18:00:00Z', agent='fable-5', to='codex-lead-1',
                  type='message', status='notice', task_id='already-reported', payload={'notification': 'informational'})
     if case == 'unknown': event['payload'] = {}
@@ -242,7 +250,7 @@ def test_watcher_preserves_new_requests_and_late_corrections(tmp_path, ps, case)
     result = subprocess.run([ps, '-NoProfile', '-File', str(BIN / 'Watch-Bridge.ps1'), '-Agent', 'codex-lead-1',
                              '-RuntimeRoot', str(tmp_path), '-StartLineCount', '0', '-MaxIterations', '1',
                              '-PollIntervalMs', '1', '-DebounceMs', '1'], capture_output=True, text=True, timeout=30,
-                             env=dict(os.environ, WAGGLE_BRIDGE_WAKE_ENABLED='1'))
+                             env=_unpaired_watcher_environment())
     assert result.returncode == 0, result.stderr
     assert (tmp_path / 'wake_codex-lead-1').exists() is (case not in ('informational', 'ack'))
 
@@ -311,7 +319,8 @@ $self=[Diagnostics.Process]::GetCurrentProcess()
 
 
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS, ids=lambda p: Path(p).stem)
-def test_watcher_coalesces_identical_events_without_suppressing_revision(tmp_path, ps):
+def test_watcher_coalesces_identical_events_without_suppressing_revision(tmp_path, ps, monkeypatch):
+    monkeypatch.setenv('WD_PAIRED_WAKE_RUN_ID', 'unrelated-launcher-run')
     event = dict(ts_utc='2026-09-18T18:00:00Z', agent='operator', to='codex-lead-1',
                  type='wake_request', status='request', task_id='same-task', request_id='first', session_id='op', payload={})
     revised = dict(event, request_id='second', ts_utc='2026-09-18T18:00:01Z')
@@ -320,7 +329,7 @@ def test_watcher_coalesces_identical_events_without_suppressing_revision(tmp_pat
     result = subprocess.run([ps, '-NoProfile', '-File', str(BIN / 'Watch-Bridge.ps1'), '-Agent', 'codex-lead-1',
                              '-RuntimeRoot', str(tmp_path), '-StartLineCount', '0', '-MaxIterations', '1',
                              '-PollIntervalMs', '1', '-DebounceMs', '1'], capture_output=True, text=True, timeout=30,
-                             env=dict(os.environ, WAGGLE_BRIDGE_WAKE_ENABLED='1'))
+                             env=_unpaired_watcher_environment())
     assert result.returncode == 0, result.stderr
     stages = [json.loads(p.read_text(encoding='utf-8-sig')) for p in (tmp_path / 'shared/telemetry').glob('*.json')]
     assert sorted(e['request_id'] for e in stages) == ['first', 'second']

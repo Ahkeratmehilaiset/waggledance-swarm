@@ -1135,28 +1135,15 @@ param(
 '@
         }
         'agent' {
-            if ($FixedAgent) {
+            $agentParameter = if (!$FixedAgent) {
 @'
-param(
-    [string] $RunId = '',
-    [string] $ManifestPath = '',
-    [string] $HandshakeDirectory = '',
-    [string] $ExpectedManifestHash = '',
-    [string] $ExternalSessionsPath = '',
-    [string] $ExternalSessionsHash = '',
-    [switch] $DryRun,
-    [switch] $FreshSession,
-    [string] $SupersededThreadId = '',
-    [string] $FreshSessionReason = ''
-)
-'@
-            }
-            else {
-@'
-param(
     [Parameter(Mandatory)]
     [ValidatePattern('^[a-z][a-z0-9_-]{1,32}$')]
     [string] $Agent,
+'@
+            }
+            'param(' + [Environment]::NewLine + $agentParameter + @'
+
     [string] $RunId = '',
     [string] $ManifestPath = '',
     [string] $HandshakeDirectory = '',
@@ -1164,12 +1151,19 @@ param(
     [string] $ExternalSessionsPath = '',
     [string] $ExternalSessionsHash = '',
     [switch] $DryRun,
+    [switch] $CheckManagedAdmission,
+    [switch] $RecoverInteractive,
+    [switch] $RetireManagedAttempt,
+    [string] $ReviewedJournalDigest = '',
+    [string] $RetirementReason = '',
     [switch] $FreshSession,
     [string] $SupersededThreadId = '',
-    [string] $FreshSessionReason = ''
+    [string] $FreshSessionReason = '',
+    [switch] $PairedWakeControl,
+    [string] $WakeFleetRecordSha256 = '',
+    [string] $WakeLogGeneration = ''
 )
 '@
-            }
         }
         'tools' {
 @'

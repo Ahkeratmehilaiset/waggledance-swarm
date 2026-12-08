@@ -87,6 +87,17 @@ function Get-WdCapacityPythonRuntimePlan {
         'tomllib' = '__init__ _parser _re _types'
         'urllib' = '__init__ parse'
     }
+    if ($version.FileMinorPart -eq 14) {
+        # Windows codec registration and asyncio imports changed in 3.14.
+        $modules['encodings'] += ' _win_cp_codecs'
+        $modules[''] += ' _py_warnings codeop'
+        $modules['asyncio'] += ' graph'
+        $modules['string'] = '__init__'
+        $modules['sysconfig'] = '__init__'
+        # Path.as_uri() uses urllib.request when building the SQLite read URI.
+        $modules['urllib'] += ' request error response'
+        $modules['http'] = '__init__ client'
+    }
     $lib = Join-Path $root 'Lib'
     Assert-WdPythonOrdinaryPath $lib
     Add-Type -AssemblyName System.IO.Compression
@@ -172,7 +183,7 @@ function Test-WdPythonBootstrap([string]$Directory) {
     $system = [Environment]::SystemDirectory
     $start.EnvironmentVariables['SystemRoot'] = [IO.Path]::GetDirectoryName($system)
     $start.EnvironmentVariables['PATH'] = $system
-    $start.Arguments = '-E -s -S -B -c "import argparse,asyncio,ctypes,dataclasses,hashlib,json,pathlib,sqlite3,ssl,subprocess,tomllib,uuid; import sys; assert sys.flags.isolated and sys.flags.no_site and len(sys.path)==2; assert sqlite3.connect('':memory:'').execute(''select 1'').fetchone()==(1,)"'
+    $start.Arguments = '-E -s -S -B -c "import argparse,asyncio,ctypes,dataclasses,hashlib,json,pathlib,sqlite3,ssl,subprocess,tomllib,uuid; import sys; assert sys.flags.isolated and sys.flags.no_site and len(sys.path)==2; assert pathlib.Path.cwd().as_uri().startswith(''file:///''); assert sqlite3.connect('':memory:'').execute(''select 1'').fetchone()==(1,)"'
     $process = [Diagnostics.Process]::Start($start)
     try {
         if (-not $process.WaitForExit(15000)) { $process.Kill(); throw 'Private Python self-check timed out' }

@@ -560,12 +560,18 @@ def save_observation(path: Path, observation: dict, *, poll_token: str | None = 
                     raise InputError('scheduled observation superseded')
             else:
                 # Retire an in-flight poll without resetting the provider's polling budget.
-                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='poll_budget'").fetchone():
-                    db.execute("UPDATE poll_budget SET token='' WHERE id=1")
-                prior = db.execute("SELECT data FROM observations WHERE provider='codex' "
+                db.execute("UPDATE poll_budget SET token='' WHERE id=1")
+                prior = db.execute("SELECT sequence,data FROM observations WHERE provider='codex' "
                                    "ORDER BY sequence DESC LIMIT 1").fetchone()
-                if prior and json.loads(prior[0]).get('failure_reason') == 'executable_pin_unavailable':
-                    return
+                if prior:
+                    previous = json.loads(prior[1])
+                    if previous.get('failure_reason') == 'executable_pin_unavailable':
+                        # Keep a rolling failure row without evicting successful history on every tick.
+                        previous_time = _time(previous.get('observed_at'))
+                        attempt = _time(observation.get('observed_at'))
+                        if attempt is None or (previous_time and attempt <= previous_time):
+                            return
+                        db.execute('DELETE FROM observations WHERE sequence=?', (prior[0],))
         db.execute('INSERT INTO observations(provider,data) VALUES (?,?)',
                    (observation['provider'], json.dumps(observation, allow_nan=False)))
         db.execute('DELETE FROM observations WHERE sequence <= '
@@ -848,6 +854,9 @@ def status(path: Path, *, now: datetime | None = None) -> dict:
         queue_replay_allowed=False) for provider, row in newest.items()}
     if newest.get('codex', {}).get('failure_reason') == 'executable_pin_unavailable':
         collection['codex']['failure_reason'] = 'executable_pin_unavailable'
+        failure_time = _time(newest['codex'].get('observed_at'))
+        if failure_time and (last_attempt is None or failure_time > _time(last_attempt)):
+            collection['codex']['last_attempt'] = failure_time.isoformat()
     for row in activity:
         if not isinstance(row, dict) or row.get('provider') != 'claude':
             raise InputError('invalid activity row')
@@ -973,10 +982,9 @@ def main(argv=None) -> int:
         if args.scheduled:
             if args.provider != 'codex':
                 raise InputError('scheduled Claude generation probes are not supported')
-            poll_token = reserve_poll(args.store)
             if missing_codex_pin:
-                poll_token = None
                 raise InputError('scheduled Codex executable pin unavailable')
+            poll_token = reserve_poll(args.store)
             if poll_token is None:
                 print(json.dumps({'state': 'not_due', 'execution_allowed': False}))
                 return 0

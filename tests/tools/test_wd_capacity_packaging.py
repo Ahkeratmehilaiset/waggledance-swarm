@@ -34,6 +34,10 @@ PYTHON = sys.executable
 if sys.platform == 'win32' and 'WindowsApps' in PYTHON:
     _candidate = Path(os.environ['LOCALAPPDATA']) / 'Programs/Python/Python313/python.exe'
     PYTHON = str(_candidate) if _candidate.is_file() else PYTHON
+# Installer fixtures need the DLLs and standard library beside the base Python.
+INSTALLER_PYTHON = (
+    str(Path(sys.base_prefix) / "python.exe") if sys.prefix != sys.base_prefix else PYTHON
+)
 
 
 def _python_is_hashable() -> bool:
@@ -109,7 +113,7 @@ def test_installer_plan_ships_both_new_modules(tmp_path, host):
         pytest.skip("interpreter path cannot be hashed on this machine")
     proc = subprocess.run(
         [host, "-NoProfile", "-NonInteractive", "-File", str(INSTALLER),
-         "-PythonExecutable", PYTHON, "-CodexExecutable", PYTHON,
+         "-PythonExecutable", INSTALLER_PYTHON, "-CodexExecutable", PYTHON,
          "-InstallRoot", str(tmp_path / "obs")],
         capture_output=True, text=True, timeout=120, cwd=str(ROOT))
     if proc.returncode != 0 and "Observer requires a clean committed source tree" in proc.stderr:

@@ -19,6 +19,10 @@ PYTHON = sys.executable
 if sys.platform == 'win32' and 'WindowsApps' in PYTHON:
     candidate = Path(os.environ['LOCALAPPDATA']) / 'Programs/Python/Python313/python.exe'
     PYTHON = str(candidate) if candidate.is_file() else PYTHON
+# Installer fixtures need the DLLs and standard library beside the base Python.
+INSTALLER_PYTHON = (
+    str(Path(sys.base_prefix) / "python.exe") if sys.prefix != sys.base_prefix else PYTHON
+)
 
 
 def sha(path):
@@ -134,7 +138,7 @@ if($global:wd_test_attempt -ne 3 -or $global:wd_test_starts -ne 5){throw 'update
 ''', encoding='utf-8')
     proc = subprocess.run([host, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
                            '-File', str(harness), '-Installer', str(installer),
-                           '-Python', PYTHON, '-Root', str(tmp_path / 'installed')],
+                           '-Python', INSTALLER_PYTHON, '-Root', str(tmp_path / 'installed')],
                           capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
     assert 'retry-preserved-exact-release' in proc.stdout
@@ -734,7 +738,7 @@ def test_observer_task_starts_through_the_pinned_silent_launcher(tmp_path, host,
     harness.write_text(SHAPE_HARNESS, encoding='utf-8')
     root = tmp_path / 'installed'
     proc = subprocess.run([host, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                           '-File', str(harness), '-Installer', str(installer), '-Python', PYTHON,
+                           '-File', str(harness), '-Installer', str(installer), '-Python', INSTALLER_PYTHON,
                            '-Root', str(root), '-Launcher', str(launcher), '-LauncherSha', pinned,
                            '-Case', case],
                           capture_output=True, text=True, timeout=60)

@@ -5,7 +5,9 @@ The historical audit runner is not the subject of this file. A short fake
 executable stands in for pytest so the normal runner path can be checked
 without the suite: tuple pins, pipe draining, RED/GREEN exits, renewal of the
 supplied claim, refusal of a foreign owner, and sweep of that claim after the
-child has exited. Pins go through .NET, so a pwsh PSModulePath cannot hide
+child has exited. A fixture that must observe a renewal waits until the claim
+heartbeat changes, with a bounded guard. Short-lived children keep a fixed
+sleep. Pins go through .NET, so a pwsh PSModulePath cannot hide
 Get-FileHash. The owner identity and the helper directory are inherited, not
 command arguments, except where a fixture injects -BridgeBin or -RuntimeRoot.
 """
@@ -36,7 +38,41 @@ using System;
 using System.IO;
 using System.Threading;
 public class FakeChild {
+    static string Heartbeat(string json) {
+        string key = "\"last_heartbeat_utc\"";
+        int i = json.IndexOf(key, StringComparison.Ordinal);
+        if (i < 0) return "";
+        int q1 = json.IndexOf('"', i + key.Length);
+        if (q1 < 0) return "";
+        int q2 = json.IndexOf('"', q1 + 1);
+        if (q2 < 0) return "";
+        return json.Substring(q1 + 1, q2 - q1 - 1);
+    }
     public static int Main() {
+        int boundMs;
+        if (!int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_WAIT_BOUND_MS"), out boundMs) || boundMs <= 0)
+            boundMs = 20000;
+        DateTime start = DateTime.UtcNow;
+        string running = Environment.GetEnvironmentVariable("WD_FAKE_WAIT_RUNNING");
+        if (!string.IsNullOrEmpty(running)) {
+            while ((DateTime.UtcNow - start).TotalMilliseconds < boundMs && !File.Exists(running))
+                Thread.Sleep(20);
+        }
+        string waitClaim = Environment.GetEnvironmentVariable("WD_FAKE_WAIT_CLAIM");
+        string needle = Environment.GetEnvironmentVariable("WD_FAKE_WAIT_NEEDLE");
+        if (!string.IsNullOrEmpty(waitClaim) && !string.IsNullOrEmpty(needle)) {
+            while ((DateTime.UtcNow - start).TotalMilliseconds < boundMs) {
+                try {
+                    string text;
+                    using (var stream = new FileStream(waitClaim, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var reader = new StreamReader(stream))
+                        text = reader.ReadToEnd();
+                    string seen = Heartbeat(text);
+                    if (seen.Length > 0 && !string.Equals(seen, needle, StringComparison.Ordinal)) break;
+                } catch { }
+                Thread.Sleep(20);
+            }
+        }
         int sleepMs;
         if (!int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_SLEEP_MS"), out sleepMs)) sleepMs = 0;
         if (sleepMs > 0) Thread.Sleep(sleepMs);
@@ -195,7 +231,11 @@ def test_full_path_renews_while_the_child_lives_and_stops_after_it_exits(tmp_pat
     claim = _claim(root)
     before = _load(claim)["last_heartbeat_utc"]
     result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", extra_env={
-        "WD_FAKE_SLEEP_MS": "5000", "WD_FAKE_EXIT": "0", "WD_FAKE_STDOUT": "fixture-line",
+        "WD_FAKE_WAIT_CLAIM": str(claim),
+        "WD_FAKE_WAIT_NEEDLE": before,
+        "WD_FAKE_WAIT_BOUND_MS": "20000",
+        "WD_FAKE_EXIT": "0",
+        "WD_FAKE_STDOUT": "fixture-line",
     })
     assert result.returncode == 0, result.stdout + result.stderr
     assert "fixture-line" in result.stdout
@@ -226,7 +266,11 @@ def test_a_foreign_owner_does_not_renew_the_claim(tmp_path: Path, shell: str, fa
     claim = _claim(root, session="someone-else", token=OTHER_TOKEN)
     before = claim.read_text(encoding="utf-8")
     result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", extra_env={
-        "WD_FAKE_SLEEP_MS": "2500", "WD_FAKE_EXIT": "0", "WD_FAKE_STDOUT": "foreign",
+        "WD_FAKE_WAIT_RUNNING": str(tmp_path / "run" / "SHORT.running.json"),
+        "WD_FAKE_WAIT_BOUND_MS": "20000",
+        "WD_FAKE_SLEEP_MS": "1000",
+        "WD_FAKE_EXIT": "0",
+        "WD_FAKE_STDOUT": "foreign",
     })
     assert result.returncode == 0, result.stdout + result.stderr
     assert claim.read_text(encoding="utf-8") == before
@@ -309,7 +353,9 @@ def test_inherited_bridge_bin_renews_without_a_token_argument(tmp_path: Path, sh
     claim = _claim(root)
     before = _load(claim)["last_heartbeat_utc"]
     result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", bridge_bin=None, inherit_bridge=True, extra_env={
-        "WD_FAKE_SLEEP_MS": "1500",
+        "WD_FAKE_WAIT_CLAIM": str(claim),
+        "WD_FAKE_WAIT_NEEDLE": before,
+        "WD_FAKE_WAIT_BOUND_MS": "20000",
         "WD_FAKE_EXIT": "0",
         "WD_FAKE_STDOUT": "inherited",
     })
@@ -344,7 +390,9 @@ def test_the_child_receives_no_owner_sentinel_while_the_parent_renews(tmp_path: 
     before = _load(claim)["last_heartbeat_utc"]
     presence = tmp_path / "run" / "owner-present.txt"
     result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", extra_env={
-        "WD_FAKE_SLEEP_MS": "1500",
+        "WD_FAKE_WAIT_CLAIM": str(claim),
+        "WD_FAKE_WAIT_NEEDLE": before,
+        "WD_FAKE_WAIT_BOUND_MS": "20000",
         "WD_FAKE_EXIT": "0",
         "WD_FAKE_STDOUT": "child-env",
         "WD_FAKE_OWNER_PRESENT_PATH": str(presence),
@@ -379,7 +427,9 @@ def test_an_unexpected_renewal_error_lets_the_same_child_finish(tmp_path: Path, 
         "",
     ]))
     result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", bridge_bin=str(stub), extra_env={
-        "WD_FAKE_SLEEP_MS": "2000",
+        "WD_FAKE_WAIT_RUNNING": str(tmp_path / "run" / "SHORT.running.json"),
+        "WD_FAKE_WAIT_BOUND_MS": "20000",
+        "WD_FAKE_SLEEP_MS": "500",
         "WD_FAKE_EXIT": "0",
         "WD_FAKE_STDOUT": "synthetic-completion",
     })

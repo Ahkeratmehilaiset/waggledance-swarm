@@ -10,6 +10,65 @@ if __package__:
 else:
     from wd_capacity_pool_map import load_pool_map
 
+GROK_PLAN_UNSUPPORTED_REASON = "scheduled_plan_unsupported"
+GROK_PLAN_TEMP_UNAVAILABLE_REASON = "plan_temporarily_unavailable"
+GEMINI_EFFORT_NOT_EXPOSED_REASON = "effort_not_exposed"
+GEMINI_MODEL_AND_EFFORT_NOT_EXPOSED_REASON = "model_and_effort_not_exposed"
+_GROK_TEMP_UNAVAILABLE_REASONS = frozenset({
+    GROK_PLAN_TEMP_UNAVAILABLE_REASON,
+    "usage_timeout",
+    "usage_exec_error",
+    "collection_pending",
+})
+
+
+def _classify_grok_stderr(exit_code, stderr_text):
+    try:
+        if __package__:
+            from .wd_grok_capacity import classify_plan_source_reason
+        else:
+            from wd_grok_capacity import classify_plan_source_reason
+        return classify_plan_source_reason(exit_code, "", stderr_text)
+    except ImportError:
+        return "plan_read_failed"
+
+
+def resolve_grok_plan_reason(row):
+    """Resolve Grok plan failure reason from actual source evidence only.
+
+    Labels ``scheduled_plan_unsupported`` only when source stderr (or an
+    already-classified source reason) establishes that CLI limitation,
+    distinguishes temporary unavailability (``plan_temporarily_unavailable``),
+    and leaves generic failures (such as bare ``plan_read_failed``) untouched.
+    """
+    if not isinstance(row, dict):
+        return None
+    raw_reason = row.get("reason")
+    reason = raw_reason if isinstance(raw_reason, str) and raw_reason.strip() else None
+
+    stderr_text = row.get("plan_stderr")
+    if not isinstance(stderr_text, str) or not stderr_text.strip():
+        stderr_text = row.get("stderr")
+    if isinstance(stderr_text, str) and stderr_text.strip():
+        classified = _classify_grok_stderr(1, stderr_text)
+        if classified in (GROK_PLAN_UNSUPPORTED_REASON, GROK_PLAN_TEMP_UNAVAILABLE_REASON):
+            return classified
+
+    plan_obj = row.get("plan")
+    if isinstance(plan_obj, dict):
+        plan_code = plan_obj.get("exit_code")
+        plan_err = plan_obj.get("stderr")
+        if type(plan_code) is int and plan_code != 0 and isinstance(plan_err, str) and plan_err.strip():
+            classified = _classify_grok_stderr(plan_code, plan_err)
+            if classified in (GROK_PLAN_UNSUPPORTED_REASON, GROK_PLAN_TEMP_UNAVAILABLE_REASON):
+                return classified
+
+    if reason == GROK_PLAN_UNSUPPORTED_REASON:
+        return GROK_PLAN_UNSUPPORTED_REASON
+    if reason in _GROK_TEMP_UNAVAILABLE_REASONS:
+        return GROK_PLAN_TEMP_UNAVAILABLE_REASON
+    return reason
+
 
 def instant(value):
     if not isinstance(value, str):
@@ -130,7 +189,7 @@ def apply_grok_billing(status, billing, start, now):
                 freshness(plan.get("observed_at"), now) == "fresh" and not plan.get("reason")
                 and all(window.get("freshness") == "fresh" for window in windows))):
             return
-        failure = plan.get("reason")
+        failure = resolve_grok_plan_reason(plan)
         attempted = instant(plan.get("last_attempt"))
         if failure and (not attempted or attempted >= stamp):
             billing = dict(billing, reason=failure)
@@ -188,7 +247,8 @@ def read_worker_profiles(data, roster, agent):
             stamp = instant(profile_row.get("observed_at"))
             if (type(profile_row.get("native_pid")) is int and profile_row["native_pid"] == pid
                     and profile_row.get("source") == "agy:selected_model_override" and stamp and start <= stamp <= now):
-                row.update(observed_model=profile_row.get("model"), profile_observed_at=stamp.isoformat())
+                row.update(observed_model=profile_row.get("model"), profile_observed_at=stamp.isoformat(),
+                           profile_source="agy:selected_model_override")
 
 
 def project(data, roster, declarations, agent=None):
@@ -228,13 +288,30 @@ def project(data, roster, declarations, agent=None):
         stamp = row.get("quota_observed_at")
         profile_stamp = row.get("profile_observed_at")
         session_age = freshness(profile_stamp, now)
-        source = {"grok": "grok:usage:last_completed_turn", "gemini": "agy:selected_model_override"}.get(
+        profile_source = row.get("profile_source") if isinstance(row.get("profile_source"), str) and row["profile_source"].strip() else None
+        source = profile_source or {"grok": "grok:usage:last_completed_turn", "gemini": "agy:selected_model_override"}.get(
             provider, "native_session:" + provider)
-        seen = profile(model, effort, source, profile_stamp, session_age) if session_age != "unknown" and (model or effort) else unknown
-        # Gemini logs the selected override; only Grok's completed-turn usage observes the model used.
-        requested = seen if provider == "gemini" else unknown
         if provider == "gemini":
-            seen = unknown
+            # Distinguish Gemini model/effort not exposed by agy from unobserved lane,
+            # while retaining any actual native override or stream-init evidence.
+            if session_age != "unknown" and (model or effort):
+                if source == "agy:stream_json_init":
+                    requested = unknown
+                    seen = profile(model, effort, source, profile_stamp, session_age,
+                                   reason=GEMINI_EFFORT_NOT_EXPOSED_REASON if effort is None else None)
+                else:
+                    requested = profile(model, effort, source, profile_stamp, session_age,
+                                        reason=GEMINI_EFFORT_NOT_EXPOSED_REASON if effort is None else None)
+                    seen = profile(reason=GEMINI_MODEL_AND_EFFORT_NOT_EXPOSED_REASON)
+            elif row:
+                requested = unknown
+                seen = profile(reason=GEMINI_MODEL_AND_EFFORT_NOT_EXPOSED_REASON)
+            else:
+                requested = unknown
+                seen = unknown
+        else:
+            seen = profile(model, effort, source, profile_stamp, session_age) if session_age != "unknown" and (model or effort) else unknown
+            requested = unknown
         declared = profile(config.get("model"), config.get("effort", config.get("reasoning_effort")),
                            "launcher_configuration", reason="startup_policy")
         activity, auth = lifecycle_states(row, now)
@@ -272,8 +349,9 @@ def project(data, roster, declarations, agent=None):
         stamp = instant(row.get("observed_at"))
         if stamp and stamp <= now and row.get("windows"):
             candidates[ref].append((stamp, row["windows"]))
-        if row.get("reason"):
-            pools[ref]["reason"] = row["reason"]
+        row_reason = resolve_grok_plan_reason(row) if row.get("provider") == "grok" else row.get("reason")
+        if row_reason:
+            pools[ref]["reason"] = row_reason
 
     codex_collection = (status.get("collection") or {}).get("codex") or {}
     for ref, choices in candidates.items():

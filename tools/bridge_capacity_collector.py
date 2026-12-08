@@ -669,24 +669,36 @@ def quota_details(row: dict, now: datetime) -> tuple[str, list]:
 
 
 WORKER_SOURCES = {'gemini': 'agy:usage', 'grok': 'grok-usage-probe'}
+_GROK_CLASSIFIED_ERRORS = frozenset({
+    'plan_read_failed',
+    'scheduled_plan_unsupported',
+    'plan_temporarily_unavailable',
+})
 
 
 def collect_worker_windows(provider: str, executable: str) -> tuple[list, str | None, datetime]:
     """Collect plan metadata only, never a worker turn, transcript, or auth check."""
     if __package__:
         from .wd_agy_capacity import read_usage_json, parse_agy_usage_bytes
-        from .wd_grok_capacity import parse_plan_usage
+        from .wd_grok_capacity import parse_plan_usage, classify_plan_nonzero_exit
     else:
         from wd_agy_capacity import read_usage_json, parse_agy_usage_bytes
-        from wd_grok_capacity import parse_plan_usage
+        from wd_grok_capacity import parse_plan_usage, classify_plan_nonzero_exit
     path = Path(executable)
     if not path.is_absolute() or path.suffix.lower() != '.exe':
         raise InputError('absolute native worker executable required')
-    raw, error = read_usage_json(str(path))
+    if provider == 'grok' and getattr(read_usage_json, '_accepts_nonzero_classifier', False):
+        raw, error = read_usage_json(str(path), classify_nonzero_exit=classify_plan_nonzero_exit)
+    else:
+        raw, error = read_usage_json(str(path))
     received = _utc_now()
     if error:
-        return [], ('plan_read_failed' if provider == 'grok' and error == 'nonzero_exit'
-                    else 'usage_' + error), received
+        if provider == 'grok':
+            if error == 'nonzero_exit':
+                return [], 'plan_read_failed', received
+            if error in _GROK_CLASSIFIED_ERRORS:
+                return [], error, received
+        return [], 'usage_' + error, received
     if provider == 'gemini':
         value = parse_agy_usage_bytes(raw, received_at=received)
         return value['windows'], value['reason'], received

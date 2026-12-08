@@ -1,5 +1,6 @@
 """Real PowerShell reader/monitor regressions, without model calls."""
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -13,8 +14,10 @@ SHELLS = list(dict.fromkeys(filter(None, [shutil.which('pwsh'), shutil.which('po
 
 
 def run(ps, script):
+    env = os.environ.copy()
+    env.pop('WD_PAIRED_WAKE_RUN_ID', None)
     result = subprocess.run([ps, '-NoProfile', '-NonInteractive', '-Command', script],
-                            text=True, capture_output=True, timeout=45)
+                            text=True, capture_output=True, timeout=45, env=env)
     assert result.returncode == 0, result.stdout + result.stderr
     return json.loads(result.stdout)
 

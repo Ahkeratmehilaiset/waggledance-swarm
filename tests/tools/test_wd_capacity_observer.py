@@ -19,6 +19,20 @@ PYTHON = sys.executable
 if sys.platform == 'win32' and 'WindowsApps' in PYTHON:
     candidate = Path(os.environ['LOCALAPPDATA']) / 'Programs/Python/Python313/python.exe'
     PYTHON = str(candidate) if candidate.is_file() else PYTHON
+# Installer fixtures need the DLLs and standard library beside the base Python.
+INSTALLER_PYTHON = (
+    str(Path(sys.base_prefix) / "python.exe") if sys.prefix != sys.base_prefix else PYTHON
+)
+if sys.platform == "win32" and "windowsapps" in [part.lower() for part in Path(INSTALLER_PYTHON).parts]:
+    # The installer fixture needs a standard CPython layout for a Store-backed venv.
+    INSTALLER_PYTHON = None
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        version = f"{sys.version_info.major}{sys.version_info.minor}"
+        candidate = Path(local_appdata) / "Programs" / "Python" / f"Python{version}"
+        runtime_files = ("python.exe", f"python{version}.dll", "Lib/sqlite3/dbapi2.py")
+        if all((candidate / name).is_file() for name in runtime_files):
+            INSTALLER_PYTHON = str(candidate / "python.exe")
 
 
 def sha(path):
@@ -65,6 +79,8 @@ def test_runner_checks_pins_and_invokes_only_scheduled_metadata(tmp_path, host, 
 def test_install_retry_after_registration_failure_reuses_exact_release(tmp_path, host):
     if host is None:
         pytest.skip('Windows PowerShell unavailable')
+    if INSTALLER_PYTHON is None:
+        pytest.skip('standard CPython unavailable for the Store-backed installer fixture')
     repo = tmp_path / 'repo'
     source = repo / 'ops/windows/reboot'
     source.mkdir(parents=True)
@@ -72,6 +88,21 @@ def test_install_retry_after_registration_failure_reuses_exact_release(tmp_path,
     shutil.copyfile(ROOT / 'ops/windows/reboot/Install-WdCapacityObserver.ps1', installer)
     for helper in ('Get-WdInstalledCapacity.ps1', 'WdCapacityPythonRuntime.ps1'):
         shutil.copyfile(ROOT / 'ops/windows/reboot' / helper, source / helper)
+    # This fixture repeatedly installs the same immutable CPython input.
+    # Reuse its plan while the installer still stages and verifies each release.
+    with (source / 'WdCapacityPythonRuntime.ps1').open('a', encoding='utf-8') as runtime_helper:
+        runtime_helper.write(r"""
+$buildRuntimePlan = ${function:Get-WdCapacityPythonRuntimePlan}
+function Get-WdCapacityPythonRuntimePlan {
+  param([string]$PythonExecutable)
+  if (-not $fixtureRuntimePlans.ContainsKey($PythonExecutable)) {
+    $fixtureRuntimePlans[$PythonExecutable] = & $buildRuntimePlan -PythonExecutable $PythonExecutable
+  }
+  $fixtureRuntimePlans[$PythonExecutable]
+}
+# The private Python self-check is exercised by test_wd_capacity_python_runtime.py.
+function Test-WdPythonBootstrap([string]$Directory) {}
+""")
     for relative in ('tools/bridge_capacity_advisor.py', 'tools/bridge_capacity_collector.py',
                      'tools/bridge_capacity_attribution.py', 'tools/bridge_model_qualification.py',
                      'tools/bridge_capacity_recovery.py', 'ops/windows/reboot/Invoke-WdCapacityObserver.ps1',
@@ -87,6 +118,7 @@ def test_install_retry_after_registration_failure_reuses_exact_release(tmp_path,
     harness.write_text(r'''
 param($Installer,$Python,$Root)
 $ErrorActionPreference='Stop'
+$fixtureRuntimePlans=@{}
 $global:wd_test_attempt=0
 $global:wd_test_starts=0
 $global:wd_test_task=$null
@@ -134,7 +166,7 @@ if($global:wd_test_attempt -ne 3 -or $global:wd_test_starts -ne 5){throw 'update
 ''', encoding='utf-8')
     proc = subprocess.run([host, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
                            '-File', str(harness), '-Installer', str(installer),
-                           '-Python', PYTHON, '-Root', str(tmp_path / 'installed')],
+                           '-Python', INSTALLER_PYTHON, '-Root', str(tmp_path / 'installed')],
                           capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
     assert 'retry-preserved-exact-release' in proc.stdout
@@ -709,6 +741,8 @@ def test_observer_task_starts_through_the_pinned_silent_launcher(tmp_path, host,
     minute; the task must start through the hash-pinned GUI launcher."""
     if host is None:
         pytest.skip('Windows PowerShell unavailable')
+    if INSTALLER_PYTHON is None:
+        pytest.skip('standard CPython unavailable for the Store-backed installer fixture')
     repo = tmp_path / 'repo'
     source = repo / 'ops/windows/reboot'
     source.mkdir(parents=True)
@@ -734,7 +768,7 @@ def test_observer_task_starts_through_the_pinned_silent_launcher(tmp_path, host,
     harness.write_text(SHAPE_HARNESS, encoding='utf-8')
     root = tmp_path / 'installed'
     proc = subprocess.run([host, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                           '-File', str(harness), '-Installer', str(installer), '-Python', PYTHON,
+                           '-File', str(harness), '-Installer', str(installer), '-Python', INSTALLER_PYTHON,
                            '-Root', str(root), '-Launcher', str(launcher), '-LauncherSha', pinned,
                            '-Case', case],
                           capture_output=True, text=True, timeout=60)

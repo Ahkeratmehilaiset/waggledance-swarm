@@ -17,7 +17,7 @@
   "parallel_policy": {
     "id": "wd-swarm-parallel-policy-v1",
     "relative_path": "WD_SWARM_PARALLEL_POLICY_V1.md",
-    "sha256": "53677E4FC1109A158CA8B3739F61F4A5252E800F8E591503BFED26CC4BC3D2F3",
+    "sha256": "5AF26E9C2365064513EE020587294A226B7EFA36BB0142CA6EB503DC142BD364",
     "capability_effect": "none"
   },
   "watchers": {

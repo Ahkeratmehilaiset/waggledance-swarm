@@ -199,12 +199,17 @@ foreach ($property in $manifest.files.PSObject.Properties) {
     if (-not $path.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -or
         (Get-ObserverHash $path) -ine $property.Value) { throw 'Observer code changed or escaped release' }
 }
-foreach ($kind in $(if($Mode -ceq 'Scheduled'){@('python','codex')}else{@('python')})) {
-    [void](Assert-CapacityPath $manifest.$kind ([IO.Path]::GetPathRoot($manifest.$kind)))
-    if ((Get-ObserverHash $manifest.$kind) -ine $manifest.($kind + '_sha256')) {
+function Assert-ObserverExecutable([string]$Kind) {
+    $path = [string]$manifest.$Kind
+    if(-not [IO.Path]::IsPathRooted($path) -or [IO.Path]::GetExtension($path) -ine '.exe'){
+        throw 'Observer needs an absolute native executable'
+    }
+    [void](Assert-CapacityPath $path ([IO.Path]::GetPathRoot($path)))
+    if ((Get-ObserverHash $path) -ine $manifest.($Kind + '_sha256')) {
         throw 'Observer executable changed; reinstall after verified CLI update'
     }
 }
+Assert-ObserverExecutable 'python'
 $collector = Join-Path $root 'tools\bridge_capacity_collector.py'
 [void](Assert-CapacityPath $manifest.store ([IO.Path]::GetPathRoot($manifest.store)))
 if($Mode -cne 'Scheduled'){
@@ -231,8 +236,30 @@ if($Mode -cne 'Scheduled'){
     # Telemetry cannot block a Stop hook or ask the model to continue.
     exit 0
 }
+$workerFailed=$false
+foreach($kind in @('agy','grok')){
+    if($null -eq $manifest.PSObject.Properties[$kind]){continue}
+    foreach($leaf in @('tools\bridge_capacity_collector.py','tools\bridge_capacity_advisor.py',
+                       'tools\wd_agy_capacity.py','tools\wd_grok_capacity.py')){
+        if($null -eq $manifest.files.PSObject.Properties[$leaf]){throw 'Worker usage adapter is not pinned'}
+    }
+    $provider=if($kind -ceq 'agy'){'gemini'}else{'grok'}
+    $arguments=@('-E','-s','-S','-B',$collector,'--store',[string]$manifest.store,'--worker-usage',$provider)
+    try{
+        Assert-ObserverExecutable $kind
+        $arguments+=@('--worker-executable',[string]$manifest.$kind)
+    }catch{
+        # Omit the executable so the collector records the failed pin.
+        # Its exit code reports whether the observation could be persisted.
+    }
+    & $manifest.python @arguments
+    if($LASTEXITCODE -ne 0){$workerFailed=$true}
+}
+Assert-ObserverExecutable 'codex'
 & $manifest.python -E -s -S -B $collector --provider codex --codex-executable $manifest.codex --store $manifest.store --scheduled
-exit $LASTEXITCODE
+if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+if($workerFailed){exit 2}
+exit 0
 } catch {
     if($Mode -cne 'Scheduled'){
         [Console]::Error.WriteLine('WD capacity native metadata unavailable: '+$_.Exception.Message)

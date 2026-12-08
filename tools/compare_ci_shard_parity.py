@@ -1,9 +1,18 @@
-"""Fail-closed comparator for same-head serial vs sharded pytest CI artifacts.
+"""Fail-closed provenance verifier and parity comparator for serial vs sharded CI.
 
-Compares exact collected node IDs (with multiplicity), executed node IDs (with
-multiplicity), complete per-execution (when, outcome) phase sequences, pytest 9
-SubtestReport outcomes, and the finite Mind release scope between a serial run
-and an N-shard run on the same commit SHA and Python version.
+Solves the GitHub Actions pull_request checkout provenance gap:
+- On ``pull_request`` events, the Runs API reports ``head_sha`` (the PR branch
+  head), whereas default ``actions/checkout`` checks out the GitHub test merge
+  commit (``refs/remotes/pull/<N>/merge``), which has a distinct commit SHA.
+- ``verify-provenance`` inspects workflow path, run status, run_attempt, every
+  required shard job's attempt/status/head_sha, and every shard job's actual
+  ``actions/checkout`` log (``git log -1 --format=%H`` cross-checked against
+  ``HEAD is now at``) plus Git commit lineage so serial runs execute on the
+  exact verified commit checked out by all 12 shard jobs while recording
+  ``pr_head`` and ``checked_out_sha`` separately.
+- ``compare`` enforces exact node-ID, multiplicity, phase-sequence, pytest 9
+  ``SubtestReport`` outcome, Mind scope, disjoint file, workflow/attempt, and
+  checked-out SHA parity between serial and sharded artifacts.
 """
 from __future__ import annotations
 
@@ -12,10 +21,310 @@ import collections
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 from typing import Any
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+TS_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+")
+GIT_LOG_CMD_RE = re.compile(r"^\[command\](?:/usr/bin/)?git\s+log\s+-1\s+--format=%H\s*$")
+HEAD_NOW_AT_RE = re.compile(r"^HEAD is now at ([0-9a-f]{7,40})\b")
+ALLOWED_PYTHONS = ("3.11", "3.12", "3.13")
+
+CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
+TESTS_WORKFLOW_PATH = ".github/workflows/tests.yml"
+REQUIRED_CI_SHARD_JOBS = (
+    "test-shard-311 (0)",
+    "test-shard-311 (1)",
+    "test-shard-311 (2)",
+    "test-shard-311 (3)",
+    "test-shard-312 (0)",
+    "test-shard-312 (1)",
+    "test-shard-312 (2)",
+    "test-shard-312 (3)",
+)
+REQUIRED_TESTS_SHARD_JOBS = (
+    "unified-shard (0)",
+    "unified-shard (1)",
+    "unified-shard (2)",
+    "unified-shard (3)",
+)
+PY_TO_EXPECTED_WORKFLOW = {
+    "3.11": (CI_WORKFLOW_PATH, "ci", "test-shard-311"),
+    "3.12": (CI_WORKFLOW_PATH, "ci", "test-shard-312"),
+    "3.13": (TESTS_WORKFLOW_PATH, "tests", "unified-shard"),
+}
+
+
+def _strip_log_ts(line: str) -> str:
+    return TS_PREFIX_RE.sub("", line.rstrip("\r\n"))
+
+
+def parse_checkout_sha_from_log(log_text: str) -> tuple[str | None, list[str]]:
+    """Extract and cross-check the exact 40-char checked-out commit SHA from a job log."""
+    problems: list[str] = []
+    if not isinstance(log_text, str) or not log_text.strip():
+        return None, ["absent job log for checkout verification"]
+
+    lines = [_strip_log_ts(raw) for raw in log_text.splitlines()]
+    log_shas: list[str] = []
+    head_shorts: list[str] = []
+
+    for idx, line in enumerate(lines):
+        if GIT_LOG_CMD_RE.match(line):
+            next_sha = None
+            for follow in lines[idx + 1 : idx + 6]:
+                stripped = follow.strip()
+                if not stripped:
+                    continue
+                if SHA40_RE.match(stripped):
+                    next_sha = stripped
+                break
+            if next_sha is None:
+                problems.append("git log -1 --format=%H was not followed by a 40-char lowercase SHA")
+            else:
+                log_shas.append(next_sha)
+        else:
+            m = HEAD_NOW_AT_RE.match(line)
+            if m:
+                head_shorts.append(m.group(1))
+
+    if not log_shas:
+        problems.append("absent checkout SHA evidence (no 'git log -1 --format=%H' output in job log)")
+        return None, problems
+
+    distinct = sorted(set(log_shas))
+    if len(distinct) != 1:
+        problems.append(f"mixed checkout SHAs within single job log: {distinct}")
+        return None, problems
+
+    sha = distinct[0]
+    for short in head_shorts:
+        if not sha.startswith(short):
+            problems.append(f"contradictory checkout log: 'HEAD is now at {short}' does not match {sha}")
+    if problems:
+        return None, problems
+    return sha, []
+
+
+def _verify_single_run_provenance(
+    *,
+    label: str,
+    expected_workflow_path: str,
+    required_job_names: tuple[str, ...],
+    pr_head: str,
+    run_meta: dict[str, Any],
+    jobs: list[dict[str, Any]],
+    job_logs: dict[int, str],
+    expected_attempt: int | None,
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    problems: list[str] = []
+    observed_shas: list[str] = []
+
+    run_id = run_meta.get("id")
+    wf_path = run_meta.get("path")
+    status = run_meta.get("status")
+    run_attempt = run_meta.get("run_attempt")
+    run_head_sha = run_meta.get("head_sha")
+
+    if wf_path != expected_workflow_path:
+        problems.append(f"{label} run {run_id}: workflow path {wf_path!r} != {expected_workflow_path!r}")
+    if status != "completed":
+        problems.append(f"{label} run {run_id}: status is {status!r}, not 'completed'")
+    if run_head_sha != pr_head:
+        problems.append(f"{label} run {run_id}: run API head_sha {run_head_sha!r} != pr_head {pr_head!r}")
+    if not isinstance(run_attempt, int) or isinstance(run_attempt, bool) or run_attempt < 1:
+        problems.append(f"{label} run {run_id}: invalid run_attempt {run_attempt!r}")
+    elif expected_attempt is not None and run_attempt != expected_attempt:
+        problems.append(
+            f"{label} run {run_id}: run_attempt {run_attempt} != expected_attempt {expected_attempt}"
+        )
+
+    jobs_by_name: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for job in jobs:
+        jobs_by_name[str(job.get("name") or "")].append(job)
+
+    verified_jobs: dict[str, dict[str, Any]] = {}
+    for req_name in required_job_names:
+        matches = jobs_by_name.get(req_name, [])
+        if len(matches) != 1:
+            problems.append(f"{label} run {run_id}: expected exactly 1 job named {req_name!r}, found {len(matches)}")
+            continue
+        job = matches[0]
+        jid = job.get("id")
+        j_status = job.get("status")
+        j_attempt = job.get("run_attempt")
+        j_head = job.get("head_sha")
+
+        if j_status != "completed":
+            problems.append(f"{label} job {req_name!r} ({jid}): status is {j_status!r}, not 'completed'")
+        if isinstance(run_attempt, int) and not isinstance(run_attempt, bool) and j_attempt != run_attempt:
+            problems.append(
+                f"{label} job {req_name!r} ({jid}): run_attempt {j_attempt!r} != run attempt {run_attempt!r}"
+            )
+        if j_head != pr_head:
+            problems.append(f"{label} job {req_name!r} ({jid}): head_sha {j_head!r} != pr_head {pr_head!r}")
+
+        log_text = job_logs.get(jid) if isinstance(jid, int) else None
+        sha, log_probs = parse_checkout_sha_from_log(log_text or "")
+        for p in log_probs:
+            problems.append(f"{label} job {req_name!r} ({jid}): {p}")
+        if sha is not None:
+            observed_shas.append(sha)
+
+        verified_jobs[req_name] = {
+            "job_id": jid,
+            "name": req_name,
+            "status": j_status,
+            "conclusion": job.get("conclusion"),
+            "run_attempt": j_attempt,
+            "head_sha": j_head,
+            "checked_out_sha": sha,
+        }
+
+    summary = {
+        "run_id": run_id,
+        "workflow_id": run_meta.get("workflow_id"),
+        "workflow_path": wf_path,
+        "event": run_meta.get("event"),
+        "status": status,
+        "conclusion": run_meta.get("conclusion"),
+        "run_attempt": run_attempt,
+        "head_sha": run_head_sha,
+        "jobs": verified_jobs,
+    }
+    return summary, observed_shas, problems
+
+
+def verify_runs_provenance(
+    *,
+    pr_head: str,
+    ci_run: dict[str, Any],
+    ci_jobs: list[dict[str, Any]],
+    ci_job_logs: dict[int, str],
+    tests_run: dict[str, Any],
+    tests_jobs: list[dict[str, Any]],
+    tests_job_logs: dict[int, str],
+    checked_out_commit_info: dict[str, Any] | None = None,
+    pr_head_commit_info: dict[str, Any] | None = None,
+    expected_ci_attempt: int | None = None,
+    expected_tests_attempt: int | None = None,
+) -> dict[str, Any]:
+    """Verify workflow/attempt identity and single consistent checked-out SHA across all 12 shard jobs."""
+    problems: list[str] = []
+    if not SHA40_RE.match(pr_head):
+        problems.append(f"pr_head must be an exact 40-char lowercase SHA, got {pr_head!r}")
+    if ci_run.get("id") == tests_run.get("id"):
+        problems.append(f"ci_run_id and tests_run_id must be distinct runs, both are {ci_run.get('id')!r}")
+
+    ci_summary, ci_shas, ci_probs = _verify_single_run_provenance(
+        label="ci",
+        expected_workflow_path=CI_WORKFLOW_PATH,
+        required_job_names=REQUIRED_CI_SHARD_JOBS,
+        pr_head=pr_head,
+        run_meta=ci_run,
+        jobs=ci_jobs,
+        job_logs=ci_job_logs,
+        expected_attempt=expected_ci_attempt,
+    )
+    problems.extend(ci_probs)
+
+    tests_summary, tests_shas, tests_probs = _verify_single_run_provenance(
+        label="tests",
+        expected_workflow_path=TESTS_WORKFLOW_PATH,
+        required_job_names=REQUIRED_TESTS_SHARD_JOBS,
+        pr_head=pr_head,
+        run_meta=tests_run,
+        jobs=tests_jobs,
+        job_logs=tests_job_logs,
+        expected_attempt=expected_tests_attempt,
+    )
+    problems.extend(tests_probs)
+
+    all_shas = ci_shas + tests_shas
+    distinct_shas = sorted(set(all_shas))
+    checked_out_sha: str | None = None
+    if len(all_shas) != len(REQUIRED_CI_SHARD_JOBS) + len(REQUIRED_TESTS_SHARD_JOBS):
+        problems.append(
+            f"incomplete checkout provenance: verified {len(all_shas)} of "
+            f"{len(REQUIRED_CI_SHARD_JOBS) + len(REQUIRED_TESTS_SHARD_JOBS)} shard jobs"
+        )
+    if len(distinct_shas) > 1:
+        problems.append(f"mixed checked-out commits across shard jobs: {distinct_shas}")
+    elif len(distinct_shas) == 1:
+        checked_out_sha = distinct_shas[0]
+
+    checked_out_tree: str | None = None
+    checked_out_parents: list[str] = []
+    pr_head_tree: str | None = None
+    same_tree_as_pr_head: bool | None = None
+
+    if checked_out_sha is not None:
+        if checked_out_commit_info is None:
+            problems.append(f"missing git commit metadata for checked_out_sha {checked_out_sha}")
+        else:
+            if checked_out_commit_info.get("sha") != checked_out_sha:
+                problems.append(
+                    f"checked_out_commit_info sha {checked_out_commit_info.get('sha')!r} != {checked_out_sha!r}"
+                )
+            checked_out_tree = (checked_out_commit_info.get("tree") or {}).get("sha")
+            checked_out_parents = [p["sha"] for p in (checked_out_commit_info.get("parents") or []) if "sha" in p]
+            if checked_out_sha != pr_head and pr_head not in checked_out_parents:
+                problems.append(
+                    f"checked_out_sha {checked_out_sha} is neither pr_head {pr_head} nor a merge commit "
+                    f"with parent {pr_head} (parents={checked_out_parents})"
+                )
+        if pr_head_commit_info is not None:
+            if pr_head_commit_info.get("sha") != pr_head:
+                problems.append(f"pr_head_commit_info sha {pr_head_commit_info.get('sha')!r} != {pr_head!r}")
+            pr_head_tree = (pr_head_commit_info.get("tree") or {}).get("sha")
+            if checked_out_tree and pr_head_tree:
+                same_tree_as_pr_head = checked_out_tree == pr_head_tree
+
+    return {
+        "schema": "wd.ci-shard-provenance.v1",
+        "ok": not problems,
+        "pr_head": pr_head,
+        "pr_head_tree_sha": pr_head_tree,
+        "checked_out_sha": checked_out_sha,
+        "checked_out_tree_sha": checked_out_tree,
+        "checked_out_parents": checked_out_parents,
+        "checkout_matches_pr_head": checked_out_sha == pr_head if checked_out_sha else None,
+        "same_tree_as_pr_head": same_tree_as_pr_head,
+        "runs": {
+            "ci": ci_summary,
+            "tests": tests_summary,
+        },
+        "problems": problems,
+    }
+
+
+def _gh_api_json(endpoint: str) -> Any:
+    proc = subprocess.run(["gh", "api", endpoint], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh api {endpoint} failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    return json.loads(proc.stdout)
+
+
+def _gh_api_text(endpoint: str) -> str:
+    proc = subprocess.run(["gh", "api", endpoint], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh api {endpoint} failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def _fetch_attempt_jobs(repo: str, run_id: int, attempt: int) -> list[dict[str, Any]]:
+    jobs: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        data = _gh_api_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page={page}")
+        batch = data.get("jobs") or []
+        jobs.extend(batch)
+        total = int(data.get("total_count", len(jobs)))
+        if not batch or len(jobs) >= total:
+            break
+        page += 1
+    return jobs
 
 
 def _load_collected(folder: Path, scope: str) -> tuple[collections.Counter[str] | None, str | None]:
@@ -53,7 +362,8 @@ def _load_serial_meta(folder: Path) -> tuple[dict[str, Any], list[str]]:
                 if len(parts) >= 2:
                     rec.setdefault("python_version", f"{parts[0]}.{parts[1]}")
         meta: dict[str, Any] = {
-            "head": rec.get("head"),
+            "checked_out_sha": rec.get("checked_out_sha") or rec.get("head"),
+            "pr_head": rec.get("pr_head") or rec.get("head"),
             "python_version": rec.get("python_version"),
             "pytest_exit_tests": int(rec["pytest_exit_tests"]) if "pytest_exit_tests" in rec else None,
             "pytest_exit_mind": int(rec["pytest_exit_mind"]) if "pytest_exit_mind" in rec else None,
@@ -201,6 +511,76 @@ def _compare_scope(
     return problems
 
 
+def _validate_provenance_for_python(
+    provenance: dict[str, Any] | None,
+    *,
+    python_version: str,
+    shard_count: int,
+    expected_checked_out_sha: str,
+    expected_pr_head: str,
+) -> tuple[dict[str, Any], list[str]]:
+    problems: list[str] = []
+    if provenance is None:
+        return {}, ["missing provenance evidence (--provenance-json is required)"]
+    if provenance.get("schema") != "wd.ci-shard-provenance.v1":
+        problems.append(f"unexpected provenance schema {provenance.get('schema')!r}")
+    if provenance.get("ok") is not True:
+        problems.append(f"provenance is not ok: {provenance.get('problems')}")
+    if provenance.get("checked_out_sha") != expected_checked_out_sha:
+        problems.append(
+            f"provenance checked_out_sha {provenance.get('checked_out_sha')!r} != {expected_checked_out_sha!r}"
+        )
+    if provenance.get("pr_head") != expected_pr_head:
+        problems.append(f"provenance pr_head {provenance.get('pr_head')!r} != {expected_pr_head!r}")
+
+    expected_wf_path, run_key, job_prefix = PY_TO_EXPECTED_WORKFLOW[python_version]
+    run_entry = ((provenance.get("runs") or {}).get(run_key)) or {}
+    if run_entry.get("workflow_path") != expected_wf_path:
+        problems.append(
+            f"provenance {run_key} workflow_path {run_entry.get('workflow_path')!r} != {expected_wf_path!r}"
+        )
+    if run_entry.get("status") != "completed":
+        problems.append(f"provenance {run_key} status {run_entry.get('status')!r} != 'completed'")
+    run_attempt = run_entry.get("run_attempt")
+    if not isinstance(run_attempt, int) or isinstance(run_attempt, bool) or run_attempt < 1:
+        problems.append(f"provenance {run_key} invalid run_attempt {run_attempt!r}")
+    if run_entry.get("head_sha") != expected_pr_head:
+        problems.append(f"provenance {run_key} head_sha {run_entry.get('head_sha')!r} != {expected_pr_head!r}")
+
+    jobs_map = run_entry.get("jobs") or {}
+    verified_job_ids: dict[str, int | None] = {}
+    for idx in range(shard_count):
+        jname = f"{job_prefix} ({idx})"
+        jrec = jobs_map.get(jname)
+        if not isinstance(jrec, dict):
+            problems.append(f"provenance missing shard job {jname!r}")
+            continue
+        if jrec.get("status") != "completed":
+            problems.append(f"provenance job {jname!r} status {jrec.get('status')!r} != 'completed'")
+        if jrec.get("run_attempt") != run_attempt:
+            problems.append(
+                f"provenance job {jname!r} run_attempt {jrec.get('run_attempt')!r} != run_attempt {run_attempt!r}"
+            )
+        if jrec.get("checked_out_sha") != expected_checked_out_sha:
+            problems.append(
+                f"provenance job {jname!r} checked_out_sha {jrec.get('checked_out_sha')!r} != {expected_checked_out_sha!r}"
+            )
+        verified_job_ids[jname] = jrec.get("job_id")
+
+    summary = {
+        "run_id": run_entry.get("run_id"),
+        "workflow_path": run_entry.get("workflow_path"),
+        "run_attempt": run_attempt,
+        "checked_out_sha": provenance.get("checked_out_sha"),
+        "checked_out_tree_sha": provenance.get("checked_out_tree_sha"),
+        "pr_head": provenance.get("pr_head"),
+        "pr_head_tree_sha": provenance.get("pr_head_tree_sha"),
+        "same_tree_as_pr_head": provenance.get("same_tree_as_pr_head"),
+        "shard_job_ids": verified_job_ids,
+    }
+    return summary, problems
+
+
 def compare_parity(
     *,
     serial_dir: Path,
@@ -208,25 +588,46 @@ def compare_parity(
     shard_prefix: str,
     shard_count: int,
     python_version: str,
-    expected_head: str,
-    shard_run_head: str | None = None,
+    expected_checked_out_sha: str,
+    expected_pr_head: str,
+    provenance: dict[str, Any] | None,
     allow_nonzero_exit: bool = False,
 ) -> dict[str, Any]:
     problems: list[str] = []
 
-    if not SHA40_RE.match(expected_head):
-        problems.append(f"expected_head must be an exact 40-char lowercase SHA, got {expected_head!r}")
+    if python_version not in ALLOWED_PYTHONS:
+        problems.append(f"unsupported python_version {python_version!r}, expected one of {ALLOWED_PYTHONS}")
+    if not SHA40_RE.match(expected_checked_out_sha):
+        problems.append(
+            f"expected_checked_out_sha must be an exact 40-char lowercase SHA, got {expected_checked_out_sha!r}"
+        )
+    if not SHA40_RE.match(expected_pr_head):
+        problems.append(f"expected_pr_head must be an exact 40-char lowercase SHA, got {expected_pr_head!r}")
     if shard_count < 2:
         problems.append(f"shard_count must be >= 2, got {shard_count!r}")
-    if shard_run_head is not None and shard_run_head != expected_head:
-        problems.append(f"shard_run_head {shard_run_head!r} != expected_head {expected_head!r}")
+    if not shard_prefix or "/" in shard_prefix or "\\" in shard_prefix:
+        problems.append(f"invalid shard_prefix {shard_prefix!r}")
+
+    prov_summary: dict[str, Any] = {}
+    if python_version in ALLOWED_PYTHONS and shard_count >= 2:
+        prov_summary, prov_probs = _validate_provenance_for_python(
+            provenance,
+            python_version=python_version,
+            shard_count=shard_count,
+            expected_checked_out_sha=expected_checked_out_sha,
+            expected_pr_head=expected_pr_head,
+        )
+        problems.extend(prov_probs)
 
     serial_meta, meta_problems = _load_serial_meta(serial_dir)
     problems.extend(meta_problems)
 
-    serial_head = serial_meta.get("head")
-    if serial_head != expected_head:
-        problems.append(f"serial head {serial_head!r} != expected_head {expected_head!r}")
+    serial_checked_out = serial_meta.get("checked_out_sha")
+    serial_pr_head = serial_meta.get("pr_head")
+    if serial_checked_out != expected_checked_out_sha:
+        problems.append(f"serial checked_out_sha {serial_checked_out!r} != {expected_checked_out_sha!r}")
+    if serial_pr_head != expected_pr_head:
+        problems.append(f"serial pr_head {serial_pr_head!r} != {expected_pr_head!r}")
     if str(serial_meta.get("python_version")) != python_version:
         problems.append(f"serial python_version {serial_meta.get('python_version')!r} != {python_version!r}")
     if not allow_nonzero_exit:
@@ -269,24 +670,29 @@ def compare_parity(
 
     seen_files: collections.Counter[str] = collections.Counter()
     shard_timings: list[float] = []
-    shard_head_verified = shard_run_head == expected_head
+    expected_workflow_short = PY_TO_EXPECTED_WORKFLOW.get(python_version, ("", "", ""))[1]
 
-    for idx in range(shard_count):
+    if shards_dir.is_dir():
+        matching_dirs = sorted(p.name for p in shards_dir.iterdir() if p.is_dir() and p.name.startswith(shard_prefix))
+        expected_dirs = [f"{shard_prefix}{i}" for i in range(max(shard_count, 0))]
+        if matching_dirs != expected_dirs:
+            problems.append(f"shard directories mismatch: found {matching_dirs}, expected {expected_dirs}")
+
+    for idx in range(max(shard_count, 0)):
         folder = shards_dir / f"{shard_prefix}{idx}"
         meta_file = folder / "meta.json"
         if not meta_file.is_file():
             problems.append(f"shard {idx}: missing meta.json in {folder}")
             continue
         meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        if expected_workflow_short and meta.get("workflow") != expected_workflow_short:
+            problems.append(f"shard {idx}: workflow {meta.get('workflow')!r} != {expected_workflow_short!r}")
         if meta.get("shard_index") != idx or meta.get("shard_count") != shard_count:
             problems.append(f"shard {idx}: shard_index/shard_count mismatch: {meta}")
         if str(meta.get("python_version")) != python_version:
             problems.append(f"shard {idx}: python_version {meta.get('python_version')!r} != {python_version!r}")
-        if "head" in meta and meta["head"] is not None:
-            if meta["head"] != expected_head:
-                problems.append(f"shard {idx}: head {meta['head']!r} != expected_head {expected_head!r}")
-            else:
-                shard_head_verified = True
+        if "checked_out_sha" in meta and meta["checked_out_sha"] != expected_checked_out_sha:
+            problems.append(f"shard {idx}: checked_out_sha {meta['checked_out_sha']!r} != {expected_checked_out_sha!r}")
         if not allow_nonzero_exit and meta.get("pytest_exit_tests") != 0:
             problems.append(f"shard {idx}: pytest_exit_tests={meta.get('pytest_exit_tests')!r}")
         shard_files = meta.get("shard_files") or []
@@ -333,9 +739,6 @@ def compare_parity(
         elif m_col_json.exists() or m_col_txt.exists() or m_rep.exists() or meta.get("pytest_exit_mind") is not None:
             problems.append(f"shard {idx}: unexpected duplicate Mind execution")
 
-    if not shard_head_verified:
-        problems.append("shard artifacts lack head provenance: provide --shard-run-head or include head in shard meta.json")
-
     dup_files = sorted(f for f, count in seen_files.items() if count != 1)
     if dup_files:
         problems.append(f"duplicate file assignment across shards: {dup_files[:10]}")
@@ -368,9 +771,13 @@ def compare_parity(
     )
 
     return {
+        "schema": "wd.ci-shard-parity-report.v1",
         "ok": not problems,
         "python_version": python_version,
-        "expected_head": expected_head,
+        "checked_out_sha": expected_checked_out_sha,
+        "pr_head": expected_pr_head,
+        "serial_tree_sha": serial_meta.get("tree_sha"),
+        "provenance": prov_summary,
         "shard_count": shard_count,
         "tests": {
             "serial_collected": sum(s_tests_col.values()),
@@ -404,18 +811,79 @@ def compare_parity(
     }
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Compare same-head serial vs sharded pytest CI artifacts.")
-    parser.add_argument("--serial-dir", required=True, type=Path)
-    parser.add_argument("--shards-dir", required=True, type=Path)
-    parser.add_argument("--shard-prefix", required=True)
-    parser.add_argument("--shard-count", type=int, default=4)
-    parser.add_argument("--python-version", required=True)
-    parser.add_argument("--expected-head", required=True)
-    parser.add_argument("--shard-run-head", default=None)
-    parser.add_argument("--allow-nonzero-exit", action="store_true")
-    parser.add_argument("--json-out", type=Path, default=None)
-    args = parser.parse_args(argv)
+def _cmd_verify_provenance(args: argparse.Namespace) -> int:
+    ci_run = _gh_api_json(f"repos/{args.repo}/actions/runs/{args.ci_run_id}")
+    tests_run = _gh_api_json(f"repos/{args.repo}/actions/runs/{args.tests_run_id}")
+
+    ci_attempt = args.ci_run_attempt if args.ci_run_attempt is not None else ci_run.get("run_attempt")
+    tests_attempt = args.tests_run_attempt if args.tests_run_attempt is not None else tests_run.get("run_attempt")
+
+    ci_jobs = _fetch_attempt_jobs(args.repo, args.ci_run_id, ci_attempt) if isinstance(ci_attempt, int) and ci_attempt >= 1 else []
+    tests_jobs = _fetch_attempt_jobs(args.repo, args.tests_run_id, tests_attempt) if isinstance(tests_attempt, int) and tests_attempt >= 1 else []
+
+    ci_job_logs: dict[int, str] = {}
+    for job in ci_jobs:
+        if job.get("name") in REQUIRED_CI_SHARD_JOBS and job.get("status") == "completed" and isinstance(job.get("id"), int):
+            ci_job_logs[job["id"]] = _gh_api_text(f"repos/{args.repo}/actions/jobs/{job['id']}/logs")
+
+    tests_job_logs: dict[int, str] = {}
+    for job in tests_jobs:
+        if job.get("name") in REQUIRED_TESTS_SHARD_JOBS and job.get("status") == "completed" and isinstance(job.get("id"), int):
+            tests_job_logs[job["id"]] = _gh_api_text(f"repos/{args.repo}/actions/jobs/{job['id']}/logs")
+
+    # Resolve unique checked_out_sha from logs before querying git commit metadata.
+    prelim = verify_runs_provenance(
+        pr_head=args.pr_head,
+        ci_run=ci_run,
+        ci_jobs=ci_jobs,
+        ci_job_logs=ci_job_logs,
+        tests_run=tests_run,
+        tests_jobs=tests_jobs,
+        tests_job_logs=tests_job_logs,
+        checked_out_commit_info=None,
+        pr_head_commit_info=None,
+        expected_ci_attempt=args.ci_run_attempt,
+        expected_tests_attempt=args.tests_run_attempt,
+    )
+    checked_out_sha = prelim.get("checked_out_sha")
+    checked_out_commit_info = (
+        _gh_api_json(f"repos/{args.repo}/git/commits/{checked_out_sha}") if checked_out_sha else None
+    )
+    pr_head_commit_info = (
+        _gh_api_json(f"repos/{args.repo}/git/commits/{args.pr_head}") if SHA40_RE.match(args.pr_head) else None
+    )
+
+    provenance = verify_runs_provenance(
+        pr_head=args.pr_head,
+        ci_run=ci_run,
+        ci_jobs=ci_jobs,
+        ci_job_logs=ci_job_logs,
+        tests_run=tests_run,
+        tests_jobs=tests_jobs,
+        tests_job_logs=tests_job_logs,
+        checked_out_commit_info=checked_out_commit_info,
+        pr_head_commit_info=pr_head_commit_info,
+        expected_ci_attempt=args.ci_run_attempt,
+        expected_tests_attempt=args.tests_run_attempt,
+    )
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+
+    print(
+        f"PROVENANCE ok={provenance['ok']} pr_head={provenance['pr_head']} "
+        f"checked_out_sha={provenance['checked_out_sha']} same_tree={provenance['same_tree_as_pr_head']} "
+        f"ci={args.ci_run_id}#{ci_run.get('run_attempt')} tests={args.tests_run_id}#{tests_run.get('run_attempt')}"
+    )
+    for problem in provenance["problems"]:
+        print("ERROR:", problem)
+    return 0 if provenance["ok"] else 1
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    provenance = None
+    if args.provenance_json is not None and args.provenance_json.is_file():
+        provenance = json.loads(args.provenance_json.read_text(encoding="utf-8"))
 
     report = compare_parity(
         serial_dir=args.serial_dir,
@@ -423,8 +891,9 @@ def main(argv: list[str] | None = None) -> int:
         shard_prefix=args.shard_prefix,
         shard_count=args.shard_count,
         python_version=args.python_version,
-        expected_head=args.expected_head,
-        shard_run_head=args.shard_run_head,
+        expected_checked_out_sha=args.expected_checked_out_sha,
+        expected_pr_head=args.expected_pr_head,
+        provenance=provenance,
         allow_nonzero_exit=args.allow_nonzero_exit,
     )
     if args.json_out is not None:
@@ -432,13 +901,45 @@ def main(argv: list[str] | None = None) -> int:
         args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     print(
-        f"PARITY py={report['python_version']} head={report['expected_head']} ok={report['ok']} "
+        f"PARITY py={report['python_version']} checked_out={report['checked_out_sha']} "
+        f"pr_head={report['pr_head']} ok={report['ok']} "
         f"tests={report['tests']['serial_executed']}/{report['tests']['sharded_executed']} "
         f"mind={report['mind']['serial_executed']}/{report['mind']['sharded_executed']}"
     )
     for problem in report["problems"]:
         print("ERROR:", problem)
     return 0 if report["ok"] else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify checkout provenance and compare serial vs sharded CI parity.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    vp = sub.add_parser("verify-provenance", help="Verify workflow/attempt identity and per-job checkout SHAs via gh api.")
+    vp.add_argument("--repo", required=True)
+    vp.add_argument("--pr-head", required=True)
+    vp.add_argument("--ci-run-id", required=True, type=int)
+    vp.add_argument("--ci-run-attempt", type=int, default=None)
+    vp.add_argument("--tests-run-id", required=True, type=int)
+    vp.add_argument("--tests-run-attempt", type=int, default=None)
+    vp.add_argument("--json-out", type=Path, default=None)
+
+    cp = sub.add_parser("compare", help="Compare serial vs N-shard artifacts with verified checkout provenance.")
+    cp.add_argument("--serial-dir", required=True, type=Path)
+    cp.add_argument("--shards-dir", required=True, type=Path)
+    cp.add_argument("--shard-prefix", required=True)
+    cp.add_argument("--shard-count", type=int, default=4)
+    cp.add_argument("--python-version", required=True)
+    cp.add_argument("--expected-checked-out-sha", required=True)
+    cp.add_argument("--expected-pr-head", required=True)
+    cp.add_argument("--provenance-json", required=True, type=Path)
+    cp.add_argument("--allow-nonzero-exit", action="store_true")
+    cp.add_argument("--json-out", type=Path, default=None)
+
+    args = parser.parse_args(argv)
+    if args.command == "verify-provenance":
+        return _cmd_verify_provenance(args)
+    return _cmd_compare(args)
 
 
 if __name__ == "__main__":

@@ -1,25 +1,45 @@
 name: Shard parity measurement advisory
 
 # Advisory measurement workflow only (workflow_dispatch; never a PR/push trigger
-# and never alters the six required PR status checks). Runs serial pytest across
-# Python 3.11, 3.12, and 3.13 on an exact 40-char commit SHA and compares node
-# IDs, multiplicities, complete phase outcomes, and pytest 9 SubtestReport
-# outcomes against retained four-shard artifacts from completed CI/Tests runs on
-# the exact same head (reusing existing runs without duplicating sharded jobs).
+# and never alters the six required PR status checks).
+#
+# Fail-closed checkout provenance design:
+# 1. resolve-provenance runs FIRST (fast, before any expensive serial leg) and
+#    verifies workflow paths (.github/workflows/ci.yml and tests.yml), run
+#    completion, attempt identity across every shard job, and the ACTUAL 40-char
+#    commit SHA checked out by all 12 shard jobs (e.g. GitHub's pull_request
+#    test merge commit 1d804bc7... vs PR branch head 67b2b50e5...). Fails closed
+#    if evidence is absent, uncompleted, or mixed across shards/workflows.
+# 2. serial runs ONLY after resolve-provenance succeeds, checking out the EXACT
+#    verified commit SHA (not the raw PR head if pull_request checked out a
+#    merge commit) and recording pr_head and checked_out_sha separately.
+# 3. compare re-checks run_attempt (closing TOCTOU), reuses the 12 retained
+#    shard artifacts without duplicating sharded runs, and enforces exact
+#    per-Python node-ID, multiplicity, phase, SubtestReport, and Mind parity.
 on:
   workflow_dispatch:
     inputs:
-      head:
-        description: Exact 40-character lowercase commit SHA to measure
+      pr_head:
+        description: Exact 40-character lowercase PR branch head SHA (run API head_sha)
         required: true
         type: string
       ci_run_id:
-        description: Completed WaggleDance CI run ID on head supplying ci-shard-py3.11-* and ci-shard-py3.12-*
+        description: Completed WaggleDance CI (.github/workflows/ci.yml) run ID on pr_head
         required: true
         type: string
+      ci_run_attempt:
+        description: Optional exact numeric run_attempt for ci_run_id (blank uses current attempt and pins it)
+        required: false
+        default: ""
+        type: string
       tests_run_id:
-        description: Completed Tests run ID on head supplying unified-shard-* (Python 3.13)
+        description: Completed Tests (.github/workflows/tests.yml) run ID on pr_head
         required: true
+        type: string
+      tests_run_attempt:
+        description: Optional exact numeric run_attempt for tests_run_id (blank uses current attempt and pins it)
+        required: false
+        default: ""
         type: string
 
 permissions:
@@ -27,7 +47,92 @@ permissions:
   actions: read
 
 jobs:
+  resolve-provenance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      checked_out_sha: ${{ steps.verify.outputs.checked_out_sha }}
+      pr_head: ${{ steps.verify.outputs.pr_head }}
+      ci_run_attempt: ${{ steps.verify.outputs.ci_run_attempt }}
+      tests_run_attempt: ${{ steps.verify.outputs.tests_run_attempt }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_HEAD: ${{ inputs.pr_head }}
+      CI_RUN_ID: ${{ inputs.ci_run_id }}
+      CI_RUN_ATTEMPT: ${{ inputs.ci_run_attempt }}
+      TESTS_RUN_ID: ${{ inputs.tests_run_id }}
+      TESTS_RUN_ATTEMPT: ${{ inputs.tests_run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Verify per-run and per-job checkout provenance
+        id: verify
+        run: |
+          if ! [[ "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "pr_head must be an exact 40-char lowercase commit SHA"
+            exit 1
+          fi
+          for RID in "$CI_RUN_ID" "$TESTS_RUN_ID"; do
+            if ! [[ "$RID" =~ ^[1-9][0-9]*$ ]]; then
+              echo "Run ID must be a positive integer: $RID"
+              exit 1
+            fi
+          done
+          if [ "$CI_RUN_ID" = "$TESTS_RUN_ID" ]; then
+            echo "ci_run_id and tests_run_id must be distinct"
+            exit 1
+          fi
+          ATTEMPT_ARGS=()
+          if [ -n "$CI_RUN_ATTEMPT" ]; then
+            if ! [[ "$CI_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
+              echo "ci_run_attempt must be a positive integer: $CI_RUN_ATTEMPT"
+              exit 1
+            fi
+            ATTEMPT_ARGS+=(--ci-run-attempt "$CI_RUN_ATTEMPT")
+          fi
+          if [ -n "$TESTS_RUN_ATTEMPT" ]; then
+            if ! [[ "$TESTS_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
+              echo "tests_run_attempt must be a positive integer: $TESTS_RUN_ATTEMPT"
+              exit 1
+            fi
+            ATTEMPT_ARGS+=(--tests-run-attempt "$TESTS_RUN_ATTEMPT")
+          fi
+          mkdir -p provenance
+          python tools/compare_ci_shard_parity.py verify-provenance \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr-head "$PR_HEAD" \
+            --ci-run-id "$CI_RUN_ID" \
+            --tests-run-id "$TESTS_RUN_ID" \
+            "${ATTEMPT_ARGS[@]}" \
+            --json-out provenance/provenance.json
+          python - <<'EOF'
+          import json, os, pathlib
+          p = json.loads(pathlib.Path("provenance/provenance.json").read_text(encoding="utf-8"))
+          assert p.get("ok") is True and p.get("checked_out_sha")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"checked_out_sha={p['checked_out_sha']}\n")
+              fh.write(f"pr_head={p['pr_head']}\n")
+              fh.write(f"ci_run_attempt={p['runs']['ci']['run_attempt']}\n")
+              fh.write(f"tests_run_attempt={p['runs']['tests']['run_attempt']}\n")
+          EOF
+
+      - name: Upload verified provenance
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: shard-parity-provenance
+          path: provenance/
+          retention-days: 14
+
   serial:
+    needs: [resolve-provenance]
     runs-on: ubuntu-latest
     timeout-minutes: 110
     strategy:
@@ -35,23 +140,24 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     env:
-      EXPECTED_HEAD: ${{ inputs.head }}
+      CHECKED_OUT_SHA: ${{ needs.resolve-provenance.outputs.checked_out_sha }}
+      PR_HEAD: ${{ needs.resolve-provenance.outputs.pr_head }}
     steps:
-      - name: Validate exact requested head
+      - name: Validate resolved checkout commit
         run: |
-          if ! [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Measurement requires an exact 40-char lowercase commit SHA"
+          if ! [[ "$CHECKED_OUT_SHA" =~ ^[0-9a-f]{40}$ ]] || ! [[ "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Resolved provenance SHAs are missing or invalid"
             exit 1
           fi
 
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.head }}
+          ref: ${{ needs.resolve-provenance.outputs.checked_out_sha }}
           fetch-depth: 0  # full history needed by tests/phase10/test_truth_regression.py
           persist-credentials: false
 
-      - name: Confirm the checked-out head
-        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - name: Confirm the checked-out commit matches shard provenance
+        run: test "$(git rev-parse HEAD)" = "$CHECKED_OUT_SHA"
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v6
@@ -71,7 +177,7 @@ jobs:
 
       - name: Run serial suite with full phase evidence
         run: |
-          python - "${{ matrix.python-version }}" "$EXPECTED_HEAD" <<'EOF'
+          python - "${{ matrix.python-version }}" "$CHECKED_OUT_SHA" "$PR_HEAD" <<'EOF'
           import json
           import os
           import pathlib
@@ -93,7 +199,14 @@ jobs:
           ]
 
           py_ver = sys.argv[1]
-          expected_head = sys.argv[2]
+          expected_checked_out = sys.argv[2]
+          pr_head = sys.argv[3]
+
+          actual_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          actual_tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+          if actual_head != expected_checked_out:
+              raise SystemExit(f"checked-out HEAD {actual_head} != expected {expected_checked_out}")
+
           out_dir = pathlib.Path("serial")
           out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -151,7 +264,9 @@ jobs:
 
           meta = {
               "mode": "serial",
-              "head": expected_head,
+              "checked_out_sha": actual_head,
+              "tree_sha": actual_tree,
+              "pr_head": pr_head,
               "python_version": py_ver,
               "pytest_exit_tests": tests_proc.returncode,
               "elapsed_seconds_tests": elapsed_tests,
@@ -173,15 +288,18 @@ jobs:
           retention-days: 5
 
   compare:
-    needs: [serial]
-    if: ${{ !cancelled() }}
+    needs: [resolve-provenance, serial]
+    if: ${{ !cancelled() && needs.resolve-provenance.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       GH_TOKEN: ${{ github.token }}
-      EXPECTED_HEAD: ${{ inputs.head }}
+      CHECKED_OUT_SHA: ${{ needs.resolve-provenance.outputs.checked_out_sha }}
+      PR_HEAD: ${{ needs.resolve-provenance.outputs.pr_head }}
       CI_RUN_ID: ${{ inputs.ci_run_id }}
+      CI_RUN_ATTEMPT: ${{ needs.resolve-provenance.outputs.ci_run_attempt }}
       TESTS_RUN_ID: ${{ inputs.tests_run_id }}
+      TESTS_RUN_ATTEMPT: ${{ needs.resolve-provenance.outputs.tests_run_attempt }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -192,34 +310,33 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Download verified provenance
+        uses: actions/download-artifact@v7
+        with:
+          name: shard-parity-provenance
+          path: provenance
+
       - name: Download serial parity evidence
         uses: actions/download-artifact@v7
         with:
           pattern: serial-parity-py*
           path: serial-artifacts
 
-      - name: Verify and download existing four-shard run artifacts
+      - name: Re-verify run attempts and download retained four-shard artifacts
         run: |
-          if ! [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Invalid EXPECTED_HEAD"
-            exit 1
-          fi
-          for RID in "$CI_RUN_ID" "$TESTS_RUN_ID"; do
-            if ! [[ "$RID" =~ ^[0-9]+$ ]]; then
-              echo "Run ID must be numeric: $RID"
-              exit 1
-            fi
+          for SPEC in "${CI_RUN_ID}:${CI_RUN_ATTEMPT}:.github/workflows/ci.yml" "${TESTS_RUN_ID}:${TESTS_RUN_ATTEMPT}:.github/workflows/tests.yml"; do
+            IFS=':' read -r RID EXP_ATTEMPT EXP_PATH <<< "$SPEC"
             META=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RID}")
-            HEAD_SHA=$(printf '%s' "$META" | python -c "import json,sys; print(json.load(sys.stdin)['head_sha'])")
-            STATUS=$(printf '%s' "$META" | python -c "import json,sys; print(json.load(sys.stdin)['status'])")
-            if [ "$HEAD_SHA" != "$EXPECTED_HEAD" ]; then
-              echo "Run $RID head_sha=$HEAD_SHA != EXPECTED_HEAD=$EXPECTED_HEAD"
-              exit 1
-            fi
-            if [ "$STATUS" != "completed" ]; then
-              echo "Run $RID status=$STATUS (expected completed)"
-              exit 1
-            fi
+            RUN_META_JSON="$META" python - "$RID" "$EXP_ATTEMPT" "$EXP_PATH" "$PR_HEAD" <<'EOF'
+          import json, os, sys
+          rid, exp_attempt, exp_path, pr_head = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+          m = json.loads(os.environ["RUN_META_JSON"])
+          assert m.get("path") == exp_path, (rid, m.get("path"), exp_path)
+          assert m.get("status") == "completed", (rid, m.get("status"))
+          assert m.get("head_sha") == pr_head, (rid, m.get("head_sha"), pr_head)
+          assert m.get("run_attempt") == exp_attempt, (rid, m.get("run_attempt"), exp_attempt)
+          print(f"ATTEMPT_STABLE run={rid} path={exp_path} attempt={exp_attempt}")
+          EOF
           done
           mkdir -p shard-artifacts/ci shard-artifacts/tests
           gh run download "$CI_RUN_ID" -R "$GITHUB_REPOSITORY" -D shard-artifacts/ci -p 'ci-shard-py3.*'
@@ -229,34 +346,37 @@ jobs:
         run: |
           mkdir -p parity-reports
           WORST=0
-          python tools/compare_ci_shard_parity.py \
+          python tools/compare_ci_shard_parity.py compare \
             --serial-dir serial-artifacts/serial-parity-py3.11 \
             --shards-dir shard-artifacts/ci \
             --shard-prefix ci-shard-py3.11- \
             --shard-count 4 \
             --python-version 3.11 \
-            --expected-head "$EXPECTED_HEAD" \
-            --shard-run-head "$EXPECTED_HEAD" \
+            --expected-checked-out-sha "$CHECKED_OUT_SHA" \
+            --expected-pr-head "$PR_HEAD" \
+            --provenance-json provenance/provenance.json \
             --json-out parity-reports/parity-py3.11.json || WORST=1
 
-          python tools/compare_ci_shard_parity.py \
+          python tools/compare_ci_shard_parity.py compare \
             --serial-dir serial-artifacts/serial-parity-py3.12 \
             --shards-dir shard-artifacts/ci \
             --shard-prefix ci-shard-py3.12- \
             --shard-count 4 \
             --python-version 3.12 \
-            --expected-head "$EXPECTED_HEAD" \
-            --shard-run-head "$EXPECTED_HEAD" \
+            --expected-checked-out-sha "$CHECKED_OUT_SHA" \
+            --expected-pr-head "$PR_HEAD" \
+            --provenance-json provenance/provenance.json \
             --json-out parity-reports/parity-py3.12.json || WORST=1
 
-          python tools/compare_ci_shard_parity.py \
+          python tools/compare_ci_shard_parity.py compare \
             --serial-dir serial-artifacts/serial-parity-py3.13 \
             --shards-dir shard-artifacts/tests \
             --shard-prefix unified-shard- \
             --shard-count 4 \
             --python-version 3.13 \
-            --expected-head "$EXPECTED_HEAD" \
-            --shard-run-head "$EXPECTED_HEAD" \
+            --expected-checked-out-sha "$CHECKED_OUT_SHA" \
+            --expected-pr-head "$PR_HEAD" \
+            --provenance-json provenance/provenance.json \
             --json-out parity-reports/parity-py3.13.json || WORST=1
 
           exit "$WORST"

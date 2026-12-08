@@ -46,6 +46,18 @@ Use the window's freshness, remaining percentage and UTC reset together.
 An observed profile carries its own timestamp, independent of the quota sample.
 When the provider supplies no session model or effort, the corresponding value is null.
 
+For the operator's quota table, use the same installed command with a different view.
+
+```powershell
+powershell -NoProfile -NonInteractive -File C:\Python\Get-WdCapacityStatus.ps1 -View FillReset
+```
+
+Add `-Agent <lane-name>` for one lane or `-Json` for the structured summary.
+The table uses the verified lane snapshot and shows observed usage, reset times
+and freshness. The view requires a release that includes the pinned table
+reader. On older releases the forwarding command returns unknown with exit
+code 2 for `FillReset`.
+
 It verifies the current observer pointer, manifest, source files, reader and native
 Python before reading the shared store. It never invokes a provider. Invalid or
 missing installation evidence produces unknown, not fabricated empty capacity.
@@ -66,15 +78,14 @@ collector still admits at most one provider attempt per five minutes; intervenin
 checks exit without starting an App Server. This avoids a small scheduling jitter
 turning a five-minute budget into a ten-minute collection gap. Its hidden
 runner verifies the manifest, source and executable hashes on every invocation.
-It does not modify WD-Supervisor or restart agent conversations. An executable
-update that changes the pin stops collection visibly in Task Scheduler; revalidate
-and run the installer with `-Apply -Update` before resuming it. That path verifies
-the existing task against its previous manifest, requires the previous invocation
-to finish, backs up its task definition and replaces only the exact owned Limited
-task. Release directories bind the source commit and executable hashes, so a CLI
-upgrade does not overwrite an existing manifest. Interrupted registration is
-retryable against the same exact package. A stale observation
-does not remain usable while the observer is stopped.
+The installed release includes a private Python runtime and verified copies of the
+configured provider CLIs. Scheduled collection uses those copies while a vendor
+updates its own installation. To adopt a newer CLI, verify it and run the installer
+with `-Apply -Update`. The update stages a separate release and keeps the existing
+observation database and polling budgets. An active invocation can finish. The
+public reader switches versions through an atomic pointer and an interrupted
+registration can be retried with the same package. WD-Supervisor and worker
+sessions continue independently.
 
 ### Optional Grok and Gemini worker quota
 
@@ -88,7 +99,7 @@ The existing scheduled observer runs `grok.exe usage --json` and
 `agy.exe usage --json` for the configured providers. Each has a separate
 five-minute budget, a 20-second deadline and a 256 KiB output limit. The
 read-only lane view uses the saved observations. The timestamp is when the
-observer received the command output. A failed read or changed executable pin
+observer received the command output. A failed read or loss of both verified executable copies
 leaves prior evidence dated and stale. A worker with no successful sample has
 unknown remaining quota and reset time.
 

@@ -540,6 +540,12 @@ def collect_claude(payload: dict, *, pool_binder=None, pool_clock=None) -> dict:
                       for k in ('total_input_tokens', 'total_output_tokens')}}, pool_binder, clock=pool_clock)
 
 
+_POLL_BUDGET_SCHEMA = (
+    'CREATE TABLE IF NOT EXISTS poll_budget '
+    '(id INTEGER PRIMARY KEY CHECK(id=1), started REAL, token TEXT)'
+)
+
+
 def save_observation(path: Path, observation: dict, *, poll_token: str | None = None) -> None:
     """Atomic bounded history; a failed collector records unknown, not stale success."""
     with sqlite3.connect(path, timeout=5) as db:
@@ -547,18 +553,25 @@ def save_observation(path: Path, observation: dict, *, poll_token: str | None = 
                    '(sequence INTEGER PRIMARY KEY, provider TEXT NOT NULL, data TEXT NOT NULL)')
         if poll_token or observation.get('failure_reason') == 'executable_pin_unavailable':
             db.execute('BEGIN IMMEDIATE')
+            db.execute(_POLL_BUDGET_SCHEMA)
             if poll_token:
                 active = db.execute('SELECT token FROM poll_budget WHERE id=1').fetchone()
                 if active != (poll_token,):
                     raise InputError('scheduled observation superseded')
             else:
                 # Retire an in-flight poll without resetting the provider's polling budget.
-                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='poll_budget'").fetchone():
-                    db.execute("UPDATE poll_budget SET token='' WHERE id=1")
-                prior = db.execute("SELECT data FROM observations WHERE provider='codex' "
+                db.execute("UPDATE poll_budget SET token='' WHERE id=1")
+                prior = db.execute("SELECT sequence,data FROM observations WHERE provider='codex' "
                                    "ORDER BY sequence DESC LIMIT 1").fetchone()
-                if prior and json.loads(prior[0]).get('failure_reason') == 'executable_pin_unavailable':
-                    return
+                if prior:
+                    previous = json.loads(prior[1])
+                    if previous.get('failure_reason') == 'executable_pin_unavailable':
+                        # Keep a rolling failure row without evicting successful history on every tick.
+                        previous_time = _time(previous.get('observed_at'))
+                        attempt = _time(observation.get('observed_at'))
+                        if attempt is None or (previous_time and attempt <= previous_time):
+                            return
+                        db.execute('DELETE FROM observations WHERE sequence=?', (prior[0],))
         db.execute('INSERT INTO observations(provider,data) VALUES (?,?)',
                    (observation['provider'], json.dumps(observation, allow_nan=False)))
         db.execute('DELETE FROM observations WHERE sequence <= '
@@ -656,24 +669,36 @@ def quota_details(row: dict, now: datetime) -> tuple[str, list]:
 
 
 WORKER_SOURCES = {'gemini': 'agy:usage', 'grok': 'grok-usage-probe'}
+_GROK_CLASSIFIED_ERRORS = frozenset({
+    'plan_read_failed',
+    'scheduled_plan_unsupported',
+    'plan_temporarily_unavailable',
+})
 
 
 def collect_worker_windows(provider: str, executable: str) -> tuple[list, str | None, datetime]:
     """Collect plan metadata only, never a worker turn, transcript, or auth check."""
     if __package__:
         from .wd_agy_capacity import read_usage_json, parse_agy_usage_bytes
-        from .wd_grok_capacity import parse_plan_usage
+        from .wd_grok_capacity import parse_plan_usage, classify_plan_nonzero_exit
     else:
         from wd_agy_capacity import read_usage_json, parse_agy_usage_bytes
-        from wd_grok_capacity import parse_plan_usage
+        from wd_grok_capacity import parse_plan_usage, classify_plan_nonzero_exit
     path = Path(executable)
     if not path.is_absolute() or path.suffix.lower() != '.exe':
         raise InputError('absolute native worker executable required')
-    raw, error = read_usage_json(str(path))
+    if provider == 'grok' and getattr(read_usage_json, '_accepts_nonzero_classifier', False):
+        raw, error = read_usage_json(str(path), classify_nonzero_exit=classify_plan_nonzero_exit)
+    else:
+        raw, error = read_usage_json(str(path))
     received = _utc_now()
     if error:
-        return [], ('plan_read_failed' if provider == 'grok' and error == 'nonzero_exit'
-                    else 'usage_' + error), received
+        if provider == 'grok':
+            if error == 'nonzero_exit':
+                return [], 'plan_read_failed', received
+            if error in _GROK_CLASSIFIED_ERRORS:
+                return [], error, received
+        return [], 'usage_' + error, received
     if provider == 'gemini':
         value = parse_agy_usage_bytes(raw, received_at=received)
         return value['windows'], value['reason'], received
@@ -841,6 +866,9 @@ def status(path: Path, *, now: datetime | None = None) -> dict:
         queue_replay_allowed=False) for provider, row in newest.items()}
     if newest.get('codex', {}).get('failure_reason') == 'executable_pin_unavailable':
         collection['codex']['failure_reason'] = 'executable_pin_unavailable'
+        failure_time = _time(newest['codex'].get('observed_at'))
+        if failure_time and (last_attempt is None or failure_time > _time(last_attempt)):
+            collection['codex']['last_attempt'] = failure_time.isoformat()
     for row in activity:
         if not isinstance(row, dict) or row.get('provider') != 'claude':
             raise InputError('invalid activity row')
@@ -867,8 +895,7 @@ def reserve_poll(path: Path, *, now: datetime | None = None) -> str | None:
     """
     now = now or datetime.now(timezone.utc)
     with sqlite3.connect(path, timeout=5) as db:
-        db.execute('CREATE TABLE IF NOT EXISTS poll_budget '
-                   '(id INTEGER PRIMARY KEY CHECK(id=1), started REAL, token TEXT)')
+        db.execute(_POLL_BUDGET_SCHEMA)
         db.execute('BEGIN IMMEDIATE')
         previous = db.execute('SELECT started FROM poll_budget WHERE id=1').fetchone()
         if previous and now.timestamp() - previous[0] < 300:
@@ -967,10 +994,9 @@ def main(argv=None) -> int:
         if args.scheduled:
             if args.provider != 'codex':
                 raise InputError('scheduled Claude generation probes are not supported')
-            poll_token = reserve_poll(args.store)
             if missing_codex_pin:
-                poll_token = None
                 raise InputError('scheduled Codex executable pin unavailable')
+            poll_token = reserve_poll(args.store)
             if poll_token is None:
                 print(json.dumps({'state': 'not_due', 'execution_allowed': False}))
                 return 0

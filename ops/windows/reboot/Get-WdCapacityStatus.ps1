@@ -7,7 +7,7 @@ param(
     # Opt-in only. Absent, the emitted status is byte-identical to today and
     # nothing about models, schedules or default output changes.
     [switch]$Attribution,
-    [ValidateSet('Lanes')][string]$View,
+    [ValidateSet('Lanes','FillReset')][string]$View,
     [ValidateSet('codex-lead-1','codex-tools-1','claude-rco-1','claude-rco-2','claude-rco-3','fable-5','gemini-build-1','grok-build-1')]
     [string]$Agent='',
     [switch]$Json
@@ -35,6 +35,77 @@ function Assert-CapacityReadPath([string]$Path,[string]$Root) {
 function Get-CapacityField($Object,[string]$Name) {
     if($null -ne $Object -and $null -ne $Object.PSObject.Properties[$Name]) { return ,$Object.PSObject.Properties[$Name].Value }
     return $null
+}
+function Get-CapacityWorkerSummary {
+    param($Processes,$Manifest,[ValidateSet('grok','gemini')]$Provider,[string]$BundleRoot='C:\Python\wd-reboot-bundles')
+    $program=if($Provider -ceq 'grok'){'grok'}else{'agy'}
+    $adapter='tools\wd_'+$program+'_capacity.py'
+    $exe=Get-CapacityField $Manifest $program
+    $pin=Get-CapacityField $Manifest ($program+'_sha256')
+    if(-not $exe -or $pin -notmatch '^[a-f0-9]{64}$' -or
+       -not (Get-CapacityField $Manifest.files $adapter) -or [IO.Path]::GetFileName($exe) -ine ($program+'.exe')){return}
+    $lane=$Provider+'-build-1'
+    $systemHost=Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+    $hostToken=[regex]::Escape($systemHost)
+    $entryToken=[regex]::Escape($BundleRoot)+'\\(?<release>[a-f0-9]{40})\\start-wd-worker-lane\.ps1'
+    $parentPattern='^(?:"'+$hostToken+'"|'+$hostToken+')\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+-File\s+(?:"'+
+        $entryToken+'"|'+$entryToken+')\s+-Agent\s+'+$lane+'\s+-ExpectedManifestHash\s+(?<anchor>[a-f0-9]{64})\s*$'
+    $imageToken=[regex]::Escape($exe)
+    $childPattern='^(?:"'+$imageToken+'"|'+$imageToken+')\s+'
+    if($Provider -ceq 'grok'){
+        # Legacy session IDs must come from Grok's own PID-bound startup records.
+        $childPattern+='(?:--session-id\s+(?<id>[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\s+)?--no-auto-update\s+--always-approve\s+--no-plan\s+--rules\s+'
+    }else{$childPattern+='--dangerously-skip-permissions\s+--prompt-interactive\s+'}
+    $matchesFound=@(foreach($child in $Processes){
+        if($child.Name -ine ($program+'.exe') -or (Get-CapacityField $child 'ExecutablePath') -ine $exe){continue}
+        $native=[regex]::Match([string]$child.CommandLine,$childPattern,'IgnoreCase')
+        if(-not $native.Success){continue}
+        if($Provider -ceq 'grok'){
+            $expectedCount=if($native.Groups['id'].Success){1}else{0}
+            if([regex]::Matches([string]$child.CommandLine,'(?i)(?:^|\s)--session-id(?:[=\s]|$)').Count -ne $expectedCount){continue}
+        }
+        $parent=@($Processes|Where-Object ProcessId -eq $child.ParentProcessId)
+        if($parent.Count -ne 1 -or (Get-CapacityField $parent[0] 'ExecutablePath') -ine $systemHost -or
+           $null -eq $parent[0].CreationDate -or $null -eq $child.CreationDate -or $parent[0].CreationDate -gt $child.CreationDate){continue}
+        $launcher=[regex]::Match([string]$parent[0].CommandLine,$parentPattern,'IgnoreCase')
+        if(-not $launcher.Success){continue}
+        [pscustomobject]@{pid=$child.ProcessId;start=$child.CreationDate.ToUniversalTime().ToString('o')
+            id=$native.Groups['id'].Value;release=$launcher.Groups['release'].Value;anchor=$launcher.Groups['anchor'].Value}
+    })
+    if($matchesFound.Count -ne 1){return}
+    $found=$matchesFound[0]
+    try{
+        $drive=[IO.Path]::GetPathRoot($exe).TrimEnd('\')
+        if(-not $drive -or $exe -ine (Assert-CapacityReadPath $exe $drive)){return}
+        if((Get-CapacityReadHash $exe) -ine $pin){
+            # Passive process attribution only. Scheduled collection still executes
+            # exclusively the hash-pinned bytes, including during a vendor update.
+            $signer=Get-CapacityField (Get-CapacityField $Manifest 'worker_signers') $program
+            if($signer -notmatch '^[a-f0-9]{40}$'){return}
+            $signature=Get-AuthenticodeSignature -LiteralPath $exe
+            if($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ine $signer){return}
+        }
+        $bundle=Join-Path $BundleRoot $found.release
+        $bundleDrive=[IO.Path]::GetPathRoot($bundle).TrimEnd('\')
+        $manifestPath=Assert-CapacityReadPath (Join-Path $bundle 'deployment-manifest.json') $bundleDrive
+        $entry=Assert-CapacityReadPath (Join-Path $bundle 'start-wd-worker-lane.ps1') $bundleDrive
+        $stream=[IO.File]::OpenRead($manifestPath)
+        try{
+            if($stream.Length -gt 2097152){return}
+            $binary=[IO.BinaryReader]::new($stream)
+            try{$bytes=$binary.ReadBytes([int]$stream.Length)}finally{$binary.Dispose()}
+        }finally{$stream.Dispose()}
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try{$hash=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')}finally{$sha.Dispose()}
+        if($hash -ine $found.anchor -or $bytes.Length -gt 2097152){return}
+        $deployment=[Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xfeff)|ConvertFrom-Json
+        if((Get-CapacityReadHash $entry) -ine (Get-CapacityField $deployment.files 'start-wd-worker-lane.ps1')){return}
+    }catch [Management.Automation.PipelineStoppedException]{throw}
+    catch{return}
+    [pscustomobject]@{agent=$lane;provider=$Provider;identity_state='observed_process_ancestry'
+        native_pid=$found.pid;native_process_start_utc=$found.start
+        billing_reader_verified=($Provider -ceq 'grok' -and (Get-CapacityField $Manifest.files 'tools\wd_grok_billing_log.py') -match '^[a-f0-9]{64}$')
+        native_thread_id=$(if($found.id){$found.id.ToLowerInvariant()}else{$null})}
 }
 function Get-CapacityLaneSummary($Status) {
     # An observed process association is NOT an authenticated account/quota binding.
@@ -163,6 +234,13 @@ function Get-CapacityLaneSummary($Status) {
         }
         $summary
     }
+    if($View){
+        foreach($workerProvider in 'grok','gemini'){
+            if(-not $Agent -or $Agent -ceq ($workerProvider+'-build-1')){
+                Get-CapacityWorkerSummary $processes $m $workerProvider
+            }
+        }
+    }
 }
 $reason='unverified_capacity_locator'
 try {
@@ -184,6 +262,9 @@ try {
             'ops\windows\reboot\wd-fleet.json','ops\windows\reboot\wd-worker-lanes.json',
             'ops\windows\reboot\wd-capacity-pools.json')
     }
+    if($View -eq 'FillReset'){
+        $requiredLeaves+=@('tools\wd_capacity_pacing.py','tools\lane_profile_catalog.py')
+    }
     foreach($leaf in $requiredLeaves){
         $field=$m.files.PSObject.Properties[$leaf]
         if($null -eq $field){throw 'Required reader file is not pinned'}
@@ -195,6 +276,13 @@ try {
     if((Get-CapacityReadHash $PSCommandPath) -ine $m.files.'ops\windows\reboot\Get-WdCapacityStatus.ps1'){throw 'Reader is not the installed version'}
     if(-not [IO.Path]::IsPathRooted($m.python) -or [IO.Path]::GetExtension($m.python) -ine '.exe' -or
         (Get-CapacityReadHash $m.python) -ine $m.python_sha256){throw 'Reader Python changed'}
+    if($m.PSObject.Properties['python_runtime_files']){
+        $runtimeHelper='ops\windows\reboot\WdCapacityPythonRuntime.ps1'
+        if(-not $m.files.PSObject.Properties[$runtimeHelper] -or
+           $m.python -ine (Join-Path $release 'python\python.exe')){throw 'Private runtime is not pinned'}
+        . (Join-Path $release $runtimeHelper)
+        Assert-WdCapacityPythonRuntime -Release $release -Files $m.python_runtime_files -ObserverFiles $m.files
+    }
     $store=Assert-CapacityReadPath $m.store $root
     if($store -ine (Join-Path $root 'observations.sqlite')){throw 'Unrecognized observation store'}
     $reason='status_unavailable'
@@ -218,6 +306,13 @@ try {
         $document=$projection|ConvertTo-Json -Compress -Depth 32 |
             & $m.python -E -s -S -B (Join-Path $release 'tools\wd_capacity_lane_view.py') @projectArgs
         if($LASTEXITCODE -ne 0){throw 'Cannot form lane view'}
+        if($View -eq 'FillReset'){
+            $reason='fill_reset_view_unavailable'
+            $format=if($Json){'json'}else{'table'}
+            $document=$document |
+                & $m.python -E -s -S -B (Join-Path $release 'tools\wd_capacity_pacing.py') --lane-view - --format $format
+            if($LASTEXITCODE -ne 0){throw 'Cannot form fill and reset view'}
+        }
         Write-Output $document
     }elseif($Summary -or $Agent) {
         $lanes=@(Get-CapacityLaneSummary $result)

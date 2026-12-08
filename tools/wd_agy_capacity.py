@@ -8,7 +8,7 @@ This module is pure and read-only:
   ``parse_agy_usage_bytes``).
 - Optionally invokes ``[agy_executable, "usage", "--json"]`` with bounded
   timeout and output size (``collect_gemini_usage``). It NEVER runs an
-  inference turn, NEVER reads credentials or ``.gemini`` files, and NEVER
+  inference turn, NEVER reads credentials, and NEVER
   switches models or efforts.
 - Parses saved ``agy -p --output-format stream-json`` NDJSON offline
   (``parse_agy_stream_init``) for ``init.model`` readback while keeping
@@ -23,6 +23,10 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import os
+from pathlib import Path
+import re
+import stat
 import subprocess
 import threading
 import time
@@ -33,11 +37,98 @@ USAGE_SOURCE = "agy:usage"
 STREAM_INIT_SOURCE = "agy:stream_json_init"
 GEMINI_GROUP_NAME = "Gemini Models"
 
+_LOG_PREFIX = rb"I(\d{4}) (\d{2}:\d{2}:\d{2}\.\d{6}) +\d+ "
+_SERVER_STARTED = re.compile(_LOG_PREFIX + rb"server\.go:\d+\] Starting language server process with pid (\d+)")
+_SELECTED_OVERRIDE = re.compile(_LOG_PREFIX + rb"model_config_manager\.go:\d+\] Propagating selected model override to backend:(.*)")
+
+
+def _log_time(record, start):
+    # Native log filenames and records use machine-local wall time and omit the year.
+    # Reject ambiguous clocks instead of assigning evidence to the wrong instant.
+    month_day, clock = (field.decode("ascii") for field in record.groups()[:2])
+    year = start.astimezone().year
+    if start.astimezone().month == 12 and month_day.startswith("01"):
+        year += 1
+    local = datetime.strptime(str(year) + month_day + clock, "%Y%m%d%H:%M:%S.%f")
+    if local.replace(fold=0).astimezone() != local.replace(fold=1).astimezone():
+        raise ValueError("ambiguous local timestamp")
+    return local.astimezone(timezone.utc)
+
+
+def read_native_profile(pid, started_at, *, now=None):
+    """Return a timestamped requested label from this agy process's own diagnostic log."""
+    if type(pid) is not int or pid <= 0 or not isinstance(started_at, str):
+        return None
+    try:
+        start = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+        if start.utcoffset() is None:
+            return None
+        start = start.astimezone(timezone.utc)
+        now = now or datetime.now(timezone.utc)
+        base = Path.home() / ".gemini" / "antigravity-cli" / "log"
+        for component in (*reversed(base.parents), base):
+            info = component.lstat()
+            if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                return None
+        profile = None
+        matched = False
+        for seconds in range(4):
+            stamp = (start + timedelta(seconds=seconds)).astimezone()
+            path = base / stamp.strftime("cli-%Y%m%d_%H%M%S.log")
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & 0x400:
+                return None
+            with path.open("rb") as stream:
+                if not os.path.samestat(info, os.fstat(stream.fileno())):
+                    return None
+                if info.st_size <= 2 * 1024 * 1024:
+                    data = stream.read(info.st_size)
+                else:
+                    # Preserve the PID header; model changes across the unread gap are unknown.
+                    header = stream.read(64 * 1024).rpartition(b"\n")[0]
+                    stream.seek(info.st_size - 256 * 1024)
+                    tail = stream.read(256 * 1024).partition(b"\n")[2]
+                    starts = [line for line in header.splitlines() if _SERVER_STARTED.fullmatch(line)]
+                    data = b"\n".join([*starts, tail])
+                if os.fstat(stream.fileno()).st_size < info.st_size or not os.path.samestat(info, path.lstat()):
+                    return None
+            if not data.endswith(b"\n"):
+                return None
+            own_log = False
+            for line in data.splitlines():
+                record = _SERVER_STARTED.fullmatch(line)
+                if record:
+                    if own_log:
+                        return None
+                    if int(record[3]) != pid:
+                        break
+                    if matched or not start <= _log_time(record, start) < start + timedelta(seconds=4):
+                        return None
+                    matched = own_log = True
+                    continue
+                record = _SELECTED_OVERRIDE.fullmatch(line) if own_log else None
+                if record:
+                    observed = _log_time(record, start)
+                    if not start <= observed <= now:
+                        return None
+                    label = re.fullmatch(rb' label="([A-Za-z0-9][A-Za-z0-9 ._()/+-]{0,127})"', record[3])
+                    profile = (dict(provider="gemini", native_pid=pid, model=label[1].decode("ascii"),
+                                    effort=None, observed_at=observed.isoformat(), source="agy:selected_model_override")
+                               if label else None)
+        return profile
+    except (OSError, ValueError, OverflowError):
+        return None
+
 MAX_PAYLOAD_BYTES = 256 * 1024
+MAX_ERROR_BYTES = 4096
 READ_CHUNK_BYTES = 8192
 MAX_STREAM_LINES = 4096
 MAX_TIMEOUT_SECONDS = 60.0
 READER_JOIN_GRACE_SECONDS = 0.05
+_CLASSIFIER_REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
 
 # Epoch 0 sentinel emitted by agy usage --json when a bucket has not been
 # activated yet. Never treated as an expired reset or an error.
@@ -458,16 +549,25 @@ def collect_gemini_usage(
 def read_usage_json(
     executable: str, *, timeout_seconds: float = 20.0, max_bytes: int = MAX_PAYLOAD_BYTES,
     popen: Callable[..., Any] | None = None,
+    classify_nonzero_exit: Callable[[int, bytes, bytes], str | None] | None = None,
 ) -> tuple[bytes, str | None]:
-    """Read only the native usage subcommand, with the same stream bound for either worker."""
+    """Read only the native usage subcommand, with the same stream bound for either worker.
+
+    When ``classify_nonzero_exit`` is supplied, stderr is drained in a bounded pipe
+    and inspected in-memory on non-zero exit to return a bounded reason token only;
+    raw stderr is never returned or stored. By default stderr goes to ``DEVNULL``.
+    """
     if type(executable) is not str or not executable.strip() or "\x00" in executable:
         raise ValueError("executable must be a non-empty string without NUL bytes")
     if not _is_finite_number(timeout_seconds) or not (0 < timeout_seconds <= MAX_TIMEOUT_SECONDS):
         raise ValueError("timeout_seconds must be a finite number in (0, 60]")
     if type(max_bytes) is not int or max_bytes <= 0 or max_bytes > MAX_PAYLOAD_BYTES:
         raise ValueError("max_bytes must be a positive integer within MAX_PAYLOAD_BYTES")
+    if classify_nonzero_exit is not None and not callable(classify_nonzero_exit):
+        raise ValueError("classify_nonzero_exit must be callable or None")
 
     timeout_f = float(timeout_seconds)
+    capture_stderr = classify_nonzero_exit is not None
 
     popen_fn = subprocess.Popen if popen is None else popen
     try:
@@ -475,7 +575,7 @@ def read_usage_json(
             [executable, "usage", "--json"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
             shell=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -488,10 +588,13 @@ def read_usage_json(
     if stdout_pipe is None:
         _kill_and_reap(proc)
         return b"", "exec_error"
+    stderr_pipe = getattr(proc, "stderr", None) if capture_stderr else None
 
     limit_plus_one = max_bytes + 1
     chunks: list[bytes] = []
     state = {"exceeded": False, "read_error": False}
+    err_chunks: list[bytes] = []
+    err_state = {"exceeded": False, "read_error": False}
 
     def _reader() -> None:
         total = 0
@@ -521,25 +624,67 @@ def read_usage_json(
             except (OSError, ValueError):
                 pass
 
+    def _stderr_reader() -> None:
+        total = 0
+        kept = 0
+        try:
+            while True:
+                want = min(READ_CHUNK_BYTES, limit_plus_one - total)
+                if want <= 0:
+                    err_state["exceeded"] = True
+                    break
+                chunk = stderr_pipe.read(want)
+                if not chunk:
+                    break
+                if not isinstance(chunk, (bytes, bytearray)):
+                    err_state["read_error"] = True
+                    break
+                chunk_bytes = bytes(chunk)
+                total += len(chunk_bytes)
+                if kept < MAX_ERROR_BYTES:
+                    take = chunk_bytes[: MAX_ERROR_BYTES - kept]
+                    err_chunks.append(take)
+                    kept += len(take)
+                if total > max_bytes:
+                    err_state["exceeded"] = True
+                    break
+        except (OSError, ValueError):
+            err_state["read_error"] = True
+        finally:
+            try:
+                stderr_pipe.close()
+            except (OSError, ValueError):
+                pass
+
     deadline = time.monotonic() + timeout_f
     reader_thread = threading.Thread(target=_reader, daemon=True)
+    stderr_thread = threading.Thread(target=_stderr_reader, daemon=True) if stderr_pipe is not None else None
     reader_started = False
+    stderr_started = False
     try:
         reader_thread.start()
         reader_started = True
+        if stderr_thread is not None:
+            stderr_thread.start()
+            stderr_started = True
         reader_thread.join(timeout=timeout_f)
-        if reader_thread.is_alive():
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if reader_thread.is_alive() or (stderr_thread is not None and stderr_thread.is_alive()):
             _kill_and_reap(proc)
-            # Reader is the sole closer once started: never close a buffered
+            # Each reader is the sole closer once started: never close a buffered
             # pipe from the calling thread while read() may still hold its lock.
-            reader_thread.join(timeout=READER_JOIN_GRACE_SECONDS)
+            if reader_thread.is_alive():
+                reader_thread.join(timeout=READER_JOIN_GRACE_SECONDS)
+            if stderr_thread is not None and stderr_thread.is_alive():
+                stderr_thread.join(timeout=READER_JOIN_GRACE_SECONDS)
             return b"", "timeout"
 
-        if state["exceeded"]:
+        if state["exceeded"] or err_state["exceeded"]:
             _kill_and_reap(proc)
             return b"", "payload_too_large"
 
-        if state["read_error"]:
+        if state["read_error"] or err_state["read_error"]:
             _kill_and_reap(proc)
             return b"", "exec_error"
 
@@ -558,6 +703,11 @@ def read_usage_json(
                 stdout_pipe.close()
             except (OSError, ValueError):
                 pass
+        if stderr_pipe is not None and (not stderr_started or not stderr_thread.is_alive()):
+            try:
+                stderr_pipe.close()
+            except (OSError, ValueError):
+                pass
         try:
             if proc.poll() is None:
                 _kill_and_reap(proc)
@@ -565,8 +715,22 @@ def read_usage_json(
             pass
 
     if type(returncode) is not int or returncode != 0:
+        if classify_nonzero_exit is not None and type(returncode) is int:
+            try:
+                classified = classify_nonzero_exit(
+                    returncode,
+                    b"".join(chunks)[:MAX_ERROR_BYTES],
+                    b"".join(err_chunks)[:MAX_ERROR_BYTES],
+                )
+            except Exception:  # noqa: BLE001 - fail closed on classifier error
+                classified = None
+            if type(classified) is str and _CLASSIFIER_REASON_RE.fullmatch(classified) is not None:
+                return b"", classified
         return b"", "nonzero_exit"
     return b"".join(chunks), None
+
+
+read_usage_json._accepts_nonzero_classifier = True  # type: ignore[attr-defined]
 
 
 def _profile_result(

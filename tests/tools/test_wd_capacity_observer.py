@@ -19,6 +19,20 @@ PYTHON = sys.executable
 if sys.platform == 'win32' and 'WindowsApps' in PYTHON:
     candidate = Path(os.environ['LOCALAPPDATA']) / 'Programs/Python/Python313/python.exe'
     PYTHON = str(candidate) if candidate.is_file() else PYTHON
+# Installer fixtures need the DLLs and standard library beside the base Python.
+INSTALLER_PYTHON = (
+    str(Path(sys.base_prefix) / "python.exe") if sys.prefix != sys.base_prefix else PYTHON
+)
+if sys.platform == "win32" and "windowsapps" in [part.lower() for part in Path(INSTALLER_PYTHON).parts]:
+    # The installer fixture needs a standard CPython layout for a Store-backed venv.
+    INSTALLER_PYTHON = None
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        version = f"{sys.version_info.major}{sys.version_info.minor}"
+        candidate = Path(local_appdata) / "Programs" / "Python" / f"Python{version}"
+        runtime_files = ("python.exe", f"python{version}.dll", "Lib/sqlite3/dbapi2.py")
+        if all((candidate / name).is_file() for name in runtime_files):
+            INSTALLER_PYTHON = str(candidate / "python.exe")
 
 
 def sha(path):
@@ -65,17 +79,37 @@ def test_runner_checks_pins_and_invokes_only_scheduled_metadata(tmp_path, host, 
 def test_install_retry_after_registration_failure_reuses_exact_release(tmp_path, host):
     if host is None:
         pytest.skip('Windows PowerShell unavailable')
+    if INSTALLER_PYTHON is None:
+        pytest.skip('standard CPython unavailable for the Store-backed installer fixture')
     repo = tmp_path / 'repo'
     source = repo / 'ops/windows/reboot'
     source.mkdir(parents=True)
     installer = source / 'Install-WdCapacityObserver.ps1'
     shutil.copyfile(ROOT / 'ops/windows/reboot/Install-WdCapacityObserver.ps1', installer)
+    for helper in ('Get-WdInstalledCapacity.ps1', 'WdCapacityPythonRuntime.ps1'):
+        shutil.copyfile(ROOT / 'ops/windows/reboot' / helper, source / helper)
+    # This fixture repeatedly installs the same immutable CPython input.
+    # Reuse its plan while the installer still stages and verifies each release.
+    with (source / 'WdCapacityPythonRuntime.ps1').open('a', encoding='utf-8') as runtime_helper:
+        runtime_helper.write(r"""
+$buildRuntimePlan = ${function:Get-WdCapacityPythonRuntimePlan}
+function Get-WdCapacityPythonRuntimePlan {
+  param([string]$PythonExecutable)
+  if (-not $fixtureRuntimePlans.ContainsKey($PythonExecutable)) {
+    $fixtureRuntimePlans[$PythonExecutable] = & $buildRuntimePlan -PythonExecutable $PythonExecutable
+  }
+  $fixtureRuntimePlans[$PythonExecutable]
+}
+# The private Python self-check is exercised by test_wd_capacity_python_runtime.py.
+function Test-WdPythonBootstrap([string]$Directory) {}
+""")
     for relative in ('tools/bridge_capacity_advisor.py', 'tools/bridge_capacity_collector.py',
                      'tools/bridge_capacity_attribution.py', 'tools/bridge_model_qualification.py',
                      'tools/bridge_capacity_recovery.py', 'ops/windows/reboot/Invoke-WdCapacityObserver.ps1',
                      'ops/windows/reboot/Get-WdCapacityStatus.ps1',
                      'tools/wd_capacity_lane_view.py', 'tools/wd_capacity_pool_map.py',
-                     'tools/wd_agy_capacity.py', 'tools/wd_grok_capacity.py',
+                     'tools/wd_capacity_pacing.py', 'tools/lane_profile_catalog.py',
+                     'tools/wd_agy_capacity.py', 'tools/wd_grok_capacity.py', 'tools/wd_grok_billing_log.py',
                      'ops/windows/reboot/wd-fleet.json', 'ops/windows/reboot/wd-worker-lanes.json',
                      'ops/windows/reboot/wd-capacity-pools.json'):
         target = repo / relative
@@ -85,6 +119,7 @@ def test_install_retry_after_registration_failure_reuses_exact_release(tmp_path,
     harness.write_text(r'''
 param($Installer,$Python,$Root)
 $ErrorActionPreference='Stop'
+$fixtureRuntimePlans=@{}
 $global:wd_test_attempt=0
 $global:wd_test_starts=0
 $global:wd_test_task=$null
@@ -132,7 +167,7 @@ if($global:wd_test_attempt -ne 3 -or $global:wd_test_starts -ne 5){throw 'update
 ''', encoding='utf-8')
     proc = subprocess.run([host, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
                            '-File', str(harness), '-Installer', str(installer),
-                           '-Python', PYTHON, '-Root', str(tmp_path / 'installed')],
+                           '-Python', INSTALLER_PYTHON, '-Root', str(tmp_path / 'installed')],
                           capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
     assert 'retry-preserved-exact-release' in proc.stdout
@@ -192,6 +227,25 @@ def test_shared_status_locator_is_verified_readonly_and_does_not_collect(tmp_pat
     if case=='valid': assert output['installation']['source_verified'] is True
     after = {str(p.relative_to(tmp_path)):p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
     assert before == after
+
+@pytest.mark.parametrize('host', HOSTS or [None])
+def test_public_gateway_forwards_switches_and_refuses_changed_release_reader(tmp_path, host):
+    if not host:
+        pytest.skip('Windows PowerShell unavailable')
+    from test_wd_capacity_packaging import _build_release
+    root, release = _build_release(tmp_path)
+    public = tmp_path / 'Get-WdCapacityStatus.ps1'
+    shutil.copyfile(ROOT / 'ops/windows/reboot/Get-WdInstalledCapacity.ps1', public)
+    args = [host, '-NoProfile', '-NonInteractive', '-File', str(public), '-InstallRoot', str(root),
+            '-Summary', '-Json']
+    read = subprocess.run(args, capture_output=True, text=True, timeout=40)
+    assert read.returncode == 0, (read.stderr, read.stdout)
+    assert json.loads(read.stdout)['schema'] == 'wd.capacity-summary.v1'
+    (release / 'ops/windows/reboot/Get-WdCapacityStatus.ps1').write_text("Write-Output 'changed reader ran'")
+    refused = subprocess.run(args, capture_output=True, text=True, timeout=40)
+    assert refused.returncode == 2 and 'changed reader ran' not in refused.stdout
+    assert json.loads(refused.stdout)['reason'] == 'unverified_capacity_locator'
+
 
 @pytest.mark.parametrize('host', HOSTS or [None])
 @pytest.mark.parametrize('case', ['rate_limit','auth','stale','foreign_thread','denied','unavailable','duplicate','machine_wrapper'])
@@ -518,6 +572,7 @@ $ErrorActionPreference='Stop'
 $global:wd_test_attempt=0
 $global:wd_test_starts=0
 $global:wd_test_exports=0
+$global:wd_test_break_registration=$false
 $global:wd_test_task=$null
 $global:wd_test_head='1111111111111111111111111111111111111111'
 function git { $global:LASTEXITCODE=0; if($args -contains 'rev-parse') { $global:wd_test_head } }
@@ -530,6 +585,7 @@ function Export-ScheduledTask { param($TaskName) $global:wd_test_exports++; '<Ta
 function Register-ScheduledTask { param($TaskName,$Action,$Trigger,$Settings,$Principal,[switch]$Force)
   $global:wd_test_attempt++
   $global:wd_test_task=[pscustomobject]@{Actions=@($Action);Principal=$Principal;State='Ready'}
+  if($global:wd_test_break_registration){$global:wd_test_break_registration=$false; throw 'registration reply interrupted'}
 }
 function Start-ScheduledTask {param($TaskName) $global:wd_test_starts++}
 $hostPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -568,6 +624,66 @@ switch ($Case) {
     Install -Update
     "attempts=$global:wd_test_attempt"
     Show-Task
+  }
+  {$_ -in @('atomic-update','interrupted-registration')} {
+    $sourceReader=Join-Path (Split-Path $Installer -Parent) 'Get-WdCapacityStatus.ps1'
+    $public=Join-Path (Split-Path $Root -Parent) 'Get-WdCapacityStatus.ps1'
+    $pointer=Join-Path $Root 'current.json'
+    $fixture=@'
+param([string]$InstallRoot)
+$p=Get-Content (Join-Path $InstallRoot 'current.json') -Raw|ConvertFrom-Json
+$m=Get-Content $p.manifest -Raw|ConvertFrom-Json
+$h=[Security.Cryptography.SHA256]::Create()
+try{$actual=[BitConverter]::ToString($h.ComputeHash([IO.File]::ReadAllBytes($PSCommandPath))).Replace('-','')}finally{$h.Dispose()}
+if($actual -ine $m.files.'ops\windows\reboot\Get-WdCapacityStatus.ps1'){throw 'split publication'}
+$p.source_commit
+'@
+    Set-Content $sourceReader $fixture
+    Install | Out-Null
+    $oldHead=$global:wd_test_head
+    # Recreate an installed pre-gateway release and scheduler action, with the
+    # old public entry byte-identical to the reader pinned by its manifest.
+    $p=Get-Content $pointer -Raw|ConvertFrom-Json
+    $oldRelease=$p.manifest
+    $m=Get-Content $oldRelease -Raw|ConvertFrom-Json
+    $m.files.PSObject.Properties.Remove('ops\windows\reboot\Get-WdInstalledCapacity.ps1')
+    $m|ConvertTo-Json -Depth 8|Set-Content $oldRelease -Encoding UTF8
+    $h=[Security.Cryptography.SHA256]::Create()
+    try{$anchor=[BitConverter]::ToString($h.ComputeHash([IO.File]::ReadAllBytes($oldRelease))).Replace('-','')}finally{$h.Dispose()}
+    $a=$global:wd_test_task.Actions[0]
+    $a.Arguments=$a.Arguments.Replace($p.manifest_sha256,$anchor)
+    $p.manifest_sha256=$anchor
+    $p|ConvertTo-Json|Set-Content $pointer -Encoding UTF8
+    Copy-Item $sourceReader $public -Force
+    $old=Get-Content $pointer -Raw
+    $global:wd_test_task.Principal.UserId=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $global:wd_test_head='2222222222222222222222222222222222222222'
+    Add-Content $sourceReader '# second reader revision'
+    $hold=$null
+    if($Case -eq 'atomic-update'){$hold=[IO.File]::Open($pointer,'Open','Read','Read')}
+    else{$global:wd_test_break_registration=$true}
+    try {
+      $rejected=$false
+      try { Install -Update | Out-Null } catch { $rejected=$true }
+      if(-not $rejected){throw 'expected interrupted publication to fail'}
+      if((Get-Content $pointer -Raw) -cne $old -or (& $public -InstallRoot $Root) -cne $oldHead){throw 'old reader unavailable'}
+    } finally { if($hold){$hold.Dispose()} }
+    Install -Update | Out-Null
+    if((& $public -InstallRoot $Root) -cne $global:wd_test_head -or -not (Test-Path $oldRelease) -or $global:wd_test_attempt -ne 2){throw 'retry did not retain and publish exact releases'}
+    $prior=@(Get-ChildItem -LiteralPath $Root -Filter 'current-before-update-*.json')
+    if($prior.Count -ne 1 -or (Get-Content $prior[0].FullName -Raw) -cne $old){throw 'prior pointer was not preserved at cutover'}
+    Show-Task
+  }
+  'running' {
+    Install | Out-Null
+    $global:wd_test_task.State='Running'
+    $global:wd_test_task.Principal.UserId=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $oldPointer=Get-Content (Join-Path $Root 'current.json') -Raw
+    Install | Out-Null
+    if($global:wd_test_starts -ne 1 -or $global:wd_test_attempt -ne 1){throw 'running task restarted'}
+    $global:wd_test_head='2222222222222222222222222222222222222222'
+    Expect-Refusal 'Existing observer differs or is still running; retry after its bounded invocation ends' { Install -Update }
+    if((Get-Content (Join-Path $Root 'current.json') -Raw) -cne $oldPointer){throw 'active observer pointer changed'}
   }
   'foreign' {
     Install
@@ -619,24 +735,29 @@ switch ($Case) {
 
 @pytest.mark.parametrize('host', HOSTS or [None])
 @pytest.mark.parametrize('case', ['silent', 'absent', 'tampered', 'migrate', 'update', 'foreign',
-                                  'foreign-prefixed', 'tampered-direct', 'downgrade',
+                                  'foreign-prefixed', 'tampered-direct', 'downgrade', 'atomic-update', 'interrupted-registration', 'running',
                                   'launcher-relative', 'launcher-not-exe'])
 def test_observer_task_starts_through_the_pinned_silent_launcher(tmp_path, host, case):
     """A console host started by an Interactive task flashes a window every
     minute; the task must start through the hash-pinned GUI launcher."""
     if host is None:
         pytest.skip('Windows PowerShell unavailable')
+    if INSTALLER_PYTHON is None:
+        pytest.skip('standard CPython unavailable for the Store-backed installer fixture')
     repo = tmp_path / 'repo'
     source = repo / 'ops/windows/reboot'
     source.mkdir(parents=True)
     installer = source / 'Install-WdCapacityObserver.ps1'
     shutil.copyfile(ROOT / 'ops/windows/reboot/Install-WdCapacityObserver.ps1', installer)
+    for helper in ('Get-WdInstalledCapacity.ps1', 'WdCapacityPythonRuntime.ps1'):
+        shutil.copyfile(ROOT / 'ops/windows/reboot' / helper, source / helper)
     for relative in ('tools/bridge_capacity_advisor.py', 'tools/bridge_capacity_collector.py',
                      'tools/bridge_capacity_attribution.py', 'tools/bridge_model_qualification.py',
                      'tools/bridge_capacity_recovery.py', 'ops/windows/reboot/Invoke-WdCapacityObserver.ps1',
                      'ops/windows/reboot/Get-WdCapacityStatus.ps1',
                      'tools/wd_capacity_lane_view.py', 'tools/wd_capacity_pool_map.py',
-                     'tools/wd_agy_capacity.py', 'tools/wd_grok_capacity.py',
+                     'tools/wd_capacity_pacing.py', 'tools/lane_profile_catalog.py',
+                     'tools/wd_agy_capacity.py', 'tools/wd_grok_capacity.py', 'tools/wd_grok_billing_log.py',
                      'ops/windows/reboot/wd-fleet.json', 'ops/windows/reboot/wd-worker-lanes.json',
                      'ops/windows/reboot/wd-capacity-pools.json'):
         target = repo / relative
@@ -649,7 +770,7 @@ def test_observer_task_starts_through_the_pinned_silent_launcher(tmp_path, host,
     harness.write_text(SHAPE_HARNESS, encoding='utf-8')
     root = tmp_path / 'installed'
     proc = subprocess.run([host, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                           '-File', str(harness), '-Installer', str(installer), '-Python', PYTHON,
+                           '-File', str(harness), '-Installer', str(installer), '-Python', INSTALLER_PYTHON,
                            '-Root', str(root), '-Launcher', str(launcher), '-LauncherSha', pinned,
                            '-Case', case],
                           capture_output=True, text=True, timeout=60)

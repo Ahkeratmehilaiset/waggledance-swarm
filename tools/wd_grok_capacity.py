@@ -22,10 +22,15 @@ null. It copies no token total into a window.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import math
 import re
+import os
+import stat
+from pathlib import Path, PureWindowsPath
+from urllib.parse import quote
+from uuid import UUID
 from typing import Any, Callable
 
 SCHEMA = "wd.grok-usage-probe.v1"
@@ -33,8 +38,85 @@ PLAN_ARGV = ("grok", "usage", "--json")
 SESSION_ID = re.compile(r"^[A-Za-z0-9._:-]+\Z")
 STDERR_CAP = 200
 WINDOW_KEYS = frozenset({"used_percent", "resets_at"})
-REASONS = frozenset({"ok", "plan_read_failed", "plan_unparseable", "plan_unreadable"})
+GROK_PLAN_UNSUPPORTED_REASON = "scheduled_plan_unsupported"
+GROK_PLAN_TEMP_UNAVAILABLE_REASON = "plan_temporarily_unavailable"
+REASONS = frozenset({
+    "ok",
+    "plan_read_failed",
+    "plan_unparseable",
+    "plan_unreadable",
+    GROK_PLAN_UNSUPPORTED_REASON,
+    GROK_PLAN_TEMP_UNAVAILABLE_REASON,
+})
+_UNSUPPORTED_PLAN_MARKERS = (
+    "can't show your plan's usage here yet",
+    "cannot show your plan's usage here yet",
+    "run /usage inside grok",
+)
+_TEMP_UNAVAILABLE_PLAN_MARKERS = (
+    "timed out",
+    "temporarily unavailable",
+    "service unavailable",
+    "connection refused",
+    "background service",
+    "no background leader",
+    "too many requests",
+    "rate limit",
+    "try again",
+)
+_TEMP_UNAVAILABLE_PLAN_PATTERNS = (
+    re.compile(
+        r"\b(?:no\s+daemon"
+        r"|daemon\s+(?:is\s+)?(?:not\s+running|unavailable|stopped|unreachable|offline|failed)"
+        r"|(?:failed\s+to\s+connect|cannot\s+connect|could\s+not\s+connect|unable\s+to\s+connect|connect(?:ing)?)"
+        r"\s+to\s+(?:the\s+)?(?:grok\s+)?(?:background\s+)?daemon)\b"
+    ),
+    re.compile(r"\b(?:(?:request|connection|command|rpc)\s+timeout|timeout\s+(?:expired|exceeded|waiting|connecting|reached))\b"),
+    re.compile(r"\b(?:http(?:/[0-9.]+)?|status(?:\s+code)?)\s*[:=]?\s*(?:429|502|503|504)\b"),
+)
 Runner = Callable[[list[str]], tuple[int, str, str]]
+
+
+def classify_plan_source_reason(exit_code: int, stdout: str, stderr: str) -> str:
+    """Classify Grok plan-read evidence without guessing unsupported on generic failures.
+
+    Returns ``scheduled_plan_unsupported`` ONLY when actual documented CLI output
+    establishes that non-interactive/scheduled plan output is unsupported,
+    ``plan_temporarily_unavailable`` for unavailable daemon/background service or
+    transient network/timeout/rate-limit failures, ``ok``/``plan_unparseable``/
+    ``plan_unreadable`` on exit 0, and ``plan_read_failed`` otherwise.
+    """
+    if type(exit_code) is not int or not isinstance(stdout, str) or not isinstance(stderr, str):
+        return "plan_read_failed"
+    if exit_code == 0:
+        _, _, reason = _classify_plan(0, stdout)
+        return reason
+    combined = " ".join(f"{stderr} {stdout}".lower().split())
+    if any(marker in combined for marker in _UNSUPPORTED_PLAN_MARKERS):
+        return GROK_PLAN_UNSUPPORTED_REASON
+    if (
+        any(marker in combined for marker in _TEMP_UNAVAILABLE_PLAN_MARKERS)
+        or any(pattern.search(combined) is not None for pattern in _TEMP_UNAVAILABLE_PLAN_PATTERNS)
+    ):
+        return GROK_PLAN_TEMP_UNAVAILABLE_REASON
+    return "plan_read_failed"
+
+
+def classify_plan_nonzero_exit(exit_code: int, stdout_bytes: bytes, stderr_bytes: bytes) -> str:
+    """Classify bounded raw bytes from a non-zero ``grok usage --json`` exit into a reason token."""
+    if type(exit_code) is not int or exit_code == 0:
+        return "plan_read_failed"
+    stdout_text = (
+        bytes(stdout_bytes[:4096]).decode("utf-8", errors="replace")
+        if isinstance(stdout_bytes, (bytes, bytearray))
+        else ""
+    )
+    stderr_text = (
+        bytes(stderr_bytes[:4096]).decode("utf-8", errors="replace")
+        if isinstance(stderr_bytes, (bytes, bytearray))
+        else ""
+    )
+    return classify_plan_source_reason(exit_code, stdout_text, stderr_text)
 
 
 class GrokUsageError(ValueError):
@@ -53,6 +135,7 @@ def read_grok_usage(session_id: str, *, runner: Runner, now: datetime) -> dict[s
     session_code, session_out, _session_err = _run(runner, ["grok", "usage", session_id])
     session = _session_fields(session_code, session_out)
     windows, quota_state, reason = _classify_plan(plan_code, plan_out)
+    source_reason = classify_plan_source_reason(plan_code, plan_out, plan_err)
     return {
         "schema": SCHEMA,
         "observed_at": now.isoformat(),
@@ -64,6 +147,7 @@ def read_grok_usage(session_id: str, *, runner: Runner, now: datetime) -> dict[s
             "stderr_length": len(plan_err),
             "quota_state": quota_state,
             "windows": windows,
+            "source_reason": source_reason,
         },
         "session": {
             "command": "grok usage <session-id>",
@@ -99,6 +183,81 @@ def normalize_usage(payload: dict, *, received_at: datetime) -> dict[str, Any]:
         "windows": windows,
         "reason": reason,
     }
+
+
+def _session_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return stamp.astimezone(timezone.utc) if stamp.utcoffset() is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _unique_session_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("ambiguous usage field")
+        result[key] = value
+    return result
+
+
+def read_session_model(home: Path, worktree: str, session_id: str, process_start: str, now: datetime) -> dict:
+    """Read only Grok's persisted usage metadata for the exact launched session and worktree."""
+    start = _session_time(process_start)
+    try:
+        if not isinstance(session_id, str) or not start or start > now:
+            return {}
+        identifier = UUID(session_id)
+        if not identifier.int or str(identifier) != session_id:
+            return {}
+        if not PureWindowsPath(worktree).is_absolute():
+            return {}
+        root = home / "sessions"
+        path = root / quote(worktree, safe="") / session_id / "usage.json"
+        # Grok stores sessions beneath the percent-encoded Windows worktree. No glob,
+        # search index, transcript, session token, or provider call is needed.
+        for entry in (*reversed(path.parents), path):
+            info = entry.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                return {}
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 2 * 1024 * 1024:
+            return {}
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not os.path.samestat(info, opened):
+                return {}
+            raw = stream.read(2 * 1024 * 1024 + 1)
+            final = os.fstat(stream.fileno())
+            if (len(raw) != opened.st_size or final.st_size != opened.st_size
+                    or final.st_mtime_ns != opened.st_mtime_ns or not os.path.samestat(final, path.lstat())):
+                return {}
+        body = json.loads(raw, object_pairs_hook=_unique_session_fields)
+        if not isinstance(body, dict) or body.get("sessionId") != session_id:
+            return {}
+        turns = body.get("turns")
+        if not isinstance(turns, list) or not turns:
+            return {}
+        # A session-wide primary model can outlive a model switch. Require Grok's
+        # latest numbered, completed turn and an unambiguous per-model breakdown.
+        turn = turns[-1]
+        if (not all(isinstance(item, dict) and type(item.get("turnNumber")) is int for item in turns)
+                or turn["turnNumber"] <= 0 or any(item["turnNumber"] >= turn["turnNumber"] for item in turns[:-1])):
+            return {}
+        ended, updated = _session_time(turn.get("endedAt")), _session_time(body.get("updatedAt"))
+        model = turn.get("primaryModelId")
+        if (not ended or not updated or not start <= ended <= updated <= now
+                or not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}", model)
+                or not isinstance(turn.get("modelUsage"), dict) or set(turn["modelUsage"]) != {model}):
+            return {}
+        counters = turn["modelUsage"][model]
+        if not isinstance(counters, dict) or type(counters.get("modelCalls")) is not int or counters["modelCalls"] <= 0:
+            return {}
+        return {"observed_model": model, "profile_observed_at": ended.isoformat()}
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+        return {}
 
 
 def parse_plan_usage(raw: bytes) -> tuple[list[dict[str, Any]] | None, str]:

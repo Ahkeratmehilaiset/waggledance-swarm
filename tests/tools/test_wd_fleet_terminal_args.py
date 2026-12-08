@@ -56,8 +56,8 @@ function Start-Process {
 
 $laneStates = @([pscustomobject]@{
     live = @()
-    native_lead = $false
-    lane = [pscustomobject]@{ agent = 'codex-tools-1'; worktree = $case.worktree }
+    native_lead = [bool]$case.native_lead
+    lane = [pscustomobject]@{ agent = $case.agent; worktree = $case.worktree }
 })
 $expectedSupervisorExecutable = $case.powershell
 $agentLauncher = $case.launcher
@@ -68,16 +68,17 @@ $bundleManifestAnchor = 'A' * 64
 $ExternalSessionsPath = $case.external_sessions
 $ExternalSessionsHash = 'b' * 64
 $launched = @()
-# Launcher state set before the dispatch loop. The paired case turns on the
-# paired wake and native wake pin branches; the other cases keep them off.
+# Launcher state set before the dispatch loop. Paired cases turn on the paired
+# wake and the native wake pins; the lane gets the pins only as the native lead
+# or as a listed native monitor, which the cases keep apart.
 $wdLimitedOwnsPublisher = [bool]$case.paired_wake
-$manifest = [pscustomobject]@{ lanes = @([pscustomobject]@{ agent = 'codex-tools-1' }) }
+$manifest = [pscustomobject]@{ lanes = @([pscustomobject]@{ agent = $case.agent }) }
 $nativeWakePins = $null
 if ($case.paired_wake) {
     $nativeWakePins = @{
         FleetRecordSha256 = 'C' * 64
         LogGeneration = 'd' * 32
-        NativeMonitorAgents = @('codex-tools-1')
+        NativeMonitorAgents = @($case.native_monitors)
     }
 }
 $wtPath = 'inert-fixture-wt.exe'
@@ -106,22 +107,31 @@ def parse_windows_command_line(arguments):
 
 
 @pytest.mark.parametrize(
-    ("root", "has_external_sessions", "paired_wake"),
+    ("root", "has_external_sessions", "paired_wake", "agent", "native_lead", "native_monitors"),
     [
-        (r"C:\WaggleDance", False, False),
-        ("C:\\Fleet Root\\Ty\u00f6", False, False),
-        ("C:\\Fleet Root\\Ty\u00f6; notes", True, False),
-        ("C:\\Fleet Root\\Paired; wake", True, True),
+        (r"C:\WaggleDance", False, False, "codex-tools-1", False, []),
+        ("C:\\Fleet Root\\Ty\u00f6", False, False, "codex-tools-1", False, []),
+        ("C:\\Fleet Root\\Ty\u00f6; notes", True, False, "codex-tools-1", False, []),
+        ("C:\\Fleet Root\\Paired; wake", True, True, "codex-tools-1", False, ["codex-tools-1"]),
+        # The native lead gets the pins without being a listed native monitor.
+        ("C:\\Fleet Root\\Lead; wake", True, True, "codex-lead-1", True, ["codex-tools-1"]),
+        # A paired lane that is neither gets paired control but no pins.
+        ("C:\\Fleet Root\\Plain; wake", False, True, "codex-tools-1", False, ["claude-rco-1"]),
+        # Without paired wake the native lead gets no pins.
+        (r"C:\WaggleDance", False, False, "codex-lead-1", True, []),
     ],
     ids=[
         "ascii-no-spaces",
         "unicode-spaces",
         "literal-semicolon-and-external-sessions",
-        "paired-wake-and-native-pins",
+        "paired-wake-and-native-monitor-pins",
+        "paired-wake-and-native-lead-pins",
+        "paired-wake-without-pins",
+        "native-lead-without-paired-wake",
     ],
 )
 def test_lane_dispatch_preserves_terminal_argument_boundaries(
-    root, has_external_sessions, paired_wake
+    root, has_external_sessions, paired_wake, agent, native_lead, native_monitors
 ):
     case = {
         "worktree": root + r"\Worktrees\tools",
@@ -137,6 +147,9 @@ def test_lane_dispatch_preserves_terminal_argument_boundaries(
             root + r"\State\external sessions.json" if has_external_sessions else ""
         ),
         "paired_wake": paired_wake,
+        "agent": agent,
+        "native_lead": native_lead,
+        "native_monitors": native_monitors,
     }
     result = subprocess.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", CAPTURE_LAUNCH],
@@ -161,19 +174,18 @@ def test_lane_dispatch_preserves_terminal_argument_boundaries(
     args = [arg.replace(r"\;", ";") for arg in wire_args]
     expected = [
         "-w", "new", "new-tab", "--inheritEnvironment",
-        "--title", "codex-tools-1", "--suppressApplicationTitle",
+        "--title", agent, "--suppressApplicationTitle",
         "-d", case["worktree"], case["powershell"],
         "-STA", "-NoProfile", "-ExecutionPolicy", "Bypass",
         "-File", case["launcher"], "-ManifestPath", case["manifest"],
-        "-Agent", "codex-tools-1", "-RunId", "wd-fixture",
+        "-Agent", agent, "-RunId", "wd-fixture",
         "-HandshakeDirectory", case["handshake"],
         "-ExpectedManifestHash", "A" * 64,
     ]
     if paired_wake:
-        expected.extend(
-            ["-PairedWakeControl",
-             "-WakeFleetRecordSha256", "C" * 64, "-WakeLogGeneration", "d" * 32]
-        )
+        expected.append("-PairedWakeControl")
+    if paired_wake and (native_lead or agent in native_monitors):
+        expected.extend(["-WakeFleetRecordSha256", "C" * 64, "-WakeLogGeneration", "d" * 32])
     if has_external_sessions:
         expected.extend(
             ["-ExternalSessionsPath", case["external_sessions"], "-ExternalSessionsHash", "b" * 64]

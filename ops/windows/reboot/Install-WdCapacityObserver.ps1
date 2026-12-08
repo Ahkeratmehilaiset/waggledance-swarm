@@ -50,6 +50,31 @@ function Get-ObserverHash {
     try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
     finally { $sha.Dispose(); $stream.Dispose() }
 }
+function Publish-ObserverBytes([string]$Destination,[byte[]]$Bytes,[switch]$KeepPriorPointer) {
+    # Stage in the same directory. Replace and Move are single NTFS namespace operations.
+    $staged=Join-Path (Split-Path $Destination -Parent) ('.wd-capacity-'+[guid]::NewGuid().ToString('N')+'.tmp')
+    $stream=[IO.File]::Open($staged,'CreateNew','Write','None')
+    try {
+        try { $stream.Write($Bytes,0,$Bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        $wait=[Diagnostics.Stopwatch]::StartNew()
+        while($true){
+            try{
+                if([IO.File]::Exists($Destination)){
+                    if($KeepPriorPointer){
+                        $backup=Join-Path (Split-Path $Destination -Parent) ('current-before-update-'+[guid]::NewGuid().ToString('N')+'.json')
+                        [IO.File]::Replace($staged,$Destination,$backup)
+                    }else{[IO.File]::Replace($staged,$Destination,[NullString]::Value)}
+                }
+                else{[IO.File]::Move($staged,$Destination)}
+                return
+            }catch [IO.IOException]{
+                $win32=$_.Exception.GetBaseException().HResult -band 65535
+                if($win32 -notin @(32,33) -or $wait.Elapsed.TotalSeconds -ge 15){throw}
+                Start-Sleep -Milliseconds 100
+            }
+        }
+    } finally { if([IO.File]::Exists($staged)){[IO.File]::Delete($staged)} }
+}
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
 [void](Assert-CapacityPath $repo ([IO.Path]::GetPathRoot($repo)))
 $workerExecutables=[ordered]@{}
@@ -74,9 +99,11 @@ $head = (& git -C $repo rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or (& git -C $repo status --porcelain --untracked-files=no)) {
     throw 'Observer requires a clean committed source tree'
 }
-$pythonHash = Get-ObserverHash $PythonExecutable
+$runtimeHelper='ops\windows\reboot\WdCapacityPythonRuntime.ps1'
+. (Assert-CapacityPath (Join-Path $repo $runtimeHelper) $repo)
+$runtimePlan=Get-WdCapacityPythonRuntimePlan -PythonExecutable $PythonExecutable
 $codexHash = Get-ObserverHash $CodexExecutable
-$releaseId = $head + '-' + $pythonHash.Substring(0,12) + '-' + $codexHash.Substring(0,12)
+$releaseId = $head + '-' + $runtimePlan.Digest.Substring(0,12) + '-' + $codexHash.Substring(0,12)
 $workerPins=[ordered]@{}
 foreach($name in $workerExecutables.Keys){
     $workerPath=[IO.Path]::GetFullPath($workerExecutables[$name])
@@ -94,30 +121,50 @@ $release = Join-Path $root $releaseId
 $files = @('tools\bridge_capacity_advisor.py', 'tools\bridge_capacity_collector.py',
            'tools\bridge_capacity_attribution.py', 'tools\bridge_model_qualification.py',
            'tools\bridge_capacity_recovery.py', 'ops\windows\reboot\Invoke-WdCapacityObserver.ps1',
-           'ops\windows\reboot\Get-WdCapacityStatus.ps1',
+           'ops\windows\reboot\Get-WdCapacityStatus.ps1','ops\windows\reboot\Get-WdInstalledCapacity.ps1',
            'tools\wd_capacity_lane_view.py', 'tools\wd_capacity_pool_map.py',
-           'tools\wd_agy_capacity.py','tools\wd_grok_capacity.py',
+           'tools\wd_capacity_pacing.py', 'tools\lane_profile_catalog.py',
+           'tools\wd_agy_capacity.py','tools\wd_grok_capacity.py','tools\wd_grok_billing_log.py',
            'ops\windows\reboot\wd-fleet.json','ops\windows\reboot\wd-worker-lanes.json',
            'ops\windows\reboot\wd-capacity-pools.json')
+$files+=$runtimeHelper
 $hashes = [ordered]@{}
 foreach ($file in $files) { $hashes[$file] = (Get-ObserverHash (Assert-CapacityPath (Join-Path $repo $file) $repo)) }
 $manifest = [ordered]@{schema='wd.capacity-observer-install.v1';source_commit=$head;files=$hashes;
-    python=$PythonExecutable;python_sha256=$pythonHash;
+    python=(Join-Path $release 'python\python.exe');python_sha256=$runtimePlan.Files['python.exe'];
+    source_python=$PythonExecutable;python_runtime_files=$runtimePlan.Files;
     codex=$CodexExecutable;codex_sha256=$codexHash;
     store=(Join-Path $root 'observations.sqlite');execution_mode='metadata_only'}
 foreach($key in $workerPins.Keys){$manifest[$key]=$workerPins[$key]}
+$manifest.provider_fallbacks=[ordered]@{}
+$manifest.worker_signers=[ordered]@{}
+foreach($kind in (@('codex') + @($workerExecutables.Keys))){
+    $manifest.provider_fallbacks[$kind]='provider-tools\'+$kind+'.exe'
+    if($kind -in @('agy','grok')){
+        $signature=Get-AuthenticodeSignature -LiteralPath $manifest[$kind]
+        if($signature.Status -eq 'Valid' -and $signature.SignerCertificate){
+            $manifest.worker_signers[$kind]=$signature.SignerCertificate.Thumbprint
+        }
+    }
+}
 if (-not $Apply) { $manifest | ConvertTo-Json -Depth 8; return }
 $statusCommand=Join-Path (Split-Path $root -Parent) 'Get-WdCapacityStatus.ps1'
 [void](Assert-CapacityPath $statusCommand ([IO.Path]::GetPathRoot($statusCommand)))
-if((Test-Path -LiteralPath $statusCommand) -and
-   (Get-ObserverHash $statusCommand) -ine $hashes['ops\windows\reboot\Get-WdCapacityStatus.ps1']){
+$gateway='ops\windows\reboot\Get-WdInstalledCapacity.ps1'
+[void]([IO.Directory]::CreateDirectory($root))
+$installLock=Assert-CapacityPath (Join-Path $root 'install.lock') $root
+$lease=[IO.File]::Open($installLock,'OpenOrCreate','ReadWrite','None')
+try {
+$publishedHash=if(Test-Path -LiteralPath $statusCommand){Get-ObserverHash $statusCommand}
+if($publishedHash -and $publishedHash -ine $hashes[$gateway]){
     $priorPointer=Get-Content -LiteralPath (Join-Path $root 'current.json') -Raw|ConvertFrom-Json
     $priorPath=Assert-CapacityPath ([string]$priorPointer.manifest) $root
     if(-not $priorPath.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase) -or
        (Get-ObserverHash $priorPath) -ine $priorPointer.manifest_sha256){throw 'Cannot verify prior status command owner'}
     $prior=Get-Content -LiteralPath $priorPath -Raw|ConvertFrom-Json
-    $priorField=$prior.files.PSObject.Properties['ops\windows\reboot\Get-WdCapacityStatus.ps1']
-    if($null -eq $priorField -or (Get-ObserverHash $statusCommand) -ine $priorField.Value){throw 'Existing status command differs; preserve it'}
+    $priorField=$prior.files.PSObject.Properties[$gateway]
+    if($null -eq $priorField){$priorField=$prior.files.PSObject.Properties['ops\windows\reboot\Get-WdCapacityStatus.ps1']}
+    if($null -eq $priorField -or $publishedHash -ine $priorField.Value){throw 'Existing status command differs; preserve it'}
 }
 $manifestPath = Join-Path $release 'manifest.json'
 [void](Assert-CapacityPath $manifestPath $release)
@@ -130,14 +177,30 @@ if (Test-Path -LiteralPath $release) {
     foreach ($file in $files) {
         if ((Get-ObserverHash (Assert-CapacityPath (Join-Path $release $file) $release)) -cne $hashes[$file]) { throw 'Existing observer release changed' }
     }
+    Assert-WdCapacityPythonRuntime -Release $release -Files $runtimePlan.Files -ObserverFiles $hashes
+    foreach($kind in $manifest.provider_fallbacks.Keys){
+        $copy=Assert-CapacityPath (Join-Path $release $manifest.provider_fallbacks[$kind]) $release
+        if((Get-ObserverHash $copy) -ine $manifest[$kind+'_sha256']){throw 'Staged provider executable changed'}
+    }
 } else {
-    [void](New-Item -ItemType Directory -Path $release -Force)
+    $staging=Assert-CapacityPath (Join-Path $root ('.release-'+[guid]::NewGuid().ToString('N'))) $root
+    [void](New-Item -ItemType Directory -Path $staging)
     foreach ($file in $files) {
-        $target = Assert-CapacityPath (Join-Path $release $file) $release
+        $target = Assert-CapacityPath (Join-Path $staging $file) $staging
         [void](New-Item -ItemType Directory -Path (Split-Path $target -Parent) -Force)
         Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $target
+        if((Get-ObserverHash $target) -ine $hashes[$file]){throw 'Staged observer source changed'}
     }
-    $manifestJson | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+    Install-WdCapacityPythonRuntime -Plan $runtimePlan -Release $staging
+    Assert-WdCapacityPythonRuntime -Release $staging -Files $runtimePlan.Files -ObserverFiles $hashes
+    [void][IO.Directory]::CreateDirectory((Join-Path $staging 'provider-tools'))
+    foreach($kind in $manifest.provider_fallbacks.Keys){
+        $copy=Assert-CapacityPath (Join-Path $staging $manifest.provider_fallbacks[$kind]) $staging
+        [IO.File]::Copy($manifest[$kind],$copy)
+        if((Get-ObserverHash $copy) -ine $manifest[$kind+'_sha256']){throw 'Provider executable changed during staging'}
+    }
+    $manifestJson | Set-Content -LiteralPath (Join-Path $staging 'manifest.json') -Encoding UTF8
+    [IO.Directory]::Move($staging,$release)
 }
 $anchor = (Get-ObserverHash $manifestPath)
 $runner = Join-Path $release 'ops\windows\reboot\Invoke-WdCapacityObserver.ps1'
@@ -183,6 +246,7 @@ $triggers = @(
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -StartWhenAvailable
 $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
 $old = Get-ScheduledTask -TaskName 'WD-CapacityObserver' -ErrorAction SilentlyContinue
+$register=$false
 if ($old) {
     # Task Scheduler can return DOMAIN\user, user, or a SID for the same owner.
     # Resolve the actual security identity; never authorize by a display name.
@@ -214,7 +278,7 @@ if ($old) {
         if ([string]$old.State -ceq 'Running') { throw 'Existing observer is still running; retry after its bounded invocation ends' }
         $backup = Join-Path $root ('task-before-launch-shape-' + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ') + '.xml')
         Export-ScheduledTask -TaskName 'WD-CapacityObserver' | Set-Content -LiteralPath $backup -Encoding UTF8
-        Register-ScheduledTask -TaskName 'WD-CapacityObserver' -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Force | Out-Null
+        $register=$true
     } elseif ($oldInvocation -cne $arguments -or $old.Actions[0].WorkingDirectory -ine $release) {
         if (-not $Update) { throw 'A verified observer update requires -Apply -Update' }
         $current = Get-Content -LiteralPath (Join-Path $root 'current.json') -Raw | ConvertFrom-Json
@@ -231,14 +295,31 @@ if ($old) {
             [string]$old.State -ceq 'Running') { throw 'Existing observer differs or is still running; retry after its bounded invocation ends' }
         $backup = Join-Path $root ('task-before-update-' + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ') + '.xml')
         Export-ScheduledTask -TaskName 'WD-CapacityObserver' | Set-Content -LiteralPath $backup -Encoding UTF8
-        Register-ScheduledTask -TaskName 'WD-CapacityObserver' -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Force | Out-Null
+        $register=$true
     }
 } else {
-    Register-ScheduledTask -TaskName 'WD-CapacityObserver' -Action $action -Trigger $triggers -Settings $settings -Principal $principal | Out-Null
+    $register=$true
 }
-Copy-Item -LiteralPath (Join-Path $release 'ops\windows\reboot\Get-WdCapacityStatus.ps1') -Destination $statusCommand -Force
-[pscustomobject]@{source_commit=$head;release_id=$releaseId;manifest=$manifestPath;manifest_sha256=$anchor;task='WD-CapacityObserver';mode='metadata_only'} |
-    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'current.json') -Encoding UTF8
-Start-ScheduledTask -TaskName 'WD-CapacityObserver'
-Get-Content -LiteralPath (Join-Path $root 'current.json') -Raw
+# The gateway can serve both legacy and new manifests. Before and after a failed
+# registration it still opens the old pointer. A retry recognizes an already
+# registered candidate; neither the old release nor a running task is removed.
+if($publishedHash -ine $hashes[$gateway]){
+    $gatewayPath=Assert-CapacityPath (Join-Path $release $gateway) $release
+    $gatewayBytes=[IO.File]::ReadAllBytes($gatewayPath)
+    $digest=[Security.Cryptography.SHA256]::Create()
+    try { $gatewayHash=[BitConverter]::ToString($digest.ComputeHash($gatewayBytes)).Replace('-','') } finally { $digest.Dispose() }
+    if($gatewayHash -ine $hashes[$gateway]){throw 'Published gateway source changed'}
+    Publish-ObserverBytes $statusCommand $gatewayBytes
+}
+if($register){
+    Register-ScheduledTask -TaskName 'WD-CapacityObserver' -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Force:([bool]$old) | Out-Null
+}
+$pointerPath=Join-Path $root 'current.json'
+$pointerJson=[pscustomobject]@{source_commit=$head;release_id=$releaseId;manifest=$manifestPath;manifest_sha256=$anchor;task='WD-CapacityObserver';mode='metadata_only'} | ConvertTo-Json
+if(-not [IO.File]::Exists($pointerPath) -or [IO.File]::ReadAllText($pointerPath).Trim() -cne $pointerJson.Trim()){
+    Publish-ObserverBytes $pointerPath ([Text.Encoding]::UTF8.GetBytes($pointerJson)) -KeepPriorPointer
+}
+if(-not $old -or [string]$old.State -ne 'Running'){Start-ScheduledTask -TaskName 'WD-CapacityObserver'}
+Get-Content -LiteralPath $pointerPath -Raw
+} finally { $lease.Dispose() }
 

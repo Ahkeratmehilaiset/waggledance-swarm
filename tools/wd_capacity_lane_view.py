@@ -10,6 +10,65 @@ if __package__:
 else:
     from wd_capacity_pool_map import load_pool_map
 
+GROK_PLAN_UNSUPPORTED_REASON = "scheduled_plan_unsupported"
+GROK_PLAN_TEMP_UNAVAILABLE_REASON = "plan_temporarily_unavailable"
+GEMINI_EFFORT_NOT_EXPOSED_REASON = "effort_not_exposed"
+GEMINI_MODEL_AND_EFFORT_NOT_EXPOSED_REASON = "model_and_effort_not_exposed"
+_GROK_TEMP_UNAVAILABLE_REASONS = frozenset({
+    GROK_PLAN_TEMP_UNAVAILABLE_REASON,
+    "usage_timeout",
+    "usage_exec_error",
+    "collection_pending",
+})
+
+
+def _classify_grok_stderr(exit_code, stderr_text):
+    try:
+        if __package__:
+            from .wd_grok_capacity import classify_plan_source_reason
+        else:
+            from wd_grok_capacity import classify_plan_source_reason
+        return classify_plan_source_reason(exit_code, "", stderr_text)
+    except ImportError:
+        return "plan_read_failed"
+
+
+def resolve_grok_plan_reason(row):
+    """Resolve Grok plan failure reason from actual source evidence only.
+
+    Labels ``scheduled_plan_unsupported`` only when source stderr (or an
+    already-classified source reason) establishes that CLI limitation,
+    distinguishes temporary unavailability (``plan_temporarily_unavailable``),
+    and leaves generic failures (such as bare ``plan_read_failed``) untouched.
+    """
+    if not isinstance(row, dict):
+        return None
+    raw_reason = row.get("reason")
+    reason = raw_reason if isinstance(raw_reason, str) and raw_reason.strip() else None
+
+    stderr_text = row.get("plan_stderr")
+    if not isinstance(stderr_text, str) or not stderr_text.strip():
+        stderr_text = row.get("stderr")
+    if isinstance(stderr_text, str) and stderr_text.strip():
+        classified = _classify_grok_stderr(1, stderr_text)
+        if classified in (GROK_PLAN_UNSUPPORTED_REASON, GROK_PLAN_TEMP_UNAVAILABLE_REASON):
+            return classified
+
+    plan_obj = row.get("plan")
+    if isinstance(plan_obj, dict):
+        plan_code = plan_obj.get("exit_code")
+        plan_err = plan_obj.get("stderr")
+        if type(plan_code) is int and plan_code != 0 and isinstance(plan_err, str) and plan_err.strip():
+            classified = _classify_grok_stderr(plan_code, plan_err)
+            if classified in (GROK_PLAN_UNSUPPORTED_REASON, GROK_PLAN_TEMP_UNAVAILABLE_REASON):
+                return classified
+
+    if reason == GROK_PLAN_UNSUPPORTED_REASON:
+        return GROK_PLAN_UNSUPPORTED_REASON
+    if reason in _GROK_TEMP_UNAVAILABLE_REASONS:
+        return GROK_PLAN_TEMP_UNAVAILABLE_REASON
+    return reason
+
 
 def instant(value):
     if not isinstance(value, str):
@@ -108,6 +167,90 @@ def window_values(windows):
     return sorted(json.dumps([win.get(field) for field in fields]) for win in windows)
 
 
+def apply_grok_billing(status, billing, start, now):
+    """Use a dated, PID-bound billing window when the scheduled plan read has no better evidence."""
+    if (not isinstance(billing, dict) or billing.get("provider") != "grok" or billing.get("lane") != "grok-build-1"
+            or billing.get("source") != "grok:billing_log" or not billing.get("windows")):
+        return
+    stamp = instant(billing.get("observed_at"))
+    if not stamp or not start <= stamp <= now:
+        return
+    rows = status.get("worker_observations") or []
+    existing = [row for row in rows if row.get("lane") == "grok-build-1"]
+    if len(existing) > 1:
+        return
+    if existing:
+        plan = existing[0]
+        if plan.get("provider") != "grok" or (plan.get("reason") or "").startswith("conflict"):
+            return
+        windows = plan.get("windows") or []
+        dated = instant(plan.get("observed_at"))
+        if windows and dated and dated <= now and (dated >= stamp or (
+                freshness(plan.get("observed_at"), now) == "fresh" and not plan.get("reason")
+                and all(window.get("freshness") == "fresh" for window in windows))):
+            return
+        failure = resolve_grok_plan_reason(plan)
+        attempted = instant(plan.get("last_attempt"))
+        if failure and (not attempted or attempted >= stamp):
+            billing = dict(billing, reason=failure)
+    status["worker_observations"] = [row for row in rows if row not in existing] + [billing]
+
+
+def read_worker_profiles(data, roster, agent):
+    """Enrich only process identities admitted by the installed reader; no native CLI invocation."""
+    now = instant(data["status"].get("observed_at"))
+    for row in data["summaries"]:
+        lane = row.get("agent")
+        provider = row.get("provider")
+        if ((agent and lane != agent) or lane not in roster or provider != roster[lane][0]
+                or provider not in ("grok", "gemini") or row.get("identity_state") != "observed_process_ancestry"):
+            continue
+        pid = row.get("native_pid")
+        started = row.get("native_process_start_utc")
+        start = instant(started)
+        if type(pid) is not int or pid <= 0 or not start or not now or start > now:
+            continue
+        if provider == "grok":
+            if __package__:
+                from .wd_grok_capacity import read_session_model
+            else:
+                from wd_grok_capacity import read_session_model
+            launch_id = row.get("native_thread_id")
+            observed_id = None
+            if row.get("billing_reader_verified") is True:
+                if __package__:
+                    from .wd_grok_billing_log import read_worker_evidence
+                else:
+                    from wd_grok_billing_log import read_worker_evidence
+                billing, observed_id = read_worker_evidence(
+                    Path.home() / ".grok/logs/unified.jsonl", pid, started, now, worktree=Path(roster[lane][1]["worktree"]))
+                apply_grok_billing(data["status"], billing, start, now)
+            # A requested launch ID alone is not evidence that Grok opened the session.
+            row["native_thread_id"] = None
+            if launch_id and observed_id and launch_id != observed_id:
+                continue
+            session_id = observed_id or launch_id
+            if isinstance(session_id, str):
+                evidence = read_session_model(Path.home() / ".grok", roster[lane][1]["worktree"],
+                                              session_id, started, now)
+                if observed_id or evidence:
+                    row["native_thread_id"] = session_id
+                    row.update(evidence)
+        else:
+            if __package__:
+                from .wd_agy_capacity import read_native_profile
+            else:
+                from wd_agy_capacity import read_native_profile
+            profile_row = read_native_profile(pid, started)
+            if not isinstance(profile_row, dict) or profile_row.get("provider") != provider:
+                continue
+            stamp = instant(profile_row.get("observed_at"))
+            if (type(profile_row.get("native_pid")) is int and profile_row["native_pid"] == pid
+                    and profile_row.get("source") == "agy:selected_model_override" and stamp and start <= stamp <= now):
+                row.update(observed_model=profile_row.get("model"), profile_observed_at=stamp.isoformat(),
+                           profile_source="agy:selected_model_override")
+
+
 def project(data, roster, declarations, agent=None):
     status = data["status"]
     now = instant(status["observed_at"])
@@ -145,8 +288,28 @@ def project(data, roster, declarations, agent=None):
         stamp = row.get("quota_observed_at")
         profile_stamp = row.get("profile_observed_at")
         session_age = freshness(profile_stamp, now)
-        source = "native_session:" + provider
-        seen = profile(model, effort, source, profile_stamp, session_age) if session_age != "unknown" and (model or effort) else unknown
+        profile_source = row.get("profile_source") if isinstance(row.get("profile_source"), str) and row["profile_source"].strip() else None
+        source = profile_source or {"grok": "grok:usage:last_completed_turn", "gemini": "agy:selected_model_override"}.get(
+            provider, "native_session:" + provider)
+        if provider == "gemini":
+            # Keep Gemini profile unknown (no_observation) until native profile evidence
+            # exists; only observed agy:selected_model_override or agy:stream_json_init
+            # evidence establishes native exposure limits while retaining actual model data.
+            if session_age != "unknown" and (model or effort):
+                if source == "agy:stream_json_init":
+                    requested = unknown
+                    seen = profile(model, effort, source, profile_stamp, session_age,
+                                   reason=GEMINI_EFFORT_NOT_EXPOSED_REASON if effort is None else None)
+                else:
+                    requested = profile(model, effort, source, profile_stamp, session_age,
+                                        reason=GEMINI_EFFORT_NOT_EXPOSED_REASON if effort is None else None)
+                    seen = profile(reason=GEMINI_MODEL_AND_EFFORT_NOT_EXPOSED_REASON)
+            else:
+                requested = unknown
+                seen = unknown
+        else:
+            seen = profile(model, effort, source, profile_stamp, session_age) if session_age != "unknown" and (model or effort) else unknown
+            requested = unknown
         declared = profile(config.get("model"), config.get("effort", config.get("reasoning_effort")),
                            "launcher_configuration", reason="startup_policy")
         activity, auth = lifecycle_states(row, now)
@@ -156,7 +319,7 @@ def project(data, roster, declarations, agent=None):
             conflicts.add(ref)
         lanes.append(dict(lane=lane, provider=provider, session_ref=row.get("native_thread_id"),
                           pool_ref=ref, mapping_source="conflict" if conflict else "operator_declared" if ref else "unknown",
-                          declared_profile=declared, requested=unknown, read_back=seen,
+                          declared_profile=declared, requested=requested, read_back=seen,
                           effective=profile(reason="stale_read_back") if seen["freshness"] == "stale" else seen,
                           controllable_boundary="unknown",
                           auth_state=auth, activity_state=activity))
@@ -184,8 +347,9 @@ def project(data, roster, declarations, agent=None):
         stamp = instant(row.get("observed_at"))
         if stamp and stamp <= now and row.get("windows"):
             candidates[ref].append((stamp, row["windows"]))
-        if row.get("reason"):
-            pools[ref]["reason"] = row["reason"]
+        row_reason = resolve_grok_plan_reason(row) if row.get("provider") == "grok" else row.get("reason")
+        if row_reason:
+            pools[ref]["reason"] = row_reason
 
     codex_collection = (status.get("collection") or {}).get("codex") or {}
     for ref, choices in candidates.items():
@@ -216,7 +380,9 @@ def main():
     mapping = load_pool_map(folder / "wd-capacity-pools.json", expected_sha256=sys.argv[1],
                             roster={lane: entry[0] for lane, entry in roster.items()})
     data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
-    print(json.dumps(project(data, roster, mapping, sys.argv[2] if len(sys.argv) > 2 else None),
+    agent = sys.argv[2] if len(sys.argv) > 2 else None
+    read_worker_profiles(data, roster, agent)
+    print(json.dumps(project(data, roster, mapping, agent),
                      allow_nan=False, ensure_ascii=True))
 
 

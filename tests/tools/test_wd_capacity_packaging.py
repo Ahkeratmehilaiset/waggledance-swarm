@@ -135,6 +135,8 @@ def test_installer_plan_ships_both_new_modules(tmp_path, host):
     shipped = set(plan["files"].keys())
     assert "tools\\bridge_capacity_attribution.py" in shipped
     assert "tools\\bridge_model_qualification.py" in shipped
+    assert "tools\\wd_capacity_pacing.py" in shipped
+    assert "tools\\lane_profile_catalog.py" in shipped
     # The plan must remain a plan: metadata only, nothing executed.
     assert plan["execution_mode"] == "metadata_only"
 

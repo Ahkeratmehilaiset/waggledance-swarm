@@ -5,7 +5,7 @@ param(
     [string]$InstallRoot='C:\Python\wd-capacity-observer',
     [switch]$Summary,
     [switch]$Attribution,
-    [ValidateSet('Lanes')][string]$View,
+    [ValidateSet('Lanes','FillReset')][string]$View,
     [string]$Agent,
     [switch]$Json
 )
@@ -45,6 +45,11 @@ try {
     $m=Read-InstalledCapacityJson $manifest
     if($m.schema -cne 'wd.capacity-observer-install.v1' -or $m.execution_mode -cne 'metadata_only' -or
         $m.source_commit -cne $p.source_commit){throw 'Invalid observer manifest'}
+    # Older immutable readers cannot bind FillReset. Check the release's
+    # feature file before forwarding it and leave their existing views usable.
+    if($View -eq 'FillReset' -and -not $m.files.PSObject.Properties['tools\wd_capacity_pacing.py']){
+        throw 'Fill and reset view is unavailable in this release'
+    }
     $relative='ops\windows\reboot\Get-WdCapacityStatus.ps1'
     $release=Split-Path $manifestPath -Parent
     $entry=Assert-InstalledCapacityPath (Join-Path $release $relative) $release

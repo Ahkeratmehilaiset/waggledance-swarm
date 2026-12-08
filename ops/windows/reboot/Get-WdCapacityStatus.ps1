@@ -7,7 +7,7 @@ param(
     # Opt-in only. Absent, the emitted status is byte-identical to today and
     # nothing about models, schedules or default output changes.
     [switch]$Attribution,
-    [ValidateSet('Lanes')][string]$View,
+    [ValidateSet('Lanes','FillReset')][string]$View,
     [ValidateSet('codex-lead-1','codex-tools-1','claude-rco-1','claude-rco-2','claude-rco-3','fable-5','gemini-build-1','grok-build-1')]
     [string]$Agent='',
     [switch]$Json
@@ -262,6 +262,9 @@ try {
             'ops\windows\reboot\wd-fleet.json','ops\windows\reboot\wd-worker-lanes.json',
             'ops\windows\reboot\wd-capacity-pools.json')
     }
+    if($View -eq 'FillReset'){
+        $requiredLeaves+=@('tools\wd_capacity_pacing.py','tools\lane_profile_catalog.py')
+    }
     foreach($leaf in $requiredLeaves){
         $field=$m.files.PSObject.Properties[$leaf]
         if($null -eq $field){throw 'Required reader file is not pinned'}
@@ -303,6 +306,13 @@ try {
         $document=$projection|ConvertTo-Json -Compress -Depth 32 |
             & $m.python -E -s -S -B (Join-Path $release 'tools\wd_capacity_lane_view.py') @projectArgs
         if($LASTEXITCODE -ne 0){throw 'Cannot form lane view'}
+        if($View -eq 'FillReset'){
+            $reason='fill_reset_view_unavailable'
+            $format=if($Json){'json'}else{'table'}
+            $document=$document |
+                & $m.python -E -s -S -B (Join-Path $release 'tools\wd_capacity_pacing.py') --lane-view - --format $format
+            if($LASTEXITCODE -ne 0){throw 'Cannot form fill and reset view'}
+        }
         Write-Output $document
     }elseif($Summary -or $Agent) {
         $lanes=@(Get-CapacityLaneSummary $result)

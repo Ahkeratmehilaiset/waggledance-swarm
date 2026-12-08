@@ -46,6 +46,18 @@ Use the window's freshness, remaining percentage and UTC reset together.
 An observed profile carries its own timestamp, independent of the quota sample.
 When the provider supplies no session model or effort, the corresponding value is null.
 
+For the operator's quota table, use the same installed command with a different view.
+
+```powershell
+powershell -NoProfile -NonInteractive -File C:\Python\Get-WdCapacityStatus.ps1 -View FillReset
+```
+
+Add `-Agent <lane-name>` for one lane or `-Json` for the structured summary.
+The table uses the verified lane snapshot and shows observed usage, reset times
+and freshness. The view requires a release that includes the pinned table
+reader. On older releases the forwarding command returns unknown with exit
+code 2 for `FillReset`.
+
 It verifies the current observer pointer, manifest, source files, reader and native
 Python before reading the shared store. It never invokes a provider. Invalid or
 missing installation evidence produces unknown, not fabricated empty capacity.

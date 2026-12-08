@@ -70,6 +70,7 @@ See docs/BRIDGE_CAPACITY_PACING.md.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -110,12 +111,13 @@ ROLE_PRIORITY = {"reviewer": 0, "lead": 1, "producer": 2}
 _EPOCH_ZERO_UTC = datetime(1970, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
 _MAX_VALID_EPOCH = 253402300799
 _INACTIVE_STATES = frozenset({"inactive", "not_activated"})
+_CURRENT_FILL = frozenset({"ok", "warning", "critical", "exhausted"})
 _FILL_SEVERITY = {
     "exhausted": 70,
     "critical": 60,
     "warning": 50,
-    "stale": 40,
-    "ok": 30,
+    "ok": 40,
+    "stale": 30,
     "inactive": 20,
     "unknown": 10,
 }
@@ -343,7 +345,7 @@ def read_samples(store: str | Path, *, limit: int = MAX_HISTORY_ROWS) -> list[di
     if 2 in header[18:20]:
         raise ValueError("WAL store is unsupported without a read-only snapshot")
     try:
-        with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5) as db:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
             db.execute("BEGIN")
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if not tables.intersection({"observations", "worker_usage"}):
@@ -390,8 +392,6 @@ def read_samples(store: str | Path, *, limit: int = MAX_HISTORY_ROWS) -> list[di
     for provider, _started, raw_data, reason in worker_rows:
         if provider not in ("gemini", "grok"):
             continue
-        if reason not in (None, "window_validation_incomplete"):
-            continue
         if not isinstance(raw_data, str) or not raw_data:
             continue
         try:
@@ -407,6 +407,8 @@ def read_samples(store: str | Path, *, limit: int = MAX_HISTORY_ROWS) -> list[di
         for window in windows[:MAX_WINDOWS_PER_POOL]:
             sample_row = _normalize_worker_window_sample(provider, observed, window)
             if sample_row is not None:
+                if reason not in (None, "window_validation_incomplete") or window.get("freshness") == "stale":
+                    sample_row["freshness"] = "stale"
                 samples.append(sample_row)
     return samples
 
@@ -483,7 +485,7 @@ def _pace_series(key: tuple, rows: list[dict], now: datetime) -> dict:
     age = (now - newest["observed_at"]).total_seconds()
     duration = newest["duration_minutes"]
     entry["short"] = None if duration is None else duration < SHORT_WINDOW_MINUTES
-    if not 0 <= age <= MAX_SAMPLE_AGE_SECONDS:
+    if newest.get("freshness") == "stale" or not 0 <= age <= MAX_SAMPLE_AGE_SECONDS:
         entry["fill_status"] = "stale"
         entry["reset_countdown"] = "unknown"
         entry["reason"] = "measurement_stale"
@@ -583,7 +585,7 @@ def _summarize_provider_fill(paced: dict) -> dict[str, dict[str, Any]]:
             }
             continue
         status = max((w["fill_status"] for w in windows), key=lambda s: _FILL_SEVERITY.get(s, 0))
-        measured = [w for w in windows if w["fill_status"] not in ("inactive", "unknown")]
+        measured = [w for w in windows if w["fill_status"] in _CURRENT_FILL]
         limiting = (
             max(
                 measured,
@@ -596,7 +598,7 @@ def _summarize_provider_fill(paced: dict) -> dict[str, dict[str, Any]]:
             if measured
             else None
         )
-        resettable = [w for w in windows if w["days_to_reset"] is not None]
+        resettable = [w for w in measured if w["days_to_reset"] is not None]
         soonest = (
             min(resettable, key=lambda w: (w["days_to_reset"], w["window"]))
             if resettable
@@ -1029,7 +1031,7 @@ def summarize_lane_view_fill_reset(
             key=lambda w: (w["duration_minutes"] is None, w["duration_minutes"] or 0, w["name"], w["limit_id"])
         )
 
-        if mapping_source == "conflict":
+        if mapping_source == "conflict" or pool_reason == "conflicting_observations":
             pool_status = "conflict"
             pool_reason = pool_reason or "conflicting_pool_binding"
             effective_windows: list[dict[str, Any]] = []
@@ -1099,7 +1101,7 @@ def summarize_lane_view_fill_reset(
             lane_status = pool["fill_status"]
             lane_reason = pool["reason"]
 
-        measured_windows = [w for w in windows if w["used_percent"] is not None and w["fill_status"] != "inactive"]
+        measured_windows = [w for w in windows if w["fill_status"] in _CURRENT_FILL]
         limiting = (
             max(
                 measured_windows,
@@ -1112,7 +1114,7 @@ def summarize_lane_view_fill_reset(
             if measured_windows
             else None
         )
-        resettable_windows = [w for w in windows if w["seconds_to_reset"] is not None]
+        resettable_windows = [w for w in measured_windows if w["seconds_to_reset"] is not None]
         soonest = (
             min(resettable_windows, key=lambda w: (w["seconds_to_reset"], w["name"]))
             if resettable_windows
@@ -1228,14 +1230,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.lane_view is not None:
         try:
-            raw = (
-                sys.stdin.buffer.read(MAX_LANE_VIEW_BYTES + 1)
-                if args.lane_view == "-"
-                else Path(args.lane_view).read_bytes()
-            )
+            if args.lane_view == "-":
+                raw = sys.stdin.buffer.read(MAX_LANE_VIEW_BYTES + 1)
+            else:
+                with Path(args.lane_view).open("rb") as stream:
+                    raw = stream.read(MAX_LANE_VIEW_BYTES + 1)
             summary = summarize_lane_view_fill_reset(parse_lane_view_bytes(raw), now=args.now)
         except (OSError, ValueError) as exc:
-            print(json.dumps({"schema": FILL_RESET_SCHEMA, "error": f"{exc.__class__.__name__}: {exc}",
+            print(json.dumps({"schema": FILL_RESET_SCHEMA, "error": f"{exc.__class__.__name__}: unreadable lane view",
                               "execution_allowed": False, "authority": "none"}, sort_keys=True))
             return 2
         if args.format == "table":

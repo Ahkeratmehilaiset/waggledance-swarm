@@ -637,7 +637,7 @@ def test_gemini_epoch_zero_inactive_bucket_is_not_expired():
     assert entry["resets_at_utc"] is None
 
 
-def test_read_samples_reads_worker_usage_table_and_skips_failed_polls(tmp_path):
+def test_read_samples_retains_worker_data_as_stale_after_failed_poll(tmp_path):
     now = datetime.now(timezone.utc)
     week_reset = (now + timedelta(days=4, hours=6)).isoformat().replace("+00:00", "Z")
     store = _worker_store(
@@ -677,7 +677,10 @@ def test_read_samples_reads_worker_usage_table_and_skips_failed_polls(tmp_path):
     assert ("gemini", "seven_day") in by_key and by_key[("gemini", "seven_day")]["used_percent"] == 31.88
     assert ("gemini", "five_hour") in by_key and by_key[("gemini", "five_hour")]["state"] == "inactive"
     assert ("gemini", "bad_pair") not in by_key
-    assert all(s["provider"] != "grok" for s in samples)
+    assert by_key[("grok", "window_0")]["freshness"] == "stale"
+    grok = pacing._summarize_provider_fill(pace_windows(samples, now=now))["grok"]
+    assert grok["fill_status"] == "stale"
+    assert grok["remaining_percent"] is None
 
 
 def test_summarize_lane_view_fill_reset_covers_all_seven_lanes_and_no_session_leak():
@@ -778,7 +781,8 @@ def test_summarize_lane_view_fail_closed_on_conflicts_stale_unmapped_and_invalid
     assert by_lane["lane-conflict"]["windows"] == []
     assert by_lane["lane-unmapped"]["fill_status"] == "unmapped"
     assert by_lane["lane-stale"]["fill_status"] == "stale"
-    assert by_lane["lane-stale"]["longest_window_reset_countdown"] == "reset_due"
+    assert by_lane["lane-stale"]["longest_window_reset_countdown"] == "unknown"
+    assert by_lane["lane-stale"]["windows"][0]["reset_countdown"] == "reset_due"
 
     with pytest.raises(ValueError, match="now cannot precede"):
         pacing.summarize_lane_view_fill_reset(view, now=NOW - timedelta(seconds=1))
@@ -809,3 +813,36 @@ def test_cli_lane_view_mode_json_table_and_refusal(tmp_path, capsys):
     assert main(["--lane-view", str(bad)]) == 2
     err = json.loads(capsys.readouterr().out)
     assert err["execution_allowed"] is False and "error" in err
+
+@pytest.mark.parametrize("old_state", ["stale", "unknown"])
+@pytest.mark.parametrize("fresh_used", [15.0, 75.0])
+def test_fill_headline_uses_only_current_windows(old_state, fresh_used):
+    view = _seven_lane_view(NOW)
+    pool = next(p for p in view["pools"] if p["provider"] == "claude")
+    five, week = pool["windows"]
+    five.update(used_percent=fresh_used, remaining_percent=100.0 - fresh_used)
+    week.update(freshness=old_state, used_percent=95.0, remaining_percent=5.0)
+    summary = pacing.summarize_lane_view_fill_reset(view)
+    lane = next(row for row in summary["lanes"] if row["lane"] == "fable-5")
+    assert lane["used_percent"] == fresh_used
+    assert lane["fill_status"] == ("warning" if fresh_used >= 70.0 else "ok")
+    assert lane["limiting_window"] == lane["longest_window_name"] == "five_hour"
+    assert lane["windows"][1]["fill_status"] == old_state
+
+
+def test_provider_fill_excludes_stale_headline():
+    rows = [sample("claude", "seven_day", 95, hours_ago=1, reset_in_hours=24),
+            sample("claude", "five_hour", 15, hours_ago=0, reset_in_hours=2)]
+    provider = pacing._summarize_provider_fill(pace_windows(rows, now=NOW))["claude"]
+    assert provider["fill_status"] == "ok"
+    assert provider["remaining_percent"] == 85
+
+
+def test_fill_distinguishes_conflicting_observations_from_missing():
+    view = _seven_lane_view(NOW)
+    pool = next(p for p in view["pools"] if p["provider"] == "codex")
+    pool["reason"] = "conflicting_observations"
+    summary = pacing.summarize_lane_view_fill_reset(view)
+    lane = next(row for row in summary["lanes"] if row["lane"] == "codex-lead-1")
+    assert lane["fill_status"] == "conflict"
+    assert lane["remaining_percent"] is None

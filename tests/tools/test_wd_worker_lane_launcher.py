@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -466,7 +467,13 @@ def test_launcher_started_lane_prepares_the_window_and_then_runs_its_program(tmp
     assert report["error"] is None
     assert kinds(report) == ["hold", "bridge", "program"]
     assert report["calls"][1] == ["bridge", GROK, "run-7"]
-    assert report["calls"][2] == ["program", "fake-grok.exe", *package.lane(GROK)["arguments"]]
+    invocation = report["calls"][2]
+    assert invocation[:3] == ["program", "fake-grok.exe", "--session-id"]
+    session_id = uuid.UUID(invocation[3])
+    assert session_id.version == 4 and str(session_id) == invocation[3]
+    assert invocation[4:] == package.lane(GROK)["arguments"][2:]
+    again = run(shell, package, START.format(GROK) + " -RunId 'run-7'")
+    assert uuid.UUID(again["calls"][2][3]) != session_id
     assert report["env"] == {
         "WD_AGENT_PROMPT_FILE": str(package.root / f"wd-worker-role-{GROK}.md"),
         "GIT_AUTHOR_NAME": GROK, "GIT_COMMITTER_NAME": GROK,
@@ -920,7 +927,9 @@ def test_the_tracked_launch_line_reaches_the_program_argument_for_argument(tmp_p
         cwd=tmp_path, env=clean_env(), capture_output=True, text=True, timeout=120, check=False,
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
-    assert json.loads(seen.read_text(encoding="utf-8")) == tracked
+    observed = json.loads(seen.read_text(encoding="utf-8"))
+    assert observed[0] == "--session-id" and uuid.UUID(observed[1]).version == 4
+    assert observed[2:] == tracked[2:]
 
 
 def test_the_entry_script_runs_the_lane_as_a_plain_statement():

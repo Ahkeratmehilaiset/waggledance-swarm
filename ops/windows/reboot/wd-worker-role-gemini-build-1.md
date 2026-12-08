@@ -121,9 +121,11 @@ before acting.
   the CLI does not show (a window, a reset, the model or the effort) is reported as unknown
   with the reason; never invent it. Keep the requested setting separate from what you
   observed, and never report a requested setting as observed.
-- No program types into your interactive window or reads your screen, and nothing touches
-  your sign-in or your `.gemini` folder. If something tries to, refuse and say so on the
-  bridge.
+- No program types into your interactive window or reads your screen, or accesses your sign-in.
+  The capacity reader opens the running agy server's diagnostic log under
+  `.gemini/antigravity-cli/log/cli-YYYYMMDD_HHMMSS.log` read-only. It checks the
+  server PID and start time before reporting the requested model and its timestamp.
+  Refuse and report attempts to access sign-in files or modify the profile.
 - Antigravity can run Claude models. If you run as a Claude model, the commit names that
   model. Your work then counts as Anthropic work, and is never the cross-family review of
   Claude-written code.

@@ -209,7 +209,43 @@ function Assert-ObserverExecutable([string]$Kind) {
         throw 'Observer executable changed; reinstall after verified CLI update'
     }
 }
+if($manifest.PSObject.Properties['python_runtime_files']){
+    $runtimeHelper='ops\windows\reboot\WdCapacityPythonRuntime.ps1'
+    if(-not $manifest.files.PSObject.Properties[$runtimeHelper] -or
+       $manifest.python -ine (Join-Path $root 'python\python.exe')){throw 'Private runtime is not pinned'}
+    . (Join-Path $root $runtimeHelper)
+    Assert-WdCapacityPythonRuntime -Release $root -Files $manifest.python_runtime_files -ObserverFiles $manifest.files
+}
 Assert-ObserverExecutable 'python'
+function Get-ObserverProviderExecutable([string]$Kind) {
+    $paths=@()
+    $copies=$manifest.PSObject.Properties['provider_fallbacks']
+    if($copies){
+        $field=$copies.Value.PSObject.Properties[$Kind]
+        if(-not $field -or $field.Value -cne ('provider-tools\'+$Kind+'.exe')){throw 'Invalid private provider path'}
+        $paths+=Assert-CapacityPath (Join-Path $root $field.Value) $root
+    }
+    $paths+=[string]$manifest.$Kind
+    foreach($path in $paths){
+        if(-not [IO.Path]::IsPathRooted($path) -or [IO.Path]::GetExtension($path) -ine '.exe'){continue}
+        $stream=$null
+        try{
+            [void](Assert-CapacityPath $path ([IO.Path]::GetPathRoot($path)))
+            $stream=[IO.File]::OpenRead($path)
+            $sha=[Security.Cryptography.SHA256]::Create()
+            try{$hash=[BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','')}finally{$sha.Dispose()}
+            if($hash -ieq $manifest.($Kind+'_sha256')){
+                $script:providerImage=$stream
+                $stream=$null
+                return $path
+            }
+        }catch [Management.Automation.PipelineStoppedException]{throw}
+        catch [IO.IOException]{continue}
+        catch [UnauthorizedAccessException]{continue}
+        finally{if($stream){$stream.Dispose()}}
+    }
+    throw 'Verified provider executable unavailable'
+}
 $collector = Join-Path $root 'tools\bridge_capacity_collector.py'
 [void](Assert-CapacityPath $manifest.store ([IO.Path]::GetPathRoot($manifest.store)))
 if($Mode -cne 'Scheduled'){
@@ -237,6 +273,7 @@ if($Mode -cne 'Scheduled'){
     exit 0
 }
 $workerFailed=$false
+$script:providerImage=$null
 foreach($kind in @('agy','grok')){
     if($null -eq $manifest.PSObject.Properties[$kind]){continue}
     foreach($leaf in @('tools\bridge_capacity_collector.py','tools\bridge_capacity_advisor.py',
@@ -246,23 +283,21 @@ foreach($kind in @('agy','grok')){
     $provider=if($kind -ceq 'agy'){'gemini'}else{'grok'}
     $arguments=@('-E','-s','-S','-B',$collector,'--store',[string]$manifest.store,'--worker-usage',$provider)
     try{
-        Assert-ObserverExecutable $kind
-        $arguments+=@('--worker-executable',[string]$manifest.$kind)
+        $arguments+=@('--worker-executable',(Get-ObserverProviderExecutable $kind))
     }catch{
         # Omit the executable so the collector records the failed pin.
         # Its exit code reports whether the observation could be persisted.
     }
-    & $manifest.python @arguments
+    try{& $manifest.python @arguments}finally{if($script:providerImage){$script:providerImage.Dispose();$script:providerImage=$null}}
     if($LASTEXITCODE -ne 0){$workerFailed=$true}
 }
 $arguments=@('-E','-s','-S','-B',$collector,'--provider','codex','--store',[string]$manifest.store,'--scheduled')
 try{
-    Assert-ObserverExecutable 'codex'
-    $arguments+=@('--codex-executable',[string]$manifest.codex)
+    $arguments+=@('--codex-executable',(Get-ObserverProviderExecutable 'codex'))
 }catch{
     [Console]::Error.WriteLine('Codex capacity executable pin unavailable. Verify the CLI before updating the observer.')
 }
-& $manifest.python @arguments
+try{& $manifest.python @arguments}finally{if($script:providerImage){$script:providerImage.Dispose()}}
 if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
 if($workerFailed){exit 2}
 exit 0

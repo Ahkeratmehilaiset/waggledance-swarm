@@ -79,16 +79,21 @@ def test_worker_failure_has_no_invented_windows_or_success_time(tmp_path, monkey
 
 def test_scheduled_codex_pin_loss_immediately_invalidates_recent_observation(tmp_path, monkeypatch):
     path = tmp_path / 'observer.sqlite'
-    poll_token = collector.reserve_poll(path)
+    poll_token = collector.reserve_poll(path, now=NOW)
     assert poll_token
-    collector.save_observation(path, dict(provider='codex', observed_at=collector.utcnow()))
+    collector.save_observation(path, dict(provider='codex', observed_at=NOW.isoformat()))
     def forbidden(*args, **kwargs):
         pytest.fail('A failed executable pin must never launch a provider')
     monkeypatch.setattr(collector, 'MetadataClient', forbidden)
     cli = ['--provider', 'codex', '--scheduled', '--store', str(path)]
-    for _ in range(2):
+    for minute in (1, 2):
+        attempt = NOW + timedelta(minutes=minute)
+        monkeypatch.setattr(collector, 'utcnow', lambda: attempt.isoformat())
         assert collector.main(cli) == 2
-        current = collector.status(path)
+        current = collector.status(path, now=attempt)
+        assert current['collection']['codex']['last_attempt'] == attempt.isoformat()
+        assert current['collection']['codex']['next_eligible_poll'] == (NOW + timedelta(minutes=5)).isoformat()
+        assert current['collection']['codex']['last_success'] == NOW.isoformat()
         assert current['collection']['codex']['failure_reason'] == 'executable_pin_unavailable'
         assert current['observations'][0]['freshness'] == 'superseded_by_collection_failure'
     with pytest.raises(collector.InputError, match='superseded'):
@@ -176,6 +181,8 @@ def test_installed_runner_keeps_pins_and_other_probes_independent(tmp_path, case
         snapshot = collector.status(store)
         assert snapshot['failed_providers'] == ['codex']
         assert snapshot['collection']['codex']['failure_reason'] == 'executable_pin_unavailable'
+        assert snapshot['collection']['codex']['last_attempt'] == codex['observed_at']
+        assert snapshot['collection']['codex']['next_eligible_poll'] is None
         assert snapshot['collection']['codex']['last_success'] is None
     else:
         assert codex == {'provider': 'codex'}

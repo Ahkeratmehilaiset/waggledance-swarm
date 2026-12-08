@@ -89,8 +89,8 @@ def test_grok_lane_starts_without_questions_without_inherited_claude_parts_and_p
     arguments = lane["arguments"]
     # The operator's decision of 2026-11-30: no worker lane stops at a permission question, as the
     # Claude lanes do not; and with no deny list, his decision of 2026-12-01.
-    assert arguments[:3] == ["--no-auto-update", "--always-approve", "--no-plan"]
-    assert arguments[3] == "--rules" and len(arguments) == 6
+    assert arguments[:5] == ["--session-id", "{new_session_uuid}", "--no-auto-update", "--always-approve", "--no-plan"]
+    assert arguments[5] == "--rules" and len(arguments) == 8
     for text in arguments[-2:]:
         assert "WD_AGENT_PROMPT_FILE" in text and text.isascii()
     assert "grok-build-1" in arguments[-2]

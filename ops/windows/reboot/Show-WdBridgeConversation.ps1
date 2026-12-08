@@ -1638,13 +1638,18 @@ function Format-WdCapacityProfile {
     if ($model -cne '?' -or $effort -cne '?') { return $current }
 
     $previous = Get-WdCapacityMember $Lane 'read_back'
-    if ((Get-WdCapacityMember $previous 'freshness') -cne 'stale') { return $current }
+    $description = 'last read STALE'
+    if ((Get-WdCapacityMember $previous 'freshness') -cne 'stale') {
+        $previous = Get-WdCapacityMember $Lane 'requested'
+        if ((Get-WdCapacityMember $previous 'source') -cne 'agy:selected_model_override') { return $current }
+        $description = 'requested' + (Format-WdCapacityFreshness (Get-WdCapacityMember $previous 'freshness'))
+    }
     $stamp = ConvertTo-WdCapacityUtc (Get-WdCapacityMember $previous 'observed_at')
     $model = Format-WdCapacityValue (Get-WdCapacityMember $previous 'model')
     $effort = Format-WdCapacityValue (Get-WdCapacityMember $previous 'effort')
     if ($null -eq $stamp -or $stamp -gt $DocumentUtc -or ($model -ceq '?' -and $effort -ceq '?')) { return $current }
     $when = $stamp.ToString("yyyy-MM-dd HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
-    return "last read STALE model=$model effort=$effort at $when | current=?"
+    return "$description model=$model effort=$effort at $when | current=?"
 }
 
 function Get-WdConversationCapacityLines {

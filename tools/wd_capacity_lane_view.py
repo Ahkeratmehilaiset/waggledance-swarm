@@ -212,9 +212,10 @@ def read_worker_profiles(data, roster, agent):
             continue
         if provider == "grok":
             if __package__:
-                from .wd_grok_capacity import read_session_model
+                from .wd_grok_capacity import SESSION_MODEL_REASONS, read_session_model_evidence
             else:
-                from wd_grok_capacity import read_session_model
+                from wd_grok_capacity import SESSION_MODEL_REASONS, read_session_model_evidence
+            row.pop("grok_profile_reason", None)
             launch_id = row.get("native_thread_id")
             observed_id = None
             if row.get("billing_reader_verified") is True:
@@ -231,11 +232,14 @@ def read_worker_profiles(data, roster, agent):
                 continue
             session_id = observed_id or launch_id
             if isinstance(session_id, str):
-                evidence = read_session_model(Path.home() / ".grok", roster[lane][1]["worktree"],
-                                              session_id, started, now)
+                evidence, reason = read_session_model_evidence(
+                    Path.home() / ".grok", roster[lane][1]["worktree"], session_id, started, now
+                )
                 if observed_id or evidence:
                     row["native_thread_id"] = session_id
                     row.update(evidence)
+                if not evidence and reason in SESSION_MODEL_REASONS:
+                    row["grok_profile_reason"] = reason
         else:
             if __package__:
                 from .wd_agy_capacity import read_native_profile
@@ -315,6 +319,8 @@ def project(data, roster, declarations, agent=None):
         else:
             seen = profile(model, effort, source, profile_stamp, session_age) if session_age != "unknown" and (model or effort) else unknown
             requested = unknown
+        if provider == "grok" and seen is unknown and row.get("grok_profile_reason"):
+            seen = profile(reason=row["grok_profile_reason"])
         if not row and (lane, provider) in denied_associations:
             seen = profile(reason="process_query_access_denied")
         declared = profile(config.get("model"), config.get("effort", config.get("reasoning_effort")),

@@ -292,8 +292,9 @@ def project(data, roster, declarations, agent=None):
         source = profile_source or {"grok": "grok:usage:last_completed_turn", "gemini": "agy:selected_model_override"}.get(
             provider, "native_session:" + provider)
         if provider == "gemini":
-            # Distinguish Gemini model/effort not exposed by agy from unobserved lane,
-            # while retaining any actual native override or stream-init evidence.
+            # Keep Gemini profile unknown (no_observation) until native profile evidence
+            # exists; only observed agy:selected_model_override or agy:stream_json_init
+            # evidence establishes native exposure limits while retaining actual model data.
             if session_age != "unknown" and (model or effort):
                 if source == "agy:stream_json_init":
                     requested = unknown
@@ -303,9 +304,6 @@ def project(data, roster, declarations, agent=None):
                     requested = profile(model, effort, source, profile_stamp, session_age,
                                         reason=GEMINI_EFFORT_NOT_EXPOSED_REASON if effort is None else None)
                     seen = profile(reason=GEMINI_MODEL_AND_EFFORT_NOT_EXPOSED_REASON)
-            elif row:
-                requested = unknown
-                seen = profile(reason=GEMINI_MODEL_AND_EFFORT_NOT_EXPOSED_REASON)
             else:
                 requested = unknown
                 seen = unknown

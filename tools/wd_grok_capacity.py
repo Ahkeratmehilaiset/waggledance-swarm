@@ -52,21 +52,27 @@ _UNSUPPORTED_PLAN_MARKERS = (
     "can't show your plan's usage here yet",
     "cannot show your plan's usage here yet",
     "run /usage inside grok",
-    "not supported in non-interactive",
 )
 _TEMP_UNAVAILABLE_PLAN_MARKERS = (
     "timed out",
-    "timeout",
     "temporarily unavailable",
     "service unavailable",
     "connection refused",
     "background service",
     "no background leader",
-    "daemon",
+    "too many requests",
     "rate limit",
     "try again",
-    "503",
-    "429",
+)
+_TEMP_UNAVAILABLE_PLAN_PATTERNS = (
+    re.compile(
+        r"\b(?:no\s+daemon"
+        r"|daemon\s+(?:is\s+)?(?:not\s+running|unavailable|stopped|unreachable|offline|failed)"
+        r"|(?:failed\s+to\s+connect|cannot\s+connect|could\s+not\s+connect|unable\s+to\s+connect|connect(?:ing)?)"
+        r"\s+to\s+(?:the\s+)?(?:grok\s+)?(?:background\s+)?daemon)\b"
+    ),
+    re.compile(r"\b(?:(?:request|connection|command|rpc)\s+timeout|timeout\s+(?:expired|exceeded|waiting|connecting|reached))\b"),
+    re.compile(r"\b(?:http(?:/[0-9.]+)?|status(?:\s+code)?)\s*[:=]?\s*(?:429|502|503|504)\b"),
 )
 Runner = Callable[[list[str]], tuple[int, str, str]]
 
@@ -74,11 +80,11 @@ Runner = Callable[[list[str]], tuple[int, str, str]]
 def classify_plan_source_reason(exit_code: int, stdout: str, stderr: str) -> str:
     """Classify Grok plan-read evidence without guessing unsupported on generic failures.
 
-    Returns ``scheduled_plan_unsupported`` ONLY when actual source text
+    Returns ``scheduled_plan_unsupported`` ONLY when actual documented CLI output
     establishes that non-interactive/scheduled plan output is unsupported,
-    ``plan_temporarily_unavailable`` for transient service/timeout/daemon
-    failures, ``ok``/``plan_unparseable``/``plan_unreadable`` on exit 0, and
-    ``plan_read_failed`` otherwise.
+    ``plan_temporarily_unavailable`` for unavailable daemon/background service or
+    transient network/timeout/rate-limit failures, ``ok``/``plan_unparseable``/
+    ``plan_unreadable`` on exit 0, and ``plan_read_failed`` otherwise.
     """
     if type(exit_code) is not int or not isinstance(stdout, str) or not isinstance(stderr, str):
         return "plan_read_failed"
@@ -88,9 +94,29 @@ def classify_plan_source_reason(exit_code: int, stdout: str, stderr: str) -> str
     combined = " ".join(f"{stderr} {stdout}".lower().split())
     if any(marker in combined for marker in _UNSUPPORTED_PLAN_MARKERS):
         return GROK_PLAN_UNSUPPORTED_REASON
-    if any(marker in combined for marker in _TEMP_UNAVAILABLE_PLAN_MARKERS):
+    if (
+        any(marker in combined for marker in _TEMP_UNAVAILABLE_PLAN_MARKERS)
+        or any(pattern.search(combined) is not None for pattern in _TEMP_UNAVAILABLE_PLAN_PATTERNS)
+    ):
         return GROK_PLAN_TEMP_UNAVAILABLE_REASON
     return "plan_read_failed"
+
+
+def classify_plan_nonzero_exit(exit_code: int, stdout_bytes: bytes, stderr_bytes: bytes) -> str:
+    """Classify bounded raw bytes from a non-zero ``grok usage --json`` exit into a reason token."""
+    if type(exit_code) is not int or exit_code == 0:
+        return "plan_read_failed"
+    stdout_text = (
+        bytes(stdout_bytes[:4096]).decode("utf-8", errors="replace")
+        if isinstance(stdout_bytes, (bytes, bytearray))
+        else ""
+    )
+    stderr_text = (
+        bytes(stderr_bytes[:4096]).decode("utf-8", errors="replace")
+        if isinstance(stderr_bytes, (bytes, bytearray))
+        else ""
+    )
+    return classify_plan_source_reason(exit_code, stdout_text, stderr_text)
 
 
 class GrokUsageError(ValueError):

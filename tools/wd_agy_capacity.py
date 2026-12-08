@@ -123,10 +123,12 @@ def read_native_profile(pid, started_at, *, now=None):
         return None
 
 MAX_PAYLOAD_BYTES = 256 * 1024
+MAX_ERROR_BYTES = 4096
 READ_CHUNK_BYTES = 8192
 MAX_STREAM_LINES = 4096
 MAX_TIMEOUT_SECONDS = 60.0
 READER_JOIN_GRACE_SECONDS = 0.05
+_CLASSIFIER_REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
 
 # Epoch 0 sentinel emitted by agy usage --json when a bucket has not been
 # activated yet. Never treated as an expired reset or an error.
@@ -547,16 +549,25 @@ def collect_gemini_usage(
 def read_usage_json(
     executable: str, *, timeout_seconds: float = 20.0, max_bytes: int = MAX_PAYLOAD_BYTES,
     popen: Callable[..., Any] | None = None,
+    classify_nonzero_exit: Callable[[int, bytes, bytes], str | None] | None = None,
 ) -> tuple[bytes, str | None]:
-    """Read only the native usage subcommand, with the same stream bound for either worker."""
+    """Read only the native usage subcommand, with the same stream bound for either worker.
+
+    When ``classify_nonzero_exit`` is supplied, stderr is drained in a bounded pipe
+    and inspected in-memory on non-zero exit to return a bounded reason token only;
+    raw stderr is never returned or stored. By default stderr goes to ``DEVNULL``.
+    """
     if type(executable) is not str or not executable.strip() or "\x00" in executable:
         raise ValueError("executable must be a non-empty string without NUL bytes")
     if not _is_finite_number(timeout_seconds) or not (0 < timeout_seconds <= MAX_TIMEOUT_SECONDS):
         raise ValueError("timeout_seconds must be a finite number in (0, 60]")
     if type(max_bytes) is not int or max_bytes <= 0 or max_bytes > MAX_PAYLOAD_BYTES:
         raise ValueError("max_bytes must be a positive integer within MAX_PAYLOAD_BYTES")
+    if classify_nonzero_exit is not None and not callable(classify_nonzero_exit):
+        raise ValueError("classify_nonzero_exit must be callable or None")
 
     timeout_f = float(timeout_seconds)
+    capture_stderr = classify_nonzero_exit is not None
 
     popen_fn = subprocess.Popen if popen is None else popen
     try:
@@ -564,7 +575,7 @@ def read_usage_json(
             [executable, "usage", "--json"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
             shell=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -577,10 +588,13 @@ def read_usage_json(
     if stdout_pipe is None:
         _kill_and_reap(proc)
         return b"", "exec_error"
+    stderr_pipe = getattr(proc, "stderr", None) if capture_stderr else None
 
     limit_plus_one = max_bytes + 1
     chunks: list[bytes] = []
     state = {"exceeded": False, "read_error": False}
+    err_chunks: list[bytes] = []
+    err_state = {"exceeded": False, "read_error": False}
 
     def _reader() -> None:
         total = 0
@@ -610,25 +624,67 @@ def read_usage_json(
             except (OSError, ValueError):
                 pass
 
+    def _stderr_reader() -> None:
+        total = 0
+        kept = 0
+        try:
+            while True:
+                want = min(READ_CHUNK_BYTES, limit_plus_one - total)
+                if want <= 0:
+                    err_state["exceeded"] = True
+                    break
+                chunk = stderr_pipe.read(want)
+                if not chunk:
+                    break
+                if not isinstance(chunk, (bytes, bytearray)):
+                    err_state["read_error"] = True
+                    break
+                chunk_bytes = bytes(chunk)
+                total += len(chunk_bytes)
+                if kept < MAX_ERROR_BYTES:
+                    take = chunk_bytes[: MAX_ERROR_BYTES - kept]
+                    err_chunks.append(take)
+                    kept += len(take)
+                if total > max_bytes:
+                    err_state["exceeded"] = True
+                    break
+        except (OSError, ValueError):
+            err_state["read_error"] = True
+        finally:
+            try:
+                stderr_pipe.close()
+            except (OSError, ValueError):
+                pass
+
     deadline = time.monotonic() + timeout_f
     reader_thread = threading.Thread(target=_reader, daemon=True)
+    stderr_thread = threading.Thread(target=_stderr_reader, daemon=True) if stderr_pipe is not None else None
     reader_started = False
+    stderr_started = False
     try:
         reader_thread.start()
         reader_started = True
+        if stderr_thread is not None:
+            stderr_thread.start()
+            stderr_started = True
         reader_thread.join(timeout=timeout_f)
-        if reader_thread.is_alive():
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if reader_thread.is_alive() or (stderr_thread is not None and stderr_thread.is_alive()):
             _kill_and_reap(proc)
-            # Reader is the sole closer once started: never close a buffered
+            # Each reader is the sole closer once started: never close a buffered
             # pipe from the calling thread while read() may still hold its lock.
-            reader_thread.join(timeout=READER_JOIN_GRACE_SECONDS)
+            if reader_thread.is_alive():
+                reader_thread.join(timeout=READER_JOIN_GRACE_SECONDS)
+            if stderr_thread is not None and stderr_thread.is_alive():
+                stderr_thread.join(timeout=READER_JOIN_GRACE_SECONDS)
             return b"", "timeout"
 
-        if state["exceeded"]:
+        if state["exceeded"] or err_state["exceeded"]:
             _kill_and_reap(proc)
             return b"", "payload_too_large"
 
-        if state["read_error"]:
+        if state["read_error"] or err_state["read_error"]:
             _kill_and_reap(proc)
             return b"", "exec_error"
 
@@ -647,6 +703,11 @@ def read_usage_json(
                 stdout_pipe.close()
             except (OSError, ValueError):
                 pass
+        if stderr_pipe is not None and (not stderr_started or not stderr_thread.is_alive()):
+            try:
+                stderr_pipe.close()
+            except (OSError, ValueError):
+                pass
         try:
             if proc.poll() is None:
                 _kill_and_reap(proc)
@@ -654,8 +715,22 @@ def read_usage_json(
             pass
 
     if type(returncode) is not int or returncode != 0:
+        if classify_nonzero_exit is not None and type(returncode) is int:
+            try:
+                classified = classify_nonzero_exit(
+                    returncode,
+                    b"".join(chunks)[:MAX_ERROR_BYTES],
+                    b"".join(err_chunks)[:MAX_ERROR_BYTES],
+                )
+            except Exception:  # noqa: BLE001 - fail closed on classifier error
+                classified = None
+            if type(classified) is str and _CLASSIFIER_REASON_RE.fullmatch(classified) is not None:
+                return b"", classified
         return b"", "nonzero_exit"
     return b"".join(chunks), None
+
+
+read_usage_json._accepts_nonzero_classifier = True  # type: ignore[attr-defined]
 
 
 def _profile_result(

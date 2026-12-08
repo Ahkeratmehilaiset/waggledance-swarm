@@ -19,7 +19,6 @@ _GROK_TEMP_UNAVAILABLE_REASONS = frozenset({
     "usage_timeout",
     "usage_exec_error",
     "collection_pending",
-    "billing_log_unavailable",
 })
 
 

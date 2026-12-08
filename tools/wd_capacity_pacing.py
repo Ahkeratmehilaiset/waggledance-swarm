@@ -556,6 +556,11 @@ def _pace_series(key: tuple, rows: list[dict], now: datetime) -> dict:
     return entry
 
 
+def _unmeasured_windows(windows: list[dict], name_key: str) -> list[str]:
+    return sorted({f"{w[name_key]} {w['fill_status']}" for w in windows
+                   if w["fill_status"] in ("stale", "unknown")})
+
+
 def _summarize_provider_fill(paced: dict) -> dict[str, dict[str, Any]]:
     """Aggregate fill status and days-to-reset per provider across all four providers."""
     by_provider: dict[str, list[dict[str, Any]]] = {p: [] for p in ALL_PROVIDERS}
@@ -572,6 +577,7 @@ def _summarize_provider_fill(paced: dict) -> dict[str, dict[str, Any]]:
                 "provider": provider,
                 "fill_status": "unobserved",
                 "window_count": 0,
+                "unmeasured_windows": [],
                 "limiting_window": None,
                 "used_percent": None,
                 "remaining_percent": None,
@@ -620,6 +626,7 @@ def _summarize_provider_fill(paced: dict) -> dict[str, dict[str, Any]]:
             "provider": provider,
             "fill_status": status,
             "window_count": len(windows),
+            "unmeasured_windows": _unmeasured_windows(windows, "window"),
             "limiting_window": limiting["window"] if limiting is not None else None,
             "used_percent": limiting["used_percent"] if limiting is not None else None,
             "remaining_percent": limiting["remaining_percent"] if limiting is not None else None,
@@ -932,6 +939,7 @@ def _format_lane_summary_line(entry: dict[str, Any]) -> str:
             f"{sname} reset {entry['soonest_reset_days']:.2f}d "
             f"({entry['soonest_reset_countdown']})"
         )
+    parts.extend(entry["unmeasured_windows"])
     if not parts:
         parts.append(entry.get("reason") or "no_active_window")
     return f"{lane} [{status}] " + " | ".join(parts)
@@ -1055,6 +1063,7 @@ def summarize_lane_view_fill_reset(
             "fill_status": pool_status,
             "reason": pool_reason,
             "windows": effective_windows,
+            "unmeasured_windows": _unmeasured_windows(effective_windows, "name"),
         }
         pools_by_ref[pool_ref] = pool_summary
         pool_summaries.append(pool_summary)
@@ -1147,6 +1156,7 @@ def summarize_lane_view_fill_reset(
             "effective_profile_freshness": effective_profile["freshness"],
             "requested_model": requested_profile["model"],
             "fill_status": lane_status,
+            "unmeasured_windows": pool["unmeasured_windows"] if windows else [],
             "limiting_window": limiting["name"] if limiting is not None else None,
             "used_percent": limiting["used_percent"] if limiting is not None else None,
             "remaining_percent": limiting["remaining_percent"] if limiting is not None else None,
@@ -1206,7 +1216,8 @@ def format_fill_reset_table(summary: dict[str, Any]) -> str:
             if lane["longest_window_reset_days"] is None
             else f"{lane['longest_window_reset_days']:.2f}d ({lane['longest_window_reset_countdown']})"
         )
-        note = lane["reason"] or (lane["limiting_window"] or "-")
+        notes = [lane["reason"] or lane["limiting_window"], *lane.get("unmeasured_windows", [])]
+        note = ", ".join(filter(None, notes)) or "-"
         rows.append(
             f"{lane['lane']} | {lane['provider']} | {lane['fill_status']} | {used} | {left} | "
             f"{soonest} | {longest} | {lane['fill_pace_status']} | {note}"

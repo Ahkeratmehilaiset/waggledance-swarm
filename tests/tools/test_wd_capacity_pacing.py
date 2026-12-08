@@ -828,6 +828,13 @@ def test_fill_headline_uses_only_current_windows(old_state, fresh_used):
     assert lane["fill_status"] == ("warning" if fresh_used >= 70.0 else "ok")
     assert lane["limiting_window"] == lane["longest_window_name"] == "five_hour"
     assert lane["windows"][1]["fill_status"] == old_state
+    note = f"seven_day {old_state}"
+    assert lane["unmeasured_windows"] == [note]
+    assert note in lane["summary_line"]
+    assert note in next(line for line in pacing.format_fill_reset_table(summary).splitlines()
+                        if line.startswith("fable-5 |"))
+    assert next(row for row in summary["pools"] if row["provider"] == "claude")["unmeasured_windows"] == [note]
+
 
 
 def test_provider_fill_excludes_stale_headline():
@@ -836,6 +843,7 @@ def test_provider_fill_excludes_stale_headline():
     provider = pacing._summarize_provider_fill(pace_windows(rows, now=NOW))["claude"]
     assert provider["fill_status"] == "ok"
     assert provider["remaining_percent"] == 85
+    assert provider["unmeasured_windows"] == ["seven_day stale"]
 
 
 def test_fill_distinguishes_conflicting_observations_from_missing():

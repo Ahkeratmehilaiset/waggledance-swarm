@@ -210,7 +210,8 @@ def test_gemini_distinguishes_unobserved_from_observed_not_exposed_and_retains_n
     assert lane_unobs["requested"]["model"] is None
     assert lane_unobs["effective"]["model"] is None
 
-    # 2. Running Gemini process observed, no selected override -> read_back/effective are not_exposed
+    # 2. Running Gemini process observed, no native profile record yet -> stays unknown (no_observation)
+    #    until native evidence supports a limitation.
     summary_no_override = {
         "agent": "gemini-build-1", "provider": "gemini",
         "identity_state": "observed_process_ancestry", "native_pid": 1234,
@@ -222,8 +223,8 @@ def test_gemini_distinguishes_unobserved_from_observed_not_exposed_and_retains_n
     assert lane_no_ovr["requested"]["reason"] == "no_observation"
     assert lane_no_ovr["read_back"]["model"] is None
     assert lane_no_ovr["read_back"]["effort"] is None
-    assert lane_no_ovr["read_back"]["reason"] == "model_and_effort_not_exposed"
-    assert lane_no_ovr["effective"]["reason"] == "model_and_effort_not_exposed"
+    assert lane_no_ovr["read_back"]["reason"] == "no_observation"
+    assert lane_no_ovr["effective"]["reason"] == "no_observation"
 
     # 3. Running Gemini process with actual native selected_model_override evidence:
     #    retains requested model + timestamp, marks effort_not_exposed, and never promotes to effective.

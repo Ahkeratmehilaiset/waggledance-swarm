@@ -416,25 +416,28 @@ def _token_char4_overlap(
     doc_grams_by_token: dict[str, frozenset[str]],
     *,
     min_token_gram_ratio: float,
-) -> tuple[list[str], float]:
-    """Return distinct query tokens with strong prefix-4gram match and coverage."""
+) -> tuple[dict[str, str], float]:
+    """Map each matching query token to its best document token and report coverage."""
     if not query_grams_by_token or not doc_grams_by_token:
-        return [], 0.0
-    doc_token_gram_sets = tuple(doc_grams_by_token.values())
-    matched_tokens: list[str] = []
+        return {}, 0.0
+    # Break equal overlaps consistently across processes and input order.
+    doc_tokens = sorted(doc_grams_by_token.items())
+    matched_tokens: dict[str, str] = {}
     total_ratio = 0.0
     for q_tok, q_grams in query_grams_by_token.items():
         best_ratio = 0.0
-        for d_grams in doc_token_gram_sets:
+        best_token = None
+        for d_tok, d_grams in doc_tokens:
             common = len(q_grams & d_grams)
             if common:
                 # Normalize by the shorter prefix-gram set so a short nominative
                 # stem (e.g. "asetus") matches its longer inflected form ("asetukset").
                 ratio = common / min(len(q_grams), len(d_grams))
-                if ratio > best_ratio:
+                if ratio > best_ratio or (ratio == best_ratio and d_tok == q_tok):
                     best_ratio = ratio
-        if best_ratio >= min_token_gram_ratio:
-            matched_tokens.append(q_tok)
+                    best_token = d_tok
+        if best_token is not None and best_ratio >= min_token_gram_ratio:
+            matched_tokens[q_tok] = best_token
             total_ratio += best_ratio
     coverage = total_ratio / len(query_grams_by_token)
     return matched_tokens, round(coverage, 6)
@@ -716,9 +719,11 @@ def rank_bilingual_candidates(
             d_grams,
             min_token_gram_ratio=cfg["min_token_gram_ratio"],
         )
-        char4_non_ubiquitous_matched = sum(
-            1 for tok in matched_char4_tokens if _is_non_ubiquitous(tok)
-        )
+        # Two spellings matched to a single document term supply one concept.
+        char4_non_ubiquitous_terms = {
+            doc_token for query_token, doc_token in matched_char4_tokens.items()
+            if _is_non_ubiquitous(query_token) and _is_non_ubiquitous(doc_token)
+        }
 
         lexical_pass = (
             dense_score >= cfg["min_cosine"]
@@ -727,7 +732,7 @@ def rank_bilingual_candidates(
                 or rare_glossary_hits >= 1
                 or non_ubiquitous_hits >= cfg["min_multi_hits"]
                 or (
-                    char4_non_ubiquitous_matched >= cfg["min_distinct_query_tokens"]
+                    len(char4_non_ubiquitous_terms) >= cfg["min_distinct_query_tokens"]
                     and char4_coverage >= cfg["min_char4_coverage"]
                 )
             )

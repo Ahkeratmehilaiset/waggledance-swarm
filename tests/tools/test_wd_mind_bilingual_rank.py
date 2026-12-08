@@ -227,6 +227,26 @@ def test_rco2_counterexamples_new_head_vs_cluster_and_common_pass_vocabulary() -
     assert res_every_row["reason"] == "no_evidence_match"
 
 
+@pytest.mark.parametrize(("query", "decision_df", "review_df", "expected"), [
+    ("bridge decision review glacier", 1000, 1000, "ABSTAIN"),
+    ("bridge decisions reviews glacier", 1000, 1000, "ABSTAIN"),
+    ("decisions decisioning glacier", 25, 1000, "ABSTAIN"),
+    ("bridge decisions reviews glacier", 25, 25, "CANDIDATES"),
+])
+def test_inflected_gram_matches_require_distinct_non_ubiquitous_document_terms(
+    query, decision_df, review_df, expected,
+):
+    corpus = [
+        {"doc_id": f"doc-{i}", "text": "bridge decision review status", "score": 0.81}
+        for i in range(6)
+    ]
+    result = mod.rank_bilingual_candidates(
+        query, corpus, corpus_doc_count=1000,
+        corpus_term_df={"bridge": 1000, "status": 1000, "decision": decision_df, "review": review_df},
+    )
+    assert result["outcome"] == expected
+
+
 def test_idf_weighting_favors_rare_decisive_match_over_multiple_common_terms() -> None:
     """A short row matching one rare decisive term must outrank a long row matching common terms."""
     candidates = [

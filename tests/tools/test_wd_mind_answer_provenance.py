@@ -139,6 +139,15 @@ def test_visible_row_with_malformed_link_fields_is_unknown_never_admissible(fiel
     assert (result[0]["verdict"], result[0]["reason"]) == ("unknown", reason)
 
 
+@pytest.mark.parametrize("event_type", [[], {}, 42, ""])
+def test_malformed_event_type_is_isolated_from_valid_citations(event_type):
+    rows = [row(0, A, type="message", task_id="t", request_id="q"),
+            row(1, A, type=event_type, task_id="t", status="superseded", in_reply_to_request_id="q")]
+    results, _ = check(rows, [0, 1])
+    assert [(r["verdict"], r["reason"]) for r in results] == [
+        ("admissible", "no_explicit_supersession"), ("unknown", "link_field_malformed")]
+
+
 def test_order_and_duplicates_are_kept():
     result, ids = check(EIGHTEEN, [5, 0, 5, 0])
     assert [v["source_event_sha256"] for v in result] == [ids[5], ids[0], ids[5], ids[0]]

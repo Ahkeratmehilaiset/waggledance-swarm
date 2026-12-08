@@ -180,7 +180,7 @@ def _links(visible):
 
 def _malformed(row):
     """The reason token when a link field the rules read is malformed, else None."""
-    for key in ("in_reply_to_request_id", "request_id", "task_id", "status"):
+    for key in ("in_reply_to_request_id", "request_id", "task_id", "status", "type"):
         if key in row and row[key] is not None and _text(row, key) is None:
             return "link_field_malformed"
     if not _binding(row)[2]:

@@ -45,6 +45,11 @@ public class FakeChild {
         string report = Environment.GetEnvironmentVariable("WD_D15_HOOK_REPORT");
         if (!string.IsNullOrEmpty(report))
             File.WriteAllText(report, "{\"kind\":\"summary\",\"refused\":0}\n");
+        string presence = Environment.GetEnvironmentVariable("WD_FAKE_OWNER_PRESENT_PATH");
+        if (!string.IsNullOrEmpty(presence)) {
+            string inherited = Environment.GetEnvironmentVariable("AGENT_BRIDGE_OWNER_TOKEN");
+            File.WriteAllText(presence, string.IsNullOrEmpty(inherited) ? "0" : "1");
+        }
         int code;
         if (!int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_EXIT"), out code)) code = 0;
         return code;
@@ -328,3 +333,25 @@ def test_missing_inherited_pins_stop_before_the_child(tmp_path: Path, shell: str
     assert missing_bin.returncode != 0
     assert "WD_BRIDGE_BIN is required" in missing_bin.stderr
     assert not (tmp_path / "no-bin" / "SHORT.running.json").exists()
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_the_child_receives_no_owner_sentinel_while_the_parent_renews(tmp_path: Path, shell: str, fake_exe: Path) -> None:
+    root = tmp_path / "bridge"
+    claim = _claim(root)
+    before = _load(claim)["last_heartbeat_utc"]
+    presence = tmp_path / "run" / "owner-present.txt"
+    result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", extra_env={
+        "WD_FAKE_SLEEP_MS": "1500",
+        "WD_FAKE_EXIT": "0",
+        "WD_FAKE_STDOUT": "child-env",
+        "WD_FAKE_OWNER_PRESENT_PATH": str(presence),
+    })
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert presence.read_text(encoding="utf-8") == "0"
+    renewed = _load(claim)
+    assert renewed["last_heartbeat_utc"] != before
+    assert renewed["lease_seconds"] == 2
+    assert renewed["owner_token_sha256"] == _token_sha(TOKEN)
+    meta = _load(tmp_path / "run" / "SHORT.json")
+    assert meta["renew_count"] >= 1 and meta["renew_stop"] == "child_exited" and meta["exit_code"] == 0

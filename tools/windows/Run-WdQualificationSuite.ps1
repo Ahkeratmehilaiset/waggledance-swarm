@@ -14,7 +14,8 @@
     The normal caller inherits its owner identity from AGENT_BRIDGE_OWNER_TOKEN
     and the helper directory from WD_BRIDGE_BIN. An isolated fixture may pass
     -OwnerToken, -BridgeBin and -RuntimeRoot. The token is not a command argument
-    of the normal caller.
+    of the normal caller. The parent keeps it for claim renewal. The pytest child
+    does not: that variable is removed from the child environment before Start.
 
     While that child is alive, renew only the supplied claim id. The file is the
     one Find-BridgeClaimFile returns; the shared helper has no single-claim
@@ -254,6 +255,8 @@ $info.EnvironmentVariables['PYTEST_ADDOPTS'] = [string]$tuple.pytest_addopts
 $info.EnvironmentVariables['PYTHONPATH'] = [string]$tuple.pythonpath
 $info.EnvironmentVariables['PYTHONDONTWRITEBYTECODE'] = '1'
 $info.EnvironmentVariables['WD_D15_HOOK_REPORT'] = $hookReport
+# The parent already hashed the inherited owner for renewal. The child does not need it.
+[void]$info.EnvironmentVariables.Remove('AGENT_BRIDGE_OWNER_TOKEN')
 
 $child = New-Object System.Diagnostics.Process
 $child.StartInfo = $info

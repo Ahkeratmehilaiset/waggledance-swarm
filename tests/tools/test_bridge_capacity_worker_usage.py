@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 
@@ -76,6 +77,26 @@ def test_worker_failure_has_no_invented_windows_or_success_time(tmp_path, monkey
     assert row['last_attempt'] == NOW.isoformat()
 
 
+def test_scheduled_codex_pin_loss_immediately_invalidates_recent_observation(tmp_path, monkeypatch):
+    path = tmp_path / 'observer.sqlite'
+    poll_token = collector.reserve_poll(path)
+    assert poll_token
+    collector.save_observation(path, dict(provider='codex', observed_at=collector.utcnow()))
+    def forbidden(*args, **kwargs):
+        pytest.fail('A failed executable pin must never launch a provider')
+    monkeypatch.setattr(collector, 'MetadataClient', forbidden)
+    cli = ['--provider', 'codex', '--scheduled', '--store', str(path)]
+    for _ in range(2):
+        assert collector.main(cli) == 2
+        current = collector.status(path)
+        assert current['collection']['codex']['failure_reason'] == 'executable_pin_unavailable'
+        assert current['observations'][0]['freshness'] == 'superseded_by_collection_failure'
+    with pytest.raises(collector.InputError, match='superseded'):
+        collector.save_observation(path, dict(provider='codex', observed_at=collector.utcnow()), poll_token=poll_token)
+    with sqlite3.connect(path) as db:
+        assert db.execute('SELECT COUNT(*) FROM observations').fetchone()[0] == 2
+
+
 def test_isolated_worker_cli_round_trip(tmp_path):
     # A local executable fixture serves captured JSON for the exact usage argv.
     # Python on Windows takes the adjacent "usage" file as its fixture program.
@@ -103,7 +124,8 @@ def test_isolated_worker_cli_round_trip(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows installed runner')
-@pytest.mark.parametrize('case,expected_exit', [('recorded', 0), ('bad_pin', 0), ('store_failure', 2), ('codex_failure', 7)])
+@pytest.mark.parametrize('case,expected_exit', [('recorded', 0), ('bad_pin', 0), ('store_failure', 2),
+                                                ('codex_failure', 7), ('codex_pin_drift', 2)])
 def test_installed_runner_keeps_pins_and_other_probes_independent(tmp_path, case, expected_exit):
     host = shutil.which('powershell')
     if not host:
@@ -126,7 +148,7 @@ def test_installed_runner_keeps_pins_and_other_probes_independent(tmp_path, case
         if name == 'bridge_capacity_collector':
             # Exercise real worker collection/storage and substitute only the Codex response.
             source = source.replace("    raise SystemExit(main())",
-                                    "    if '--scheduled' in sys.argv:\n"
+                                    "    if '--scheduled' in sys.argv and '--codex-executable' in sys.argv:\n"
                                     "        print(json.dumps({'provider': 'codex'}))\n"
                                     f"        sys.exit({7 if case == 'codex_failure' else 0})\n"
                                     "    raise SystemExit(main())")
@@ -141,13 +163,22 @@ def test_installed_runner_keeps_pins_and_other_probes_independent(tmp_path, case
         manifest[name + '_sha256'] = sha(python)
     if case == 'bad_pin':
         manifest['agy_sha256'] = '0' * 64
+    elif case == 'codex_pin_drift':
+        manifest['codex_sha256'] = '0' * 64
     pin = tmp_path / 'manifest.json'
     pin.write_text(json.dumps(manifest), encoding='utf-8')
     proc = subprocess.run([host, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
                            '-File', str(runner), '-ManifestPath', str(pin), '-ManifestSha256', sha(pin)],
                           cwd=tmp_path, capture_output=True, text=True, timeout=45)
     gemini, grok, codex = map(json.loads, proc.stdout.splitlines())
-    assert codex == {'provider': 'codex'}
+    if case == 'codex_pin_drift':
+        assert codex['reason'] == 'collection_failed'
+        snapshot = collector.status(store)
+        assert snapshot['failed_providers'] == ['codex']
+        assert snapshot['collection']['codex']['failure_reason'] == 'executable_pin_unavailable'
+        assert snapshot['collection']['codex']['last_success'] is None
+    else:
+        assert codex == {'provider': 'codex'}
     if case == 'store_failure':
         assert gemini['state'] == grok['state'] == 'observation_store_unavailable'
     else:

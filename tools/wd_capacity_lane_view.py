@@ -157,7 +157,7 @@ def project(data, roster, declarations, agent=None):
         lanes.append(dict(lane=lane, provider=provider, session_ref=row.get("native_thread_id"),
                           pool_ref=ref, mapping_source="conflict" if conflict else "operator_declared" if ref else "unknown",
                           declared_profile=declared, requested=unknown, read_back=seen,
-                          effective=seen if seen["freshness"] == "fresh" else unknown,
+                          effective=profile(reason="stale_read_back") if seen["freshness"] == "stale" else seen,
                           controllable_boundary="unknown",
                           auth_state=auth, activity_state=activity))
         windows = native_windows(row, source, now)
@@ -187,6 +187,7 @@ def project(data, roster, declarations, agent=None):
         if row.get("reason"):
             pools[ref]["reason"] = row["reason"]
 
+    codex_collection = (status.get("collection") or {}).get("codex") or {}
     for ref, choices in candidates.items():
         if ref in conflicts:
             pools[ref].update(mapping_source="conflict", reason="conflicting_pool_binding")
@@ -199,6 +200,8 @@ def project(data, roster, declarations, agent=None):
                 pools[ref]["windows"] = latest[0]
                 if pools[ref]["reason"] == "no_observation":
                     pools[ref]["reason"] = None
+        elif pools[ref]["provider"] == "codex" and codex_collection.get("failure_reason") == "executable_pin_unavailable":
+            pools[ref]["reason"] = "executable_pin_unavailable"
     if agent:
         lanes = [row for row in lanes if row["lane"] == agent]
         pools = {ref: pool for ref, pool in pools.items() if agent in pool["lanes"]}

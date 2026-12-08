@@ -540,11 +540,25 @@ def collect_claude(payload: dict, *, pool_binder=None, pool_clock=None) -> dict:
                       for k in ('total_input_tokens', 'total_output_tokens')}}, pool_binder, clock=pool_clock)
 
 
-def save_observation(path: Path, observation: dict) -> None:
+def save_observation(path: Path, observation: dict, *, poll_token: str | None = None) -> None:
     """Atomic bounded history; a failed collector records unknown, not stale success."""
     with sqlite3.connect(path, timeout=5) as db:
         db.execute('CREATE TABLE IF NOT EXISTS observations '
                    '(sequence INTEGER PRIMARY KEY, provider TEXT NOT NULL, data TEXT NOT NULL)')
+        if poll_token or observation.get('failure_reason') == 'executable_pin_unavailable':
+            db.execute('BEGIN IMMEDIATE')
+            if poll_token:
+                active = db.execute('SELECT token FROM poll_budget WHERE id=1').fetchone()
+                if active != (poll_token,):
+                    raise InputError('scheduled observation superseded')
+            else:
+                # Retire an in-flight poll without resetting the provider's polling budget.
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='poll_budget'").fetchone():
+                    db.execute("UPDATE poll_budget SET token='' WHERE id=1")
+                prior = db.execute("SELECT data FROM observations WHERE provider='codex' "
+                                   "ORDER BY sequence DESC LIMIT 1").fetchone()
+                if prior and json.loads(prior[0]).get('failure_reason') == 'executable_pin_unavailable':
+                    return
         db.execute('INSERT INTO observations(provider,data) VALUES (?,?)',
                    (observation['provider'], json.dumps(observation, allow_nan=False)))
         db.execute('DELETE FROM observations WHERE sequence <= '
@@ -825,6 +839,8 @@ def status(path: Path, *, now: datetime | None = None) -> dict:
         provider_budget_seconds=300 if provider == 'codex' else None,
         freshness_ttl_seconds=300 if provider == 'codex' else None,
         queue_replay_allowed=False) for provider, row in newest.items()}
+    if newest.get('codex', {}).get('failure_reason') == 'executable_pin_unavailable':
+        collection['codex']['failure_reason'] = 'executable_pin_unavailable'
     for row in activity:
         if not isinstance(row, dict) or row.get('provider') != 'claude':
             raise InputError('invalid activity row')
@@ -941,6 +957,8 @@ def main(argv=None) -> int:
         except (InputError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
             print('WD native lifecycle observation unavailable', file=sys.stderr)
         return 0
+    missing_codex_pin = args.scheduled and args.provider == 'codex' and not args.codex_executable
+    poll_token = None
     try:
         if args.provider is None:
             raise InputError('provider required for collection')
@@ -949,7 +967,11 @@ def main(argv=None) -> int:
         if args.scheduled:
             if args.provider != 'codex':
                 raise InputError('scheduled Claude generation probes are not supported')
-            if reserve_poll(args.store) is None:
+            poll_token = reserve_poll(args.store)
+            if missing_codex_pin:
+                poll_token = None
+                raise InputError('scheduled Codex executable pin unavailable')
+            if poll_token is None:
                 print(json.dumps({'state': 'not_due', 'execution_allowed': False}))
                 return 0
         if args.provider == 'codex':
@@ -967,9 +989,14 @@ def main(argv=None) -> int:
                        'reason': 'collection_failed', 'account_pool': None,
                        'availability_state': exc.state if isinstance(exc, MetadataFailure) else 'unknown',
                        'execution_allowed': False}
+        if missing_codex_pin:
+            observation['failure_reason'] = 'executable_pin_unavailable'
         code = 2
     try:
-        save_observation(args.store, observation)
+        save_observation(args.store, observation, poll_token=poll_token)
+    except InputError:
+        print(json.dumps({'state': 'collection_superseded', 'execution_allowed': False}))
+        return 2
     except (sqlite3.Error, OSError):
         print(json.dumps({'state': 'unknown', 'reason': 'observation_store_unavailable',
                           'execution_allowed': False}))

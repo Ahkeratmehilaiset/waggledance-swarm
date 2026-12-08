@@ -255,8 +255,14 @@ foreach($kind in @('agy','grok')){
     & $manifest.python @arguments
     if($LASTEXITCODE -ne 0){$workerFailed=$true}
 }
-Assert-ObserverExecutable 'codex'
-& $manifest.python -E -s -S -B $collector --provider codex --codex-executable $manifest.codex --store $manifest.store --scheduled
+$arguments=@('-E','-s','-S','-B',$collector,'--provider','codex','--store',[string]$manifest.store,'--scheduled')
+try{
+    Assert-ObserverExecutable 'codex'
+    $arguments+=@('--codex-executable',[string]$manifest.codex)
+}catch{
+    [Console]::Error.WriteLine('Codex capacity executable pin unavailable. Verify the CLI before updating the observer.')
+}
+& $manifest.python @arguments
 if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
 if($workerFailed){exit 2}
 exit 0

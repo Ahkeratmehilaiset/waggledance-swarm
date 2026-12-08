@@ -1628,6 +1628,25 @@ function Format-WdCapacityFreshness {
     return ' ?fresh'
 }
 
+function Format-WdCapacityProfile {
+    param($Lane, [DateTime] $DocumentUtc)
+    $effective = Get-WdCapacityMember $Lane 'effective'
+    $model = Format-WdCapacityValue (Get-WdCapacityMember $effective 'model')
+    $effort = Format-WdCapacityValue (Get-WdCapacityMember $effective 'effort')
+    $fresh = Format-WdCapacityFreshness (Get-WdCapacityMember $effective 'freshness')
+    $current = "model=$model effort=$effort$fresh"
+    if ($model -cne '?' -or $effort -cne '?') { return $current }
+
+    $previous = Get-WdCapacityMember $Lane 'read_back'
+    if ((Get-WdCapacityMember $previous 'freshness') -cne 'stale') { return $current }
+    $stamp = ConvertTo-WdCapacityUtc (Get-WdCapacityMember $previous 'observed_at')
+    $model = Format-WdCapacityValue (Get-WdCapacityMember $previous 'model')
+    $effort = Format-WdCapacityValue (Get-WdCapacityMember $previous 'effort')
+    if ($null -eq $stamp -or $stamp -gt $DocumentUtc -or ($model -ceq '?' -and $effort -ceq '?')) { return $current }
+    $when = $stamp.ToString("yyyy-MM-dd HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+    return "last read STALE model=$model effort=$effort at $when | current=?"
+}
+
 function Get-WdConversationCapacityLines {
     # $Now = MinValue leaves ages out, so a plain stream reprints only when the content changes.
     param($Result, [DateTime] $Now = [DateTime]::MinValue)
@@ -1648,15 +1667,12 @@ function Get-WdConversationCapacityLines {
         $name = Format-WdCapacityValue (Get-WdCapacityMember $lane 'lane')
         $mapping = Format-WdCapacityValue (Get-WdCapacityMember $lane 'mapping_source')
         $pool = if ($mapping -ceq 'conflict') { 'CONFLICT' } else { Format-WdCapacityValue (Get-WdCapacityMember $lane 'pool_ref') }
-        $effective = Get-WdCapacityMember $lane 'effective'
-        $model = Format-WdCapacityValue (Get-WdCapacityMember $effective 'model')
-        $effort = Format-WdCapacityValue (Get-WdCapacityMember $effective 'effort')
-        $fresh = Format-WdCapacityFreshness (Get-WdCapacityMember $effective 'freshness')
+        $profileText = Format-WdCapacityProfile $lane $observed
         $auth = Format-WdCapacityValue (Get-WdCapacityMember $lane 'auth_state')
         $activity = Format-WdCapacityValue (Get-WdCapacityMember $lane 'activity_state')
         $color = if ($mapping -ceq 'conflict' -or $auth -ceq 'unauthenticated') { 'Yellow' } else { 'Gray' }
         $lines.Add([pscustomobject]@{ Color = $color
-            Text = "  $name pool=$pool model=$model effort=$effort$fresh auth=$auth $activity" })
+            Text = "  $name pool=$pool $profileText auth=$auth $activity" })
     }
     foreach ($pool in $pools) {
         $name = Format-WdCapacityValue (Get-WdCapacityMember $pool 'pool_ref')
@@ -1678,7 +1694,10 @@ function Get-WdConversationCapacityLines {
             if ($remaining -is [ValueType] -and -not ($remaining -is [bool]) -and [double]$remaining -le 15) { $low = $true }
             $parts.Add("$label used $used left $left reset $reset$freshness")
         }
-        $windows = if ($parts.Count) { $parts -join ' | ' } else { 'windows ?' }
+        $windows = if ($parts.Count) { $parts -join ' | ' }
+            elseif ((Get-WdCapacityMember $pool 'reason') -ceq 'executable_pin_unavailable') { 'windows ? (executable pin unavailable)' }
+            elseif ((Get-WdCapacityMember $pool 'reason') -ceq 'plan_read_failed') { 'windows ? (plan read failed)' }
+            else { 'windows ?' }
         $conflict = if ($mapping -ceq 'conflict') { ' CONFLICT' } else { '' }
         $color = if ($conflict -or $low) { 'Yellow' } elseif ($stale -or -not $parts.Count) { 'DarkGray' } else { 'Gray' }
         $lines.Add([pscustomobject]@{ Color = $color

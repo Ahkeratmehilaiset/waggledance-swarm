@@ -90,6 +90,39 @@ def test_fixture_is_a_valid_lane_view_when_the_schema_has_landed():
     jsonschema.validate(document(), json.loads(LANE_VIEW_SCHEMA.read_text(encoding="utf-8")))
 
 
+def test_current_and_last_observed_lane_profiles_are_labeled_separately(runtime):
+    doc = document()
+    tools = next(row for row in doc["lanes"] if row["lane"] == "codex-tools-1")
+    tools["effective"] = profile()
+    tools["read_back"] = dict(profile("gpt-6.2-sol", "high", "stale"),
+                              observed_at="2026-12-06T01:00:59Z", source="native_session:codex")
+    fable = next(row for row in doc["lanes"] if row["lane"] == "fable-5")
+    fable["effective"] = profile()
+    fable["read_back"] = dict(profile("claude-opus-5-5", None, "stale"),
+                              observed_at="2026-12-07T03:20:35Z", source="native_session:claude")
+    lead = doc["lanes"][0]
+    lead["read_back"] = tools["read_back"]
+    lines = capacity_lines(runtime, write_document(runtime, doc), now=NOW)
+    text = {row["text"].strip().split()[0]: row["text"] for row in lines}
+    assert "current=?" in text["codex-tools-1"]
+    assert "last read STALE model=gpt-6.2-sol effort=high at 2026-12-06 01:00:59Z" in text["codex-tools-1"]
+    assert "last read STALE model=claude-opus-5-5 effort=? at 2026-12-07 03:20:35Z" in text["fable-5"]
+    assert "last read" not in text["codex-lead-1"]
+    assert "last read" not in text["grok-build-1"]
+
+
+def test_pool_shows_collection_failures_when_window_evidence_is_missing(runtime):
+    doc = document()
+    codex = doc["pools"][0]
+    codex.update(windows=[], reason="executable_pin_unavailable")
+    doc["pools"][3].update(windows=[], reason="plan_read_failed")
+    lines = capacity_lines(runtime, write_document(runtime, doc), now=NOW)
+    text = next(row["text"] for row in lines if row["text"].strip().startswith("codex-account-1 "))
+    assert "windows ? (executable pin unavailable)" in text
+    grok = next(row["text"] for row in lines if row["text"].strip().startswith("grok-account-1 "))
+    assert "windows ? (plan read failed)" in grok
+
+
 def test_seven_lanes_and_four_pools_with_unknown_stale_and_conflict_marked(runtime):
     path = write_document(runtime, document())
     lines = capacity_lines(runtime, path, now=NOW)

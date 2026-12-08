@@ -64,6 +64,38 @@ def test_missing_or_unbound_and_old_or_future_profiles():
     assert result["pools"][0]["windows"] == []
 
 
+def test_old_profile_explains_unknown_effective_despite_fresh_shared_quota():
+    # An idle lane retains its own dated profile while its pool can have newer observations.
+    tools = summary("codex-tools-1", stamp=NOW)
+    row, = view(dict(tools, profile_observed_at=PAST), lane="codex-tools-1")["lanes"]
+    assert row["read_back"]["observed_at"] == PAST and row["read_back"]["freshness"] == "stale"
+    assert row["read_back"]["model"] == "observed-model" and row["read_back"]["effort"] == "high"
+    assert row["effective"]["model"] is None and row["effective"]["effort"] is None
+    assert row["effective"]["freshness"] == "unknown"
+    assert row["effective"]["reason"] == "stale_read_back"
+
+
+def test_scheduled_codex_pin_failure_only_explains_pools_without_evidence(tmp_path):
+    store = tmp_path / "observer.sqlite"
+    collector.save_observation(store, dict(provider="codex", reason="collection_failed",
+                                           failure_reason="executable_pin_unavailable", observed_at=NOW))
+    status = collector.status(store, now=datetime.fromisoformat(NOW))
+    assert status["collection"]["codex"]["failure_reason"] == "executable_pin_unavailable"
+
+    def pools_for(*rows):
+        doc = project(dict(status=status, summaries=rows), ROSTER, POOLS)
+        VALIDATOR.validate(doc)
+        return {pool["provider"]: pool for pool in doc["pools"]}
+
+    missing = pools_for()
+    assert missing["codex"]["reason"] == "executable_pin_unavailable" and not missing["codex"]["windows"]
+    assert missing["claude"]["reason"] == "no_observation"
+    independent = pools_for(summary())["codex"]
+    assert independent["reason"] is None and independent["windows"][0]["remaining_percent"] == 75
+    conflict = pools_for(summary(), summary("codex-tools-1", used=90))["codex"]
+    assert conflict["reason"] == "conflicting_observations" and not conflict["windows"]
+
+
 def test_newer_future_observation_cannot_hide_actual_observation():
     result = view(summary(), summary("codex-tools-1", 99, FUTURE), lane="codex-lead-1")
     assert result["pools"][0]["windows"][0]["remaining_percent"] == 75

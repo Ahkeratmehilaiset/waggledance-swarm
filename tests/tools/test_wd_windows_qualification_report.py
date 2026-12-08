@@ -100,7 +100,7 @@ def test_baseline_diff_separates_new_known_changed_fixed_and_not_run():
     assert report["baseline"] == "comparable" and report["baseline_head"] == "main-head"
     assert report["classes"] == {
         "new": [COLLECTION[7]], "known": [COLLECTION[3]], "changed": [COLLECTION[12]],
-        "fixed": [COLLECTION[5]], "not_run": [gone], "unclassified": [],
+        "fixed": [COLLECTION[5]], "not_run": [gone], "baseline_unverified": [], "unclassified": [],
     }
     text = format_text(report)
     assert f"NEW ERROR {COLLECTION[7]} [setup]" in text
@@ -110,6 +110,55 @@ def test_baseline_diff_separates_new_known_changed_fixed_and_not_run():
     # Known failures never turn a red run green.
     known_only = build_report(hook_text=hook_text([FAILED_A3]), collection_text=COLLECT_TEXT, baseline=base)
     assert known_only["classes"]["new"] == [] and exit_status(known_only) == 1
+
+
+def test_baseline_only_failure_needs_proof_of_full_execution():
+    # Lead reproduction 5658d244 case 1: an interrupted summary-only run reported the old failure fixed.
+    base = baseline_from([FAILED_A3])
+    interrupted = hook_text([], exit_code=2)
+    for collection in (None, COLLECT_TEXT):
+        report = build_report(hook_text=interrupted, collection_text=collection, baseline=base)
+        assert report["baseline"] == "comparable"
+        assert report["classes"]["fixed"] == [] and report["classes"]["not_run"] == []
+        assert report["classes"]["baseline_unverified"] == [COLLECTION[3]]
+        assert f"BASELINE UNVERIFIED {COLLECTION[3]}" in format_text(report)
+        assert exit_status(report) == 1  # still a red run
+    # A normal finish without a collection cannot tell fixed from not run either.
+    report = build_report(hook_text=hook_text([], exit_code=0), baseline=base)
+    assert report["classes"]["baseline_unverified"] == [COLLECTION[3]] and report["classes"]["fixed"] == []
+    assert exit_status(report) == 0
+    # Other abnormal pytest exits are not full executions.
+    for code in (3, 4, 5):
+        report = build_report(hook_text=hook_text([], exit_code=code), collection_text=COLLECT_TEXT, baseline=base)
+        assert report["classes"]["baseline_unverified"] == [COLLECTION[3]]
+    # A normal finish with its collection proves it.
+    report = build_report(hook_text=hook_text([], exit_code=0), collection_text=COLLECT_TEXT, baseline=base)
+    assert report["classes"]["fixed"] == [COLLECTION[3]] and report["classes"]["baseline_unverified"] == []
+    # An interrupted run is never stored as a baseline.
+    with pytest.raises(ReportInputError):
+        baseline_from([FAILED_A3], exit_code=2)
+
+
+@pytest.mark.parametrize("missing", ["python", "executable", "allowed_roots", "blocked_roots", "all"])
+def test_missing_environment_identity_is_unknown_and_incomparable(missing):
+    # Lead reproduction 5658d244 case 2: two summaries without environment fields compared as comparable.
+    fields = list(ROOTS) if missing == "all" else [missing]
+    blank = {name: None for name in fields}
+    current = hook_text([FAILED_A3], **blank)
+    report = build_report(hook_text=current)
+    assert report["environment_sha256"] is None
+    with pytest.raises(ReportInputError):
+        build_baseline(report, head="h")
+    # Empty values count as missing too.
+    empty = {name: ([] if name.endswith("roots") else "") for name in fields}
+    assert build_report(hook_text=hook_text([FAILED_A3], **empty))["environment_sha256"] is None
+    # Against a stored baseline, and against a forged baseline whose identity is also absent.
+    for base in (baseline_from([FAILED_A3]),
+                 {"schema": report_tool.BASELINE_SCHEMA, "environment_sha256": None, "failures": {}}):
+        compared = build_report(hook_text=current, baseline=base)
+        assert compared["baseline"] == "incomparable"
+        assert compared["classes"]["unclassified"] == [COLLECTION[3]] and compared["classes"]["known"] == []
+        assert exit_status(compared) == 2
 
 
 def test_other_environment_is_incomparable_and_never_classified():

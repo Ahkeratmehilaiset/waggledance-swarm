@@ -18,9 +18,12 @@ adds a second letter for one test and can shift later positions.
 
 ``--baseline`` compares with an earlier complete run of the same environment
 (same interpreter, version and hook roots; the account shows only through its
-roots and is kept as a hash). A different environment is ``incomparable``: the
-failures are still listed, never classified as new or known. ``--write-baseline``
-stores a complete run as the baseline. Paths in refusal rows are redacted below
+roots and is kept as a hash). A different or unknown environment (any identity
+field missing on either side) is ``incomparable``: the failures are still listed,
+never classified as new or known. A baseline failure absent now counts as
+``fixed`` or ``not_run`` only when pytest finished normally (exit 0 or 1) and a
+collection of the same run is given; otherwise it stays ``baseline_unverified``.
+``--write-baseline`` stores a complete, normally finished run as the baseline. Paths in refusal rows are redacted below
 ``C:\\Users\\<profile>``.
 
 Exit status keeps the run's meaning: 0 only for a complete run whose pytest exit
@@ -46,6 +49,9 @@ PROGRESS = re.compile(r"^([.FEsxX]+)\s+\[\s*(\d{1,3})%\]\s*$")
 PARTIAL = re.compile(r"^([.FEsxX]+)\s*$")
 PROFILE = re.compile(r"^([a-z]:\\users\\)[^\\]+", re.IGNORECASE)
 FAIL_LETTERS = {"F": "failed", "E": "error"}
+# pytest exit codes after which every collected test ran: 0 all passed, 1 some failed.
+# 2 interrupted, 3 internal error, 4 usage error and 5 nothing collected are not full executions.
+FULL_EXECUTION_EXITS = frozenset({0, 1})
 
 
 class ReportInputError(ValueError):
@@ -112,17 +118,29 @@ def parse_hook_report(text: str) -> dict[str, Any]:
     if summary is not None:
         if type(summary.get("exit")) is int:
             pytest_exit = summary["exit"]
-        fingerprint = {
-            "python": summary.get("python"),
-            "executable": str(summary.get("executable", "")).lower(),
-            "allowed_roots": sorted(str(r).lower() for r in summary.get("allowed_roots") or []),
-            "blocked_roots": sorted(str(r).lower() for r in summary.get("blocked_roots") or []),
-        }
-        environment = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
+        environment = environment_identity(summary)
     return {"complete": complete, "pytest_exit": pytest_exit, "environment_sha256": environment,
             "python": summary.get("python") if summary else None,
             "failures": {test: _outcome(info) for test, info in failures.items()},
             "refused_outside_failures": sorted(t for t, i in nodes.items() if i["refusals"] and t not in failures)}
+
+
+def _roots(value: Any) -> list[str] | None:
+    if not isinstance(value, list) or not value or not all(isinstance(r, str) and r for r in value):
+        return None
+    return sorted(r.lower() for r in value)
+
+
+def environment_identity(summary: dict[str, Any]) -> str | None:
+    """Hash of interpreter, version and hook roots; None (unknown) when any part is missing or malformed."""
+    python, executable = summary.get("python"), summary.get("executable")
+    allowed, blocked = _roots(summary.get("allowed_roots")), _roots(summary.get("blocked_roots"))
+    if not (isinstance(python, str) and python and isinstance(executable, str) and executable
+            and allowed is not None and blocked is not None):
+        return None
+    fingerprint = {"python": python, "executable": executable.lower(), "allowed_roots": allowed,
+                   "blocked_roots": blocked}
+    return hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
 
 
 def _outcome(info: dict[str, Any]) -> dict[str, Any]:
@@ -177,7 +195,8 @@ def map_progress(progress: dict[str, Any], collection: list[str]) -> dict[str, A
 def _environment_label(current: str | None, baseline: dict[str, Any] | None) -> str:
     if baseline is None:
         return "none"
-    if current is None or baseline.get("environment_sha256") != current:
+    known = baseline.get("environment_sha256")
+    if current is None or not isinstance(known, str) or not known or known != current:
         return "incomparable"
     return "comparable"
 
@@ -208,10 +227,13 @@ def build_report(*, hook_text: str | None = None, stdout_text: str | None = None
 
     duplicates = sorted(t for t, n in Counter(collection or []).items() if n > 1)
     classes: dict[str, list[str]] = {"new": [], "known": [], "changed": [], "fixed": [], "not_run": [],
-                                     "unclassified": []}
+                                     "baseline_unverified": [], "unclassified": []}
+    # A baseline failure absent now is fixed or not run only with proof the whole selection executed:
+    # pytest finished normally (exit 0 or 1) and a collection of the same run says whether the test was there.
+    executed = complete and hook["pytest_exit"] in FULL_EXECUTION_EXITS and collection is not None
     if env_label == "comparable" and complete:
         known = baseline["failures"]
-        collected = set(collection) if collection is not None else None
+        collected = set(collection) if collection is not None else set()
         for test, info in failures.items():
             if test not in known:
                 classes["new"].append(test)
@@ -221,7 +243,10 @@ def build_report(*, hook_text: str | None = None, stdout_text: str | None = None
                 classes["known"].append(test)
         for test in known:
             if test not in failures:
-                classes["not_run" if collected is not None and test not in collected else "fixed"].append(test)
+                if not executed:
+                    classes["baseline_unverified"].append(test)
+                else:
+                    classes["not_run" if test not in collected else "fixed"].append(test)
     else:
         classes["unclassified"] = list(failures)
     for value in classes.values():
@@ -248,7 +273,9 @@ def build_report(*, hook_text: str | None = None, stdout_text: str | None = None
 
 def build_baseline(report: dict[str, Any], *, head: str | None) -> dict[str, Any]:
     if not report["complete"] or report["source"] != "hook" or report["environment_sha256"] is None:
-        raise ReportInputError("a baseline needs a complete run with its hook report")
+        raise ReportInputError("a baseline needs a complete run with its hook report and a known environment")
+    if report["pytest_exit"] not in FULL_EXECUTION_EXITS:
+        raise ReportInputError("a baseline needs a run that pytest finished normally (exit 0 or 1)")
     return {"schema": BASELINE_SCHEMA, "head": head, "environment_sha256": report["environment_sha256"],
             "pytest_exit": report["pytest_exit"], "failures": report["failures"]}
 
@@ -278,7 +305,7 @@ def format_text(report: dict[str, Any], *, limit: int = 200) -> str:
         if info["refusals"]:
             text += " refused " + "; ".join(info["refusals"])
         lines.append(text)
-    for name in ("fixed", "not_run"):
+    for name in ("fixed", "not_run", "baseline_unverified"):
         lines.extend(f"{name.upper().replace('_', ' ')} {test}" for test in report["classes"][name])
     if len(lines) > limit + 1:
         lines = lines[:limit + 1] + [f"... {len(lines) - limit - 1} more lines in the JSON report"]

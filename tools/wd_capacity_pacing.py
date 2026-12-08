@@ -840,19 +840,35 @@ def _format_observation_age(age_seconds: float | None) -> str | None:
     return format_reset_countdown(age_seconds)
 
 
+def _saved_stamp(snapshot_at: datetime, raw: Any) -> str | None:
+    """A window stamp as UTC text, or None when absent, invalid or after the snapshot."""
+    stamp = None if raw is None else _utc(raw)
+    return None if stamp is None or stamp > snapshot_at else _format_utc(stamp)
+
+
 def _format_stale_evidence(item: dict[str, Any]) -> str:
-    """One stale-window note: last observed fill, when, and that current is unknown."""
+    """One note for a window without current fill: last fill, its time, and that current is unknown.
+
+    With a provider sample time the note says ``last seen ... at``. With only the
+    time the observer received the reading it says ``last received ... at`` and that
+    the provider sample time is unknown; with neither, the snapshot bounds it (``by``).
+    """
     basis = item["observed_at_basis"]
+    provider_known = item.get("provider_observed_at") is not None
     if item["observed_at"] is None or basis == "unknown":
-        when = "at an unknown time"
+        verb, when = "last seen", "at an unknown time"
     elif basis == "snapshot":
-        when = f"by {item['observed_at']}"
+        verb, when = "last seen", f"by {item['observed_at']}"
+    elif provider_known:
+        verb, when = "last seen", f"at {item['observed_at']}"
     else:
-        when = f"at {item['observed_at']}"
+        verb, when = "last received", f"at {item['observed_at']}"
     age = _format_observation_age(item["age_seconds"])
-    text = f"{item['window']} last seen {item['last_used_percent']:.1f}% used {when}"
+    text = f"{item['window']} {verb} {item['last_used_percent']:.1f}% used {when}"
     if age is not None:
         text += f" ({age} ago)"
+    if not provider_known:
+        text += ", provider sample time unknown"
     if item["reset_passed"]:
         text += ", window reset since"
     return text + ", current unknown"
@@ -977,6 +993,10 @@ def _summarize_lane_view_window(
         "observed_at_basis": observed_at_basis,
         "observation_age_seconds": (
             None if observed_at_dt is None else round((now_utc - observed_at_dt).total_seconds(), 1)
+        ),
+        "received_at": None if observed_at_dt is None else _saved_stamp(snapshot_at, window.get("received_at")),
+        "provider_observed_at": (
+            None if observed_at_dt is None else _saved_stamp(snapshot_at, window.get("provider_observed_at"))
         ),
     }
 
@@ -1228,22 +1248,30 @@ def summarize_lane_view_fill_reset(
         if lane_reason is None and limiting is not None and limiting["reason"] is not None:
             lane_reason = limiting["reason"]
 
-        # Last observed fill of expired windows, only from this lane's own pool.
+        # Last fill of windows without a current reading (stale, or of unknown
+        # freshness with a dated reading), only from this lane's own pool.
         # Historical evidence: it never fills used_percent or the current status.
         stale_evidence = sorted(
             (
                 {
                     "window": w["name"],
+                    "freshness": w["freshness"],
                     "last_used_percent": w["used_percent"],
                     "last_remaining_percent": w["remaining_percent"],
                     "observed_at": w["observed_at"],
                     "observed_at_basis": w["observed_at_basis"],
+                    "received_at": w["received_at"],
+                    "provider_observed_at": w["provider_observed_at"],
                     "age_seconds": w["observation_age_seconds"],
                     "reset_passed": w["reset_countdown"] == "reset_due",
                     "current_quota": "unknown",
                 }
                 for w in windows
-                if w["fill_status"] == "stale" and w["used_percent"] is not None
+                if w["used_percent"] is not None
+                and (
+                    w["fill_status"] == "stale"
+                    or (w["fill_status"] == "unknown" and w["observed_at"] is not None)
+                )
             ),
             key=lambda item: (-item["last_used_percent"], item["window"]),
         )

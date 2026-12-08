@@ -920,14 +920,18 @@ def test_stale_window_note_shows_last_observation_and_keeps_current_quota_unknow
     assert lane["fill_status"] == "stale"
     assert lane["used_percent"] is None and lane["remaining_percent"] is None
     assert lane["stale_evidence"] == [
-        {"window": "seven_day", "last_used_percent": 76.0, "last_remaining_percent": 24.0,
-         "observed_at": "2026-09-27T11:59:00Z", "observed_at_basis": "window", "age_seconds": 660.0,
+        {"window": "seven_day", "freshness": "stale", "last_used_percent": 76.0, "last_remaining_percent": 24.0,
+         "observed_at": "2026-09-27T11:59:00Z", "observed_at_basis": "window",
+         "received_at": "2026-09-27T11:59:00Z", "provider_observed_at": None, "age_seconds": 660.0,
          "reset_passed": False, "current_quota": "unknown"},
-        {"window": "five_hour", "last_used_percent": 15.0, "last_remaining_percent": 85.0,
-         "observed_at": "2026-09-27T11:57:00Z", "observed_at_basis": "window", "age_seconds": 780.0,
-         "reset_passed": False, "current_quota": "unknown"},
+        {"window": "five_hour", "freshness": "stale", "last_used_percent": 15.0, "last_remaining_percent": 85.0,
+         "observed_at": "2026-09-27T11:57:00Z", "observed_at_basis": "window",
+         "received_at": "2026-09-27T11:58:00Z", "provider_observed_at": "2026-09-27T11:57:00Z",
+         "age_seconds": 780.0, "reset_passed": False, "current_quota": "unknown"},
     ]
-    note = "seven_day last seen 76.0% used at 2026-09-27T11:59:00Z (11m ago), current unknown"
+    # Only a receipt time: the note says received, and that the provider sample time is unknown.
+    note = ("seven_day last received 76.0% used at 2026-09-27T11:59:00Z (11m ago), "
+            "provider sample time unknown, current unknown")
     assert note in lane["summary_line"]
     assert "five_hour last seen 15.0% used at 2026-09-27T11:57:00Z (13m ago), current unknown" in lane["summary_line"]
 
@@ -964,7 +968,8 @@ def test_stale_note_marks_snapshot_bound_time_and_a_passed_reset():
     summary = pacing.summarize_lane_view_fill_reset(view, now=NOW + timedelta(minutes=6))
     lane = next(row for row in summary["lanes"] if row["lane"] == "fable-5")
     assert {item["observed_at_basis"] for item in lane["stale_evidence"]} == {"snapshot"}
-    assert "seven_day last seen 76.0% used by 2026-09-27T12:00:00Z (6m ago), current unknown" in lane["summary_line"]
+    assert ("seven_day last seen 76.0% used by 2026-09-27T12:00:00Z (6m ago), provider sample time unknown, "
+            "current unknown") in lane["summary_line"]
 
     # A window whose reset has passed is stale history; a fresh window stays current.
     _claude_windows(view)["five_hour"]["resets_at_utc"] = _iso(NOW - timedelta(minutes=1))
@@ -974,8 +979,8 @@ def test_stale_note_marks_snapshot_bound_time_and_a_passed_reset():
     assert [item["window"] for item in lane["stale_evidence"]] == ["five_hour"]
     assert lane["stale_evidence"][0]["reset_passed"] is True
     assert lane["stale_evidence"][0]["age_seconds"] == 0.0
-    assert ("five_hour last seen 15.0% used by 2026-09-27T12:00:00Z (<1m ago), window reset since, "
-            "current unknown") in lane["summary_line"]
+    assert ("five_hour last seen 15.0% used by 2026-09-27T12:00:00Z (<1m ago), provider sample time unknown, "
+            "window reset since, current unknown") in lane["summary_line"]
 
 
 def test_stale_note_needs_a_stale_percentage_and_a_mapped_lane():
@@ -1024,3 +1029,71 @@ def test_stale_note_needs_a_stale_percentage_and_a_mapped_lane():
     for row in summary["lanes"]:
         assert row["stale_evidence"] == [] and "last seen" not in row["summary_line"]
     assert "last seen" not in pacing.format_fill_reset_table(summary)
+
+
+def _received_only_claude_view(received, *, week_reset):
+    # Installed lane-view shape for a Claude reading of unverified age: receipt time only,
+    # no provider sample time, freshness unknown (wd_capacity_lane_view.native_windows).
+    view = _seven_lane_view(NOW)
+    for name, window in _claude_windows(view).items():
+        window.update(freshness="unknown", state="unknown", reason="quota_age_unverified_or_stale",
+                      received_at=_iso(received), provider_observed_at=None, source="claude:statusline")
+    week = _claude_windows(view)["seven_day"]
+    week.update(used_percent=78.0, remaining_percent=22.0, resets_at_utc=_iso(week_reset))
+    return view
+
+
+def test_unknown_freshness_window_shows_last_received_value_and_keeps_quota_unknown():
+    received = NOW - timedelta(hours=2, minutes=5)
+    view = _received_only_claude_view(received, week_reset=NOW + timedelta(days=3))
+    summary = pacing.summarize_lane_view_fill_reset(view, now=NOW)
+    lane = next(row for row in summary["lanes"] if row["lane"] == "fable-5")
+
+    # Current quota, pacing and allocation inputs stay unknown.
+    assert lane["fill_status"] == "unknown"
+    assert lane["used_percent"] is None and lane["remaining_percent"] is None
+    assert lane["limiting_window"] is None and lane["fill_pace_status"] == "unknown"
+    week = next(item for item in lane["stale_evidence"] if item["window"] == "seven_day")
+    assert week == {
+        "window": "seven_day", "freshness": "unknown", "last_used_percent": 78.0, "last_remaining_percent": 22.0,
+        "observed_at": _iso(received), "observed_at_basis": "window",
+        "received_at": _iso(received), "provider_observed_at": None, "age_seconds": 7500.0,
+        "reset_passed": False, "current_quota": "unknown",
+    }
+    line = ("seven_day last received 78.0% used at 2026-09-27T09:55:00Z (2h 5m ago), "
+            "provider sample time unknown, current unknown")
+    assert line in lane["summary_line"]
+    # The unmeasured label stays, now next to the evidence.
+    assert "seven_day unknown" in lane["summary_line"]
+
+    table = pacing.format_fill_reset_table(summary)
+    lines = table.splitlines()
+    row = next(text for text in lines if text.startswith("fable-5 |"))
+    cells = dict(zip(lines[1].split(" | "), row.split(" | "), strict=True))
+    assert (cells["STATUS"], cells["USED"], cells["LEFT"], cells["PACE"]) == ("unknown", "?", "?", "unknown")
+    assert line in cells["NOTE"]
+    # Every lane of the shared Claude pool shows the same evidence; other pools show none of it.
+    for other in summary["lanes"]:
+        has = any(item["last_used_percent"] == 78.0 for item in other["stale_evidence"])
+        assert has is (other["pool_ref"] == "pool-claude"), other["lane"]
+
+
+def test_unknown_freshness_old_and_expired_readings_are_labeled():
+    received = NOW - timedelta(days=4, hours=1)
+    view = _received_only_claude_view(received, week_reset=NOW - timedelta(hours=5))
+    summary = pacing.summarize_lane_view_fill_reset(view, now=NOW)
+    lane = next(row for row in summary["lanes"] if row["lane"] == "fable-5")
+    assert lane["fill_status"] == "unknown" and lane["used_percent"] is None
+    week = next(item for item in lane["stale_evidence"] if item["window"] == "seven_day")
+    assert week["reset_passed"] is True and week["freshness"] == "unknown"
+    assert ("seven_day last received 78.0% used at 2026-09-23T11:00:00Z (4d 1h ago), provider sample time unknown, "
+            "window reset since, current unknown") in lane["summary_line"]
+
+    # With a provider sample time the note says when the provider sampled it.
+    for window in _claude_windows(view).values():
+        window["provider_observed_at"] = _iso(received - timedelta(minutes=1))
+    lane = next(row for row in pacing.summarize_lane_view_fill_reset(view, now=NOW)["lanes"]
+                if row["lane"] == "fable-5")
+    assert ("seven_day last seen 78.0% used at 2026-09-23T10:59:00Z (4d 1h ago), window reset since, "
+            "current unknown") in lane["summary_line"]
+    assert "provider sample time unknown" not in lane["summary_line"]

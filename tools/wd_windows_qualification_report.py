@@ -9,21 +9,26 @@ Read-only. Inputs are the artifacts a qualification run already leaves:
   so its summary row is the completion proof and the source of real node ids.
 * ``--stdout``: the ``pytest -q`` progress log (dots and letters only).
 * ``--collection``: ``pytest --collect-only -q`` output for the same head and arguments.
+* ``--node-results`` (optional): per-node results of the same run, either its
+  ``--junitxml`` file or a log of a run started with ``-rA``. The ``short test
+  summary info`` section of ``--stdout`` is read the same way when present.
 
 With a complete hook report every failure line names its node id. Without one
 (a run still going, or a lost report) the progress log is mapped onto the
 collection by index, but only when every progress percentage is consistent with
-the collection size; such lines are marked ``index`` because a teardown error
-adds a second letter for one test and can shift later positions.
+the collection size and no pytest-xdist marker is present; such lines are marked
+``index`` and never classified, because their order is an assumption (a teardown
+error adds a second letter, and a missing xdist banner does not prove a serial run).
 
 ``--baseline`` compares with an earlier complete run of the same environment
 (same interpreter, version and hook roots; the account shows only through its
 roots and is kept as a hash). A different or unknown environment (any identity
 field missing on either side) is ``incomparable``: the failures are still listed,
 never classified as new or known. A baseline failure absent now counts as
-``fixed`` only when this run's progress log shows a pass letter for that node
-(see ``pass_evidence``), and as ``not_run`` only when this run's collection does
-not list it; otherwise it stays ``baseline_unverified``.
+``fixed`` only with node-bound proof that this node passed in this run (a JUnit
+test case or a ``PASSED <node id>`` summary line; progress dots carry no node id
+and are never used, see ``pass_evidence``), and as ``not_run`` only when this
+run's collection does not list it; otherwise it stays ``baseline_unverified``.
 ``--write-baseline`` stores a complete, normally finished run as the baseline. Paths in refusal rows are redacted below
 ``C:\\Users\\<profile>``.
 
@@ -48,6 +53,10 @@ BASELINE_SCHEMA = "wd.windows-qualification-baseline.v1"
 MAX_INPUT_BYTES = 64 * 1024 * 1024
 PROGRESS = re.compile(r"^([.FEsxX]+)\s+\[\s*(\d{1,3})%\]\s*$")
 PARTIAL = re.compile(r"^([.FEsxX]+)\s*$")
+SECTION = re.compile(r"^=+ .* =+$")
+SUMMARY_LINE = re.compile(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS) (.+)$")
+# pytest-xdist prints these; its progress letters come in completion order, not collection order.
+PARALLEL = re.compile(r"^(bringing up nodes|created: \d+/\d+ workers?|\d+ workers? \[|\[gw\d+\])")
 PROFILE = re.compile(r"^([a-z]:\\users\\)[^\\]+", re.IGNORECASE)
 FAIL_LETTERS = {"F": "failed", "E": "error"}
 # pytest exit codes after which every collected test ran: 0 all passed, 1 some failed.
@@ -153,9 +162,10 @@ def _outcome(info: dict[str, Any]) -> dict[str, Any]:
 
 def parse_progress(text: str) -> dict[str, Any]:
     """Progress letters and percentages of a ``pytest -q`` log; a trailing line without a percentage is partial."""
-    lines, partial, final = [], "", None
+    lines, partial, final, parallel = [], "", None, False
     for raw in text.splitlines():
         line = raw.rstrip()
+        parallel |= bool(PARALLEL.match(line))
         match = PROGRESS.match(line)
         if match:
             if partial:
@@ -169,12 +179,19 @@ def parse_progress(text: str) -> dict[str, Any]:
         if re.match(r"^=*\s*\d+ (passed|failed|error|errors|skipped|deselected)", line.strip()) or re.search(
                 r"\b(passed|failed)\b.* in [\d.]+s", line):
             final = line.strip().strip("= ")
-    return {"lines": lines, "partial": partial, "final": final}
+    return {"lines": lines, "partial": partial, "final": final, "parallel": parallel}
 
 
 def map_progress(progress: dict[str, Any], collection: list[str]) -> dict[str, Any]:
-    """Map F and E letters onto collection node ids when every percentage fits the collection size."""
+    """Map F and E letters onto collection node ids when every percentage fits the collection size.
+
+    The order is an assumption that cannot be proven from the log (a missing xdist banner does not prove
+    a serial run), so mapped lines are only a listing for an incomplete run and are never classified or
+    used as pass evidence. A log with an xdist marker is not mapped at all.
+    """
     total = len(collection)
+    if progress["parallel"]:
+        return {"status": "parallel", "failures": {}, "seen": 0, "total": total}
     seen = 0
     for letters, percent in progress["lines"]:
         seen += len(letters)
@@ -193,35 +210,92 @@ def map_progress(progress: dict[str, Any], collection: list[str]) -> dict[str, A
     return {"status": "consistent", "failures": failures, "seen": len(letters), "total": total}
 
 
-def pass_evidence(progress: dict[str, Any] | None, collection: list[str] | None,
-                  failures: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Node ids the progress log shows as passed ('.'), the only positive per-node evidence of a recovery.
+def parse_summary_results(text: str) -> dict[str, set[str]]:
+    """Node-bound outcomes from the ``short test summary info`` section of a run started with ``-rA``.
 
-    Used only where it is unambiguous: the log must map consistently onto the collection, every position
-    up to the first E letter (a teardown error adds an extra E and shifts what follows), no F there may
-    fall on a node the hook report does not list, and no node the hook report lists as failed in setup or
-    call may show as passed. Skipped, xfail and xpass letters, positions after the run stopped (-x,
-    interrupt) and node ids collected twice are never evidence.
+    Only that section is read (captured test output appears in earlier sections), and only lines of the
+    form ``PASSED <node id>`` or ``FAILED|ERROR|XFAIL|XPASS <node id>[ - message]``. ``SKIPPED`` lines name
+    a file and line, not a node, and are ignored.
     """
-    if progress is None or collection is None:
-        return {"status": "unavailable", "passed": set(), "trusted_positions": 0}
-    mapping = map_progress(progress, collection)
-    if mapping["status"] != "consistent":
-        return {"status": "inconsistent", "passed": set(), "trusted_positions": 0}
-    letters = "".join(chunk for chunk, _ in progress["lines"]) + progress["partial"]
-    cutoff = letters.find("E")
-    cutoff = len(letters) if cutoff < 0 else cutoff
-    counts = Counter(collection)
-    passed = set()
-    for index in range(cutoff):
-        test, letter = collection[index], letters[index]
-        if letter == "F" and test not in failures:
-            return {"status": "contradicts_hook", "passed": set(), "trusted_positions": 0}
-        if letter == "." and set(failures.get(test, {}).get("phases", [])) & {"setup", "call", "collect"}:
-            return {"status": "contradicts_hook", "passed": set(), "trusted_positions": 0}
-        if letter == "." and counts[test] == 1:
-            passed.add(test)
-    return {"status": "consistent", "passed": passed, "trusted_positions": cutoff}
+    outcomes: dict[str, set[str]] = {}
+    inside = False
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if SECTION.match(line):
+            inside = "short test summary info" in line
+            continue
+        if not inside:
+            continue
+        match = SUMMARY_LINE.match(line)
+        if not match:
+            continue
+        word, rest = match.group(1), match.group(2)
+        node = rest if word == "PASSED" else rest.split(" - ", 1)[0]
+        if "::" in node:
+            outcomes.setdefault(node, set()).add(word.lower())
+    return outcomes
+
+
+def junit_key(node_id: str) -> tuple[str, str]:
+    """The (classname, name) pytest's junitxml writes for a node id (``mangle_test_address``, no prefix)."""
+    path, bracket, params = node_id.partition("[")
+    names = path.split("::")
+    names[0] = re.sub(r"\.py$", "", names[0].replace("/", "."))
+    names[-1] += bracket + params
+    return ".".join(names[:-1]), names[-1]
+
+
+def parse_junit_results(text: str, collection: list[str]) -> tuple[dict[str, set[str]], bool]:
+    """Node-bound outcomes from a ``--junitxml`` file, mapped back onto the collection.
+
+    Returns the outcomes and whether every test case mapped to exactly one collected node.
+    """
+    import xml.etree.ElementTree as ElementTree
+
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError as exc:
+        raise ReportInputError("node results are neither JUnit XML nor a pytest log") from exc
+    by_key: dict[tuple[str, str], list[str]] = {}
+    for node in collection:
+        by_key.setdefault(junit_key(node), []).append(node)
+    outcomes: dict[str, set[str]] = {}
+    mapped = True
+    for case in root.iter("testcase"):
+        nodes = by_key.get((case.get("classname", ""), case.get("name", "")), [])
+        if len(nodes) != 1:
+            mapped = False
+            continue
+        kinds = {child.tag for child in case} & {"failure", "error", "skipped"}
+        outcomes.setdefault(nodes[0], set()).update(kinds or {"passed"})
+    return outcomes, mapped
+
+
+def pass_evidence(sources: list[dict[str, set[str]]], collection: list[str] | None,
+                  failures: dict[str, dict[str, Any]], *, mapped: bool = True) -> dict[str, Any]:
+    """Node ids with node-bound proof of a pass in this run, the only evidence a baseline failure is fixed.
+
+    Progress dots are never used: they carry no node id, and under pytest-xdist their order is the order
+    tests finished, not the collection order. A node counts as passed only when every source that names
+    it says passed and nothing else. All evidence is void when a source names a node outside the
+    collection, when a JUnit test case maps to no or several collected nodes, or when a passed node is a
+    setup or call failure in the hook report: then the sources do not belong to this run.
+    """
+    if not sources:
+        return {"status": "unavailable", "passed": set()}
+    merged: dict[str, set[str]] = {}
+    for source in sources:
+        for node, kinds in source.items():
+            merged.setdefault(node, set()).update(kinds)
+    counts = Counter(collection or [])
+    if not mapped or (collection is not None and any(node not in counts for node in merged)):
+        return {"status": "contradicts_collection", "passed": set()}
+    passed = {node for node, kinds in merged.items() if kinds == {"passed"}}
+    if any(set(failures.get(node, {}).get("phases", [])) & {"setup", "call", "collect"} for node in passed):
+        return {"status": "contradicts_hook", "passed": set()}
+    if collection is not None:
+        passed = {node for node in passed if counts[node] == 1}
+    return {"status": "consistent", "passed": passed}
 
 
 def _environment_label(current: str | None, baseline: dict[str, Any] | None) -> str:
@@ -234,7 +308,8 @@ def _environment_label(current: str | None, baseline: dict[str, Any] | None) -> 
 
 
 def build_report(*, hook_text: str | None = None, stdout_text: str | None = None,
-                 collection_text: str | None = None, baseline: dict[str, Any] | None = None) -> dict[str, Any]:
+                 collection_text: str | None = None, baseline: dict[str, Any] | None = None,
+                 node_results_text: str | None = None) -> dict[str, Any]:
     if baseline is not None and (not isinstance(baseline, dict) or baseline.get("schema") != BASELINE_SCHEMA
                                  or not isinstance(baseline.get("failures"), dict)):
         raise ReportInputError("baseline is not a windows qualification baseline")
@@ -260,10 +335,23 @@ def build_report(*, hook_text: str | None = None, stdout_text: str | None = None
     duplicates = sorted(t for t, n in Counter(collection or []).items() if n > 1)
     classes: dict[str, list[str]] = {"new": [], "known": [], "changed": [], "fixed": [], "not_run": [],
                                      "baseline_unverified": [], "unclassified": []}
-    # A baseline failure absent now is fixed only with a pass letter for that node in this run's log, and
-    # not run only when this run's collection does not list it; anything else stays baseline_unverified.
-    # A normal pytest exit is not taken to mean every collected test ran (-x, -k, skips).
-    evidence = pass_evidence(progress, collection, failures) if complete else None
+    # A baseline failure absent now is fixed only with node-bound proof that this node passed in this run,
+    # and not run only when this run's collection does not list it; anything else stays
+    # baseline_unverified. Neither a normal exit nor progress dots say which nodes ran (-x, skips, xdist).
+    evidence = None
+    if complete:
+        sources, mapped = [], True
+        if stdout_text is not None:
+            sources.append(parse_summary_results(stdout_text))
+        if node_results_text is not None:
+            if node_results_text.lstrip().startswith("<"):
+                if collection is None:
+                    raise ReportInputError("JUnit node results need the run's collection to recover node ids")
+                junit, mapped = parse_junit_results(node_results_text, collection)
+                sources.append(junit)
+            else:
+                sources.append(parse_summary_results(node_results_text))
+        evidence = pass_evidence([s for s in sources if s], collection, failures, mapped=mapped)
     if env_label == "comparable" and complete:
         known = baseline["failures"]
         collected = set(collection) if collection is not None else set()
@@ -294,8 +382,7 @@ def build_report(*, hook_text: str | None = None, stdout_text: str | None = None
         "source": source,
         "index_mapping": None if mapping is None else {k: mapping[k] for k in ("status", "seen", "total")},
         "pass_evidence": None if evidence is None else {
-            "status": evidence["status"], "passed_nodes": len(evidence["passed"]),
-            "trusted_positions": evidence["trusted_positions"]},
+            "status": evidence["status"], "passed_nodes": len(evidence["passed"])},
         "final_line": progress["final"] if progress is not None else None,
         "environment_sha256": environment,
         "baseline": env_label,
@@ -360,6 +447,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hook-report", type=Path)
     parser.add_argument("--stdout", type=Path)
     parser.add_argument("--collection", type=Path)
+    parser.add_argument("--node-results", type=Path,
+                        help="per-node results of the same run: a --junitxml file or a pytest -rA log")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--write-baseline", type=Path)
     parser.add_argument("--head", help="head recorded in a written baseline")
@@ -373,6 +462,7 @@ def main(argv: list[str] | None = None) -> int:
             stdout_text=_read_text(args.stdout) if args.stdout else None,
             collection_text=_read_text(args.collection) if args.collection else None,
             baseline=baseline,
+            node_results_text=_read_text(args.node_results) if args.node_results else None,
         )
         if args.write_baseline:
             if args.write_baseline.exists():

@@ -8,11 +8,22 @@
     hook and material bytes, start pytest with redirected output, drain both
     pipes, then keep the historical exit rules.
 
-    While that child is alive, renew only the supplied claim id for the supplied
-    owner. Renewal rewrites that claim's heartbeat and expiry from its existing
-    lease_seconds. It does not change lease_seconds, does not write a session
-    heartbeat, and does not recreate a missing claim. A dead child, a recycled
-    pid, or a lost owner stops renewal. The pytest exit code is unchanged.
+    File pins are SHA-256 through .NET. They do not call Get-FileHash, so
+    powershell.exe can still pin the tuple when it inherited pwsh's PSModulePath.
+
+    The normal caller inherits its owner identity from AGENT_BRIDGE_OWNER_TOKEN
+    and the helper directory from WD_BRIDGE_BIN. An isolated fixture may pass
+    -OwnerToken, -BridgeBin and -RuntimeRoot. The token is not a command argument
+    of the normal caller.
+
+    While that child is alive, renew only the supplied claim id. The file is the
+    one Find-BridgeClaimFile returns; the shared helper has no single-claim
+    renew, and this runner does not call the every-claim keepalive. Renewal
+    rewrites that claim's heartbeat and expiry from its existing lease_seconds.
+    It does not change lease_seconds, does not write a session heartbeat, and
+    does not recreate a missing claim. A confirmed exit of this process is
+    child_exited. A recycled pid, or a process that disappeared without an exit,
+    is child_gone and is not renewed. The pytest exit code is unchanged.
 #>
 [CmdletBinding()]
 param(
@@ -23,7 +34,7 @@ param(
     [Parameter(Mandatory)] [string] $TupleFile,
     [Parameter(Mandatory)] [string] $ClaimTaskId,
     [Parameter(Mandatory)] [string] $OwnerSessionId,
-    [Parameter(Mandatory)] [string] $OwnerToken,
+    [string] $OwnerToken = '',
     [string] $RuntimeRoot = '',
     [string] $BridgeBin = '',
     [ValidateRange(1, 60)] [int] $RenewIntervalSeconds = 30
@@ -31,6 +42,23 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+function Get-WdSha256Hex {
+    param([Parameter(Mandatory)] [string] $LiteralPath)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = [System.IO.File]::Open(
+            $LiteralPath,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::ReadWrite)
+        return (([System.BitConverter]::ToString($sha.ComputeHash($stream))) -replace '-', '').ToLowerInvariant()
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+        $sha.Dispose()
+    }
+}
 
 $tuplePath = if ([IO.Path]::IsPathRooted($TupleFile)) {
     $TupleFile
@@ -51,12 +79,10 @@ if ((Test-Path -LiteralPath $metaPath) -or
     (Test-Path -LiteralPath ([string]$tuple.basetemp))) {
     throw 'Prior invocation requires reconciliation'
 }
-if ((Get-FileHash -LiteralPath ([string]$tuple.python) -Algorithm SHA256).Hash.ToLowerInvariant() -cne
-    [string]$tuple.python_sha256) {
+if ((Get-WdSha256Hex -LiteralPath ([string]$tuple.python)) -cne [string]$tuple.python_sha256) {
     throw 'Interpreter changed'
 }
-if ((Get-FileHash -LiteralPath ([string]$tuple.hook_path) -Algorithm SHA256).Hash.ToLowerInvariant() -cne
-    [string]$tuple.hook_sha256) {
+if ((Get-WdSha256Hex -LiteralPath ([string]$tuple.hook_path)) -cne [string]$tuple.hook_sha256) {
     throw 'D15 hook changed'
 }
 
@@ -67,7 +93,7 @@ foreach ($relative in @($tuple.material_files)) {
     $files += [ordered]@{
         relative = [string]$relative
         bytes    = (Get-Item -LiteralPath $materialPath).Length
-        sha256   = (Get-FileHash -LiteralPath $materialPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        sha256   = (Get-WdSha256Hex -LiteralPath $materialPath)
     }
 }
 foreach ($file in $files) {
@@ -82,10 +108,10 @@ if ($Phase -ceq 'FULL' -and ((@($tuple.test_paths) -join ',') -cne 'tests')) {
 
 if (-not $RuntimeRoot) { $RuntimeRoot = [string]$env:AGENT_BRIDGE_RUNTIME_ROOT }
 if (-not $RuntimeRoot) { throw 'RuntimeRoot is required' }
-if (-not $BridgeBin) {
-    $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-    $BridgeBin = Join-Path $repoRoot '.agent-bridge\bin'
-}
+if (-not $BridgeBin) { $BridgeBin = [string]$env:WD_BRIDGE_BIN }
+if (-not $BridgeBin) { throw 'WD_BRIDGE_BIN is required' }
+if (-not $OwnerToken) { $OwnerToken = [string]$env:AGENT_BRIDGE_OWNER_TOKEN }
+if (-not $OwnerToken) { throw 'Owner identity is required' }
 $heartbeat = Join-Path $BridgeBin 'ClaimLeaseHeartbeat.ps1'
 if (-not (Test-Path -LiteralPath $heartbeat -PathType Leaf)) {
     throw "ClaimLeaseHeartbeat.ps1 not found at $heartbeat"
@@ -96,20 +122,31 @@ $identity = [pscustomobject]@{
     owner_token_sha256 = (Get-BridgeSha256Hex -Value $OwnerToken)
 }
 
-function Test-WdSameChild {
+function Get-WdChildState {
+    <# alive, child_exited (this process ended), or child_gone (recycled or lost). #>
     param(
         [Parameter(Mandatory)] [System.Diagnostics.Process] $Child,
         [Parameter(Mandatory)] [datetime] $StartUtc
     )
-    if ($Child.HasExited) { return $false }
+    $exited = $false
+    try { $exited = [bool]$Child.HasExited } catch { $exited = $false }
+    if (-not $exited) {
+        try { $exited = [bool]$Child.WaitForExit(0) } catch { $exited = $false }
+    }
+    if ($exited) { return 'child_exited' }
     try {
         $live = Get-Process -Id $Child.Id -ErrorAction Stop
     } catch {
-        return $false
+        return 'child_gone'
     }
-    if ($live.HasExited) { return $false }
-    $seen = $live.StartTime.ToUniversalTime()
-    return ([Math]::Abs(($seen - $StartUtc).TotalSeconds) -le 1)
+    try {
+        if ($live.HasExited) { return 'child_exited' }
+        $seen = $live.StartTime.ToUniversalTime()
+    } catch {
+        return 'child_gone'
+    }
+    if ([Math]::Abs(($seen - $StartUtc).TotalSeconds) -gt 1) { return 'child_gone' }
+    return 'alive'
 }
 
 function Update-WdOneClaimLease {
@@ -123,19 +160,10 @@ function Update-WdOneClaimLease {
     )
     $claimsDir = Get-BridgeClaimsDir -Root $Root
     if (-not (Test-Path -LiteralPath $claimsDir -PathType Container)) { return 'missing' }
-    $matched = @()
-    foreach ($file in @(Get-ChildItem -LiteralPath $claimsDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
-        try {
-            $found = Get-Content -Raw -LiteralPath $file.FullName -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
-        } catch { continue }
-        if ($found.PSObject.Properties['task_id'] -and [string]$found.task_id -ceq $TaskId) {
-            $matched += $file.FullName
-        }
-    }
-    if ($matched.Count -eq 0) { return 'missing' }
-    if ($matched.Count -gt 1) { return 'ambiguous' }
-    $path = $matched[0]
-    if (-not (Test-WdSameChild -Child $Child -StartUtc $StartUtc)) { return 'child_gone' }
+    $path = Find-BridgeClaimFile -ClaimsDir $claimsDir -TaskId $TaskId
+    if (-not $path) { return 'missing' }
+    $state = Get-WdChildState -Child $Child -StartUtc $StartUtc
+    if ($state -ne 'alive') { return $state }
 
     try {
         $rootMutex = Enter-BridgeQueueRootMutex -Root $Root
@@ -157,9 +185,11 @@ function Update-WdOneClaimLease {
             try {
                 if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
                     $result = 'missing'
-                } elseif (-not (Test-WdSameChild -Child $Child -StartUtc $StartUtc)) {
-                    $result = 'child_gone'
                 } else {
+                    $lockedState = Get-WdChildState -Child $Child -StartUtc $StartUtc
+                    if ($lockedState -ne 'alive') {
+                        $result = $lockedState
+                    } else {
                     $claim = Get-Content -Raw -LiteralPath $path -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
                     if ([string]$claim.task_id -cne $TaskId) {
                         $result = 'missing'
@@ -196,6 +226,7 @@ function Update-WdOneClaimLease {
                                 Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
                             }
                         }
+                    }
                     }
                 }
             } finally {
@@ -252,8 +283,8 @@ try {
         runner_pid              = $PID
         child_pid               = $child.Id
         child_process_start_utc = $childStart.ToString('o')
-        runner_sha256           = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        tuple_sha256            = (Get-FileHash -LiteralPath $tuplePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        runner_sha256           = (Get-WdSha256Hex -LiteralPath $PSCommandPath)
+        tuple_sha256            = (Get-WdSha256Hex -LiteralPath $tuplePath)
         command                 = @($info.FileName, $info.Arguments)
         cwd                     = $repo
         tuple                   = $TupleFile
@@ -267,14 +298,15 @@ try {
     }
     [IO.File]::WriteAllText($runningPath, ($running | ConvertTo-Json -Depth 15), (New-Object Text.UTF8Encoding($false)))
 
-    $stopReasons = @('lost_ownership', 'missing', 'ambiguous', 'no_lease', 'child_gone')
+    $stopReasons = @('lost_ownership', 'missing', 'ambiguous', 'no_lease', 'child_gone', 'child_exited')
     $nextRenew = [datetime]::UtcNow
-    while (-not $child.HasExited) {
+    while ($true) {
+        $state = Get-WdChildState -Child $child -StartUtc $childStart
+        if ($state -ne 'alive') {
+            $renewStop = $state
+            break
+        }
         if ([datetime]::UtcNow -ge $nextRenew) {
-            if (-not (Test-WdSameChild -Child $child -StartUtc $childStart)) {
-                $renewStop = 'child_exited'
-                break
-            }
             $outcome = Update-WdOneClaimLease -Root $RuntimeRoot -TaskId $ClaimTaskId -Identity $identity `
                 -Child $child -StartUtc $childStart
             if ($outcome -eq 'renewed') {
@@ -286,10 +318,18 @@ try {
             }
             $nextRenew = [datetime]::UtcNow.AddSeconds($RenewIntervalSeconds)
         }
-        [void]$child.WaitForExit(250)
+        try {
+            [void]$child.WaitForExit(250)
+        } catch {
+            $failed = Get-WdChildState -Child $child -StartUtc $childStart
+            $renewStop = if ($failed -eq 'alive') { 'child_gone' } else { $failed }
+            break
+        }
     }
     if (-not $renewStop) { $renewStop = 'child_exited' }
-    if (-not $child.HasExited) { [void]$child.WaitForExit() }
+    $stillRunning = $true
+    try { $stillRunning = -not $child.HasExited } catch { $stillRunning = $false }
+    if ($stillRunning) { [void]$child.WaitForExit() }
     [void]$stdoutTask.GetAwaiter().GetResult()
     [void]$stderrTask.GetAwaiter().GetResult()
 } finally {

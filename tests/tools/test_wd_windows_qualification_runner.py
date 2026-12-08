@@ -5,7 +5,9 @@ The historical audit runner is not the subject of this file. A short fake
 executable stands in for pytest so the normal runner path can be checked
 without the suite: tuple pins, pipe draining, RED/GREEN exits, renewal of the
 supplied claim, refusal of a foreign owner, and sweep of that claim after the
-child has exited.
+child has exited. Pins go through .NET, so a pwsh PSModulePath cannot hide
+Get-FileHash. The owner identity and the helper directory are inherited, not
+command arguments, except where a fixture injects -BridgeBin or -RuntimeRoot.
 """
 from __future__ import annotations
 
@@ -144,22 +146,32 @@ def _tuple(tmp: Path, exe: Path, *, test_paths: list[str] | None = None, python_
     return path
 
 
-def _run(shell: str, tmp: Path, root: Path, exe: Path, phase: str, *, token: str = TOKEN,
+def _run(shell: str, tmp: Path, root: Path, exe: Path, phase: str, *, token: str | None = TOKEN,
          session: str = SESSION, test_paths: list[str] | None = None, python_sha: str | None = None,
-         extra_env: dict | None = None, interval: int = 1) -> subprocess.CompletedProcess[str]:
+         extra_env: dict | None = None, interval: int = 1, bridge_bin: str | None = str(BIN),
+         inherit_bridge: bool = False) -> subprocess.CompletedProcess[str]:
     tuple_path = _tuple(tmp, exe, test_paths=test_paths, python_sha=python_sha)
-    return _ps(shell, [
+    args = [
         "-File", str(RUNNER),
         "-Phase", phase,
         "-RunLabel", "SHORT",
         "-TupleFile", str(tuple_path),
         "-ClaimTaskId", TASK,
         "-OwnerSessionId", session,
-        "-OwnerToken", token,
         "-RuntimeRoot", str(root),
-        "-BridgeBin", str(BIN),
         "-RenewIntervalSeconds", str(interval),
-    ], _env(extra_env), timeout=60)
+    ]
+    pinned = dict(extra_env or {})
+    if token:
+        pinned["AGENT_BRIDGE_OWNER_TOKEN"] = token
+    if bridge_bin is not None:
+        args.extend(["-BridgeBin", bridge_bin])
+    elif inherit_bridge:
+        pinned["WD_BRIDGE_BIN"] = str(BIN)
+    assert "-OwnerToken" not in args
+    if token:
+        assert all(token not in arg for arg in args)
+    return _ps(shell, args, _env(pinned), timeout=90)
 
 
 def _sweep(shell: str, root: Path) -> subprocess.CompletedProcess[str]:
@@ -238,3 +250,81 @@ def test_red_exit_and_tuple_guards_keep_the_historical_contract(tmp_path: Path, 
     })
     assert changed.returncode != 0 and "Interpreter changed" in changed.stderr
     assert not (tmp_path / "bad-python" / "SHORT.running.json").exists()
+
+
+def test_powershell_pins_files_when_pwsh_hides_get_filehash(tmp_path: Path, fake_exe: Path) -> None:
+    powershell = shutil.which("powershell.exe")
+    pwsh = shutil.which("pwsh.exe")
+    if not powershell or not pwsh:
+        pytest.skip("needs both Windows PowerShell and pwsh")
+    module_path = subprocess.check_output(
+        [pwsh, "-NoProfile", "-Command", "Write-Output $env:PSModulePath"],
+        text=True, timeout=30,
+    ).strip()
+    probe = _ps("powershell.exe", ["-Command", "Get-Command Get-FileHash -ErrorAction Stop"],
+                _env({"PSModulePath": module_path}))
+    assert probe.returncode != 0 or "not recognized" in (probe.stdout + probe.stderr)
+    root = tmp_path / "bridge"
+    _claim(root)
+    result = _run("powershell.exe", tmp_path / "run", root, fake_exe, "FULL", extra_env={
+        "PSModulePath": module_path,
+        "WD_FAKE_SLEEP_MS": "1200",
+        "WD_FAKE_EXIT": "0",
+        "WD_FAKE_STDOUT": "hashed",
+    })
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "hashed" in result.stdout
+    meta = _load(tmp_path / "run" / "SHORT.json")
+    assert meta["exit_code"] == 0 and meta["renew_stop"] == "child_exited"
+    assert meta["material_files"][0]["sha256"]
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_an_exit_during_claim_lookup_is_child_exited(tmp_path: Path, shell: str, fake_exe: Path) -> None:
+    root = tmp_path / "bridge"
+    claim = _claim(root)
+    claims = claim.parent
+    for index in range(1200):
+        (claims / f"a{index:05d}.json").write_text('{"task_id":"other"}', encoding="utf-8")
+    result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", extra_env={
+        "WD_FAKE_SLEEP_MS": "600",
+        "WD_FAKE_EXIT": "0",
+        "WD_FAKE_STDOUT": "race",
+    })
+    assert result.returncode == 0, result.stdout + result.stderr
+    meta = _load(tmp_path / "run" / "SHORT.json")
+    assert meta["exit_code"] == 0 and meta["renew_stop"] == "child_exited"
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_inherited_bridge_bin_renews_without_a_token_argument(tmp_path: Path, shell: str, fake_exe: Path) -> None:
+    root = tmp_path / "bridge"
+    claim = _claim(root)
+    before = _load(claim)["last_heartbeat_utc"]
+    result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", bridge_bin=None, inherit_bridge=True, extra_env={
+        "WD_FAKE_SLEEP_MS": "1500",
+        "WD_FAKE_EXIT": "0",
+        "WD_FAKE_STDOUT": "inherited",
+    })
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _load(claim)["last_heartbeat_utc"] != before
+    meta = _load(tmp_path / "run" / "SHORT.json")
+    assert meta["renew_count"] >= 1 and meta["renew_stop"] == "child_exited"
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_missing_inherited_pins_stop_before_the_child(tmp_path: Path, shell: str, fake_exe: Path) -> None:
+    root = tmp_path / "bridge"
+    _claim(root)
+    missing_owner = _run(shell, tmp_path / "no-owner", root, fake_exe, "FULL", token=None, extra_env={
+        "WD_FAKE_SLEEP_MS": "0", "WD_FAKE_EXIT": "0",
+    })
+    assert missing_owner.returncode != 0
+    assert "Owner identity is required" in missing_owner.stderr
+    assert not (tmp_path / "no-owner" / "SHORT.running.json").exists()
+    missing_bin = _run(shell, tmp_path / "no-bin", root, fake_exe, "FULL", bridge_bin=None, extra_env={
+        "WD_FAKE_SLEEP_MS": "0", "WD_FAKE_EXIT": "0",
+    })
+    assert missing_bin.returncode != 0
+    assert "WD_BRIDGE_BIN is required" in missing_bin.stderr
+    assert not (tmp_path / "no-bin" / "SHORT.running.json").exists()

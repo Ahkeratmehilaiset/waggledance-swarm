@@ -121,8 +121,12 @@ jobs:
 
           def pytest_runtest_logreport(report):
               if _out is not None:
-                  _out.write(json.dumps({"nodeid": report.nodeid, "when": report.when,
-                                         "outcome": report.outcome}) + "\n")
+                  _out.write(json.dumps({
+                      "nodeid": report.nodeid,
+                      "when": report.when,
+                      "outcome": report.outcome,
+                      "subtest": type(report).__name__ == "SubtestReport",
+                  }) + "\n")
                   _out.flush()
 
 
@@ -231,8 +235,12 @@ jobs:
                   if not collected:
                       problems.append(label + ": empty collection")
                   runs = collections.defaultdict(list)  # node ID -> one phase list per execution
+                  subtests = collections.defaultdict(list)
                   for line in reports_file.read_text().splitlines():
                       entry = json.loads(line)
+                      if entry.get("subtest"):
+                          subtests[entry["nodeid"]].append((entry["when"], entry["outcome"]))
+                          continue
                       if entry["when"] == "setup" or not runs[entry["nodeid"]]:
                           runs[entry["nodeid"]].append([])
                       runs[entry["nodeid"]][-1].append((entry["when"], entry["outcome"]))
@@ -248,8 +256,12 @@ jobs:
                       extra = sorted((executed - collected).elements())
                       problems.append("%s: collected and executed differ (%d not run, %d not collected), e.g. %s %s"
                                       % (label, len(missing), len(extra), missing[:20], extra[:20]))
-                  # Compared: the full ordered (phase, outcome) sequence of every execution, with multiplicity.
-                  outcomes = {node: sorted(tuple(p) for p in items) for node, items in runs.items()}
+                  # Compared: the full ordered (phase, outcome) sequence of every execution, with multiplicity,
+                  # plus any pytest 9 SubtestReport outcomes for that node ID.
+                  outcomes = {
+                      node: (sorted(tuple(p) for p in items), sorted(subtests.get(node, [])))
+                      for node, items in runs.items()
+                  }
                   legs[(mode, scope)] = (collected, outcomes)
 
           for scope in SCOPES:

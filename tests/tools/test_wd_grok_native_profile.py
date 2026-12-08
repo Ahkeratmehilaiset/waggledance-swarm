@@ -60,10 +60,83 @@ def test_bounded_native_grok_usage_requires_exact_finished_turn(tmp_path, damage
         file.write_bytes(raw + b" " * (2 * 1024 * 1024) if damage == "oversize" else
                          raw[:-1] if damage == "partial" else raw)
     result = wd_grok_capacity.read_session_model(tmp_path, WORKTREE, ID, START.isoformat(), NOW)
+    evidence, reason = wd_grok_capacity.read_session_model_evidence(tmp_path, WORKTREE, ID, START.isoformat(), NOW)
+    assert evidence == result
+    assert reason == DAMAGE_REASONS[damage]
     if damage == "none":
         assert result == {"observed_model": MODEL, "profile_observed_at": data["turns"][0]["endedAt"]}
     else:
         assert result == {}
+        assert reason in wd_grok_capacity.SESSION_MODEL_REASONS
+
+
+DAMAGE_REASONS = {
+    "none": None,
+    "wrong_id": "evidence_invalid",
+    "ambiguous_turn": "evidence_invalid",
+    "mixed_models": "model_ambiguous",
+    "prelaunch": "completed_turn_absent",
+    "future": "evidence_invalid",
+    "no_turn": "completed_turn_absent",
+    "bad_time": "evidence_invalid",
+    "missing": "session_usage_absent",
+    "oversize": "evidence_invalid",
+    "partial": "evidence_invalid",
+    "duplicate_field": "evidence_invalid",
+    "no_model_call": "completed_turn_absent",
+}
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("turn_in_progress", "completed_turn_absent"),
+    ("turns_not_list", "evidence_invalid"),
+    ("model_not_in_usage", "evidence_invalid"),
+    ("negative_calls", "evidence_invalid"),
+    ("updated_missing", "evidence_invalid"),
+    ("session_folder_missing", "session_usage_absent"),
+    ("not_a_file", "evidence_invalid"),
+])
+def test_session_model_reason_separates_absent_ambiguous_and_invalid(tmp_path, change, reason):
+    file = workfile(tmp_path)
+    file.parent.mkdir(parents=True)
+    data = usage(NOW - timedelta(minutes=10))
+    turn = data["turns"][0]
+    if change == "turn_in_progress":
+        del turn["endedAt"]
+    elif change == "turns_not_list":
+        data["turns"] = {"1": turn}
+    elif change == "model_not_in_usage":
+        turn["modelUsage"] = {"other": {"modelCalls": 1}}
+    elif change == "negative_calls":
+        turn["modelUsage"][MODEL]["modelCalls"] = -1
+    elif change == "updated_missing":
+        del data["updatedAt"]
+    if change == "session_folder_missing":
+        file.parent.rmdir()
+    elif change == "not_a_file":
+        file.mkdir()
+    else:
+        file.write_text(json.dumps(data), encoding="utf-8")
+    assert wd_grok_capacity.read_session_model_evidence(
+        tmp_path, WORKTREE, ID, START.isoformat(), NOW) == ({}, reason)
+    assert wd_grok_capacity.read_session_model(tmp_path, WORKTREE, ID, START.isoformat(), NOW) == {}
+
+
+@pytest.mark.parametrize("session_id,worktree,started", [
+    (None, WORKTREE, START.isoformat()),
+    ("not-a-uuid", WORKTREE, START.isoformat()),
+    ("00000000-0000-0000-0000-000000000000", WORKTREE, START.isoformat()),
+    (ID.upper(), WORKTREE, START.isoformat()),
+    (ID, "relative\\grok-build-1", START.isoformat()),
+    (ID, WORKTREE, None),
+    (ID, WORKTREE, "unknown"),
+    (ID, WORKTREE, (NOW + timedelta(seconds=1)).isoformat()),
+])
+def test_session_model_reason_reports_an_absent_binding_before_any_read(tmp_path, session_id, worktree, started):
+    # No sessions folder exists: a binding failure must be reported before any file access.
+    assert wd_grok_capacity.read_session_model_evidence(
+        tmp_path, worktree, session_id, started, NOW) == ({}, "session_binding_absent")
+    assert not (tmp_path / "sessions").exists()
 
 
 def test_nil_native_id_cannot_identify_a_worker_session(tmp_path):

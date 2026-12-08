@@ -23,6 +23,13 @@ TOOLS = (
 
 
 def windows_python():
+    explicit = os.environ.get("WD_CAPACITY_TEST_PYTHON")
+    if explicit:
+        candidate = Path(explicit).resolve()
+        if candidate.name.lower() != "python.exe" or not (candidate.parent / "Lib/sqlite3/dbapi2.py").is_file():
+            pytest.fail("WD_CAPACITY_TEST_PYTHON must name python.exe in a standard Windows CPython layout")
+        return candidate
+
     candidates = [Path(sys.base_prefix) / "python.exe"]
     if "LOCALAPPDATA" in os.environ:
         candidates.extend(sorted((Path(os.environ["LOCALAPPDATA"]) / "Programs/Python").glob("Python3*/python.exe")))
@@ -101,6 +108,9 @@ def test_observer_works_after_upstream_replacement(runtime):
     env = dict(os.environ, PYTHONPATH=str(cwd), PYTHONHOME=str(root / "upstream"),
                PYTHONUSERBASE=str(cwd), PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
     cmd = [str(python), "-E", "-s", "-S", "-B"]
+    source_version = subprocess.check_output([str(windows_python()), "-I", "-S", "-B", "--version"], text=True, timeout=30)
+    private_version = subprocess.check_output(cmd + ["--version"], cwd=cwd, env=env, text=True, timeout=30)
+    assert private_version == source_version
     code = (
         "import sys, asyncio, sqlite3, json;"
         f"import {', '.join(TOOLS)};"

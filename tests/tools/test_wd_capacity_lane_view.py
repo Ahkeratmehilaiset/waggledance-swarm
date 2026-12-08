@@ -6,7 +6,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from tools import bridge_capacity_collector as collector
-from tools.wd_capacity_lane_view import project, roster_from
+from tools.wd_capacity_lane_view import project, read_worker_profiles, roster_from
 
 
 ROOT = Path(__file__).resolve().parents[2] / "ops/windows/reboot"
@@ -64,6 +64,28 @@ def test_missing_or_unbound_and_old_or_future_profiles():
     assert result["pools"][0]["windows"] == []
 
 
+def test_process_query_denial_explains_only_the_matching_unbound_lane():
+    tools_lane = "codex-tools-1"
+    denied = dict(summary(tools_lane, used=90), identity_state="unknown",
+                  reason="process_query_access_denied")
+    lead = summary(used=25)
+    result = view(lead, denied)
+    lanes = {row["lane"]: row for row in result["lanes"]}
+    tools = lanes[tools_lane]
+    assert tools["session_ref"] is None
+    for profile in (tools["read_back"], tools["effective"]):
+        assert profile["reason"] == "process_query_access_denied"
+        assert profile["model"] is None and profile["effort"] is None
+        assert profile["freshness"] == "unknown"
+    assert lanes["codex-lead-1"]["effective"]["model"] == lead["observed_model"]
+    window, = view(lead, denied, lane=tools_lane)["pools"][0]["windows"]
+    assert window["used_percent"] == 25
+
+    for unrelated in (dict(denied, reason="untrusted value"), dict(denied, provider="claude")):
+        row, = view(lead, unrelated, lane=tools_lane)["lanes"]
+        assert row["effective"]["reason"] == "no_observation"
+
+
 def test_old_profile_explains_unknown_effective_despite_fresh_shared_quota():
     # An idle lane retains its own dated profile while its pool can have newer observations.
     tools = summary("codex-tools-1", stamp=NOW)
@@ -73,6 +95,27 @@ def test_old_profile_explains_unknown_effective_despite_fresh_shared_quota():
     assert row["effective"]["model"] is None and row["effective"]["effort"] is None
     assert row["effective"]["freshness"] == "unknown"
     assert row["effective"]["reason"] == "stale_read_back"
+
+
+def test_grok_launch_uuid_without_usage_explains_unknown_profile(tmp_path, monkeypatch):
+    lane = "grok-build-1"
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    summary_row = dict(agent=lane, provider="grok", identity_state="observed_process_ancestry",
+                       native_pid=42, native_process_start_utc=PAST,
+                       native_thread_id="11111111-2222-3333-4444-555555555555")
+    data = {"status": {"observed_at": NOW}, "summaries": [summary_row]}
+    read_worker_profiles(data, ROSTER, lane)
+
+    result = view(summary_row, lane=lane)
+    row, = result["lanes"]
+    assert row["session_ref"] is None
+    for profile in (row["read_back"], row["effective"]):
+        assert profile["reason"] == "session_usage_absent"
+        assert profile["model"] is None and profile["effort"] is None
+        assert profile["source"] is None and profile["observed_at"] is None
+        assert profile["freshness"] == "unknown"
+    pool, = result["pools"]
+    assert pool["windows"] == [] and pool["reason"] == "no_observation"
 
 
 def test_scheduled_codex_pin_failure_only_explains_pools_without_evidence(tmp_path):

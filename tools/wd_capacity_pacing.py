@@ -804,6 +804,7 @@ def _summarize_lane_view_window(
     window: Any,
     *,
     now_utc: datetime,
+    snapshot_at: datetime,
     warning_used: float,
     critical_used: float,
     pace_band: float,
@@ -816,6 +817,19 @@ def _summarize_lane_view_window(
     state = _validate_optional_str(window.get("state"), field="window.state")
     reason = _validate_optional_str(window.get("reason"), field="window.reason")
     source = _validate_optional_str(window.get("source"), field="window.source")
+    if freshness == "fresh":
+        # Older lane views can omit window timestamps. The snapshot time is
+        # the latest possible observation in those files.
+        observed = snapshot_at
+        for field in ("received_at", "provider_observed_at"):
+            if window.get(field) is not None:
+                stamp = _utc(window[field])
+                if stamp is None or stamp > snapshot_at:
+                    freshness, reason = "unknown", "observation_time_unknown"
+                    break
+                observed = min(observed, stamp)
+        if freshness == "fresh" and now_utc - observed > timedelta(minutes=5):
+            freshness, reason = "stale", "observation_or_reset_expired"
 
     raw_duration = window.get("duration_minutes")
     if raw_duration is None:
@@ -1029,6 +1043,7 @@ def summarize_lane_view_fill_reset(
             _summarize_lane_view_window(
                 w,
                 now_utc=now_dt,
+                snapshot_at=observed_dt,
                 warning_used=float(warning_used_percent),
                 critical_used=float(critical_used_percent),
                 pace_band=float(pace_band_percent),
@@ -1246,7 +1261,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 with Path(args.lane_view).open("rb") as stream:
                     raw = stream.read(MAX_LANE_VIEW_BYTES + 1)
-            summary = summarize_lane_view_fill_reset(parse_lane_view_bytes(raw), now=args.now)
+            evaluation_time = datetime.now(timezone.utc) if args.now is None else args.now
+            summary = summarize_lane_view_fill_reset(parse_lane_view_bytes(raw), now=evaluation_time)
         except (OSError, ValueError) as exc:
             print(json.dumps({"schema": FILL_RESET_SCHEMA, "error": f"{exc.__class__.__name__}: unreadable lane view",
                               "execution_allowed": False, "authority": "none"}, sort_keys=True))

@@ -794,14 +794,35 @@ def test_summarize_lane_view_fail_closed_on_conflicts_stale_unmapped_and_invalid
         pacing.parse_lane_view_bytes(b'{"a":NaN}')
 
 
+def test_saved_view_expires_each_window_from_its_observation():
+    view = _seven_lane_view(NOW)
+    pool = next(pool for pool in view["pools"] if pool["provider"] == "claude")
+    five = pool["windows"][0]
+    five["received_at"] = NOW.isoformat()
+    five["provider_observed_at"] = (NOW - timedelta(seconds=1)).isoformat()
+    # The older format has no window timestamp. Its snapshot bounds freshness.
+    summary = pacing.summarize_lane_view_fill_reset(view, now=NOW + timedelta(minutes=5))
+    lane = next(row for row in summary["lanes"] if row["lane"] == "fable-5")
+    assert {w["name"]: w["freshness"] for w in lane["windows"]} == {
+        "five_hour": "stale", "seven_day": "fresh",
+    }
+    summary = pacing.summarize_lane_view_fill_reset(view, now=NOW + timedelta(seconds=301))
+    lane = next(row for row in summary["lanes"] if row["lane"] == "fable-5")
+    assert lane["fill_status"] == "stale"
+    assert lane["remaining_percent"] is None
+
+
 def test_cli_lane_view_mode_json_table_and_refusal(tmp_path, capsys):
     good = tmp_path / "lane_view.json"
-    good.write_text(json.dumps(_seven_lane_view(NOW)), encoding="utf-8")
+    prior = datetime.now(timezone.utc) - timedelta(hours=11)
+    good.write_text(json.dumps(_seven_lane_view(prior)), encoding="utf-8")
 
     assert main(["--lane-view", str(good), "--format", "json"]) == 0
     out_json = json.loads(capsys.readouterr().out)
     assert out_json["schema"] == pacing.FILL_RESET_SCHEMA
     assert out_json["execution_allowed"] is False
+    assert out_json["snapshot_age_seconds"] >= 11 * 3600 - 1
+    assert next(row for row in out_json["lanes"] if row["lane"] == "fable-5")["remaining_percent"] is None
 
     assert main(["--lane-view", str(good), "--format", "table"]) == 0
     out_table = capsys.readouterr().out

@@ -88,6 +88,21 @@ def test_install_retry_after_registration_failure_reuses_exact_release(tmp_path,
     shutil.copyfile(ROOT / 'ops/windows/reboot/Install-WdCapacityObserver.ps1', installer)
     for helper in ('Get-WdInstalledCapacity.ps1', 'WdCapacityPythonRuntime.ps1'):
         shutil.copyfile(ROOT / 'ops/windows/reboot' / helper, source / helper)
+    # This fixture repeatedly installs the same immutable CPython input.
+    # Reuse its plan while the installer still stages and verifies each release.
+    with (source / 'WdCapacityPythonRuntime.ps1').open('a', encoding='utf-8') as runtime_helper:
+        runtime_helper.write(r"""
+$buildRuntimePlan = ${function:Get-WdCapacityPythonRuntimePlan}
+function Get-WdCapacityPythonRuntimePlan {
+  param([string]$PythonExecutable)
+  if (-not $fixtureRuntimePlans.ContainsKey($PythonExecutable)) {
+    $fixtureRuntimePlans[$PythonExecutable] = & $buildRuntimePlan -PythonExecutable $PythonExecutable
+  }
+  $fixtureRuntimePlans[$PythonExecutable]
+}
+# The private Python self-check is exercised by test_wd_capacity_python_runtime.py.
+function Test-WdPythonBootstrap([string]$Directory) {}
+""")
     for relative in ('tools/bridge_capacity_advisor.py', 'tools/bridge_capacity_collector.py',
                      'tools/bridge_capacity_attribution.py', 'tools/bridge_model_qualification.py',
                      'tools/bridge_capacity_recovery.py', 'ops/windows/reboot/Invoke-WdCapacityObserver.ps1',
@@ -103,6 +118,7 @@ def test_install_retry_after_registration_failure_reuses_exact_release(tmp_path,
     harness.write_text(r'''
 param($Installer,$Python,$Root)
 $ErrorActionPreference='Stop'
+$fixtureRuntimePlans=@{}
 $global:wd_test_attempt=0
 $global:wd_test_starts=0
 $global:wd_test_task=$null

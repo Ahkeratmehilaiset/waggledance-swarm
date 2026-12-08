@@ -67,6 +67,10 @@ $bundleManifestAnchor = 'A' * 64
 $ExternalSessionsPath = $case.external_sessions
 $ExternalSessionsHash = 'b' * 64
 $launched = @()
+# Launcher state set before the dispatch loop; the paired wake and native
+# wake pin branches stay off, so only the terminal argument wiring is checked.
+$wdLimitedOwnsPublisher = $false
+$nativeWakePins = $null
 $wtPath = 'inert-fixture-wt.exe'
 & ([scriptblock]::Create($loops[0].Extent.Text)) 6>$null
 if ($script:captures.Count -ne 1) { throw 'Fixture did not capture one process' }

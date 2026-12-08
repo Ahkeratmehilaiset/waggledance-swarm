@@ -219,14 +219,55 @@ def test_progress_dots_never_prove_a_recovery_in_any_order(log):
 
 @pytest.mark.parametrize("inputs", [
     {"stdout_text": ORDER_RA},
-    {"stdout_text": ORDER_PARALLEL, "node_results_text": ORDER_JUNIT},
+    {"stdout_text": ORDER_RA, "node_results_text": ORDER_JUNIT},
     {"stdout_text": ORDER_PARALLEL, "node_results_text": ORDER_RA},
-], ids=["rA-log", "junit-with-xdist-log", "rA-node-results"])
+], ids=["rA-log", "rA-log-with-junit", "rA-node-results"])
 def test_node_bound_results_prove_only_the_node_that_passed(inputs):
     report = order_report(**inputs)
     assert report["pass_evidence"] == {"status": "consistent", "passed_nodes": 1}
     assert report["classes"]["fixed"] == ["test_order.py::test_fast_pass"]
     assert report["classes"]["baseline_unverified"] == ["test_order.py::test_slow_skip"]
+
+
+# Lead reproduction 6eb97e90: real pytest-xdist -n 2 -rA run of a pass, a skip and a non-strict XPASS.
+# Log and JUnit verbatim except the skip message path (shortened) and hostname/timestamp (removed).
+XPASS_NODES = ["test_results.py::test_pass", "test_results.py::test_skip", "test_results.py::test_xpass"]
+XPASS_COLLECT = "\n".join(XPASS_NODES) + "\n\n3 tests collected in 0.01s\n"
+XPASS_RUN = ("bringing up nodes...\nbringing up nodes...\n\n.sX" + " " * 70 + "[100%]\n"
+             + "=" * 35 + " PASSES " + "=" * 36 + "\n" + "=" * 35 + " XPASSES " + "=" * 35 + "\n"
+             + "=" * 27 + " short test summary info " + "=" * 27 + "\n"
+             "PASSED test_results.py::test_pass\nSKIPPED [1] test_results.py:5: fixture skip\n"
+             "XPASS test_results.py::test_xpass - fixture known\n1 passed, 1 skipped, 1 xpassed in 1.31s\n")
+XPASS_JUNIT = ('<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" '
+               'errors="0" failures="0" skipped="1" tests="3" time="1.317"><testcase classname="test_results" '
+               'name="test_skip" time="0.001"><skipped type="pytest.skip" message="fixture skip">'
+               'test_results.py:5: fixture skip</skipped></testcase><testcase classname="test_results" '
+               'name="test_pass" time="0.001" /><testcase classname="test_results" name="test_xpass" '
+               'time="0.001" /></testsuite></testsuites>')
+
+
+@pytest.mark.parametrize("inputs, fixed", [
+    ({"stdout_text": XPASS_RUN, "node_results_text": XPASS_JUNIT}, ["test_results.py::test_pass"]),
+    ({"node_results_text": XPASS_JUNIT}, []),
+    ({"stdout_text": XPASS_RUN}, ["test_results.py::test_pass"]),
+    ({"stdout_text": XPASS_RUN.split("=" * 35 + " PASSES")[0], "node_results_text": XPASS_JUNIT}, []),
+], ids=["both", "junit-only", "summary-only", "plain-log-with-junit"])
+def test_junit_pass_cannot_prove_a_recovery_alone_because_xpass_looks_the_same(inputs, fixed):
+    base = baseline_from([{"kind": "failed", "test": node, "when": "call"} for node in XPASS_NODES])
+    report = build_report(hook_text=hook_text([], exit_code=0), collection_text=XPASS_COLLECT, baseline=base,
+                          **inputs)
+    assert report["classes"]["fixed"] == fixed
+    assert report["classes"]["baseline_unverified"] == sorted(set(XPASS_NODES) - set(fixed))
+    assert "test_results.py::test_xpass" not in report["classes"]["fixed"]
+
+
+def test_junit_negative_results_still_disqualify_a_summary_pass():
+    base = baseline_from([{"kind": "failed", "test": "test_results.py::test_pass", "when": "call"}])
+    for child in ('<skipped message="x" />', '<failure message="x" />', '<error message="x" />'):
+        junit = XPASS_JUNIT.replace('name="test_pass" time="0.001" />', f'name="test_pass">{child}</testcase>')
+        report = build_report(hook_text=hook_text([], exit_code=0), collection_text=XPASS_COLLECT, baseline=base,
+                              stdout_text=XPASS_RUN, node_results_text=junit)
+        assert report["classes"]["fixed"] == [], child
 
 
 def test_xdist_log_is_never_mapped_by_index():

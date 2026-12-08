@@ -9,9 +9,12 @@ Read-only. Inputs are the artifacts a qualification run already leaves:
   so its summary row is the completion proof and the source of real node ids.
 * ``--stdout``: the ``pytest -q`` progress log (dots and letters only).
 * ``--collection``: ``pytest --collect-only -q`` output for the same head and arguments.
-* ``--node-results`` (optional): per-node results of the same run, either its
-  ``--junitxml`` file or a log of a run started with ``-rA``. The ``short test
-  summary info`` section of ``--stdout`` is read the same way when present.
+* ``--node-results`` (optional): per-node results of the same run, either a log
+  of a run started with ``-rA`` or its ``--junitxml`` file. The ``short test
+  summary info`` section of ``--stdout`` is read the same way when present. Only
+  ``PASSED <node id>`` summary lines prove a pass; JUnit adds failure, error and
+  skip results but cannot prove a pass on its own (a non-strict XPASS looks the
+  same), so run with ``-rA``.
 
 With a complete hook report every failure line names its node id. Without one
 (a run still going, or a lost report) the progress log is mapped onto the
@@ -25,12 +28,12 @@ error adds a second letter, and a missing xdist banner does not prove a serial r
 roots and is kept as a hash). A different or unknown environment (any identity
 field missing on either side) is ``incomparable``: the failures are still listed,
 never classified as new or known. A baseline failure absent now counts as
-``fixed`` only with node-bound proof that this node passed in this run (a JUnit
-test case or a ``PASSED <node id>`` summary line; progress dots carry no node id
-and are never used, see ``pass_evidence``), and as ``not_run`` only when this
-run's collection does not list it; otherwise it stays ``baseline_unverified``.
-``--write-baseline`` stores a complete, normally finished run as the baseline. Paths in refusal rows are redacted below
-``C:\\Users\\<profile>``.
+``fixed`` only with node-bound proof that this node passed in this run (a
+``PASSED <node id>`` summary line and no other result for it; progress dots carry
+no node id and are never used, see ``pass_evidence``), and as ``not_run`` only
+when this run's collection does not list it; otherwise it stays
+``baseline_unverified``. ``--write-baseline`` stores a complete, normally finished
+run as the baseline. Paths in refusal rows are redacted below ``C:\\Users\\<profile>``.
 
 Exit status keeps the run's meaning: 0 only for a complete run whose pytest exit
 was 0; 1 for a complete run whose pytest exit was not 0 (whatever the baseline
@@ -54,6 +57,7 @@ MAX_INPUT_BYTES = 64 * 1024 * 1024
 PROGRESS = re.compile(r"^([.FEsxX]+)\s+\[\s*(\d{1,3})%\]\s*$")
 PARTIAL = re.compile(r"^([.FEsxX]+)\s*$")
 SECTION = re.compile(r"^=+ .* =+$")
+JUNIT_NO_FAILURE = "junit_no_failure"
 SUMMARY_LINE = re.compile(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS) (.+)$")
 # pytest-xdist prints these; its progress letters come in completion order, not collection order.
 PARALLEL = re.compile(r"^(bringing up nodes|created: \d+/\d+ workers?|\d+ workers? \[|\[gw\d+\])")
@@ -267,7 +271,8 @@ def parse_junit_results(text: str, collection: list[str]) -> tuple[dict[str, set
             mapped = False
             continue
         kinds = {child.tag for child in case} & {"failure", "error", "skipped"}
-        outcomes.setdefault(nodes[0], set()).update(kinds or {"passed"})
+        # pytest writes a non-strict XPASS exactly like a pass, so a bare test case is only "no failure seen".
+        outcomes.setdefault(nodes[0], set()).update(kinds or {JUNIT_NO_FAILURE})
     return outcomes, mapped
 
 
@@ -276,10 +281,13 @@ def pass_evidence(sources: list[dict[str, set[str]]], collection: list[str] | No
     """Node ids with node-bound proof of a pass in this run, the only evidence a baseline failure is fixed.
 
     Progress dots are never used: they carry no node id, and under pytest-xdist their order is the order
-    tests finished, not the collection order. A node counts as passed only when every source that names
-    it says passed and nothing else. All evidence is void when a source names a node outside the
-    collection, when a JUnit test case maps to no or several collected nodes, or when a passed node is a
-    setup or call failure in the hook report: then the sources do not belong to this run.
+    tests finished, not the collection order. A node counts as passed only with an explicit
+    ``PASSED <node id>`` summary line and no other result for it in any source; a JUnit test case without
+    failure, error or skipped is accepted alongside but never alone, because pytest writes a non-strict
+    XPASS the same way. JUnit failure, error and skipped entries always disqualify. All evidence is void
+    when a source names a node outside the collection, when a JUnit test case maps to no or several
+    collected nodes, or when a passed node is a setup or call failure in the hook report: then the sources
+    do not belong to this run.
     """
     if not sources:
         return {"status": "unavailable", "passed": set()}
@@ -290,7 +298,7 @@ def pass_evidence(sources: list[dict[str, set[str]]], collection: list[str] | No
     counts = Counter(collection or [])
     if not mapped or (collection is not None and any(node not in counts for node in merged)):
         return {"status": "contradicts_collection", "passed": set()}
-    passed = {node for node, kinds in merged.items() if kinds == {"passed"}}
+    passed = {node for node, kinds in merged.items() if "passed" in kinds and kinds <= {"passed", JUNIT_NO_FAILURE}}
     if any(set(failures.get(node, {}).get("phases", [])) & {"setup", "call", "collect"} for node in passed):
         return {"status": "contradicts_hook", "passed": set()}
     if collection is not None:
@@ -448,7 +456,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stdout", type=Path)
     parser.add_argument("--collection", type=Path)
     parser.add_argument("--node-results", type=Path,
-                        help="per-node results of the same run: a --junitxml file or a pytest -rA log")
+                        help="per-node results of the same run: a pytest -rA log (PASSED lines prove a pass) "
+                             "or a --junitxml file (failures and skips only; never proves a pass alone)")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--write-baseline", type=Path)
     parser.add_argument("--head", help="head recorded in a written baseline")

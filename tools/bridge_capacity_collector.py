@@ -124,7 +124,10 @@ def read_native_codex(home: Path, thread: str, *, now: datetime | None = None) -
             continue
         payload = _dict(row.get('payload'))
         if row.get('type') == 'turn_context':
-            result.update(model=payload.get('model'), effort=payload.get('effort'))
+            previous = _time(result.get('profile_observed_at'))
+            if previous is None or stamp >= previous:
+                result.update(model=payload.get('model'), effort=payload.get('effort'),
+                              profile_observed_at=stamp.isoformat())
         if row.get('type') != 'event_msg':
             continue
         kind = payload.get('type')
@@ -638,6 +641,106 @@ def quota_details(row: dict, now: datetime) -> tuple[str, list]:
     return ('exhausted' if exhausted else 'unknown' if unknown or not windows else 'observed_headroom'), windows
 
 
+WORKER_SOURCES = {'gemini': 'agy:usage', 'grok': 'grok-usage-probe'}
+
+
+def collect_worker_windows(provider: str, executable: str) -> tuple[list, str | None, datetime]:
+    """Collect plan metadata only, never a worker turn, transcript, or auth check."""
+    if __package__:
+        from .wd_agy_capacity import read_usage_json, parse_agy_usage_bytes
+        from .wd_grok_capacity import parse_plan_usage
+    else:
+        from wd_agy_capacity import read_usage_json, parse_agy_usage_bytes
+        from wd_grok_capacity import parse_plan_usage
+    path = Path(executable)
+    if not path.is_absolute() or path.suffix.lower() != '.exe':
+        raise InputError('absolute native worker executable required')
+    raw, error = read_usage_json(str(path))
+    received = _utc_now()
+    if error:
+        return [], ('plan_read_failed' if provider == 'grok' and error == 'nonzero_exit'
+                    else 'usage_' + error), received
+    if provider == 'gemini':
+        value = parse_agy_usage_bytes(raw, received_at=received)
+        return value['windows'], value['reason'], received
+    windows, reason = parse_plan_usage(raw)
+    if not windows:
+        return [], reason if reason != 'ok' else 'plan_unreadable', received
+    result = []
+    for index, window in enumerate(windows, 1):
+        reset = _time(window['resets_at'])
+        if reset is None:
+            return [], 'plan_unreadable', received
+        result.append(dict(limit_id='grok', name=f'window_{index}', duration_minutes=None,
+                           used_percent=window['used_percent'], remaining_percent=100 - window['used_percent'],
+                           resets_at_utc=reset.isoformat(), provider_observed_at=None,
+                           received_at=received.isoformat(), source=WORKER_SOURCES['grok'],
+                           freshness='fresh', state='active', reason=None))
+    return result, None, received
+
+
+def poll_worker_usage(path: Path, provider: str, executable: str | None) -> str:
+    """Reserve this provider before execution. Preserve dated evidence across refusals."""
+    if provider not in WORKER_SOURCES:
+        raise InputError('unknown worker provider')
+    started = _utc_now().timestamp()
+    with sqlite3.connect(path, timeout=5) as db:
+        db.execute('CREATE TABLE IF NOT EXISTS worker_usage '
+                   '(provider TEXT PRIMARY KEY, started REAL NOT NULL, data TEXT, reason TEXT)')
+        db.execute('BEGIN IMMEDIATE')
+        previous = db.execute('SELECT started FROM worker_usage WHERE provider=?', (provider,)).fetchone()
+        if previous and started - previous[0] < 300:
+            if executable is None:
+                db.execute("UPDATE worker_usage SET reason='executable_pin_unavailable' WHERE provider=?",
+                           (provider,))
+                return 'executable_pin_unavailable'
+            return 'not_due'
+        reason = 'collection_pending' if executable is not None else 'executable_pin_unavailable'
+        db.execute('INSERT INTO worker_usage(provider,started,reason) VALUES (?,?,?) '
+                   'ON CONFLICT(provider) DO UPDATE SET started=excluded.started, reason=excluded.reason',
+                   (provider, started, reason))
+    if executable is None:
+        return reason
+    data = None
+    try:
+        windows, reason, received = collect_worker_windows(provider, executable)
+        if windows:
+            data = json.dumps(dict(observed_at=received.isoformat(), windows=windows), allow_nan=False)
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+        reason = 'usage_unreadable'
+    with sqlite3.connect(path, timeout=5) as db:
+        written = db.execute("UPDATE worker_usage SET data=COALESCE(?,data), reason=? "
+                            "WHERE provider=? AND started=? AND reason='collection_pending'",
+                            (data, reason, provider, started))
+        if written.rowcount != 1:
+            return 'collection_superseded'
+    return reason or 'observed'
+
+
+def worker_usage_status(rows: list, now: datetime) -> list:
+    result = []
+    for provider, started, raw, reason in rows:
+        if provider not in WORKER_SOURCES:
+            raise InputError('unknown stored worker provider')
+        data = json.loads(raw) if raw is not None else {}
+        observed = _time(data.get('observed_at'))
+        windows = data.get('windows', [])
+        for window in windows:
+            if window['freshness'] == 'unknown':
+                continue
+            reset = _time(window.get('resets_at_utc'))
+            if observed is None or observed > now:
+                window.update(freshness='unknown', reason='observation_time_unknown')
+            elif (reason not in (None, 'window_validation_incomplete')
+                  or (now - observed).total_seconds() > 300 or (reset and reset <= now)):
+                window.update(freshness='stale', reason=reason or 'observation_or_reset_expired')
+        result.append(dict(provider=provider, lane=provider+'-build-1', source=WORKER_SOURCES[provider],
+                           observed_at=data.get('observed_at'), received_at=data.get('observed_at'),
+                           last_attempt=datetime.fromtimestamp(started, timezone.utc).isoformat(),
+                           windows=windows, reason=reason, execution_allowed=False))
+    return result
+
+
 def status(path: Path, *, now: datetime | None = None) -> dict:
     """Read-only recent observations; session/auth context is not a quota identity.
 
@@ -660,11 +763,14 @@ def status(path: Path, *, now: datetime | None = None) -> dict:
     with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5) as db:
         db.execute('BEGIN')  # One read snapshot for tables, budget and observations.
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if not tables.intersection({'observations', 'activity', 'poll_budget'}):
+        if not tables.intersection({'observations', 'activity', 'poll_budget', 'worker_usage'}):
             raise InputError('not an observer store')
         rows = db.execute('SELECT sequence,data FROM observations ORDER BY sequence DESC LIMIT 2048').fetchall() if 'observations' in tables else []
         poll = db.execute('SELECT started FROM poll_budget WHERE id=1').fetchone() if 'poll_budget' in tables else None
         activity = [json.loads(r[0]) for r in db.execute('SELECT data FROM activity ORDER BY updated DESC LIMIT 256')] if 'activity' in tables else []
+        worker_rows = db.execute(
+            'SELECT provider,started,data,reason FROM worker_usage ORDER BY provider'
+        ).fetchall() if 'worker_usage' in tables else []
     latest, failed, newest_provider = {}, {}, {}
     for sequence, raw in rows:
         row = json.loads(raw)
@@ -726,6 +832,7 @@ def status(path: Path, *, now: datetime | None = None) -> dict:
         row['observation_age_seconds'] = (now - observed).total_seconds() if observed and now >= observed else None
     return {'schema': 'wd.capacity-status.v1', 'observed_at': now.isoformat(),
             'execution_allowed': False, 'observations': list(latest.values()),
+            **({'worker_observations': worker_usage_status(worker_rows, now)} if worker_rows else {}),
             'collection': collection, 'native_activity': activity,
             'alerts': [dict(alert_id=row['alert_id'], provider=row['provider'], native_thread_id=row['native_thread_id'],
                             state=row['availability_state'], first_observed_at=row.get('first_error_at'))
@@ -767,6 +874,9 @@ def main(argv=None) -> int:
     parser.add_argument('--claude-hook', action='store_true', help='Record native lifecycle metadata; no model decision or retry.')
     parser.add_argument('--emit-alert', action='store_true', help='Return sanitized native failure metadata to the explicitly enabled bridge-notice hook.')
     parser.add_argument('--emit-lifecycle', action='store_true', help='Return sanitized lifecycle metadata to the explicitly enabled native cron guard.')
+    parser.add_argument('--worker-usage', choices=tuple(WORKER_SOURCES),
+                        help='Budgeted native usage metadata for an explicitly configured worker.')
+    parser.add_argument('--worker-executable', help='Absolute native executable verified by the pinned runner.')
     parser.add_argument('--codex-executable')
     parser.add_argument('--store', type=Path, required=True)
     parser.add_argument('--native-codex-thread')
@@ -808,6 +918,16 @@ def main(argv=None) -> int:
                               'observed_at': utcnow(), 'observations': []}))
             return 2
         print(encoded)
+        return 0
+    if args.worker_usage:
+        try:
+            state = poll_worker_usage(args.store, args.worker_usage, args.worker_executable)
+        except (OSError, ValueError, sqlite3.Error):
+            print(json.dumps(dict(provider=args.worker_usage, state='observation_store_unavailable',
+                                  execution_allowed=False)))
+            return 2
+        # The scheduled job succeeded when it recorded the worker's unavailable state.
+        print(json.dumps(dict(provider=args.worker_usage, state=state, execution_allowed=False)))
         return 0
     if args.claude_hook:
         # A telemetry failure must not make a Stop hook block or prompt a model.

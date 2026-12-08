@@ -568,7 +568,7 @@ function Get-WdInlineNativeWakeMessage {
             'Before ending this turn, reconcile unfinished operator-authorized work, idle coder lanes and unprocessed results. Advance a file-disjoint eligible slice or record the specific dependency, owner and absolute deadline; a status report is not task completion. Do not serialize unrelated coding behind reviews. A diagnostic question does not itself cancel an existing implementation assignment. ' +
             'An informational message needs no acknowledgement unless it changes the task outcome. Queue acceptance is not task completion.'
     }
-    return $message
+    return ($message + " When starting or resuming an authorized task, read your lane and shared pool once with powershell -NoProfile -NonInteractive -File C:\Python\Get-WdCapacityStatus.ps1 -View Lanes -Agent $Agent -Json. Use fresh, active windows to plan the next slice. Missing, stale or failed evidence means unknown capacity.")
 }
 
 function Get-WdVerifiedNativeWakeMessage {
@@ -2712,7 +2712,10 @@ $prompt = Get-RequiredText $tools 'prompt'
 $prompt += (' The authoritative lane checkpoint is ' + (Join-Path $worktree '.codex-audit\wd-current-state.json') +
     '. Reconcile it at startup and write it after each bounded slice with the pinned Write-WdLaneCurrentState.ps1 -Worktree ' +
     $worktree + '; task-specific worktree copies do not replace this lane checkpoint. Record a concrete next action and bounded next wake when work remains.')
-$prompt += ' Shared capacity status: powershell -NoProfile -NonInteractive -File C:\Python\Get-WdCapacityStatus.ps1. Use this verified read-only view of the installed observer; do not create another collector. Authentication, quota freshness and work progress are separate. A callback is not next-turn readiness. Verify source references against actual files and lines; exact reply binding alone does not verify content. Report only measured continuity, with its observation interval.'
+$prompt += (' When starting or resuming an authorized task, read your lane and shared pool once with ' +
+    'powershell -NoProfile -NonInteractive -File C:\Python\Get-WdCapacityStatus.ps1 -View Lanes -Agent codex-tools-1 -Json. ' +
+    'Use fresh, active windows to plan the next slice. Missing, stale or failed evidence means unknown capacity. Continue authorized work under existing rules; never poll providers or change settings from this view. ' +
+    'Verify source references against actual files and lines; exact reply binding alone does not verify content. Report only measured continuity, with its observation interval.')
 $resumePolicy = Get-RequiredText $tools 'resume_policy'
 $model = Get-RequiredText $tools 'model'
 $reasoningEffort = Get-RequiredText $tools 'reasoning_effort'

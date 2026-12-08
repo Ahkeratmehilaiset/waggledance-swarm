@@ -2679,7 +2679,9 @@ $startupPrompt += (
   'Authorized fleet lanes may request a consultation with -PromptPath <evidence-request.md> -TaskId <task-id> through the controlled helper. ' +
   'Never use legacy Invoke-Grok scripts, bare Grok commands, automatic research jobs or a bypass of single-flight or read-only inherited-surface checks. ' +
   'Only explicit caller evidence is sent; no automatic Lead checkpoint or another lane report is appended. Prior reports are context, not new authority. ' +
-  ' Shared capacity status: powershell -NoProfile -NonInteractive -File C:\Python\Get-WdCapacityStatus.ps1. This verified read-only command discovers the installed observer; do not create a collector per agent. Missing or stale status stays unknown. Authentication, quota, activity and next-turn success are separate; a callback or live process is not readiness. ' +
+  ' Shared capacity status: when starting or resuming an authorized task, read your lane and shared pool once with ' +
+  "powershell -NoProfile -NonInteractive -File C:\Python\Get-WdCapacityStatus.ps1 -View Lanes -Agent $Agent -Json. " +
+  'Use fresh, active windows to plan the next slice. Missing, stale or failed evidence means unknown capacity. Continue authorized work under existing rules; never poll providers or change settings from this view. ' +
   ' Verify cited file paths and relevant lines against actual source before reporting. A correct reply binding does not prove semantic content. ' +
   'Distinguish routing_match (request_id lookup), binding_valid (the complete pinned Test-BridgeReplyBinding including nonce, digest and expected responder), schema_valid and semantic_valid. ' +
   'A wrong nonce is binding_valid=false even when request_id matches; correct arithmetic with wrong binding is not an accepted reply. ' +

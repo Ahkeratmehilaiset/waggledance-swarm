@@ -101,6 +101,16 @@ def normalize_usage(payload: dict, *, received_at: datetime) -> dict[str, Any]:
     }
 
 
+def parse_plan_usage(raw: bytes) -> tuple[list[dict[str, Any]] | None, str]:
+    """Parse only an observed successful plan command. It carries no session identity."""
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeError:
+        return None, "plan_unparseable"
+    windows, _, reason = _classify_plan(0, text)
+    return windows, reason
+
+
 def _run(runner: Runner, argv: list[str]) -> tuple[int, str, str]:
     result = runner(argv)
     if not isinstance(result, tuple) or len(result) != 3:

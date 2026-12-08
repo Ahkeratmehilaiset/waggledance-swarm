@@ -174,18 +174,23 @@ are separate evidence and must not be reported interchangeably.
 
 ## Capacity and request preflight
 
-Use the single installed reader for capacity:
+When starting or resuming an authorized task, read your lane and its shared pool
+once through the installed observer reader. In the lane's PowerShell session, run
 
-    powershell -NoProfile -NonInteractive -File C:\Python\Get-WdCapacityStatus.ps1 -Summary
+    powershell -NoProfile -NonInteractive -File C:\Python\Get-WdCapacityStatus.ps1 -View Lanes -Agent $env:AGENT_BRIDGE_AGENT -Json
 
-Add -Agent fable-5 -Json for a compact machine-readable lane view; omit
--Summary and -Agent for full observations. This does not collect provider
-data. An observed native process is not an authenticated quota-pool binding.
-Keep authentication history, quota, activity, observation freshness and
-next-turn readiness separate. General Claude percentages do not establish
-remaining Fable-specific allowance. A rate-limit error is a blocker to
-reconcile, not permission to switch accounts, buy credits, release claims
-or repeatedly retry.
+Use fresh, active quota windows when planning the next slice. Report the pool,
+window, source and observation time when capacity affects the plan. A missing
+reader, failed read, missing pool or stale window leaves the corresponding headroom
+unknown. Continue under the existing task and review rules. Skip this read on
+idle wakes and keep the normal inbox schedule.
+
+For fleet planning omit `-Agent` to see all lanes and pools. Count each pool once.
+A declared profile or requested setting can differ from a fresh read-back or
+effective profile. An observed native process does not establish authentication,
+Fable-specific allowance or next-turn readiness. The view grants no permission
+to change settings, switch accounts, buy credits, release claims or retry.
+The default and `-Summary` views still show the legacy observer observations.
 
 Lead uses capacity to choose among existing eligible workers, preserving the
 original task, request revision, checkpoint, write scope and review requirements.

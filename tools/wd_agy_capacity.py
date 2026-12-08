@@ -447,8 +447,21 @@ def collect_gemini_usage(
     ``DEVNULL``, closes stdin, uses ``shell=False``, makes zero model calls,
     and reads no credentials or ``.gemini`` files.
     """
-    if type(agy_executable) is not str or not agy_executable.strip() or "\x00" in agy_executable:
-        raise ValueError("agy_executable must be a non-empty string without NUL bytes")
+    raw, reason = read_usage_json(agy_executable, timeout_seconds=timeout_seconds,
+                                  max_bytes=max_bytes, popen=popen)
+    received = _aware_utc(datetime.now(timezone.utc) if clock is None else clock())
+    if reason:
+        return _failed_usage(_format_utc(received), reason if reason == "payload_too_large" else "agy_" + reason)
+    return parse_agy_usage_bytes(raw, received_at=received, max_bytes=max_bytes)
+
+
+def read_usage_json(
+    executable: str, *, timeout_seconds: float = 20.0, max_bytes: int = MAX_PAYLOAD_BYTES,
+    popen: Callable[..., Any] | None = None,
+) -> tuple[bytes, str | None]:
+    """Read only the native usage subcommand, with the same stream bound for either worker."""
+    if type(executable) is not str or not executable.strip() or "\x00" in executable:
+        raise ValueError("executable must be a non-empty string without NUL bytes")
     if not _is_finite_number(timeout_seconds) or not (0 < timeout_seconds <= MAX_TIMEOUT_SECONDS):
         raise ValueError("timeout_seconds must be a finite number in (0, 60]")
     if type(max_bytes) is not int or max_bytes <= 0 or max_bytes > MAX_PAYLOAD_BYTES:
@@ -456,27 +469,25 @@ def collect_gemini_usage(
 
     timeout_f = float(timeout_seconds)
 
-    def _now() -> datetime:
-        return _aware_utc(datetime.now(timezone.utc) if clock is None else clock())
-
     popen_fn = subprocess.Popen if popen is None else popen
     try:
         proc = popen_fn(
-            [agy_executable, "usage", "--json"],
+            [executable, "usage", "--json"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             shell=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except FileNotFoundError:
-        return _failed_usage(_format_utc(_now()), "agy_not_found")
+        return b"", "not_found"
     except OSError:
-        return _failed_usage(_format_utc(_now()), "agy_exec_error")
+        return b"", "exec_error"
 
     stdout_pipe = getattr(proc, "stdout", None)
     if stdout_pipe is None:
         _kill_and_reap(proc)
-        return _failed_usage(_format_utc(_now()), "agy_exec_error")
+        return b"", "exec_error"
 
     limit_plus_one = max_bytes + 1
     chunks: list[bytes] = []
@@ -522,25 +533,25 @@ def collect_gemini_usage(
             # Reader is the sole closer once started: never close a buffered
             # pipe from the calling thread while read() may still hold its lock.
             reader_thread.join(timeout=READER_JOIN_GRACE_SECONDS)
-            return _failed_usage(_format_utc(_now()), "agy_timeout")
+            return b"", "timeout"
 
         if state["exceeded"]:
             _kill_and_reap(proc)
-            return _failed_usage(_format_utc(_now()), "payload_too_large")
+            return b"", "payload_too_large"
 
         if state["read_error"]:
             _kill_and_reap(proc)
-            return _failed_usage(_format_utc(_now()), "agy_exec_error")
+            return b"", "exec_error"
 
         remaining = max(0.0, deadline - time.monotonic())
         try:
             returncode = proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             _kill_and_reap(proc)
-            return _failed_usage(_format_utc(_now()), "agy_timeout")
+            return b"", "timeout"
         except OSError:
             _kill_and_reap(proc)
-            return _failed_usage(_format_utc(_now()), "agy_exec_error")
+            return b"", "exec_error"
     finally:
         if not reader_started or not reader_thread.is_alive():
             try:
@@ -553,12 +564,9 @@ def collect_gemini_usage(
         except OSError:
             pass
 
-    received_utc = _now()
-    received_at_iso = _format_utc(received_utc)
     if type(returncode) is not int or returncode != 0:
-        return _failed_usage(received_at_iso, "agy_nonzero_exit")
-
-    return parse_agy_usage_bytes(b"".join(chunks), received_at=received_utc, max_bytes=max_bytes)
+        return b"", "nonzero_exit"
+    return b"".join(chunks), None
 
 
 def _profile_result(

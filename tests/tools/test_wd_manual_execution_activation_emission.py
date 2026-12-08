@@ -192,8 +192,18 @@ def _invoke(shell, tmp_path, *, text=None, admit=False, omit=False, tail=None,
         # FIRST staging side effect. Never evaluate the rest of the installer.
         "  $start=@($ast.FindAll({param($n)$n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$manualFleetAgents'},$true)|Where-Object {$_.Parent -is [Management.Automation.Language.StatementBlockAst] -and $_.Parent.Parent -is [Management.Automation.Language.TryStatementAst]})\n"
         "  $stop=@($ast.FindAll({param($n)$n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$bridgePythonStage'},$true))\n"
-        "  if($start.Count -ne 1 -or $stop.Count -ne 1 -or $start[0].Parent -ne $stop[0].Parent){throw 'MAIN_SLICE_NOT_EXACT'}\n"
-        "  $main=$ast.Extent.Text.Substring($start[0].Extent.StartOffset,$stop[0].Extent.EndOffset-$start[0].Extent.StartOffset)\n"
+        "  if($start.Count -ne 1 -or $stop.Count -ne 1){throw 'MAIN_SLICE_NOT_EXACT'}\n"
+        # The staging assignment may sit inside one try/finally that releases
+        # the pinned build Python; end the slice at that whole statement, which
+        # must be a sibling of the start. Any other nesting fails closed.
+        "  $stopStatement=$stop[0]\n"
+        "  if($stopStatement.Parent -ne $start[0].Parent){\n"
+        "   $tryStatement=$stopStatement.Parent.Parent\n"
+        "   if(-not ($stopStatement.Parent -is [Management.Automation.Language.StatementBlockAst] -and $tryStatement -is [Management.Automation.Language.TryStatementAst] -and $tryStatement.Body -eq $stopStatement.Parent -and $tryStatement.CatchClauses.Count -eq 0 -and $tryStatement.Parent -eq $start[0].Parent)){throw 'MAIN_SLICE_NOT_EXACT'}\n"
+        "   $stopStatement=$tryStatement\n"
+        "  }\n"
+        "  if($stopStatement.Extent.StartOffset -le $start[0].Extent.StartOffset){throw 'MAIN_SLICE_NOT_EXACT'}\n"
+        "  $main=$ast.Extent.Text.Substring($start[0].Extent.StartOffset,$stopStatement.Extent.EndOffset-$start[0].Extent.StartOffset)\n"
         "  if($f.mutant -ceq 'MUT_DEFAULT_SUPERVISOR_READ'){\n"
         "   if(([regex]::Matches($main,[regex]::Escape('$manualFleetAgents = @()'))).Count -ne 1){throw 'MAIN_MUTATION_NOT_EXACT'}\n"
         "   $main=$main.Replace('$manualFleetAgents = @()','$manualFleetAgents = @([string]$materializedFleet.tools_supervisor.agent)')\n"
@@ -207,6 +217,9 @@ def _invoke(shell, tmp_path, *, text=None, admit=False, omit=False, tail=None,
         "  if(-not $f.missing_supervisor){$materializedFleet|Add-Member tools_supervisor ([pscustomobject]@{agent='codex-tools-1'})}\n" +
         f"  $toolsBootstrapSource={_quote(ROOT / '.agent-bridge/bin')}\n" +
         "  $materializationRoot=Join-Path $PSScriptRoot 'never-created-stage';$WheelSource='inert'\n"
+        # No host stage or host trust: the slice resolves the bridge Python
+        # through the stub below and opens no pinned executable handle.
+        "  $hostStage=$null;$hostTrust=$null\n"
         "  $manualApprovalText=if($f.omit){$null}else{$f.text}\n"
         "  function Resolve-WdBridgePythonExecutable {param($ConfiguredPath) @{Path='inert';Sha256=('E'*64)}}\n"
         "  function Install-WdBridgePythonSite {param($Definition,$PythonExecutable,$WheelDirectory,$SiteDirectory,$WorkDirectory,$WheelSource) $script:sideEffects+= 'dependency_staging';throw 'STAGING_BOUNDARY_REACHED'}\n"

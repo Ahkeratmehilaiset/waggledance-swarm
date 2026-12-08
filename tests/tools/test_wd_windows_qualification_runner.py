@@ -205,6 +205,7 @@ def test_full_path_renews_while_the_child_lives_and_stops_after_it_exits(tmp_pat
     assert renewed["last_heartbeat_utc"] != before
     meta = _load(tmp_path / "run" / "SHORT.json")
     assert meta["exit_code"] == 0 and meta["renew_count"] >= 1 and meta["renew_stop"] == "child_exited"
+    assert meta["renew_error"] == ""
     assert meta["claim_task_id"] == TASK and meta["owner_session_id"] == SESSION
     running = _load(tmp_path / "run" / "SHORT.running.json")
     assert running["schema"] == "wd.owned-local-test-run.v1"
@@ -231,6 +232,7 @@ def test_a_foreign_owner_does_not_renew_the_claim(tmp_path: Path, shell: str, fa
     assert claim.read_text(encoding="utf-8") == before
     meta = _load(tmp_path / "run" / "SHORT.json")
     assert meta["renew_count"] == 0 and meta["renew_stop"] == "lost_ownership"
+    assert meta["renew_error"] == ""
     assert meta["exit_code"] == 0
 
 
@@ -355,3 +357,58 @@ def test_the_child_receives_no_owner_sentinel_while_the_parent_renews(tmp_path: 
     assert renewed["owner_token_sha256"] == _token_sha(TOKEN)
     meta = _load(tmp_path / "run" / "SHORT.json")
     assert meta["renew_count"] >= 1 and meta["renew_stop"] == "child_exited" and meta["exit_code"] == 0
+
+
+_SECRET = "synthetic-renewal-failure"
+
+
+def _stub(directory: Path, body: str) -> Path:
+    directory.mkdir(parents=True)
+    path = directory / "ClaimLeaseHeartbeat.ps1"
+    path.write_text(body, encoding="utf-8")
+    return directory
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_an_unexpected_renewal_error_lets_the_same_child_finish(tmp_path: Path, shell: str, fake_exe: Path) -> None:
+    root = tmp_path / "bridge"
+    _claim(root)
+    stub = _stub(tmp_path / "stub", "\n".join([
+        "function Get-BridgeSha256Hex { param($Value) return 'synthetic-parent-only' }",
+        "function Get-BridgeClaimsDir { param($Root) throw [System.InvalidOperationException]::new('%s') }" % _SECRET,
+        "",
+    ]))
+    result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", bridge_bin=str(stub), extra_env={
+        "WD_FAKE_SLEEP_MS": "2000",
+        "WD_FAKE_EXIT": "0",
+        "WD_FAKE_STDOUT": "synthetic-completion",
+    })
+    assert result.returncode == 0, result.stdout + result.stderr
+    meta_path = tmp_path / "run" / "SHORT.json"
+    assert meta_path.is_file()
+    assert (tmp_path / "run" / "audit" / "short.jsonl").is_file()
+    meta = _load(meta_path)
+    assert meta["exit_code"] == 0 and meta["renew_stop"] == "renew_error" and meta["renew_count"] == 0
+    assert meta["renew_error"] == "System.InvalidOperationException"
+    disclosed = "\n".join([
+        result.stdout, result.stderr, meta_path.read_text(encoding="utf-8"),
+        (tmp_path / "run" / "SHORT.stdout.log").read_text(encoding="utf-8"),
+        (tmp_path / "run" / "SHORT.stderr.log").read_text(encoding="utf-8"),
+    ])
+    assert _SECRET not in disclosed
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_a_helper_failure_before_the_child_still_aborts(tmp_path: Path, shell: str, fake_exe: Path) -> None:
+    root = tmp_path / "bridge"
+    _claim(root)
+    stub = _stub(tmp_path / "stub", "\n".join([
+        "function Get-BridgeSha256Hex { param($Value) throw [System.InvalidOperationException]::new('synthetic-before-start') }",
+        "",
+    ]))
+    result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", bridge_bin=str(stub), extra_env={
+        "WD_FAKE_SLEEP_MS": "0", "WD_FAKE_EXIT": "0",
+    })
+    assert result.returncode != 0
+    assert not (tmp_path / "run" / "SHORT.running.json").exists()
+    assert not (tmp_path / "run" / "SHORT.json").exists()

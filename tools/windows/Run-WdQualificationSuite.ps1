@@ -24,7 +24,10 @@
     It does not change lease_seconds, does not write a session heartbeat, and
     does not recreate a missing claim. A confirmed exit of this process is
     child_exited. A recycled pid, or a process that disappeared without an exit,
-    is child_gone and is not renewed. The pytest exit code is unchanged.
+    is child_gone and is not renewed. An unexpected error from the renewal call
+    stops renewal and records the exception type only. The same child is then
+    drained and waited out, and its pytest exit is unchanged. Any other error
+    still aborts through the existing cleanup.
 #>
 [CmdletBinding()]
 param(
@@ -272,6 +275,7 @@ $outFile = $null
 $errFile = $null
 $renewCount = 0
 $renewStop = $null
+$renewError = ''
 $lastRenewUtc = ''
 try {
     $outFile = New-Object IO.FileStream($stdoutPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
@@ -301,7 +305,7 @@ try {
     }
     [IO.File]::WriteAllText($runningPath, ($running | ConvertTo-Json -Depth 15), (New-Object Text.UTF8Encoding($false)))
 
-    $stopReasons = @('lost_ownership', 'missing', 'ambiguous', 'no_lease', 'child_gone', 'child_exited')
+    $stopReasons = @('lost_ownership', 'missing', 'no_lease', 'child_gone', 'child_exited')
     $nextRenew = [datetime]::UtcNow
     while ($true) {
         $state = Get-WdChildState -Child $child -StartUtc $childStart
@@ -310,8 +314,14 @@ try {
             break
         }
         if ([datetime]::UtcNow -ge $nextRenew) {
-            $outcome = Update-WdOneClaimLease -Root $RuntimeRoot -TaskId $ClaimTaskId -Identity $identity `
-                -Child $child -StartUtc $childStart
+            try {
+                $outcome = Update-WdOneClaimLease -Root $RuntimeRoot -TaskId $ClaimTaskId -Identity $identity `
+                    -Child $child -StartUtc $childStart
+            } catch {
+                $renewStop = 'renew_error'
+                $renewError = [string]$_.Exception.GetType().FullName
+                break
+            }
             if ($outcome -eq 'renewed') {
                 $renewCount++
                 $lastRenewUtc = (Get-Date).ToUniversalTime().ToString('o')
@@ -377,6 +387,7 @@ $metadata = [ordered]@{
     owner_session_id   = $OwnerSessionId
     renew_count        = $renewCount
     renew_stop         = $renewStop
+    renew_error        = $renewError
     last_renew_utc     = $lastRenewUtc
 }
 [IO.File]::WriteAllText($metaPath, ($metadata | ConvertTo-Json -Depth 15), $utf8)
@@ -391,6 +402,7 @@ $stderr
     meta             = $metaPath
     renew_count      = $renewCount
     renew_stop       = $renewStop
+    renew_error      = $renewError
     claim_task_id    = $ClaimTaskId
     owner_session_id = $OwnerSessionId
 } | ConvertTo-Json -Depth 8 -Compress

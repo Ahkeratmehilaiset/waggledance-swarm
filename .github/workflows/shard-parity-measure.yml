@@ -1,0 +1,270 @@
+name: Shard parity measurement advisory
+
+# Advisory measurement workflow only (workflow_dispatch; never a PR/push trigger
+# and never alters the six required PR status checks). Runs serial pytest across
+# Python 3.11, 3.12, and 3.13 on an exact 40-char commit SHA and compares node
+# IDs, multiplicities, complete phase outcomes, and pytest 9 SubtestReport
+# outcomes against retained four-shard artifacts from completed CI/Tests runs on
+# the exact same head (reusing existing runs without duplicating sharded jobs).
+on:
+  workflow_dispatch:
+    inputs:
+      head:
+        description: Exact 40-character lowercase commit SHA to measure
+        required: true
+        type: string
+      ci_run_id:
+        description: Completed WaggleDance CI run ID on head supplying ci-shard-py3.11-* and ci-shard-py3.12-*
+        required: true
+        type: string
+      tests_run_id:
+        description: Completed Tests run ID on head supplying unified-shard-* (Python 3.13)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  serial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    env:
+      EXPECTED_HEAD: ${{ inputs.head }}
+    steps:
+      - name: Validate exact requested head
+        run: |
+          if ! [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Measurement requires an exact 40-char lowercase commit SHA"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.head }}
+          fetch-depth: 0  # full history needed by tests/phase10/test_truth_regression.py
+          persist-credentials: false
+
+      - name: Confirm the checked-out head
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install system dependencies for Python 3.13
+        if: matrix.python-version == '3.13'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvoikko1 voikko-fi
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements-ci.txt
+
+      - name: Run serial suite with full phase evidence
+        run: |
+          python - "${{ matrix.python-version }}" "$EXPECTED_HEAD" <<'EOF'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import time
+
+          MIND_TESTS = [
+              "sandbox/mind/test_mind_capture_producer_reader.py",
+              "sandbox/mind/test_mind_capture_producer_state.py",
+              "sandbox/mind/test_join_turn.py",
+              "sandbox/mind/test_join_card.py",
+              "sandbox/mind/test_join_card_delivery.py",
+              "sandbox/mind/step1/test_adapter.py",
+              "sandbox/mind/step1/test_lane_view.py",
+              "sandbox/mind/capture/test_capacity_lens.py",
+              "sandbox/mind/capture/test_overlap_lens.py",
+              "sandbox/mind/test_mind_chain_driver.py",
+          ]
+
+          py_ver = sys.argv[1]
+          expected_head = sys.argv[2]
+          out_dir = pathlib.Path("serial")
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          plugin_path = out_dir / "wd_serial_plugin.py"
+          plugin_path.write_text(
+              "import json, os, pytest\n"
+              "_rep = None\n"
+              "def pytest_configure(config):\n"
+              "    global _rep\n"
+              "    path = os.environ.get('WD_REPORTS_OUT')\n"
+              "    if path:\n"
+              "        _rep = open(path, 'w', encoding='utf-8')\n"
+              "@pytest.hookimpl(trylast=True)\n"
+              "def pytest_collection_modifyitems(session, config, items):\n"
+              "    path = os.environ.get('WD_COLLECT_OUT')\n"
+              "    if path:\n"
+              "        with open(path, 'w', encoding='utf-8') as f:\n"
+              "            json.dump([item.nodeid for item in items], f)\n"
+              "def pytest_runtest_logreport(report):\n"
+              "    if _rep is not None:\n"
+              "        _rep.write(json.dumps({\n"
+              "            'nodeid': report.nodeid,\n"
+              "            'when': report.when,\n"
+              "            'outcome': report.outcome,\n"
+              "            'subtest': type(report).__name__ == 'SubtestReport',\n"
+              "        }) + '\\n')\n"
+              "        _rep.flush()\n"
+              "def pytest_unconfigure(config):\n"
+              "    if _rep is not None:\n"
+              "        _rep.close()\n",
+              encoding="utf-8",
+          )
+
+          base_env = dict(os.environ)
+          base_env["PYTHONPATH"] = str(out_dir.resolve()) + (os.pathsep + base_env["PYTHONPATH"] if base_env.get("PYTHONPATH") else "")
+          extra_opts = ["-v", "--tb=short"] if py_ver == "3.13" else ["-q", "--tb=short", "-p", "no:warnings"]
+
+          tests_collect = out_dir / "tests-collected.json"
+          tests_reports = out_dir / "tests-reports.jsonl"
+          t0 = time.monotonic()
+          tests_proc = subprocess.run(
+              [sys.executable, "-m", "pytest", "tests/", *extra_opts, "-p", "wd_serial_plugin"],
+              env=dict(base_env, WD_COLLECT_OUT=str(tests_collect.resolve()), WD_REPORTS_OUT=str(tests_reports.resolve())),
+          )
+          elapsed_tests = round(time.monotonic() - t0, 3)
+
+          mind_collect = out_dir / "mind-collected.json"
+          mind_reports = out_dir / "mind-reports.jsonl"
+          m0 = time.monotonic()
+          mind_proc = subprocess.run(
+              [sys.executable, "-m", "pytest", *MIND_TESTS, *extra_opts, "-p", "wd_serial_plugin"],
+              env=dict(base_env, WD_COLLECT_OUT=str(mind_collect.resolve()), WD_REPORTS_OUT=str(mind_reports.resolve())),
+          )
+          elapsed_mind = round(time.monotonic() - m0, 3)
+
+          meta = {
+              "mode": "serial",
+              "head": expected_head,
+              "python_version": py_ver,
+              "pytest_exit_tests": tests_proc.returncode,
+              "elapsed_seconds_tests": elapsed_tests,
+              "pytest_exit_mind": mind_proc.returncode,
+              "elapsed_seconds_mind": elapsed_mind,
+          }
+          (out_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(meta))
+          worst = tests_proc.returncode if tests_proc.returncode != 0 else mind_proc.returncode
+          raise SystemExit(worst)
+          EOF
+
+      - name: Upload serial parity evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: serial-parity-py${{ matrix.python-version }}
+          path: serial/
+          retention-days: 5
+
+  compare:
+    needs: [serial]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EXPECTED_HEAD: ${{ inputs.head }}
+      CI_RUN_ID: ${{ inputs.ci_run_id }}
+      TESTS_RUN_ID: ${{ inputs.tests_run_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Download serial parity evidence
+        uses: actions/download-artifact@v7
+        with:
+          pattern: serial-parity-py*
+          path: serial-artifacts
+
+      - name: Verify and download existing four-shard run artifacts
+        run: |
+          if ! [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid EXPECTED_HEAD"
+            exit 1
+          fi
+          for RID in "$CI_RUN_ID" "$TESTS_RUN_ID"; do
+            if ! [[ "$RID" =~ ^[0-9]+$ ]]; then
+              echo "Run ID must be numeric: $RID"
+              exit 1
+            fi
+            META=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RID}")
+            HEAD_SHA=$(printf '%s' "$META" | python -c "import json,sys; print(json.load(sys.stdin)['head_sha'])")
+            STATUS=$(printf '%s' "$META" | python -c "import json,sys; print(json.load(sys.stdin)['status'])")
+            if [ "$HEAD_SHA" != "$EXPECTED_HEAD" ]; then
+              echo "Run $RID head_sha=$HEAD_SHA != EXPECTED_HEAD=$EXPECTED_HEAD"
+              exit 1
+            fi
+            if [ "$STATUS" != "completed" ]; then
+              echo "Run $RID status=$STATUS (expected completed)"
+              exit 1
+            fi
+          done
+          mkdir -p shard-artifacts/ci shard-artifacts/tests
+          gh run download "$CI_RUN_ID" -R "$GITHUB_REPOSITORY" -D shard-artifacts/ci -p 'ci-shard-py3.*'
+          gh run download "$TESTS_RUN_ID" -R "$GITHUB_REPOSITORY" -D shard-artifacts/tests -p 'unified-shard-*'
+
+      - name: Compare per-Python serial vs four-shard parity
+        run: |
+          mkdir -p parity-reports
+          WORST=0
+          python tools/compare_ci_shard_parity.py \
+            --serial-dir serial-artifacts/serial-parity-py3.11 \
+            --shards-dir shard-artifacts/ci \
+            --shard-prefix ci-shard-py3.11- \
+            --shard-count 4 \
+            --python-version 3.11 \
+            --expected-head "$EXPECTED_HEAD" \
+            --shard-run-head "$EXPECTED_HEAD" \
+            --json-out parity-reports/parity-py3.11.json || WORST=1
+
+          python tools/compare_ci_shard_parity.py \
+            --serial-dir serial-artifacts/serial-parity-py3.12 \
+            --shards-dir shard-artifacts/ci \
+            --shard-prefix ci-shard-py3.12- \
+            --shard-count 4 \
+            --python-version 3.12 \
+            --expected-head "$EXPECTED_HEAD" \
+            --shard-run-head "$EXPECTED_HEAD" \
+            --json-out parity-reports/parity-py3.12.json || WORST=1
+
+          python tools/compare_ci_shard_parity.py \
+            --serial-dir serial-artifacts/serial-parity-py3.13 \
+            --shards-dir shard-artifacts/tests \
+            --shard-prefix unified-shard- \
+            --shard-count 4 \
+            --python-version 3.13 \
+            --expected-head "$EXPECTED_HEAD" \
+            --shard-run-head "$EXPECTED_HEAD" \
+            --json-out parity-reports/parity-py3.13.json || WORST=1
+
+          exit "$WORST"
+
+      - name: Upload parity comparison report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: shard-parity-report
+          path: parity-reports/
+          retention-days: 14

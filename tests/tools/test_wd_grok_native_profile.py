@@ -178,6 +178,16 @@ $out.reusedParent=@(Check @($parent,$child)).Count
 $parent.CreationDate=$start.AddSeconds(-1)
 $manifest.grok_sha256='0'*64
 $out.badPin=@(Check @($parent,$child)).Count
+$manifest|Add-Member NoteProperty worker_signers ([pscustomobject]@{{grok='a'*40}})
+$script:thumb='b'*40
+$script:trust='Valid'
+function Get-AuthenticodeSignature {{param($LiteralPath) [pscustomobject]@{{Status=$script:trust;SignerCertificate=[pscustomobject]@{{Thumbprint=$script:thumb}}}}}}
+$out.wrongSigner=@(Check @($parent,$child)).Count
+$script:thumb='a'*40
+$script:trust='HashMismatch'
+$out.invalidSignature=@(Check @($parent,$child)).Count
+$script:trust='Valid'
+$out.signedUpdate=(Check @($parent,$child)).native_thread_id
 $manifest.grok_sha256='{digest(exe)}'
 [IO.File]::AppendAllText($entry,'changed')
 $out.badLauncher=@(Check @($parent,$child)).Count
@@ -185,7 +195,8 @@ $out|ConvertTo-Json -Compress
 """
     run = _run_powershell(script, executable=host)
     assert json.loads(run.stdout) == dict(good=ID, legacy=9, legacySession=None, duplicateFlag=0, duplicate=0,
-                                         wrongArgv=0, foreignParent=0, reusedParent=0, badPin=0, badLauncher=0)
+                                         wrongArgv=0, foreignParent=0, reusedParent=0, badPin=0, badLauncher=0,
+                                         wrongSigner=0, invalidSignature=0, signedUpdate=ID)
 
 
 def test_native_billing_preserves_newer_failures_and_healthy_plan_and_conflict():

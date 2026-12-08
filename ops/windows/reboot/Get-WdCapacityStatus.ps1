@@ -76,7 +76,15 @@ function Get-CapacityWorkerSummary {
     $found=$matchesFound[0]
     try{
         $drive=[IO.Path]::GetPathRoot($exe).TrimEnd('\')
-        if(-not $drive -or $exe -ine (Assert-CapacityReadPath $exe $drive) -or (Get-CapacityReadHash $exe) -ine $pin){return}
+        if(-not $drive -or $exe -ine (Assert-CapacityReadPath $exe $drive)){return}
+        if((Get-CapacityReadHash $exe) -ine $pin){
+            # Passive process attribution only. Scheduled collection still executes
+            # exclusively the hash-pinned bytes, including during a vendor update.
+            $signer=Get-CapacityField (Get-CapacityField $Manifest 'worker_signers') $program
+            if($signer -notmatch '^[a-f0-9]{40}$'){return}
+            $signature=Get-AuthenticodeSignature -LiteralPath $exe
+            if($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ine $signer){return}
+        }
         $bundle=Join-Path $BundleRoot $found.release
         $bundleDrive=[IO.Path]::GetPathRoot($bundle).TrimEnd('\')
         $manifestPath=Assert-CapacityReadPath (Join-Path $bundle 'deployment-manifest.json') $bundleDrive
@@ -265,6 +273,13 @@ try {
     if((Get-CapacityReadHash $PSCommandPath) -ine $m.files.'ops\windows\reboot\Get-WdCapacityStatus.ps1'){throw 'Reader is not the installed version'}
     if(-not [IO.Path]::IsPathRooted($m.python) -or [IO.Path]::GetExtension($m.python) -ine '.exe' -or
         (Get-CapacityReadHash $m.python) -ine $m.python_sha256){throw 'Reader Python changed'}
+    if($m.PSObject.Properties['python_runtime_files']){
+        $runtimeHelper='ops\windows\reboot\WdCapacityPythonRuntime.ps1'
+        if(-not $m.files.PSObject.Properties[$runtimeHelper] -or
+           $m.python -ine (Join-Path $release 'python\python.exe')){throw 'Private runtime is not pinned'}
+        . (Join-Path $release $runtimeHelper)
+        Assert-WdCapacityPythonRuntime -Release $release -Files $m.python_runtime_files -ObserverFiles $m.files
+    }
     $store=Assert-CapacityReadPath $m.store $root
     if($store -ine (Join-Path $root 'observations.sqlite')){throw 'Unrecognized observation store'}
     $reason='status_unavailable'

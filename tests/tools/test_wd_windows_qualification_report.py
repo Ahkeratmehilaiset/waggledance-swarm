@@ -96,7 +96,9 @@ def test_baseline_diff_separates_new_known_changed_fixed_and_not_run():
                           {"kind": "failed", "test": COLLECTION[5], "when": "call"},
                           {"kind": "failed", "test": gone, "when": "call"}])
     current = hook_text([FAILED_A3, REFUSED_B2, FAILED_B2, {"kind": "failed", "test": COLLECTION[7], "when": "setup"}])
-    report = build_report(hook_text=current, collection_text=COLLECT_TEXT, baseline=base)
+    log = progress_log("...F...E....F.......")
+    report = build_report(hook_text=current, stdout_text=log, collection_text=COLLECT_TEXT, baseline=base)
+    assert report["pass_evidence"] == {"status": "consistent", "passed_nodes": 6, "trusted_positions": 7}
     assert report["baseline"] == "comparable" and report["baseline_head"] == "main-head"
     assert report["classes"] == {
         "new": [COLLECTION[7]], "known": [COLLECTION[3]], "changed": [COLLECTION[12]],
@@ -131,12 +133,73 @@ def test_baseline_only_failure_needs_proof_of_full_execution():
     for code in (3, 4, 5):
         report = build_report(hook_text=hook_text([], exit_code=code), collection_text=COLLECT_TEXT, baseline=base)
         assert report["classes"]["baseline_unverified"] == [COLLECTION[3]]
-    # A normal finish with its collection proves it.
+    # A normal finish with its collection is still no per-node proof; its pass letter is.
     report = build_report(hook_text=hook_text([], exit_code=0), collection_text=COLLECT_TEXT, baseline=base)
+    assert report["classes"]["fixed"] == [] and report["classes"]["baseline_unverified"] == [COLLECTION[3]]
+    report = build_report(hook_text=hook_text([], exit_code=0), stdout_text=progress_log("." * 20),
+                          collection_text=COLLECT_TEXT, baseline=base)
     assert report["classes"]["fixed"] == [COLLECTION[3]] and report["classes"]["baseline_unverified"] == []
     # An interrupted run is never stored as a baseline.
     with pytest.raises(ReportInputError):
         baseline_from([FAILED_A3], exit_code=2)
+
+
+FAILFAST_NODES = ["test_early_stop.py::test_first", "test_early_stop.py::test_second"]
+FAILFAST_COLLECT = "\n".join(FAILFAST_NODES) + "\n\n2 tests collected in 0.01s\n"
+FAILFAST_LOG = """F
+================================== FAILURES ===================================
+FAILED test_early_stop.py::test_first - assert False
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed in 0.10s
+"""
+
+
+def test_fail_fast_run_never_marks_the_unexecuted_test_fixed():
+    # Lead reproduction c8763f30: pytest -x collected 2, failed the first, stopped with exit 1.
+    base = baseline_from([{"kind": "failed", "test": FAILFAST_NODES[0], "when": "call"},
+                          {"kind": "failed", "test": FAILFAST_NODES[1], "when": "call"}])
+    hook = hook_text([{"kind": "failed", "test": FAILFAST_NODES[0], "when": "call"}], exit_code=1)
+    for log in (None, FAILFAST_LOG):
+        report = build_report(hook_text=hook, stdout_text=log, collection_text=FAILFAST_COLLECT, baseline=base)
+        assert report["classes"]["known"] == [FAILFAST_NODES[0]]
+        assert report["classes"]["fixed"] == [] and report["classes"]["baseline_unverified"] == [FAILFAST_NODES[1]]
+        assert exit_status(report) == 1
+    # The same run without the stop passes the second test: its pass letter is the evidence.
+    ran = build_report(hook_text=hook, stdout_text="F.  [100%]\n1 failed, 1 passed in 0.2s\n",
+                       collection_text=FAILFAST_COLLECT, baseline=base)
+    assert ran["classes"]["fixed"] == [FAILFAST_NODES[1]]
+
+
+@pytest.mark.parametrize("letter", ["s", "x", "X"])
+def test_skip_and_xfail_letters_are_not_recovery(letter):
+    base = baseline_from([FAILED_A3])
+    log = progress_log("..." + letter + "." * 16)
+    report = build_report(hook_text=hook_text([], exit_code=0), stdout_text=log, collection_text=COLLECT_TEXT,
+                          baseline=base)
+    assert report["classes"]["fixed"] == [] and report["classes"]["baseline_unverified"] == [COLLECTION[3]]
+
+
+def test_pass_letters_after_an_error_or_against_the_hook_are_not_evidence():
+    base = baseline_from([{"kind": "failed", "test": COLLECTION[5], "when": "call"}])
+    # An E (possibly an extra teardown letter) makes every later position untrusted.
+    report = build_report(hook_text=hook_text([{"kind": "failed", "test": COLLECTION[2], "when": "setup"}]),
+                          stdout_text=progress_log("..E" + "." * 17), collection_text=COLLECT_TEXT, baseline=base)
+    assert report["pass_evidence"]["trusted_positions"] == 2
+    assert report["classes"]["baseline_unverified"] == [COLLECTION[5]]
+    # An F on a node the hook report does not list means the log and the hook disagree: no evidence at all.
+    report = build_report(hook_text=hook_text([], exit_code=1), stdout_text=progress_log("F" + "." * 19),
+                          collection_text=COLLECT_TEXT, baseline=base)
+    assert report["pass_evidence"]["status"] == "contradicts_hook"
+    assert report["classes"]["baseline_unverified"] == [COLLECTION[5]]
+    # A pass letter on a node the hook report lists as failed in call: no evidence either.
+    report = build_report(hook_text=hook_text([FAILED_A3]), stdout_text=progress_log("." * 20),
+                          collection_text=COLLECT_TEXT, baseline=base)
+    assert report["pass_evidence"]["status"] == "contradicts_hook" and report["classes"]["fixed"] == []
+    # A node id collected twice is ambiguous.
+    twice = COLLECT_TEXT.replace(COLLECTION[19], COLLECTION[5])
+    report = build_report(hook_text=hook_text([], exit_code=0), stdout_text=progress_log("." * 20),
+                          collection_text=twice, baseline=base)
+    assert report["classes"]["fixed"] == [] and report["classes"]["baseline_unverified"] == [COLLECTION[5]]
 
 
 @pytest.mark.parametrize("missing", ["python", "executable", "allowed_roots", "blocked_roots", "all"])

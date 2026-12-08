@@ -21,8 +21,9 @@ adds a second letter for one test and can shift later positions.
 roots and is kept as a hash). A different or unknown environment (any identity
 field missing on either side) is ``incomparable``: the failures are still listed,
 never classified as new or known. A baseline failure absent now counts as
-``fixed`` or ``not_run`` only when pytest finished normally (exit 0 or 1) and a
-collection of the same run is given; otherwise it stays ``baseline_unverified``.
+``fixed`` only when this run's progress log shows a pass letter for that node
+(see ``pass_evidence``), and as ``not_run`` only when this run's collection does
+not list it; otherwise it stays ``baseline_unverified``.
 ``--write-baseline`` stores a complete, normally finished run as the baseline. Paths in refusal rows are redacted below
 ``C:\\Users\\<profile>``.
 
@@ -192,6 +193,37 @@ def map_progress(progress: dict[str, Any], collection: list[str]) -> dict[str, A
     return {"status": "consistent", "failures": failures, "seen": len(letters), "total": total}
 
 
+def pass_evidence(progress: dict[str, Any] | None, collection: list[str] | None,
+                  failures: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Node ids the progress log shows as passed ('.'), the only positive per-node evidence of a recovery.
+
+    Used only where it is unambiguous: the log must map consistently onto the collection, every position
+    up to the first E letter (a teardown error adds an extra E and shifts what follows), no F there may
+    fall on a node the hook report does not list, and no node the hook report lists as failed in setup or
+    call may show as passed. Skipped, xfail and xpass letters, positions after the run stopped (-x,
+    interrupt) and node ids collected twice are never evidence.
+    """
+    if progress is None or collection is None:
+        return {"status": "unavailable", "passed": set(), "trusted_positions": 0}
+    mapping = map_progress(progress, collection)
+    if mapping["status"] != "consistent":
+        return {"status": "inconsistent", "passed": set(), "trusted_positions": 0}
+    letters = "".join(chunk for chunk, _ in progress["lines"]) + progress["partial"]
+    cutoff = letters.find("E")
+    cutoff = len(letters) if cutoff < 0 else cutoff
+    counts = Counter(collection)
+    passed = set()
+    for index in range(cutoff):
+        test, letter = collection[index], letters[index]
+        if letter == "F" and test not in failures:
+            return {"status": "contradicts_hook", "passed": set(), "trusted_positions": 0}
+        if letter == "." and set(failures.get(test, {}).get("phases", [])) & {"setup", "call", "collect"}:
+            return {"status": "contradicts_hook", "passed": set(), "trusted_positions": 0}
+        if letter == "." and counts[test] == 1:
+            passed.add(test)
+    return {"status": "consistent", "passed": passed, "trusted_positions": cutoff}
+
+
 def _environment_label(current: str | None, baseline: dict[str, Any] | None) -> str:
     if baseline is None:
         return "none"
@@ -228,9 +260,10 @@ def build_report(*, hook_text: str | None = None, stdout_text: str | None = None
     duplicates = sorted(t for t, n in Counter(collection or []).items() if n > 1)
     classes: dict[str, list[str]] = {"new": [], "known": [], "changed": [], "fixed": [], "not_run": [],
                                      "baseline_unverified": [], "unclassified": []}
-    # A baseline failure absent now is fixed or not run only with proof the whole selection executed:
-    # pytest finished normally (exit 0 or 1) and a collection of the same run says whether the test was there.
-    executed = complete and hook["pytest_exit"] in FULL_EXECUTION_EXITS and collection is not None
+    # A baseline failure absent now is fixed only with a pass letter for that node in this run's log, and
+    # not run only when this run's collection does not list it; anything else stays baseline_unverified.
+    # A normal pytest exit is not taken to mean every collected test ran (-x, -k, skips).
+    evidence = pass_evidence(progress, collection, failures) if complete else None
     if env_label == "comparable" and complete:
         known = baseline["failures"]
         collected = set(collection) if collection is not None else set()
@@ -243,10 +276,12 @@ def build_report(*, hook_text: str | None = None, stdout_text: str | None = None
                 classes["known"].append(test)
         for test in known:
             if test not in failures:
-                if not executed:
-                    classes["baseline_unverified"].append(test)
+                if collection is not None and test not in collected:
+                    classes["not_run"].append(test)
+                elif evidence is not None and test in evidence["passed"]:
+                    classes["fixed"].append(test)
                 else:
-                    classes["not_run" if test not in collected else "fixed"].append(test)
+                    classes["baseline_unverified"].append(test)
     else:
         classes["unclassified"] = list(failures)
     for value in classes.values():
@@ -258,6 +293,9 @@ def build_report(*, hook_text: str | None = None, stdout_text: str | None = None
         "pytest_exit": hook["pytest_exit"] if hook is not None and hook["complete"] else None,
         "source": source,
         "index_mapping": None if mapping is None else {k: mapping[k] for k in ("status", "seen", "total")},
+        "pass_evidence": None if evidence is None else {
+            "status": evidence["status"], "passed_nodes": len(evidence["passed"]),
+            "trusted_positions": evidence["trusted_positions"]},
         "final_line": progress["final"] if progress is not None else None,
         "environment_sha256": environment,
         "baseline": env_label,
@@ -293,6 +331,8 @@ def format_text(report: dict[str, Any], *, limit: int = 200) -> str:
     if report["index_mapping"]:
         mapping = report["index_mapping"]
         head += f" index={mapping['status']} {mapping['seen']}/{mapping['total']}"
+    if report.get("pass_evidence"):
+        head += f" pass_evidence={report['pass_evidence']['status']}"
     lines = [head]
     label = {test: name.upper() for name, tests in report["classes"].items() for test in tests}
     for test, info in report["failures"].items():

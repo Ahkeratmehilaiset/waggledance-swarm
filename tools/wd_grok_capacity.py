@@ -38,8 +38,59 @@ PLAN_ARGV = ("grok", "usage", "--json")
 SESSION_ID = re.compile(r"^[A-Za-z0-9._:-]+\Z")
 STDERR_CAP = 200
 WINDOW_KEYS = frozenset({"used_percent", "resets_at"})
-REASONS = frozenset({"ok", "plan_read_failed", "plan_unparseable", "plan_unreadable"})
+GROK_PLAN_UNSUPPORTED_REASON = "scheduled_plan_unsupported"
+GROK_PLAN_TEMP_UNAVAILABLE_REASON = "plan_temporarily_unavailable"
+REASONS = frozenset({
+    "ok",
+    "plan_read_failed",
+    "plan_unparseable",
+    "plan_unreadable",
+    GROK_PLAN_UNSUPPORTED_REASON,
+    GROK_PLAN_TEMP_UNAVAILABLE_REASON,
+})
+_UNSUPPORTED_PLAN_MARKERS = (
+    "can't show your plan's usage here yet",
+    "cannot show your plan's usage here yet",
+    "run /usage inside grok",
+    "not supported in non-interactive",
+)
+_TEMP_UNAVAILABLE_PLAN_MARKERS = (
+    "timed out",
+    "timeout",
+    "temporarily unavailable",
+    "service unavailable",
+    "connection refused",
+    "background service",
+    "no background leader",
+    "daemon",
+    "rate limit",
+    "try again",
+    "503",
+    "429",
+)
 Runner = Callable[[list[str]], tuple[int, str, str]]
+
+
+def classify_plan_source_reason(exit_code: int, stdout: str, stderr: str) -> str:
+    """Classify Grok plan-read evidence without guessing unsupported on generic failures.
+
+    Returns ``scheduled_plan_unsupported`` ONLY when actual source text
+    establishes that non-interactive/scheduled plan output is unsupported,
+    ``plan_temporarily_unavailable`` for transient service/timeout/daemon
+    failures, ``ok``/``plan_unparseable``/``plan_unreadable`` on exit 0, and
+    ``plan_read_failed`` otherwise.
+    """
+    if type(exit_code) is not int or not isinstance(stdout, str) or not isinstance(stderr, str):
+        return "plan_read_failed"
+    if exit_code == 0:
+        _, _, reason = _classify_plan(0, stdout)
+        return reason
+    combined = " ".join(f"{stderr} {stdout}".lower().split())
+    if any(marker in combined for marker in _UNSUPPORTED_PLAN_MARKERS):
+        return GROK_PLAN_UNSUPPORTED_REASON
+    if any(marker in combined for marker in _TEMP_UNAVAILABLE_PLAN_MARKERS):
+        return GROK_PLAN_TEMP_UNAVAILABLE_REASON
+    return "plan_read_failed"
 
 
 class GrokUsageError(ValueError):
@@ -58,6 +109,7 @@ def read_grok_usage(session_id: str, *, runner: Runner, now: datetime) -> dict[s
     session_code, session_out, _session_err = _run(runner, ["grok", "usage", session_id])
     session = _session_fields(session_code, session_out)
     windows, quota_state, reason = _classify_plan(plan_code, plan_out)
+    source_reason = classify_plan_source_reason(plan_code, plan_out, plan_err)
     return {
         "schema": SCHEMA,
         "observed_at": now.isoformat(),
@@ -69,6 +121,7 @@ def read_grok_usage(session_id: str, *, runner: Runner, now: datetime) -> dict[s
             "stderr_length": len(plan_err),
             "quota_state": quota_state,
             "windows": windows,
+            "source_reason": source_reason,
         },
         "session": {
             "command": "grok usage <session-id>",

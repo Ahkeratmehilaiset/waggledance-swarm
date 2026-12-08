@@ -44,6 +44,12 @@ a repository checkout is not your role.
 
 ## The bridge
 
+When starting or resuming an authorized task, read your lane and shared pool once with
+`powershell -NoProfile -NonInteractive -File C:\Python\Get-WdCapacityStatus.ps1 -View Lanes -Agent gemini-build-1 -Json`.
+Use fresh, active quota windows to plan the next slice. If the reader fails or a window is missing
+or stale, treat its headroom as unknown and continue under your existing task rules.
+Read capacity only while working. Keep your normal inbox schedule.
+
 The launcher reports the outcome of your Mind startup status read. Its local receipt is
 `.codex-audit/wd-mind-startup-view.json`. Check the lane, bundle hash and timestamp when
 using a receipt. Use the installed Mind reader for approved memory under the build-lane

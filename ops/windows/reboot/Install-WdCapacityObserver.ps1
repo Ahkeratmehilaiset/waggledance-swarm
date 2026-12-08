@@ -15,6 +15,8 @@ The source tree must be clean; required CI/review gates are the caller's duty.
 param(
     [Parameter(Mandatory)][string]$PythonExecutable,
     [Parameter(Mandatory)][string]$CodexExecutable,
+    [string]$AgyExecutable,
+    [string]$GrokExecutable,
     [string]$InstallRoot = 'C:\Python\wd-capacity-observer',
     [switch]$Apply,
     [switch]$Update,
@@ -50,7 +52,10 @@ function Get-ObserverHash {
 }
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
 [void](Assert-CapacityPath $repo ([IO.Path]::GetPathRoot($repo)))
-foreach ($path in @($PythonExecutable, $CodexExecutable)) {
+$workerExecutables=[ordered]@{}
+if($AgyExecutable){$workerExecutables['agy']=$AgyExecutable}
+if($GrokExecutable){$workerExecutables['grok']=$GrokExecutable}
+foreach ($path in (@($PythonExecutable, $CodexExecutable) + @($workerExecutables.Values))) {
     [void](Assert-CapacityPath $path ([IO.Path]::GetPathRoot($path)))
     if (-not [IO.Path]::IsPathRooted($path) -or [IO.Path]::GetExtension($path) -ine '.exe' -or
         -not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Absolute native executable required' }
@@ -72,6 +77,14 @@ if ($LASTEXITCODE -ne 0 -or (& git -C $repo status --porcelain --untracked-files
 $pythonHash = Get-ObserverHash $PythonExecutable
 $codexHash = Get-ObserverHash $CodexExecutable
 $releaseId = $head + '-' + $pythonHash.Substring(0,12) + '-' + $codexHash.Substring(0,12)
+$workerPins=[ordered]@{}
+foreach($name in $workerExecutables.Keys){
+    $workerPath=[IO.Path]::GetFullPath($workerExecutables[$name])
+    $hash=Get-ObserverHash $workerPath
+    $workerPins[$name]=$workerPath
+    $workerPins[$name+'_sha256']=$hash
+    $releaseId+='-'+$name+'-'+$hash.Substring(0,12)
+}
 $release = Join-Path $root $releaseId
 [void](Assert-CapacityPath $release $root)
 # bridge_capacity_attribution.py is imported by the collector on the opt-in
@@ -81,13 +94,18 @@ $release = Join-Path $root $releaseId
 $files = @('tools\bridge_capacity_advisor.py', 'tools\bridge_capacity_collector.py',
            'tools\bridge_capacity_attribution.py', 'tools\bridge_model_qualification.py',
            'tools\bridge_capacity_recovery.py', 'ops\windows\reboot\Invoke-WdCapacityObserver.ps1',
-           'ops\windows\reboot\Get-WdCapacityStatus.ps1')
+           'ops\windows\reboot\Get-WdCapacityStatus.ps1',
+           'tools\wd_capacity_lane_view.py', 'tools\wd_capacity_pool_map.py',
+           'tools\wd_agy_capacity.py','tools\wd_grok_capacity.py',
+           'ops\windows\reboot\wd-fleet.json','ops\windows\reboot\wd-worker-lanes.json',
+           'ops\windows\reboot\wd-capacity-pools.json')
 $hashes = [ordered]@{}
 foreach ($file in $files) { $hashes[$file] = (Get-ObserverHash (Assert-CapacityPath (Join-Path $repo $file) $repo)) }
 $manifest = [ordered]@{schema='wd.capacity-observer-install.v1';source_commit=$head;files=$hashes;
     python=$PythonExecutable;python_sha256=$pythonHash;
     codex=$CodexExecutable;codex_sha256=$codexHash;
     store=(Join-Path $root 'observations.sqlite');execution_mode='metadata_only'}
+foreach($key in $workerPins.Keys){$manifest[$key]=$workerPins[$key]}
 if (-not $Apply) { $manifest | ConvertTo-Json -Depth 8; return }
 $statusCommand=Join-Path (Split-Path $root -Parent) 'Get-WdCapacityStatus.ps1'
 [void](Assert-CapacityPath $statusCommand ([IO.Path]::GetPathRoot($statusCommand)))

@@ -4,15 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 from pathlib import Path
 
-from jsonschema import Draft202012Validator
-
-from tools.bridge_capacity_advisor import MAX_INPUT_BYTES, _load
-
-
-_SCHEMA = Path(__file__).resolve().parents[1] / "ops/windows/reboot/wd-capacity-pools.schema.json"
+if __package__:
+    from .bridge_capacity_advisor import MAX_INPUT_BYTES, _load
+else:  # Installed observer runs with site packages disabled.
+    from bridge_capacity_advisor import MAX_INPUT_BYTES, _load
 
 
 def load_pool_map(path: Path, *, expected_sha256: str, roster: dict[str, str]) -> dict:
@@ -29,14 +26,20 @@ def load_pool_map(path: Path, *, expected_sha256: str, roster: dict[str, str]) -
         raise ValueError("capacity pool map SHA-256 mismatch")
 
     document = _load(io.BytesIO(raw))
-    validator = Draft202012Validator(json.loads(_SCHEMA.read_text(encoding="utf-8")))
-    error = next(validator.iter_errors(document), None)
-    if error is not None:
-        raise ValueError(f"invalid capacity pool map at {error.json_path}: {error.message}")
+    if (set(document) != {"schema", "mapping_source", "pools"}
+            or document["schema"] != "wd.capacity-pools.v1"
+            or document["mapping_source"] != "operator_declared" or not isinstance(document["pools"], list)):
+        raise ValueError("invalid capacity pool map")
 
     refs: set[str] = set()
     members: set[str] = set()
     for pool in document["pools"]:
+        if (not isinstance(pool, dict) or set(pool) != {"pool_ref", "provider", "external_use", "lanes"}
+                or not isinstance(pool["pool_ref"], str) or not pool["pool_ref"]
+                or pool["provider"] not in ("codex", "claude", "gemini", "grok")
+                or type(pool["external_use"]) is not bool or not isinstance(pool["lanes"], list)
+                or not all(isinstance(lane, str) and lane for lane in pool["lanes"])):
+            raise ValueError("invalid capacity pool map entry")
         ref = pool["pool_ref"]
         if ref in refs:
             raise ValueError(f"duplicate pool_ref: {ref}")

@@ -15,7 +15,9 @@ SHELLS = list(dict.fromkeys(filter(None, [shutil.which('pwsh'), shutil.which('po
 
 def run(ps, script):
     env = os.environ.copy()
-    env.pop('WD_PAIRED_WAKE_RUN_ID', None)
+    # A lane process exports the paired wake route; the isolated reader must not inherit it.
+    for name in ('WD_PAIRED_WAKE_RUN_ID', 'WD_PAIRED_WAKE_REASON'):
+        env.pop(name, None)
     result = subprocess.run([ps, '-NoProfile', '-NonInteractive', '-Command', script],
                             text=True, capture_output=True, timeout=45, env=env)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -195,3 +197,23 @@ def test_compiled_numeric_scan_preserves_nested_json_checks(ps):
     @($values | ForEach-Object {{ Test-BridgeJsonFiniteNumbers -Value $_ }}) | ConvertTo-Json
     """)
     assert result == [True, True, True, False, False, False, True, False]
+
+
+@pytest.mark.parametrize('ps', SHELLS)
+def test_reader_fixture_does_not_inherit_paired_wake_route(tmp_path, ps, monkeypatch):
+    # A lane process exports both variables; the isolated reader must see neither.
+    monkeypatch.setenv('WD_PAIRED_WAKE_RUN_ID', 'wd-reboot-inherited')
+    monkeypatch.setenv('WD_PAIRED_WAKE_REASON', 'indexed_start_unavailable')
+    seen = run(ps, "@{run_id=$env:WD_PAIRED_WAKE_RUN_ID; reason=$env:WD_PAIRED_WAKE_REASON} | ConvertTo-Json -Compress")
+    assert seen == {'run_id': None, 'reason': None}
+    shared = tmp_path / 'shared'
+    shared.mkdir()
+    row = {'agent': 'codex-lead-1', 'type': 'wake_request', 'to': 'claude-rco-2', 'task_id': 'target'}
+    (shared / 'events.jsonl').write_text(json.dumps(row) + '\n')
+    result = run(ps, f"""
+    $rows=@(& '{BIN / 'Monitor-AgentBridge.ps1'}' -Agent claude-rco-2 -RuntimeRoot '{tmp_path}' -TargetedOnly -IncludeWakeRequests -ReplayExisting -Json -MaxIterations 1)
+    ConvertTo-Json -InputObject @($rows | ForEach-Object {{ $_ | ConvertFrom-Json }}) -Depth 8 -Compress
+    """)
+    assert [r['task_id'] for r in result] == ['target']
+    metadata = json.loads((shared / 'monitor_claude-rco-2.cursor.json').read_text())['metadata']
+    assert 'wake_route_reason' not in metadata

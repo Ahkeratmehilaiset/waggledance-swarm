@@ -204,60 +204,109 @@ def _unique_session_fields(pairs):
     return result
 
 
+SESSION_BINDING_ABSENT = "session_binding_absent"
+SESSION_USAGE_ABSENT = "session_usage_absent"
+COMPLETED_TURN_ABSENT = "completed_turn_absent"
+MODEL_AMBIGUOUS = "model_ambiguous"
+EVIDENCE_INVALID = "evidence_invalid"
+SESSION_MODEL_REASONS = frozenset({
+    SESSION_BINDING_ABSENT, SESSION_USAGE_ABSENT, COMPLETED_TURN_ABSENT, MODEL_AMBIGUOUS, EVIDENCE_INVALID,
+})
+
+
 def read_session_model(home: Path, worktree: str, session_id: str, process_start: str, now: datetime) -> dict:
-    """Read only Grok's persisted usage metadata for the exact launched session and worktree."""
+    """Read only Grok's persisted usage metadata for the exact launched session and worktree.
+
+    Returns the evidence, or an empty dict when there is none. The reason for an
+    empty result comes from ``read_session_model_evidence``.
+    """
+    evidence, _ = read_session_model_evidence(home, worktree, session_id, process_start, now)
+    return evidence
+
+
+def read_session_model_evidence(
+    home: Path, worktree: str, session_id: str, process_start: str, now: datetime
+) -> tuple[dict, str | None]:
+    """Return ``(evidence, reason)``. ``reason`` is None exactly when evidence is present.
+
+    ``session_binding_absent``: no valid session id, worktree or process start.
+    ``session_usage_absent``: the usage file of that session does not exist.
+    ``completed_turn_absent``: no turn, the latest turn has not ended, it ended
+    before the worker process started, or it made no model call.
+    ``model_ambiguous``: the latest turn used more than one model.
+    ``evidence_invalid``: any other unsafe, unreadable, changing or malformed evidence.
+    The success conditions and every path, size and binding guard are unchanged.
+    """
     start = _session_time(process_start)
     try:
         if not isinstance(session_id, str) or not start or start > now:
-            return {}
+            return {}, SESSION_BINDING_ABSENT
         identifier = UUID(session_id)
         if not identifier.int or str(identifier) != session_id:
-            return {}
+            return {}, SESSION_BINDING_ABSENT
         if not PureWindowsPath(worktree).is_absolute():
-            return {}
+            return {}, SESSION_BINDING_ABSENT
+    except (ValueError, TypeError):
+        return {}, SESSION_BINDING_ABSENT
+    try:
         root = home / "sessions"
         path = root / quote(worktree, safe="") / session_id / "usage.json"
         # Grok stores sessions beneath the percent-encoded Windows worktree. No glob,
         # search index, transcript, session token, or provider call is needed.
         for entry in (*reversed(path.parents), path):
-            info = entry.lstat()
+            try:
+                info = entry.lstat()
+            except FileNotFoundError:
+                return {}, SESSION_USAGE_ABSENT
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                return {}
+                return {}, EVIDENCE_INVALID
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 2 * 1024 * 1024:
-            return {}
+            return {}, EVIDENCE_INVALID
         with path.open("rb") as stream:
             opened = os.fstat(stream.fileno())
             if not os.path.samestat(info, opened):
-                return {}
+                return {}, EVIDENCE_INVALID
             raw = stream.read(2 * 1024 * 1024 + 1)
             final = os.fstat(stream.fileno())
             if (len(raw) != opened.st_size or final.st_size != opened.st_size
                     or final.st_mtime_ns != opened.st_mtime_ns or not os.path.samestat(final, path.lstat())):
-                return {}
+                return {}, EVIDENCE_INVALID
         body = json.loads(raw, object_pairs_hook=_unique_session_fields)
         if not isinstance(body, dict) or body.get("sessionId") != session_id:
-            return {}
+            return {}, EVIDENCE_INVALID
         turns = body.get("turns")
-        if not isinstance(turns, list) or not turns:
-            return {}
+        if not isinstance(turns, list):
+            return {}, EVIDENCE_INVALID
+        if not turns:
+            return {}, COMPLETED_TURN_ABSENT
         # A session-wide primary model can outlive a model switch. Require Grok's
         # latest numbered, completed turn and an unambiguous per-model breakdown.
         turn = turns[-1]
         if (not all(isinstance(item, dict) and type(item.get("turnNumber")) is int for item in turns)
                 or turn["turnNumber"] <= 0 or any(item["turnNumber"] >= turn["turnNumber"] for item in turns[:-1])):
-            return {}
+            return {}, EVIDENCE_INVALID
+        if turn.get("endedAt") is None:
+            return {}, COMPLETED_TURN_ABSENT
         ended, updated = _session_time(turn.get("endedAt")), _session_time(body.get("updatedAt"))
+        if not ended or not updated or not ended <= updated <= now:
+            return {}, EVIDENCE_INVALID
+        if ended < start:
+            return {}, COMPLETED_TURN_ABSENT
         model = turn.get("primaryModelId")
-        if (not ended or not updated or not start <= ended <= updated <= now
-                or not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}", model)
-                or not isinstance(turn.get("modelUsage"), dict) or set(turn["modelUsage"]) != {model}):
-            return {}
-        counters = turn["modelUsage"][model]
-        if not isinstance(counters, dict) or type(counters.get("modelCalls")) is not int or counters["modelCalls"] <= 0:
-            return {}
-        return {"observed_model": model, "profile_observed_at": ended.isoformat()}
+        usage = turn.get("modelUsage")
+        if (not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}", model)
+                or not isinstance(usage, dict) or model not in usage):
+            return {}, EVIDENCE_INVALID
+        if set(usage) != {model}:
+            return {}, MODEL_AMBIGUOUS
+        counters = usage[model]
+        if not isinstance(counters, dict) or type(counters.get("modelCalls")) is not int or counters["modelCalls"] < 0:
+            return {}, EVIDENCE_INVALID
+        if counters["modelCalls"] == 0:
+            return {}, COMPLETED_TURN_ABSENT
+        return {"observed_model": model, "profile_observed_at": ended.isoformat()}, None
     except (OSError, ValueError, TypeError, RecursionError, OverflowError):
-        return {}
+        return {}, EVIDENCE_INVALID
 
 
 def parse_plan_usage(raw: bytes) -> tuple[list[dict[str, Any]] | None, str]:

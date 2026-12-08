@@ -812,6 +812,26 @@ def test_saved_view_expires_each_window_from_its_observation():
     assert lane["remaining_percent"] is None
 
 
+def test_table_shows_current_profile_and_absolute_next_reset():
+    view = _seven_lane_view(NOW)
+    lane = next(row for row in view["lanes"] if row["lane"] == "fable-5")
+    lane["effective"]["observed_at"] = (NOW - timedelta(seconds=300)).isoformat()
+
+    def cells(at):
+        table = pacing.format_fill_reset_table(pacing.summarize_lane_view_fill_reset(view, now=at))
+        lines = table.splitlines()
+        row = next(line for line in lines if line.startswith("fable-5 |"))
+        return dict(zip(lines[1].split(" | "), row.split(" | "), strict=True))
+
+    current = cells(NOW)
+    assert (current["MODEL"], current["EFFORT"]) == ("claude-opus-5-5", "high")
+    assert current["NEXT_RESET_UTC"] == "2026-09-27T15:30:00Z"
+    expired = cells(NOW + timedelta(seconds=1))
+    assert (expired["MODEL"], expired["EFFORT"]) == ("?", "?")
+    assert expired["NEXT_RESET_UTC"] == current["NEXT_RESET_UTC"]
+    assert cells(NOW + timedelta(seconds=301))["NEXT_RESET_UTC"] == "?"
+
+
 def test_cli_lane_view_mode_json_table_and_refusal(tmp_path, capsys):
     good = tmp_path / "lane_view.json"
     prior = datetime.now(timezone.utc) - timedelta(hours=11)

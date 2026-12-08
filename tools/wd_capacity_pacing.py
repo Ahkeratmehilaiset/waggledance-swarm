@@ -800,6 +800,18 @@ def parse_lane_view_bytes(raw: bytes) -> dict[str, Any]:
     return parsed
 
 
+def _saved_observation_freshness(snapshot_at: datetime, now: datetime, *timestamps: Any) -> str:
+    # Older captures can omit timestamps. The snapshot bounds their freshness.
+    observed = snapshot_at
+    for raw in timestamps:
+        if raw is not None:
+            stamp = _utc(raw)
+            if stamp is None or stamp > snapshot_at:
+                return "unknown"
+            observed = min(observed, stamp)
+    return "stale" if now - observed > timedelta(minutes=5) else "fresh"
+
+
 def _summarize_lane_view_window(
     window: Any,
     *,
@@ -818,18 +830,13 @@ def _summarize_lane_view_window(
     reason = _validate_optional_str(window.get("reason"), field="window.reason")
     source = _validate_optional_str(window.get("source"), field="window.source")
     if freshness == "fresh":
-        # Older lane views can omit window timestamps. The snapshot time is
-        # the latest possible observation in those files.
-        observed = snapshot_at
-        for field in ("received_at", "provider_observed_at"):
-            if window.get(field) is not None:
-                stamp = _utc(window[field])
-                if stamp is None or stamp > snapshot_at:
-                    freshness, reason = "unknown", "observation_time_unknown"
-                    break
-                observed = min(observed, stamp)
-        if freshness == "fresh" and now_utc - observed > timedelta(minutes=5):
-            freshness, reason = "stale", "observation_or_reset_expired"
+        freshness = _saved_observation_freshness(
+            snapshot_at, now_utc, window.get("received_at"), window.get("provider_observed_at")
+        )
+        if freshness == "unknown":
+            reason = "observation_time_unknown"
+        elif freshness == "stale":
+            reason = "observation_or_reset_expired"
 
     raw_duration = window.get("duration_minutes")
     if raw_duration is None:
@@ -969,6 +976,7 @@ def summarize_lane_view_fill_reset(
 ) -> dict[str, Any]:
     """Summarize all-lane fill limits and days-to-reset from ``wd.capacity-lane-view.v1``.
 
+    Omitting ``now`` replays the snapshot at capture time. Live readers pass their read time.
     Pure data, zero I/O, never echoes ``session_ref``, always ``execution_allowed: False``.
     """
     if type(lane_view) is not dict:
@@ -1103,6 +1111,12 @@ def summarize_lane_view_fill_reset(
         activity_state = _validate_optional_str(raw_lane.get("activity_state"), field="lane.activity_state") or "unknown"
 
         effective_profile = _extract_profile_brief(raw_lane.get("effective"))
+        if effective_profile["freshness"] == "fresh":
+            effective_profile["freshness"] = _saved_observation_freshness(
+                observed_dt, now_dt, raw_lane["effective"].get("observed_at")
+            )
+        if effective_profile["freshness"] != "fresh":
+            effective_profile["model"] = effective_profile["effort"] = None
         requested_profile = _extract_profile_brief(raw_lane.get("requested"))
 
         pool = pools_by_ref.get(pool_ref) if pool_ref is not None else None
@@ -1178,6 +1192,7 @@ def summarize_lane_view_fill_reset(
             "fill_pace_status": limiting["fill_pace_status"] if limiting is not None else "unknown",
             "fill_pace_delta_percent": limiting["fill_pace_delta_percent"] if limiting is not None else None,
             "soonest_reset_window": soonest["name"] if soonest is not None else None,
+            "soonest_reset_at_utc": soonest["resets_at_utc"] if soonest is not None else None,
             "soonest_reset_days": soonest["days_to_reset"] if soonest is not None else None,
             "soonest_reset_countdown": (
                 soonest["reset_countdown"]
@@ -1216,7 +1231,7 @@ def format_fill_reset_table(summary: dict[str, Any]) -> str:
     rows = [
         f"CAPACITY FILL & RESET SUMMARY | observed {summary['observed_at']} "
         f"| evaluated {summary['evaluated_at']} | read-only, advisory",
-        "LANE | PROVIDER | STATUS | USED | LEFT | NEXT_RESET_DAYS | LONG_RESET_DAYS | PACE | NOTE",
+        "LANE | PROVIDER | STATUS | USED | LEFT | MODEL | EFFORT | NEXT_RESET_UTC | NEXT_RESET_DAYS | LONG_RESET_DAYS | PACE | NOTE",
     ]
     for lane in summary.get("lanes", []):
         used = "?" if lane["used_percent"] is None else f"{lane['used_percent']:.1f}%"
@@ -1233,8 +1248,12 @@ def format_fill_reset_table(summary: dict[str, Any]) -> str:
         )
         notes = [lane["reason"] or lane["limiting_window"], *lane.get("unmeasured_windows", [])]
         note = ", ".join(filter(None, notes)) or "-"
+        current_profile = lane.get("effective_profile_freshness") == "fresh"
+        model = lane.get("effective_model") if current_profile else None
+        effort = lane.get("effective_effort") if current_profile else None
         rows.append(
             f"{lane['lane']} | {lane['provider']} | {lane['fill_status']} | {used} | {left} | "
+            f"{model or '?'} | {effort or '?'} | {lane.get('soonest_reset_at_utc') or '?'} | "
             f"{soonest} | {longest} | {lane['fill_pace_status']} | {note}"
         )
     return "\n".join(rows)

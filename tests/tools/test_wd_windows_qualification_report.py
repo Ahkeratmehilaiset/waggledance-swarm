@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Windows qualification report: node-id failure lines and a per-account baseline diff (synthetic fixtures only)."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from tools import wd_windows_qualification_report as report_tool
+from tools.wd_windows_qualification_report import (
+    ReportInputError, build_baseline, build_report, exit_status, format_text, main,
+)
+
+COLLECTION = [f"tests/test_mod_{m}.py::test_case[{i}]" for m in ("a", "b") for i in range(10)]
+COLLECT_TEXT = "\n".join(COLLECTION) + "\n\n20 tests collected in 1.23s\n"
+ROOTS = {"python": "3.13.7", "executable": r"C:\Py\.venv\Scripts\python.exe",
+         "allowed_roots": [r"c:\worktree", r"c:\users\sandbox-account\appdata\local\temp"],
+         "blocked_roots": ["f:\\", r"c:\python", r"c:\users"]}
+
+
+def hook_text(rows, *, exit_code=1, complete=True, **summary_overrides):
+    lines = [json.dumps(row) for row in rows]
+    if complete:
+        summary = dict(ROOTS, kind="summary", exit=exit_code, refused=0, failed_tests=[], refused_tests=[])
+        summary.update(summary_overrides)
+        lines.append(json.dumps(summary))
+    return "\n".join(lines) + "\n"
+
+
+FAILED_A3 = {"kind": "failed", "test": COLLECTION[3], "when": "call"}
+REFUSED_B2 = {"kind": "refused", "test": COLLECTION[12], "event": "open",
+              "path": r"c:\users\operator-name\appdata\local\programs\python\python313\python.exe"}
+FAILED_B2 = {"kind": "failed", "test": COLLECTION[12], "when": "call"}
+
+
+def progress_log(letters, total=len(COLLECTION), width=8, finished=False):
+    rows, seen = [], 0
+    for start in range(0, len(letters), width):
+        chunk = letters[start:start + width]
+        seen += len(chunk)
+        rows.append(f"{chunk:<{width}} [{seen * 100 // total:3d}%]")
+    if finished:
+        rows.append("2 failed, 18 passed in 3.21s")
+    return "\n".join(rows) + "\n"
+
+
+def test_complete_hook_report_names_each_failure_by_node_id_and_redacts_the_profile():
+    report = build_report(hook_text=hook_text([FAILED_A3, REFUSED_B2, FAILED_B2]), collection_text=COLLECT_TEXT)
+    assert report["complete"] is True and report["source"] == "hook" and report["pytest_exit"] == 1
+    assert list(report["failures"]) == [COLLECTION[3], COLLECTION[12]]
+    assert report["failures"][COLLECTION[12]]["refused"] is True
+    text = format_text(report)
+    assert f"FAILURE FAILED {COLLECTION[3]} [call]" in text
+    assert (f"FAILURE FAILED {COLLECTION[12]} [call] refused open "
+            r"c:\users\<profile>\appdata\local\programs\python\python313\python.exe") in text
+    assert "operator-name" not in text and "operator-name" not in json.dumps(report)
+    assert "COUNTS" in text and "refused=1" in text
+    # Without a baseline a red run stays red and a green run stays green.
+    assert exit_status(report) == 1
+    green = build_report(hook_text=hook_text([], exit_code=0))
+    assert green["failures"] == {} and exit_status(green) == 0
+
+
+def test_dots_only_log_maps_to_node_ids_only_when_every_percentage_fits():
+    # The input problem: a run still going, no hook report yet, only letters and percentages.
+    letters = "...F........E..."
+    report = build_report(stdout_text=progress_log(letters), collection_text=COLLECT_TEXT,
+                          hook_text=hook_text([FAILED_A3], complete=False))
+    assert report["complete"] is False and report["source"] == "index"
+    assert report["index_mapping"] == {"status": "consistent", "seen": 16, "total": 20}
+    assert report["failures"][COLLECTION[3]]["outcome"] == "failed"
+    assert report["failures"][COLLECTION[12]]["outcome"] == "error"
+    assert all(info["phases"] == ["index"] for info in report["failures"].values())
+    assert exit_status(report) == 2
+    assert "QUALIFICATION incomplete pytest_exit=None source=index" in format_text(report)
+
+    # A teardown error prints a second letter for one test; the percentages no longer fit, so nothing is mapped.
+    shifted = progress_log("...F.E" + "." * 14)
+    bad = shifted.replace("[ 40%]", "[ 35%]")
+    report = build_report(stdout_text=bad, collection_text=COLLECT_TEXT)
+    assert report["source"] == "none" and report["failures"] == {}
+    assert report["index_mapping"]["status"] == "inconsistent"
+
+    # More letters than collected items is also refused.
+    report = build_report(stdout_text="." * 21 + "\n", collection_text=COLLECT_TEXT)
+    assert report["source"] == "none"
+
+
+def baseline_from(rows, *, exit_code=1, head="main-head"):
+    return build_baseline(build_report(hook_text=hook_text(rows, exit_code=exit_code)), head=head)
+
+
+def test_baseline_diff_separates_new_known_changed_fixed_and_not_run():
+    gone = "tests/test_removed.py::test_old"
+    base = baseline_from([FAILED_A3, FAILED_B2,
+                          {"kind": "failed", "test": COLLECTION[5], "when": "call"},
+                          {"kind": "failed", "test": gone, "when": "call"}])
+    current = hook_text([FAILED_A3, REFUSED_B2, FAILED_B2, {"kind": "failed", "test": COLLECTION[7], "when": "setup"}])
+    report = build_report(hook_text=current, collection_text=COLLECT_TEXT, baseline=base)
+    assert report["baseline"] == "comparable" and report["baseline_head"] == "main-head"
+    assert report["classes"] == {
+        "new": [COLLECTION[7]], "known": [COLLECTION[3]], "changed": [COLLECTION[12]],
+        "fixed": [COLLECTION[5]], "not_run": [gone], "unclassified": [],
+    }
+    text = format_text(report)
+    assert f"NEW ERROR {COLLECTION[7]} [setup]" in text
+    assert f"KNOWN FAILED {COLLECTION[3]} [call]" in text
+    assert f"CHANGED FAILED {COLLECTION[12]} [call] refused open" in text
+    assert f"FIXED {COLLECTION[5]}" in text and f"NOT RUN {gone}" in text
+    # Known failures never turn a red run green.
+    known_only = build_report(hook_text=hook_text([FAILED_A3]), collection_text=COLLECT_TEXT, baseline=base)
+    assert known_only["classes"]["new"] == [] and exit_status(known_only) == 1
+
+
+def test_other_environment_is_incomparable_and_never_classified():
+    base = baseline_from([FAILED_A3])
+    other = hook_text([FAILED_A3, FAILED_B2],
+                      allowed_roots=[r"c:\worktree", r"c:\users\another-account\appdata\local\temp"])
+    report = build_report(hook_text=other, baseline=base)
+    assert report["baseline"] == "incomparable"
+    assert report["classes"]["unclassified"] == [COLLECTION[3], COLLECTION[12]]
+    assert report["classes"]["new"] == [] and report["classes"]["known"] == []
+    assert exit_status(report) == 2
+    # An incomplete run is never classified against a baseline either.
+    report = build_report(stdout_text=progress_log("...F"), collection_text=COLLECT_TEXT, baseline=base)
+    assert report["classes"]["known"] == [] and report["classes"]["unclassified"] == [COLLECTION[3]]
+
+
+def test_multiplicity_and_duplicate_node_ids_are_reported():
+    rows = [{"kind": "failed", "test": COLLECTION[3], "when": "call"},
+            {"kind": "failed", "test": COLLECTION[3], "when": "teardown"},
+            {"kind": "collect_error", "test": "tests/test_broken.py"}]
+    report = build_report(hook_text=hook_text(rows), collection_text=COLLECT_TEXT + COLLECTION[0] + "\n")
+    assert report["failures"][COLLECTION[3]] == {"outcome": "failed", "phases": ["call", "teardown"], "reports": 2,
+                                                  "refusals": [], "refused": False}
+    assert report["failures"]["tests/test_broken.py"]["phases"] == ["collect"]
+    assert report["duplicate_node_ids"] == [COLLECTION[0]]
+    text = format_text(report)
+    assert f"{COLLECTION[3]} [call,teardown] x2" in text and "DUPLICATE NODE IDS 1" in text
+
+
+def test_baseline_needs_a_complete_hook_run_and_bad_input_fails_closed():
+    with pytest.raises(ReportInputError):
+        build_baseline(build_report(stdout_text=progress_log("...F"), collection_text=COLLECT_TEXT), head="h")
+    with pytest.raises(ReportInputError):
+        build_report(hook_text='{"kind": "failed", "test": "x::y", "when": "call"}\nnot json\n')
+    with pytest.raises(ReportInputError):
+        build_report()
+    with pytest.raises(ReportInputError):
+        build_report(hook_text=hook_text([]), baseline={"schema": "other"})
+    # Two summary rows, or a summary that is not last, is not a complete run.
+    twice = hook_text([], exit_code=0) + hook_text([FAILED_A3], exit_code=1)
+    assert build_report(hook_text=twice)["complete"] is False
+
+
+def test_cli_writes_and_uses_a_baseline_and_keeps_exit_meaning(tmp_path, capsys):
+    hook = tmp_path / "full.jsonl"
+    hook.write_text(hook_text([FAILED_A3], exit_code=1), encoding="utf-8")
+    collect = tmp_path / "collect.txt"
+    collect.write_text(COLLECT_TEXT, encoding="utf-8")
+    base = tmp_path / "baseline.json"
+    assert main(["--hook-report", str(hook), "--collection", str(collect), "--write-baseline", str(base),
+                 "--head", "main-head"]) == 1
+    capsys.readouterr()
+    assert json.loads(base.read_text(encoding="utf-8"))["schema"] == report_tool.BASELINE_SCHEMA
+    # Refuses to overwrite a baseline.
+    assert main(["--hook-report", str(hook), "--write-baseline", str(base)]) == 3
+    capsys.readouterr()
+
+    current = tmp_path / "pr.jsonl"
+    current.write_text(hook_text([FAILED_A3, FAILED_B2], exit_code=1), encoding="utf-8")
+    assert main(["--hook-report", str(current), "--collection", str(collect), "--baseline", str(base)]) == 1
+    out = capsys.readouterr().out
+    assert f"NEW FAILED {COLLECTION[12]} [call]" in out and f"KNOWN FAILED {COLLECTION[3]} [call]" in out
+    assert main(["--hook-report", str(current), "--baseline", str(base), "--format", "json"]) == 1
+    assert json.loads(capsys.readouterr().out)["counts"]["new"] == 1
+
+    # A missing hook report (run still going) falls back to the log and reports incomplete.
+    log = tmp_path / "run.stdout.log"
+    log.write_text(progress_log("...F"), encoding="utf-8")
+    assert main(["--hook-report", str(tmp_path / "absent.jsonl"), "--stdout", str(log),
+                 "--collection", str(collect)]) == 2
+    assert "source=index" in capsys.readouterr().out
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text("not json\n", encoding="utf-8")
+    assert main(["--hook-report", str(bad)]) == 3

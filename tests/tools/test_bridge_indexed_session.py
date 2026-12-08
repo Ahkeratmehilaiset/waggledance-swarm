@@ -87,7 +87,7 @@ def isolated_session(tmp_path):
 
     env = {key: value for key, value in os.environ.items()
            if not key.upper().startswith(('WD_BRIDGE_', 'AGENT_BRIDGE_'))
-           and key.upper() != 'PSMODULEPATH'}
+           and key.upper() not in ('PSMODULEPATH', 'WD_PAIRED_WAKE_RUN_ID')}
     env.update(
         WAGGLE_BRIDGE_WAKE_ENABLED='1',
         WD_BRIDGE_BUNDLE_ROOT=str(bundle),

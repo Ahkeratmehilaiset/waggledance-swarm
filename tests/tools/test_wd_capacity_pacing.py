@@ -895,3 +895,132 @@ def test_fill_distinguishes_conflicting_observations_from_missing():
     lane = next(row for row in summary["lanes"] if row["lane"] == "codex-lead-1")
     assert lane["fill_status"] == "conflict"
     assert lane["remaining_percent"] is None
+
+
+def _iso(moment: datetime) -> str:
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _claude_windows(view: dict) -> dict:
+    pool = next(pool for pool in view["pools"] if pool["provider"] == "claude")
+    return {window["name"]: window for window in pool["windows"]}
+
+
+def test_stale_window_note_shows_last_observation_and_keeps_current_quota_unknown(tmp_path, capsys):
+    view = _seven_lane_view(NOW)
+    claude = _claude_windows(view)
+    claude["five_hour"]["received_at"] = _iso(NOW - timedelta(minutes=2))
+    claude["five_hour"]["provider_observed_at"] = _iso(NOW - timedelta(minutes=3))
+    claude["seven_day"]["received_at"] = _iso(NOW - timedelta(minutes=1))
+    at = NOW + timedelta(minutes=10)
+    summary = pacing.summarize_lane_view_fill_reset(view, now=at)
+    lane = next(row for row in summary["lanes"] if row["lane"] == "fable-5")
+
+    # Current quota stays unknown: no current percentage, status stale.
+    assert lane["fill_status"] == "stale"
+    assert lane["used_percent"] is None and lane["remaining_percent"] is None
+    assert lane["stale_evidence"] == [
+        {"window": "seven_day", "last_used_percent": 76.0, "last_remaining_percent": 24.0,
+         "observed_at": "2026-09-27T11:59:00Z", "observed_at_basis": "window", "age_seconds": 660.0,
+         "reset_passed": False, "current_quota": "unknown"},
+        {"window": "five_hour", "last_used_percent": 15.0, "last_remaining_percent": 85.0,
+         "observed_at": "2026-09-27T11:57:00Z", "observed_at_basis": "window", "age_seconds": 780.0,
+         "reset_passed": False, "current_quota": "unknown"},
+    ]
+    note = "seven_day last seen 76.0% used at 2026-09-27T11:59:00Z (11m ago), current unknown"
+    assert note in lane["summary_line"]
+    assert "five_hour last seen 15.0% used at 2026-09-27T11:57:00Z (13m ago), current unknown" in lane["summary_line"]
+
+    # Lane filtering: each lane's notes come only from its own pool.
+    pool_windows = {
+        pool["pool_ref"]: {w["name"]: w["used_percent"] for w in pool["windows"]} for pool in view["pools"]
+    }
+    for row in summary["lanes"]:
+        own = pool_windows.get(row["pool_ref"], {})
+        for item in row["stale_evidence"]:
+            assert own[item["window"]] == item["last_used_percent"], row["lane"]
+
+    table = pacing.format_fill_reset_table(summary)
+    lines = table.splitlines()
+    row = next(line for line in lines if line.startswith("fable-5 |"))
+    cells = dict(zip(lines[1].split(" | "), row.split(" | "), strict=True))
+    assert (cells["STATUS"], cells["USED"], cells["LEFT"]) == ("stale", "?", "?")
+    assert note in cells["NOTE"]
+
+    # JSON carries the same evidence and still no session reference.
+    encoded = json.dumps(summary)
+    assert "SECRET_" not in encoded
+    assert json.loads(encoded)["lanes"] == summary["lanes"]
+
+    saved = tmp_path / "lane_view.json"
+    saved.write_text(json.dumps(view), encoding="utf-8")
+    assert main(["--lane-view", str(saved), "--now", _iso(at), "--format", "table"]) == 0
+    assert note in capsys.readouterr().out
+
+
+def test_stale_note_marks_snapshot_bound_time_and_a_passed_reset():
+    view = _seven_lane_view(NOW)
+    # No window stamps: the snapshot only bounds the observation time.
+    summary = pacing.summarize_lane_view_fill_reset(view, now=NOW + timedelta(minutes=6))
+    lane = next(row for row in summary["lanes"] if row["lane"] == "fable-5")
+    assert {item["observed_at_basis"] for item in lane["stale_evidence"]} == {"snapshot"}
+    assert "seven_day last seen 76.0% used by 2026-09-27T12:00:00Z (6m ago), current unknown" in lane["summary_line"]
+
+    # A window whose reset has passed is stale history; a fresh window stays current.
+    _claude_windows(view)["five_hour"]["resets_at_utc"] = _iso(NOW - timedelta(minutes=1))
+    summary = pacing.summarize_lane_view_fill_reset(view, now=NOW)
+    lane = next(row for row in summary["lanes"] if row["lane"] == "fable-5")
+    assert lane["used_percent"] == 76.0 and lane["limiting_window"] == "seven_day"
+    assert [item["window"] for item in lane["stale_evidence"]] == ["five_hour"]
+    assert lane["stale_evidence"][0]["reset_passed"] is True
+    assert lane["stale_evidence"][0]["age_seconds"] == 0.0
+    assert ("five_hour last seen 15.0% used by 2026-09-27T12:00:00Z (<1m ago), window reset since, "
+            "current unknown") in lane["summary_line"]
+
+
+def test_stale_note_needs_a_stale_percentage_and_a_mapped_lane():
+    view = _seven_lane_view(NOW)
+    claude = _claude_windows(view)
+    # A future stamp makes the time unknown, not stale: no note, no percentage.
+    claude["five_hour"]["received_at"] = _iso(NOW + timedelta(minutes=1))
+    claude["seven_day"]["used_percent"] = None
+    claude["seven_day"]["remaining_percent"] = None
+    summary = pacing.summarize_lane_view_fill_reset(view, now=NOW + timedelta(minutes=10))
+    lane = next(row for row in summary["lanes"] if row["lane"] == "fable-5")
+    assert {w["name"]: w["freshness"] for w in lane["windows"]} == {"five_hour": "unknown", "seven_day": "stale"}
+    assert lane["stale_evidence"] == []
+    assert "last seen" not in lane["summary_line"]
+    assert lane["used_percent"] is None
+
+    # Conflicting or unmapped lanes never show another pool's history.
+    stale_view = {
+        "schema": "wd.capacity-lane-view.v1",
+        "observed_at": _iso(NOW),
+        "execution_allowed": False,
+        "lanes": [
+            {"lane": "lane-conflict", "provider": "codex", "session_ref": None,
+             "pool_ref": "pool-bad", "mapping_source": "conflict",
+             "declared_profile": _profile(), "requested": _profile(),
+             "read_back": _profile(), "effective": _profile(),
+             "controllable_boundary": "unknown", "auth_state": "unknown", "activity_state": "unknown"},
+            {"lane": "lane-unmapped", "provider": "codex", "session_ref": None,
+             "pool_ref": None, "mapping_source": "unknown",
+             "declared_profile": _profile(), "requested": _profile(),
+             "read_back": _profile(), "effective": _profile(),
+             "controllable_boundary": "unknown", "auth_state": "unknown", "activity_state": "unknown"},
+        ],
+        "pools": [
+            {"pool_ref": "pool-bad", "provider": "codex", "lanes": ["lane-conflict"],
+             "external_use": True, "mapping_source": "conflict", "reason": "conflicting_pool_binding",
+             "windows": [
+                 {"limit_id": "codex", "name": "primary", "duration_minutes": 10080,
+                  "used_percent": 10.0, "remaining_percent": 90.0,
+                  "resets_at_utc": _iso(NOW + timedelta(days=2)),
+                  "freshness": "fresh", "state": "ok", "reason": None},
+             ]},
+        ],
+    }
+    summary = pacing.summarize_lane_view_fill_reset(stale_view, now=NOW + timedelta(minutes=10))
+    for row in summary["lanes"]:
+        assert row["stale_evidence"] == [] and "last seen" not in row["summary_line"]
+    assert "last seen" not in pacing.format_fill_reset_table(summary)

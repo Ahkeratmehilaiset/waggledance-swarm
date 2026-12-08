@@ -812,6 +812,52 @@ def _saved_observation_freshness(snapshot_at: datetime, now: datetime, *timestam
     return "stale" if now - observed > timedelta(minutes=5) else "fresh"
 
 
+def _saved_observation_time(snapshot_at: datetime, *timestamps: Any) -> tuple[datetime | None, str]:
+    """Return when a saved window was observed, and the basis of that time.
+
+    The oldest explicit window stamp wins (basis ``window``). Without stamps the
+    snapshot is only an upper bound (basis ``snapshot``). An invalid or future
+    stamp makes the time unknown, as in ``_saved_observation_freshness``.
+    """
+    stamps: list[datetime] = []
+    for raw in timestamps:
+        if raw is None:
+            continue
+        stamp = _utc(raw)
+        if stamp is None or stamp > snapshot_at:
+            return None, "unknown"
+        stamps.append(stamp)
+    if not stamps:
+        return snapshot_at, "snapshot"
+    return min(stamps), "window"
+
+
+def _format_observation_age(age_seconds: float | None) -> str | None:
+    if age_seconds is None:
+        return None
+    if age_seconds < 60:
+        return "<1m"
+    return format_reset_countdown(age_seconds)
+
+
+def _format_stale_evidence(item: dict[str, Any]) -> str:
+    """One stale-window note: last observed fill, when, and that current is unknown."""
+    basis = item["observed_at_basis"]
+    if item["observed_at"] is None or basis == "unknown":
+        when = "at an unknown time"
+    elif basis == "snapshot":
+        when = f"by {item['observed_at']}"
+    else:
+        when = f"at {item['observed_at']}"
+    age = _format_observation_age(item["age_seconds"])
+    text = f"{item['window']} last seen {item['last_used_percent']:.1f}% used {when}"
+    if age is not None:
+        text += f" ({age} ago)"
+    if item["reset_passed"]:
+        text += ", window reset since"
+    return text + ", current unknown"
+
+
 def _summarize_lane_view_window(
     window: Any,
     *,
@@ -829,6 +875,9 @@ def _summarize_lane_view_window(
     state = _validate_optional_str(window.get("state"), field="window.state")
     reason = _validate_optional_str(window.get("reason"), field="window.reason")
     source = _validate_optional_str(window.get("source"), field="window.source")
+    observed_at_dt, observed_at_basis = _saved_observation_time(
+        snapshot_at, window.get("received_at"), window.get("provider_observed_at")
+    )
     if freshness == "fresh":
         freshness = _saved_observation_freshness(
             snapshot_at, now_utc, window.get("received_at"), window.get("provider_observed_at")
@@ -924,6 +973,11 @@ def _summarize_lane_view_window(
         "fill_pace_status": pace_status,
         "source": source,
         "reason": reason,
+        "observed_at": None if observed_at_dt is None else _format_utc(observed_at_dt),
+        "observed_at_basis": observed_at_basis,
+        "observation_age_seconds": (
+            None if observed_at_dt is None else round((now_utc - observed_at_dt).total_seconds(), 1)
+        ),
     }
 
 
@@ -963,6 +1017,7 @@ def _format_lane_summary_line(entry: dict[str, Any]) -> str:
     parts.extend(entry["unmeasured_windows"])
     if not parts:
         parts.append(entry.get("reason") or "no_active_window")
+    parts.extend(_format_stale_evidence(item) for item in entry.get("stale_evidence", []))
     return f"{lane} [{status}] " + " | ".join(parts)
 
 
@@ -1173,6 +1228,26 @@ def summarize_lane_view_fill_reset(
         if lane_reason is None and limiting is not None and limiting["reason"] is not None:
             lane_reason = limiting["reason"]
 
+        # Last observed fill of expired windows, only from this lane's own pool.
+        # Historical evidence: it never fills used_percent or the current status.
+        stale_evidence = sorted(
+            (
+                {
+                    "window": w["name"],
+                    "last_used_percent": w["used_percent"],
+                    "last_remaining_percent": w["remaining_percent"],
+                    "observed_at": w["observed_at"],
+                    "observed_at_basis": w["observed_at_basis"],
+                    "age_seconds": w["observation_age_seconds"],
+                    "reset_passed": w["reset_countdown"] == "reset_due",
+                    "current_quota": "unknown",
+                }
+                for w in windows
+                if w["fill_status"] == "stale" and w["used_percent"] is not None
+            ),
+            key=lambda item: (-item["last_used_percent"], item["window"]),
+        )
+
         entry = {
             "lane": lane_name,
             "provider": provider,
@@ -1207,6 +1282,7 @@ def summarize_lane_view_fill_reset(
                 else ("inactive" if lane_status == "inactive" else "unknown")
             ),
             "reason": lane_reason,
+            "stale_evidence": stale_evidence,
             "windows": windows,
         }
         entry["summary_line"] = _format_lane_summary_line(entry)
@@ -1246,7 +1322,11 @@ def format_fill_reset_table(summary: dict[str, Any]) -> str:
             if lane["longest_window_reset_days"] is None
             else f"{lane['longest_window_reset_days']:.2f}d ({lane['longest_window_reset_countdown']})"
         )
-        notes = [lane["reason"] or lane["limiting_window"], *lane.get("unmeasured_windows", [])]
+        notes = [
+            lane["reason"] or lane["limiting_window"],
+            *lane.get("unmeasured_windows", []),
+            *(_format_stale_evidence(item) for item in lane.get("stale_evidence", [])),
+        ]
         note = ", ".join(filter(None, notes)) or "-"
         current_profile = lane.get("effective_profile_freshness") == "fresh"
         model = lane.get("effective_model") if current_profile else None

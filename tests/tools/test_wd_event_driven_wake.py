@@ -62,7 +62,7 @@ $launchArguments=@()
 
 
 @pytest.mark.parametrize('host', HOSTS or [None])
-def test_real_monitor_quiet_noise_then_request_revision_and_late_reply(tmp_path, host):
+def test_real_monitor_quiet_noise_then_request_revision_and_late_reply(tmp_path, host, monkeypatch):
     if host is None: pytest.skip('PowerShell unavailable')
     shared = tmp_path/'shared'
     shared.mkdir()
@@ -76,7 +76,15 @@ def test_real_monitor_quiet_noise_then_request_revision_and_late_reply(tmp_path,
                str(ROOT/'.agent-bridge/bin/Monitor-AgentBridge.ps1'), '-Agent', 'claude-rco-2',
                '-RuntimeRoot', str(tmp_path), '-TargetedOnly', '-IncludeWakeRequests',
                '-Json', '-PollIntervalMs', '50']
-    p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    # This monitor reads the standalone fixture even when pytest runs in a paired fleet.
+    monkeypatch.setenv('WD_PAIRED_WAKE_RUN_ID', 'unrelated-launcher-run')
+    environment = {
+        key: value for key, value in os.environ.items()
+        if not key.upper().startswith(('WD_BRIDGE_', 'AGENT_BRIDGE_', 'WD_PAIRED_WAKE_'))
+        and key.upper() not in ('PSMODULEPATH', 'WD_REBOOT_EXPECTED_MANIFEST_HASH')
+    }
+    p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         env=environment)
     output = queue.Queue()
     thread = threading.Thread(target=lambda: [output.put(line) for line in p.stdout], daemon=True)
     thread.start()

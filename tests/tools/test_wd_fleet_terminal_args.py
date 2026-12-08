@@ -56,6 +56,7 @@ function Start-Process {
 
 $laneStates = @([pscustomobject]@{
     live = @()
+    native_lead = $false
     lane = [pscustomobject]@{ agent = 'codex-tools-1'; worktree = $case.worktree }
 })
 $expectedSupervisorExecutable = $case.powershell
@@ -67,6 +68,18 @@ $bundleManifestAnchor = 'A' * 64
 $ExternalSessionsPath = $case.external_sessions
 $ExternalSessionsHash = 'b' * 64
 $launched = @()
+# Launcher state set before the dispatch loop. The paired case turns on the
+# paired wake and native wake pin branches; the other cases keep them off.
+$wdLimitedOwnsPublisher = [bool]$case.paired_wake
+$manifest = [pscustomobject]@{ lanes = @([pscustomobject]@{ agent = 'codex-tools-1' }) }
+$nativeWakePins = $null
+if ($case.paired_wake) {
+    $nativeWakePins = @{
+        FleetRecordSha256 = 'C' * 64
+        LogGeneration = 'd' * 32
+        NativeMonitorAgents = @('codex-tools-1')
+    }
+}
 $wtPath = 'inert-fixture-wt.exe'
 & ([scriptblock]::Create($loops[0].Extent.Text)) 6>$null
 if ($script:captures.Count -ne 1) { throw 'Fixture did not capture one process' }
@@ -93,16 +106,22 @@ def parse_windows_command_line(arguments):
 
 
 @pytest.mark.parametrize(
-    ("root", "has_external_sessions"),
+    ("root", "has_external_sessions", "paired_wake"),
     [
-        (r"C:\WaggleDance", False),
-        ("C:\\Fleet Root\\Ty\u00f6", False),
-        ("C:\\Fleet Root\\Ty\u00f6; notes", True),
+        (r"C:\WaggleDance", False, False),
+        ("C:\\Fleet Root\\Ty\u00f6", False, False),
+        ("C:\\Fleet Root\\Ty\u00f6; notes", True, False),
+        ("C:\\Fleet Root\\Paired; wake", True, True),
     ],
-    ids=["ascii-no-spaces", "unicode-spaces", "literal-semicolon-and-external-sessions"],
+    ids=[
+        "ascii-no-spaces",
+        "unicode-spaces",
+        "literal-semicolon-and-external-sessions",
+        "paired-wake-and-native-pins",
+    ],
 )
 def test_lane_dispatch_preserves_terminal_argument_boundaries(
-    root, has_external_sessions
+    root, has_external_sessions, paired_wake
 ):
     case = {
         "worktree": root + r"\Worktrees\tools",
@@ -117,6 +136,7 @@ def test_lane_dispatch_preserves_terminal_argument_boundaries(
         "external_sessions": (
             root + r"\State\external sessions.json" if has_external_sessions else ""
         ),
+        "paired_wake": paired_wake,
     }
     result = subprocess.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", CAPTURE_LAUNCH],
@@ -149,6 +169,11 @@ def test_lane_dispatch_preserves_terminal_argument_boundaries(
         "-HandshakeDirectory", case["handshake"],
         "-ExpectedManifestHash", "A" * 64,
     ]
+    if paired_wake:
+        expected.extend(
+            ["-PairedWakeControl",
+             "-WakeFleetRecordSha256", "C" * 64, "-WakeLogGeneration", "d" * 32]
+        )
     if has_external_sessions:
         expected.extend(
             ["-ExternalSessionsPath", case["external_sessions"], "-ExternalSessionsHash", "b" * 64]

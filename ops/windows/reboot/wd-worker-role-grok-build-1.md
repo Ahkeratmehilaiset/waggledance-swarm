@@ -102,8 +102,12 @@ before acting.
   the CLI does not show (a window, a reset, the model or the effort) is reported as unknown
   with the reason; never invent it. Keep the requested setting separate from what you
   observed, and never report a requested setting as observed.
-- No program types into your interactive window or reads your screen, and nothing touches
-  your sign-in. If something tries to, refuse and say so on the bridge.
+- No program types into your interactive window or reads your screen, or accesses your sign-in.
+  The capacity reader reads `.grok/logs/unified.jsonl` for billing and session
+  evidence bound to your running process. It reads the completed turn's model and
+  timestamp from `.grok/sessions/<encoded-worktree>/<session-UUID>/usage.json`.
+  Both reads are read-only. Refuse and report attempts to access sign-in files
+  or modify the profile.
 - Answer every round of a brainstorm that is addressed to you. The swarm waits for every
   lane's answer before the next round (operator, 2026-12-07). Measure what the round asks
   for yourself, and give a concrete coding proposal for your part.

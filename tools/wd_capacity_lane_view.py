@@ -262,6 +262,11 @@ def project(data, roster, declarations, agent=None):
              for p in declarations["pools"]}
     membership = {lane: pool["pool_ref"] for pool in pools.values() for lane in pool["lanes"]}
     summaries = {row["agent"]: row for row in data["summaries"] if row.get("identity_state") == "observed_process_ancestry"}
+    denied_associations = {
+        (row["agent"], row["provider"]) for row in data["summaries"]
+        if row.get("identity_state") == "unknown" and row.get("reason") == "process_query_access_denied"
+        and isinstance(row.get("agent"), str) and isinstance(row.get("provider"), str)
+    }
     candidates = {ref: [] for ref in pools}
     bound_accounts = {}
     verified = []
@@ -310,6 +315,8 @@ def project(data, roster, declarations, agent=None):
         else:
             seen = profile(model, effort, source, profile_stamp, session_age) if session_age != "unknown" and (model or effort) else unknown
             requested = unknown
+        if not row and (lane, provider) in denied_associations:
+            seen = profile(reason="process_query_access_denied")
         declared = profile(config.get("model"), config.get("effort", config.get("reasoning_effort")),
                            "launcher_configuration", reason="startup_policy")
         activity, auth = lifecycle_states(row, now)

@@ -64,6 +64,28 @@ def test_missing_or_unbound_and_old_or_future_profiles():
     assert result["pools"][0]["windows"] == []
 
 
+def test_process_query_denial_explains_only_the_matching_unbound_lane():
+    tools_lane = "codex-tools-1"
+    denied = dict(summary(tools_lane, used=90), identity_state="unknown",
+                  reason="process_query_access_denied")
+    lead = summary(used=25)
+    result = view(lead, denied)
+    lanes = {row["lane"]: row for row in result["lanes"]}
+    tools = lanes[tools_lane]
+    assert tools["session_ref"] is None
+    for profile in (tools["read_back"], tools["effective"]):
+        assert profile["reason"] == "process_query_access_denied"
+        assert profile["model"] is None and profile["effort"] is None
+        assert profile["freshness"] == "unknown"
+    assert lanes["codex-lead-1"]["effective"]["model"] == lead["observed_model"]
+    window, = view(lead, denied, lane=tools_lane)["pools"][0]["windows"]
+    assert window["used_percent"] == 25
+
+    for unrelated in (dict(denied, reason="untrusted value"), dict(denied, provider="claude")):
+        row, = view(lead, unrelated, lane=tools_lane)["lanes"]
+        assert row["effective"]["reason"] == "no_observation"
+
+
 def test_old_profile_explains_unknown_effective_despite_fresh_shared_quota():
     # An idle lane retains its own dated profile while its pool can have newer observations.
     tools = summary("codex-tools-1", stamp=NOW)

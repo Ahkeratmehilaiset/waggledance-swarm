@@ -36,6 +36,69 @@ function Get-CapacityField($Object,[string]$Name) {
     if($null -ne $Object -and $null -ne $Object.PSObject.Properties[$Name]) { return ,$Object.PSObject.Properties[$Name].Value }
     return $null
 }
+function Get-CapacityWorkerSummary {
+    param($Processes,$Manifest,[ValidateSet('grok','gemini')]$Provider,[string]$BundleRoot='C:\Python\wd-reboot-bundles')
+    $program=if($Provider -ceq 'grok'){'grok'}else{'agy'}
+    $adapter='tools\wd_'+$program+'_capacity.py'
+    $exe=Get-CapacityField $Manifest $program
+    $pin=Get-CapacityField $Manifest ($program+'_sha256')
+    if(-not $exe -or $pin -notmatch '^[a-f0-9]{64}$' -or
+       -not (Get-CapacityField $Manifest.files $adapter) -or [IO.Path]::GetFileName($exe) -ine ($program+'.exe')){return}
+    $lane=$Provider+'-build-1'
+    $systemHost=Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+    $hostToken=[regex]::Escape($systemHost)
+    $entryToken=[regex]::Escape($BundleRoot)+'\\(?<release>[a-f0-9]{40})\\start-wd-worker-lane\.ps1'
+    $parentPattern='^(?:"'+$hostToken+'"|'+$hostToken+')\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+-File\s+(?:"'+
+        $entryToken+'"|'+$entryToken+')\s+-Agent\s+'+$lane+'\s+-ExpectedManifestHash\s+(?<anchor>[a-f0-9]{64})\s*$'
+    $imageToken=[regex]::Escape($exe)
+    $childPattern='^(?:"'+$imageToken+'"|'+$imageToken+')\s+'
+    if($Provider -ceq 'grok'){
+        # Legacy session IDs must come from Grok's own PID-bound startup records.
+        $childPattern+='(?:--session-id\s+(?<id>[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\s+)?--no-auto-update\s+--always-approve\s+--no-plan\s+--rules\s+'
+    }else{$childPattern+='--dangerously-skip-permissions\s+--prompt-interactive\s+'}
+    $matchesFound=@(foreach($child in $Processes){
+        if($child.Name -ine ($program+'.exe') -or (Get-CapacityField $child 'ExecutablePath') -ine $exe){continue}
+        $native=[regex]::Match([string]$child.CommandLine,$childPattern,'IgnoreCase')
+        if(-not $native.Success){continue}
+        if($Provider -ceq 'grok'){
+            $expectedCount=if($native.Groups['id'].Success){1}else{0}
+            if([regex]::Matches([string]$child.CommandLine,'(?i)(?:^|\s)--session-id(?:[=\s]|$)').Count -ne $expectedCount){continue}
+        }
+        $parent=@($Processes|Where-Object ProcessId -eq $child.ParentProcessId)
+        if($parent.Count -ne 1 -or (Get-CapacityField $parent[0] 'ExecutablePath') -ine $systemHost -or
+           $null -eq $parent[0].CreationDate -or $null -eq $child.CreationDate -or $parent[0].CreationDate -gt $child.CreationDate){continue}
+        $launcher=[regex]::Match([string]$parent[0].CommandLine,$parentPattern,'IgnoreCase')
+        if(-not $launcher.Success){continue}
+        [pscustomobject]@{pid=$child.ProcessId;start=$child.CreationDate.ToUniversalTime().ToString('o')
+            id=$native.Groups['id'].Value;release=$launcher.Groups['release'].Value;anchor=$launcher.Groups['anchor'].Value}
+    })
+    if($matchesFound.Count -ne 1){return}
+    $found=$matchesFound[0]
+    try{
+        $drive=[IO.Path]::GetPathRoot($exe).TrimEnd('\')
+        if(-not $drive -or $exe -ine (Assert-CapacityReadPath $exe $drive) -or (Get-CapacityReadHash $exe) -ine $pin){return}
+        $bundle=Join-Path $BundleRoot $found.release
+        $bundleDrive=[IO.Path]::GetPathRoot($bundle).TrimEnd('\')
+        $manifestPath=Assert-CapacityReadPath (Join-Path $bundle 'deployment-manifest.json') $bundleDrive
+        $entry=Assert-CapacityReadPath (Join-Path $bundle 'start-wd-worker-lane.ps1') $bundleDrive
+        $stream=[IO.File]::OpenRead($manifestPath)
+        try{
+            if($stream.Length -gt 2097152){return}
+            $binary=[IO.BinaryReader]::new($stream)
+            try{$bytes=$binary.ReadBytes([int]$stream.Length)}finally{$binary.Dispose()}
+        }finally{$stream.Dispose()}
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try{$hash=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')}finally{$sha.Dispose()}
+        if($hash -ine $found.anchor -or $bytes.Length -gt 2097152){return}
+        $deployment=[Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xfeff)|ConvertFrom-Json
+        if((Get-CapacityReadHash $entry) -ine (Get-CapacityField $deployment.files 'start-wd-worker-lane.ps1')){return}
+    }catch [Management.Automation.PipelineStoppedException]{throw}
+    catch{return}
+    [pscustomobject]@{agent=$lane;provider=$Provider;identity_state='observed_process_ancestry'
+        native_pid=$found.pid;native_process_start_utc=$found.start
+        billing_reader_verified=($Provider -ceq 'grok' -and (Get-CapacityField $Manifest.files 'tools\wd_grok_billing_log.py') -match '^[a-f0-9]{64}$')
+        native_thread_id=$(if($found.id){$found.id.ToLowerInvariant()}else{$null})}
+}
 function Get-CapacityLaneSummary($Status) {
     # An observed process association is NOT an authenticated account/quota binding.
     # Native Codex telemetry is projected by a bounded reader. No conversation
@@ -162,6 +225,13 @@ function Get-CapacityLaneSummary($Status) {
             $summary|Add-Member -NotePropertyName profile_observed_at -NotePropertyValue (Get-CapacityField $profileRow 'observed_at')
         }
         $summary
+    }
+    if($View){
+        foreach($workerProvider in 'grok','gemini'){
+            if(-not $Agent -or $Agent -ceq ($workerProvider+'-build-1')){
+                Get-CapacityWorkerSummary $processes $m $workerProvider
+            }
+        }
     }
 }
 $reason='unverified_capacity_locator'

@@ -540,6 +540,12 @@ def collect_claude(payload: dict, *, pool_binder=None, pool_clock=None) -> dict:
                       for k in ('total_input_tokens', 'total_output_tokens')}}, pool_binder, clock=pool_clock)
 
 
+_POLL_BUDGET_SCHEMA = (
+    'CREATE TABLE IF NOT EXISTS poll_budget '
+    '(id INTEGER PRIMARY KEY CHECK(id=1), started REAL, token TEXT)'
+)
+
+
 def save_observation(path: Path, observation: dict, *, poll_token: str | None = None) -> None:
     """Atomic bounded history; a failed collector records unknown, not stale success."""
     with sqlite3.connect(path, timeout=5) as db:
@@ -547,6 +553,7 @@ def save_observation(path: Path, observation: dict, *, poll_token: str | None = 
                    '(sequence INTEGER PRIMARY KEY, provider TEXT NOT NULL, data TEXT NOT NULL)')
         if poll_token or observation.get('failure_reason') == 'executable_pin_unavailable':
             db.execute('BEGIN IMMEDIATE')
+            db.execute(_POLL_BUDGET_SCHEMA)
             if poll_token:
                 active = db.execute('SELECT token FROM poll_budget WHERE id=1').fetchone()
                 if active != (poll_token,):
@@ -866,8 +873,7 @@ def reserve_poll(path: Path, *, now: datetime | None = None) -> str | None:
     """
     now = now or datetime.now(timezone.utc)
     with sqlite3.connect(path, timeout=5) as db:
-        db.execute('CREATE TABLE IF NOT EXISTS poll_budget '
-                   '(id INTEGER PRIMARY KEY CHECK(id=1), started REAL, token TEXT)')
+        db.execute(_POLL_BUDGET_SCHEMA)
         db.execute('BEGIN IMMEDIATE')
         previous = db.execute('SELECT started FROM poll_budget WHERE id=1').fetchone()
         if previous and now.timestamp() - previous[0] < 300:

@@ -102,6 +102,9 @@ def test_current_and_last_observed_lane_profiles_are_labeled_separately(runtime)
                               observed_at="2026-12-07T03:20:35Z", source="native_session:claude")
     lead = doc["lanes"][0]
     lead["read_back"] = tools["read_back"]
+    gemini = next(row for row in doc["lanes"] if row["lane"] == "gemini-build-1")
+    gemini["requested"] = dict(profile("Gemini 4 Neon (High)", None, "stale"),
+                               source="agy:selected_model_override", observed_at="2026-12-07T04:30:00Z")
     lines = capacity_lines(runtime, write_document(runtime, doc), now=NOW)
     text = {row["text"].strip().split()[0]: row["text"] for row in lines}
     assert "current=?" in text["codex-tools-1"]
@@ -109,6 +112,7 @@ def test_current_and_last_observed_lane_profiles_are_labeled_separately(runtime)
     assert "last read STALE model=claude-opus-5-5 effort=? at 2026-12-07 03:20:35Z" in text["fable-5"]
     assert "last read" not in text["codex-lead-1"]
     assert "last read" not in text["grok-build-1"]
+    assert "requested STALE model=Gemini 4 Neon (High) effort=? at 2026-12-07 04:30:00Z | current=?" in text["gemini-build-1"]
 
 
 def test_pool_shows_collection_failures_when_window_evidence_is_missing(runtime):

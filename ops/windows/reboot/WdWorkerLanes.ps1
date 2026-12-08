@@ -532,7 +532,17 @@ function Start-WdWorkerLane {
     # the console. The caller therefore runs this function as a plain statement, and the
     # program's exit status is read from LASTEXITCODE instead.
     $global:LASTEXITCODE = 0
-    & $port.InvokeProgram $program @($lane.arguments | ForEach-Object { [string]$_ })
+    $arguments = @($lane.arguments | ForEach-Object { [string]$_ })
+    if ($Agent -ceq 'grok-build-1') {
+        # The observer binds this ID to the native child of this installed launcher.
+        # Generate it at launch so two runs of the same lane have distinct identities.
+        for ($i = 1; $i -lt $arguments.Count; $i++) {
+            if ($arguments[$i-1] -ceq '--session-id' -and $arguments[$i] -ceq '{new_session_uuid}') {
+                $arguments[$i] = [Guid]::NewGuid().ToString('D')
+            }
+        }
+    }
+    & $port.InvokeProgram $program $arguments
     $exitCode = [int]$global:LASTEXITCODE
     if ($exitCode -ne 0) {
         throw ('worker lane program ended with exit code {0}: {1}' -f $exitCode, [string]$lane.cli)

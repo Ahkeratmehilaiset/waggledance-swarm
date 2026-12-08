@@ -75,7 +75,7 @@ def test_install_retry_after_registration_failure_reuses_exact_release(tmp_path,
                      'tools/bridge_capacity_recovery.py', 'ops/windows/reboot/Invoke-WdCapacityObserver.ps1',
                      'ops/windows/reboot/Get-WdCapacityStatus.ps1',
                      'tools/wd_capacity_lane_view.py', 'tools/wd_capacity_pool_map.py',
-                     'tools/wd_agy_capacity.py', 'tools/wd_grok_capacity.py',
+                     'tools/wd_agy_capacity.py', 'tools/wd_grok_capacity.py', 'tools/wd_grok_billing_log.py',
                      'ops/windows/reboot/wd-fleet.json', 'ops/windows/reboot/wd-worker-lanes.json',
                      'ops/windows/reboot/wd-capacity-pools.json'):
         target = repo / relative
@@ -636,7 +636,7 @@ def test_observer_task_starts_through_the_pinned_silent_launcher(tmp_path, host,
                      'tools/bridge_capacity_recovery.py', 'ops/windows/reboot/Invoke-WdCapacityObserver.ps1',
                      'ops/windows/reboot/Get-WdCapacityStatus.ps1',
                      'tools/wd_capacity_lane_view.py', 'tools/wd_capacity_pool_map.py',
-                     'tools/wd_agy_capacity.py', 'tools/wd_grok_capacity.py',
+                     'tools/wd_agy_capacity.py', 'tools/wd_grok_capacity.py', 'tools/wd_grok_billing_log.py',
                      'ops/windows/reboot/wd-fleet.json', 'ops/windows/reboot/wd-worker-lanes.json',
                      'ops/windows/reboot/wd-capacity-pools.json'):
         target = repo / relative

@@ -58,6 +58,11 @@ public class FakeChild {
             while ((DateTime.UtcNow - start).TotalMilliseconds < boundMs && !File.Exists(running))
                 Thread.Sleep(20);
         }
+        string signal = Environment.GetEnvironmentVariable("WD_FAKE_WAIT_SIGNAL");
+        if (!string.IsNullOrEmpty(signal)) {
+            while ((DateTime.UtcNow - start).TotalMilliseconds < boundMs && !File.Exists(signal))
+                Thread.Sleep(20);
+        }
         string waitClaim = Environment.GetEnvironmentVariable("WD_FAKE_WAIT_CLAIM");
         string needle = Environment.GetEnvironmentVariable("WD_FAKE_WAIT_NEEDLE");
         if (!string.IsNullOrEmpty(waitClaim) && !string.IsNullOrEmpty(needle)) {
@@ -265,13 +270,19 @@ def test_a_foreign_owner_does_not_renew_the_claim(tmp_path: Path, shell: str, fa
     root = tmp_path / "bridge"
     claim = _claim(root, session="someone-else", token=OTHER_TOKEN)
     before = claim.read_text(encoding="utf-8")
-    result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", extra_env={
-        "WD_FAKE_WAIT_RUNNING": str(tmp_path / "run" / "SHORT.running.json"),
+    signal = tmp_path / "owner-evaluated.txt"
+    # Longer than the old 1000 ms sleep, so a child that exits on that sleep
+    # would miss the ownership check. This child waits for the file written
+    # after the real predicate returns.
+    result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", bridge_bin=str(_owner_signal_bridge(tmp_path / "fixture-bin")), extra_env={
+        "WD_FAKE_WAIT_SIGNAL": str(signal),
         "WD_FAKE_WAIT_BOUND_MS": "20000",
-        "WD_FAKE_SLEEP_MS": "1000",
+        "WD_FIXTURE_OWNER_SIGNAL": str(signal),
+        "WD_FIXTURE_OWNER_DELAY_MS": "2000",
         "WD_FAKE_EXIT": "0",
         "WD_FAKE_STDOUT": "foreign",
     })
+    assert signal.read_text(encoding="utf-8") == "1"
     assert result.returncode == 0, result.stdout + result.stderr
     assert claim.read_text(encoding="utf-8") == before
     meta = _load(tmp_path / "run" / "SHORT.json")
@@ -408,6 +419,32 @@ def test_the_child_receives_no_owner_sentinel_while_the_parent_renews(tmp_path: 
 
 
 _SECRET = "synthetic-renewal-failure"
+
+
+def _owner_signal_bridge(directory: Path) -> Path:
+    """Fixture helper: delay, call the real owner predicate, then leave a file."""
+    directory.mkdir(parents=True)
+    real = str(BIN / "ClaimLeaseHeartbeat.ps1").replace("'", "''")
+    (directory / "ClaimLeaseHeartbeat.ps1").write_text(
+        "\n".join([
+            f". '{real}'",
+            "$script:WdRealTestBridgeClaimOwner = ${function:Test-BridgeClaimOwner}",
+            "function Test-BridgeClaimOwner {",
+            "    param([Parameter(Mandatory)] $Claim, $Identity)",
+            "    $delay = 0",
+            "    if ([int]::TryParse([string]$env:WD_FIXTURE_OWNER_DELAY_MS, [ref]$delay) -and $delay -gt 0) {",
+            "        Start-Sleep -Milliseconds $delay",
+            "    }",
+            "    $owned = & $script:WdRealTestBridgeClaimOwner -Claim $Claim -Identity $Identity",
+            "    $signal = [string]$env:WD_FIXTURE_OWNER_SIGNAL",
+            "    if ($signal) { [System.IO.File]::WriteAllText($signal, '1') }",
+            "    return [bool]$owned",
+            "}",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    return directory
 
 
 def _stub(directory: Path, body: str) -> Path:

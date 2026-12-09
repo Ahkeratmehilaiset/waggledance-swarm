@@ -26,8 +26,8 @@ def _approvals(old_base: str, old_head: str, kind: str = "rco") -> list[dict[str
 
 
 def _anchored(old_base: str, old_head: str, **extra: object) -> dict[str, object]:
-    """Anchor to the fixture's local main and record one approval at old_head with its reviewed base."""
-    return {"main_ref": "refs/heads/main", "approvals": _approvals(old_base, old_head), **extra}
+    """Record one approval at old_head with its reviewed base; the fixture supplies origin/main itself."""
+    return {"approvals": _approvals(old_base, old_head), **extra}
 
 
 def _git_env() -> dict[str, str]:
@@ -76,7 +76,13 @@ class _GitRepo:
     def commit(self, msg: str) -> str:
         self.git("add", "-A")
         self.git("commit", "-m", msg)
+        if self.git("symbolic-ref", "--short", "HEAD", check=False).stdout.strip() == "main":
+            self.sync_origin_main()
         return self.git("rev-parse", "HEAD").stdout.strip()
+
+    def sync_origin_main(self) -> None:
+        """Supply the canonical anchor the probe reads: refs/remotes/origin/main mirrors local main."""
+        self.git("update-ref", "refs/remotes/origin/main", "refs/heads/main")
 
 
 def _snapshot_tree_hashes(root: Path) -> dict[str, str]:
@@ -142,10 +148,10 @@ def test_eligible_update_branch_merge_both_parent_orders_and_linear_rebase(tmp_p
     assert res_a["operator_signature_carries"] is False
     assert res_a["veto_lapses"] is False
 
-    # 2. wd_pr_base_update.py parent order: parents = [new_base, old_head], Mind-class PR.
+    # 2. The wd-pr-base-update tool's parent order: parents = [new_base, old_head], Mind-class PR.
     replay_tree = repo.git("merge-tree", "--write-tree", f"--merge-base={old_base}", new_base, old_head).stdout.strip()
     merge_head_b = repo.git(
-        "commit-tree", replay_tree, "-p", new_base, "-p", old_head, "-m", "wd_pr_base_update refresh"
+        "commit-tree", replay_tree, "-p", new_base, "-p", old_head, "-m", "pr base update refresh"
     ).stdout.strip()
     res_b = probe.evaluate_carry_forward_case(repo.path, {
         "case_id": "wd-pr-base-update",
@@ -276,7 +282,7 @@ def test_policy_evidence_missing_invalid_reject_and_cli_defaults(tmp_path):
     # 8. CLI explicit eligible forms (`--no-unretracted-veto` and `--has-unretracted-veto false`).
     approvals_file = tmp_path / "approvals.json"
     approvals_file.write_text(json.dumps(_approvals(old_base, old_head)), encoding="utf-8")
-    anchored_cli = [*base_cli, "--main-ref", "refs/heads/main", "--approvals-file", str(approvals_file)]
+    anchored_cli = [*base_cli, "--approvals-file", str(approvals_file)]
     out_elig_1 = tmp_path / "cli_elig_1.json"
     assert probe.main([*anchored_cli, "--pr-class", "b", "--no-unretracted-veto", "--json-out", str(out_elig_1)]) == 0
     assert json.loads(out_elig_1.read_text(encoding="utf-8"))["verdict"] == "eligible"
@@ -287,15 +293,31 @@ def test_policy_evidence_missing_invalid_reject_and_cli_defaults(tmp_path):
 
     # Without approval evidence or a resolvable main ref the CLI stays unknown even with full policy evidence.
     out_no_appr = tmp_path / "cli_no_approvals.json"
-    assert probe.main([*base_cli, "--main-ref", "refs/heads/main", "--pr-class", "b", "--no-unretracted-veto", "--json-out", str(out_no_appr)]) == 0
+    assert probe.main([*base_cli, "--pr-class", "b", "--no-unretracted-veto", "--json-out", str(out_no_appr)]) == 0
     ev_no_appr = json.loads(out_no_appr.read_text(encoding="utf-8"))
     assert ev_no_appr["verdict"] == "unknown"
     assert ev_no_appr["approval_reasons"] == ["missing_approval_evidence"]
     out_no_main = tmp_path / "cli_no_main.json"
-    assert probe.main([*base_cli, "--approvals-file", str(approvals_file), "--pr-class", "b", "--no-unretracted-veto", "--json-out", str(out_no_main)]) == 0
+    repo.git("update-ref", "-d", "refs/remotes/origin/main")
+    try:
+        assert probe.main([*anchored_cli, "--pr-class", "b", "--no-unretracted-veto", "--json-out", str(out_no_main)]) == 0
+    finally:
+        repo.sync_origin_main()
     ev_no_main = json.loads(out_no_main.read_text(encoding="utf-8"))
     assert ev_no_main["verdict"] == "unknown"
     assert ev_no_main["main_anchor_reasons"] == ["main_ref_unresolvable"]
+
+    # --main-ref may only restate the canonical anchor; any other ref is refused.
+    out_canon = tmp_path / "cli_canonical_main.json"
+    assert probe.main([*anchored_cli, "--main-ref", "refs/remotes/origin/main", "--pr-class", "b",
+                       "--no-unretracted-veto", "--json-out", str(out_canon)]) == 0
+    assert json.loads(out_canon.read_text(encoding="utf-8"))["verdict"] == "eligible"
+    out_local = tmp_path / "cli_local_main.json"
+    assert probe.main([*anchored_cli, "--main-ref", "refs/heads/main", "--pr-class", "b",
+                       "--no-unretracted-veto", "--json-out", str(out_local)]) == 0
+    ev_local = json.loads(out_local.read_text(encoding="utf-8"))
+    assert ev_local["verdict"] == "rejected"
+    assert ev_local["main_anchor_reasons"] == ["main_ref_not_canonical"]
 
     # 9. CLI explicit rejection (bare `--has-unretracted-veto` before another flag, and `--pr-class a`).
     out_veto_cli = tmp_path / "cli_veto.json"
@@ -656,7 +678,7 @@ def test_adverse_topologies_and_ambiguous_missing_git_evidence(tmp_path):
     assert r_unres["verdict"] == "unknown"
     assert "unresolvable_commit:new_head" in r_unres["reasons"]
 
-    # 5. Criss-cross merge producing 2 merge bases -> unknown (ambiguous_merge_base).
+    # 5. Criss-cross merge producing 2 merge bases -> the Git axis is unknown (ambiguous_merge_base).
     cc = _GitRepo(tmp_path / "crisscross")
     cc.git("checkout", "-b", "a", cc.base)
     cc.write("a1.txt", "a1\n")
@@ -675,14 +697,27 @@ def test_adverse_topologies_and_ambiguous_missing_git_evidence(tmp_path):
         "new_base": b2, "new_head": a1,
         **_ELIGIBLE_POLICY,
     })
-    assert r_cc["verdict"] == "unknown"
+    assert r_cc["git_mechanical_verdict"] == "unknown"
+    assert r_cc["git_mechanical_reasons"] == ["ambiguous_merge_base"]
+    # The canonical main anchor (main is still the base commit here) refuses both off-main bases,
+    # so the combined verdict is rejected; it can never be eligible.
+    assert r_cc["main_anchor_verdict"] == "rejected"
+    assert {"recorded_base_not_on_main_first_parent", "new_base_not_on_main_first_parent"} <= set(
+        r_cc["main_anchor_reasons"]
+    )
+    assert r_cc["verdict"] == "rejected"
     assert "ambiguous_merge_base" in r_cc["reasons"]
 
     # 6. File mode change (100644 -> 100755) on PR file during rebase -> rejected.
+    # The mode is set in the index only. With core.fileMode=true (what git init writes on Linux) the
+    # work-tree mode would be restaged by `git add -A` (an empty commit) and would block later checkouts,
+    # so this repository ignores work-tree modes on every platform, as Windows does by default.
+    repo.git("config", "core.fileMode", "false")
     repo.git("checkout", "-b", "pr-chmod", old_head)
     repo.git("rebase", new_base)
     repo.git("update-index", "--chmod=+x", "feature.py")
     chmod_head = repo.commit("change mode on feature.py")
+    assert repo.git("ls-tree", chmod_head, "feature.py").stdout.startswith("100755 ")
     r_mode = probe.evaluate_carry_forward_case(repo.path, {
         "case_id": "mode-change", "old_base": old_base, "old_head": old_head,
         "new_base": new_base, "new_head": chmod_head,
@@ -701,17 +736,18 @@ def test_adverse_topologies_and_ambiguous_missing_git_evidence(tmp_path):
     w_repo.git("checkout", "main")
     w_repo.write("Notes.txt", "main notes\n")
     wb_new = w_repo.commit("main adds Notes.txt")
+    # merge-tree works in memory, so the case-differing names merge on every platform; never skip the check.
     mt = w_repo.git("merge-tree", "--write-tree", f"--merge-base={wb}", wb_new, wh_old, check=False)
-    if mt.returncode == 0:
-        w_tree = mt.stdout.strip().splitlines()[0]
-        wh_new = w_repo.git("commit-tree", w_tree, "-p", wb_new, "-p", wh_old, "-m", "case merge").stdout.strip()
-        r_win = probe.evaluate_carry_forward_case(w_repo.path, {
-            "case_id": "win32-case-overlap", "old_base": wb, "old_head": wh_old,
-            "new_base": wb_new, "new_head": wh_new,
-            **_ELIGIBLE_POLICY,
-        })
-        assert r_win["verdict"] == "rejected"
-        assert "paths_overlap" in r_win["reasons"]
+    assert mt.returncode == 0, mt.stdout + mt.stderr
+    w_tree = mt.stdout.strip().splitlines()[0]
+    wh_new = w_repo.git("commit-tree", w_tree, "-p", wb_new, "-p", wh_old, "-m", "case merge").stdout.strip()
+    r_win = probe.evaluate_carry_forward_case(w_repo.path, {
+        "case_id": "win32-case-overlap", "old_base": wb, "old_head": wh_old,
+        "new_base": wb_new, "new_head": wh_new,
+        **_ELIGIBLE_POLICY,
+    })
+    assert r_win["verdict"] == "rejected"
+    assert "paths_overlap" in r_win["reasons"]
 
     # 8. Non-linear merge commit buried inside new_base..new_head -> unsupported_topology.
     repo.git("checkout", "-b", "pr-rebased-nl", old_head)
@@ -770,7 +806,6 @@ def test_batch_cli_measure_separates_git_mechanical_and_policy_counts_and_preser
             "new_base": new_base, "new_head": clean_merge,
             "pr_class": "a", "has_unretracted_veto": False,
             "re_review_events": 2, "re_review_wait_minutes": 25.0,
-            "main_ref": "refs/heads/main",
             "approvals": [
                 *_approvals(old_base, old_head),
                 {"approval_id": "op-sign-1", "agent": "operator", "kind": "operator_signature",
@@ -790,7 +825,6 @@ def test_batch_cli_measure_separates_git_mechanical_and_policy_counts_and_preser
             "new_base": new_base, "new_head": clean_merge,
             "pr_class": "a", "has_unretracted_veto": False,
             "re_review_events": 2, "re_review_wait_minutes": 10.0,
-            "main_ref": "refs/heads/main",
             "approvals": [
                 *_approvals(old_base, old_head),
                 {"approval_id": "rco-pass-2", "agent": "claude-rco-1", "kind": "rco",
@@ -897,6 +931,31 @@ def test_copied_main_side_parent_is_refused_by_the_independent_main_anchor(tmp_p
     assert res_main["verdict"] == "rejected"
     assert "new_base_not_main_merge_base_of_new_head" in res_main["main_anchor_reasons"]
 
+    # Naming the side branch as main (RCO2 review of 2293 at 56ccb3a1) is refused in every entry point:
+    # the Python case, the evaluate CLI and the measure CLI, and the anchor stays origin/main.
+    redirect = {**case, "main_ref": "refs/heads/copy-of-main"}
+    res_redirect = probe.evaluate_carry_forward_case(repo.path, redirect)
+    assert res_redirect["main_anchor_reasons"] == ["main_ref_not_canonical"]
+    assert res_redirect["main_ref"] == "refs/remotes/origin/main"
+    assert res_redirect["verdict"] == "rejected"
+    approvals_file = tmp_path / "approvals.json"
+    approvals_file.write_text(json.dumps(case["approvals"]), encoding="utf-8")
+    cli_out = tmp_path / "redirect_cli.json"
+    assert probe.main([
+        "evaluate", "--repo", str(repo.path), "--old-base", old_base, "--old-head", old_head,
+        "--new-base", side, "--new-head", new_head, "--pr-class", "b", "--no-unretracted-veto",
+        "--approvals-file", str(approvals_file), "--main-ref", "refs/heads/copy-of-main",
+        "--json-out", str(cli_out),
+    ]) == 0
+    assert json.loads(cli_out.read_text(encoding="utf-8"))["verdict"] == "rejected"
+    cases_file = tmp_path / "redirect_cases.json"
+    cases_file.write_text(json.dumps([{**redirect, "case_id": "redirect"}, {**case, "case_id": "plain"}]), encoding="utf-8")
+    measure_out = tmp_path / "redirect_measure.json"
+    assert probe.main(["measure", "--repo", str(repo.path), "--cases", str(cases_file), "--json-out", str(measure_out)]) == 0
+    measured = json.loads(measure_out.read_text(encoding="utf-8"))
+    assert measured["counts"] == {"total": 2, "eligible": 0, "rejected": 2, "unknown": 0}
+    assert measured["main_anchor_counts"]["eligible"] == 0
+
 
 def test_main_anchor_fails_closed_on_missing_pinned_or_stale_main(tmp_path):
     repo, old_base, old_head, new_base = _make_base_and_pr_with_advanced_main(tmp_path)
@@ -909,15 +968,32 @@ def test_main_anchor_fails_closed_on_missing_pinned_or_stale_main(tmp_path):
     }
     assert probe.evaluate_carry_forward_case(repo.path, case)["verdict"] == "eligible"
 
-    # Default ref (refs/remotes/origin/main) is absent in the fixture -> unknown, never eligible.
-    r_default = probe.evaluate_carry_forward_case(repo.path, {**case, "main_ref": None})
-    assert r_default["main_ref"] == probe.DEFAULT_MAIN_REF
-    assert r_default["main_anchor_reasons"] == ["main_ref_unresolvable"]
-    assert r_default["verdict"] == "unknown"
-    for bad_ref in ("main", "refs/heads/../main", "refs/heads/ma in", 7):
+    # The anchor is fixed: restating the canonical ref is accepted, anything else is refused.
+    assert probe.CANONICAL_MAIN_REF == "refs/remotes/origin/main"
+    r_canon = probe.evaluate_carry_forward_case(repo.path, {**case, "main_ref": "refs/remotes/origin/main"})
+    assert r_canon["verdict"] == "eligible"
+    assert r_canon["main_ref"] == "refs/remotes/origin/main"
+    for bad_ref in ("refs/heads/main", "main", "origin/main", "refs/remotes/origin/main^0",
+                    "refs/remotes/origin/main ", "refs/heads/../main", "", 7, True, ["refs/remotes/origin/main"]):
         r_bad = probe.evaluate_carry_forward_case(repo.path, {**case, "main_ref": bad_ref})
-        assert r_bad["main_anchor_reasons"] == ["invalid_main_ref"], bad_ref
-        assert r_bad["verdict"] == "unknown"
+        assert r_bad["main_anchor_reasons"] == ["main_ref_not_canonical"], bad_ref
+        assert r_bad["main_anchor_verdict"] == "rejected"
+        assert r_bad["verdict"] == "rejected"
+
+    # Absent canonical ref -> unknown, never eligible.
+    repo.git("update-ref", "-d", "refs/remotes/origin/main")
+    r_absent = probe.evaluate_carry_forward_case(repo.path, case)
+    assert r_absent["main_anchor_reasons"] == ["main_ref_unresolvable"]
+    assert r_absent["verdict"] == "unknown"
+
+    # A symbolic canonical ref (here pointing at local main, which holds the same commit) -> unknown.
+    repo.git("symbolic-ref", "refs/remotes/origin/main", "refs/heads/main")
+    r_symbolic = probe.evaluate_carry_forward_case(repo.path, case)
+    assert r_symbolic["main_anchor_reasons"] == ["main_ref_symbolic"]
+    assert r_symbolic["verdict"] == "unknown"
+    repo.git("symbolic-ref", "--delete", "refs/remotes/origin/main")
+    repo.sync_origin_main()
+    assert probe.evaluate_carry_forward_case(repo.path, case)["verdict"] == "eligible"
 
     # A pinned main tip must lie on the main ref's first-parent chain.
     r_pin_ok = probe.evaluate_carry_forward_case(repo.path, {**case, "main_tip": new_base})
@@ -948,7 +1024,7 @@ def test_recorded_base_per_approval_and_operator_signature_are_kept_apart(tmp_pa
     clean_merge = repo.git("rev-parse", "HEAD").stdout.strip()
     case = {
         "old_base": old_base, "old_head": old_head, "new_base": new_base, "new_head": clean_merge,
-        "pr_class": "a", "has_unretracted_veto": False, "main_ref": "refs/heads/main",
+        "pr_class": "a", "has_unretracted_veto": False,
     }
 
     def run(approvals):

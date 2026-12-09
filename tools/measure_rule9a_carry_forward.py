@@ -19,7 +19,7 @@ Supported refresh topologies (only these two can classify as ``eligible``):
 1. ``update_branch_merge``: ``new_head`` is a 2-parent merge commit whose exact
    parent set is ``{old_head, new_base}`` (covering both GitHub "Update branch"
    / ``git merge main`` with parents ``[old_head, new_base]`` and
-   ``tools/wd_pr_base_update.py`` with parents ``[new_base, old_head]``).
+   the wd-pr-base-update tool with parents ``[new_base, old_head]``).
 2. ``linear_rebase``: ``new_head`` is a single-parent linear commit chain
    descended from ``new_base`` (every commit in ``new_base..new_head`` has
    exactly one parent; zero merge commits inside the rebased range).
@@ -54,13 +54,18 @@ Equivalence invariants required for overall ``eligible``:
     (with fixed diff options recorded in the receipt) match between
     ``old_base..old_head`` and ``new_base..new_head``.
 - **Main anchor** (``main_anchor_verdict == "eligible"``): the probe resolves
-  main itself from ``main_ref`` (default ``refs/remotes/origin/main``); an
-  optional ``main_tip`` pin must lie on that ref's first-parent chain. The
-  recorded base and ``new_base`` must both lie on the anchor's first-parent
+  main itself from the fixed canonical ref ``refs/remotes/origin/main``
+  (``CANONICAL_MAIN_REF``). No entry point can select another ref: a case
+  ``main_ref`` field or CLI ``--main-ref`` value is accepted only when it equals
+  the canonical ref, and any other value (another ref, a short name, a revision
+  expression, a non-string) is refused as ``main_ref_not_canonical``. An
+  optional ``main_tip`` pin must lie on the canonical ref's first-parent chain.
+  The recorded base and ``new_base`` must both lie on the anchor's first-parent
   chain, and ``new_base`` must be the unique merge base of the anchor and
   ``new_head``. A caller-supplied ``new_base`` is therefore never trusted: a
-  head that merged a side branch copying main's content is refused. An
-  unresolvable or invalid anchor fails closed to ``unknown``.
+  head that merged a side branch copying main's content is refused. An absent
+  canonical ref, or one that is a symbolic ref redirecting elsewhere, fails
+  closed to ``unknown``.
 - **Recorded approvals** (``approval_verdict`` and per-entry ``approvals``):
   ``approvals`` lists the approval events at ``old_head`` as
   ``{"approval_id", "agent", "kind", "head", "recorded_base"}``. A ``build`` or
@@ -105,7 +110,7 @@ SCHEMA_CASE = "wd.rule9a-carry-forward-case.v2"
 SCHEMA_REPORT = "wd.rule9a-carry-forward-measurement.v2"
 SUPPORTED_TOPOLOGIES = ("update_branch_merge", "linear_rebase")
 VALID_PR_CLASSES = ("a", "b", "mind", "allowlist")
-DEFAULT_MAIN_REF = "refs/remotes/origin/main"
+CANONICAL_MAIN_REF = "refs/remotes/origin/main"
 CONTENT_APPROVAL_KINDS = ("build", "rco")
 OPERATOR_SIGNATURE_KIND = "operator_signature"
 OBJECT_STORE_EFFECT = "no_new_objects_or_refs; existing pack or loose object mtime may be refreshed"
@@ -421,20 +426,19 @@ def _evaluate_main_anchor(
     new_base: str,
     new_head: str,
 ) -> tuple[str, list[str], dict[str, Any]]:
-    """Anchor the recorded base and new base to main, resolved by the probe itself."""
-    info: dict[str, Any] = {"main_ref": None, "main_ref_tip": None, "main_tip": None}
-    raw_ref = case.get("main_ref")
-    if raw_ref is None:
-        raw_ref = DEFAULT_MAIN_REF
-    if (
-        not isinstance(raw_ref, str)
-        or not raw_ref.startswith("refs/")
-        or ".." in raw_ref
-        or any(ch.isspace() for ch in raw_ref)
-    ):
-        return "unknown", ["invalid_main_ref"], info
-    info["main_ref"] = raw_ref
-    ref_tip = _resolve_commit(repo, raw_ref)
+    """Anchor the recorded base and new base to the canonical main ref, resolved by the probe itself."""
+    info: dict[str, Any] = {"main_ref": CANONICAL_MAIN_REF, "main_ref_tip": None, "main_tip": None}
+    supplied = case.get("main_ref")
+    if supplied is not None and (type(supplied) is not str or supplied != CANONICAL_MAIN_REF):
+        # The anchor ref is fixed; a conflicting input is refused, never followed.
+        return "rejected", ["main_ref_not_canonical"], info
+    rc, _, _ = _git(repo, ["symbolic-ref", "-q", CANONICAL_MAIN_REF])
+    if rc == 0:
+        # A symbolic canonical ref would let another ref stand in for main.
+        return "unknown", ["main_ref_symbolic"], info
+    if rc != 1:
+        return "unknown", ["git_failed"], info
+    ref_tip = _resolve_commit(repo, CANONICAL_MAIN_REF)
     if ref_tip is None:
         return "unknown", ["main_ref_unresolvable"], info
     info["main_ref_tip"] = ref_tip
@@ -1031,7 +1035,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ev.add_argument(
         "--main-ref",
         default=None,
-        help=f"Ref the probe resolves as main (default {DEFAULT_MAIN_REF}).",
+        help=(
+            f"Optional; the main anchor is always {CANONICAL_MAIN_REF}. "
+            "Any other value is refused (main_ref_not_canonical)."
+        ),
     )
     ev.add_argument("--main-tip", default=None, help="Optional full SHA pin that must lie on the main ref's first-parent chain.")
     ev.add_argument(

@@ -195,3 +195,76 @@ def test_installed_runner_keeps_pins_and_other_probes_independent(tmp_path, case
             assert row['last_attempt'] and not row['windows']
             assert row['reason'] == (gemini if row['provider'] == 'gemini' else grok)['state']
     assert proc.returncode == expected_exit, proc.stderr
+
+
+def test_gemini_worker_usage_passes_expanded_timeout_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(collector, '_utc_now', lambda: NOW)
+    agy = str(tmp_path / 'agy.exe')
+    grok = str(tmp_path / 'grok.exe')
+    seen: list[tuple[str, dict]] = []
+
+    def spy_read(executable, **kwargs):
+        seen.append((executable, kwargs))
+        if executable == agy:
+            return FIXTURE.read_bytes(), None
+        return b'{"windows":[{"used_percent":10,"resets_at":"2026-12-07T12:05:00Z"}]}', None
+
+    spy_read._accepts_timeout_seconds = True
+    spy_read._accepts_nonzero_classifier = True
+    monkeypatch.setattr(wd_agy_capacity, 'read_usage_json', spy_read)
+
+    assert 20.0 < collector.WORKER_USAGE_TIMEOUT_SECONDS['gemini'] <= wd_agy_capacity.MAX_TIMEOUT_SECONDS
+    g_windows, g_reason, _ = collector.collect_worker_windows('gemini', agy)
+    k_windows, k_reason, _ = collector.collect_worker_windows('grok', grok)
+    assert g_reason is None and len(g_windows) == 2
+    assert k_reason is None and len(k_windows) == 1
+    assert seen[0] == (agy, {'timeout_seconds': 45.0})
+    assert seen[1][0] == grok and seen[1][1]['timeout_seconds'] == 20.0
+    assert callable(seen[1][1]['classify_nonzero_exit'])
+
+
+def test_isolated_slow_gemini_fixture_timeout_and_expanded_budget_recovery(tmp_path, monkeypatch):
+    """Synthetic slow startup fixture reproduces usage_timeout under tight budget and recovery under expanded budget."""
+    stamp = NOW
+    monkeypatch.setattr(collector, '_utc_now', lambda: stamp)
+    fixture_text = FIXTURE.read_text(encoding='utf-8')
+    slow_program = (
+        "import sys, time\n"
+        "assert sys.argv[1:] == ['--json']\n"
+        "time.sleep(0.35)\n"
+        f"print({fixture_text!r})\n"
+    )
+    if os.name == 'nt':
+        executable = sys.executable
+        (tmp_path / 'usage').write_text(slow_program, encoding='utf-8')
+    else:
+        script = tmp_path / 'agy.exe'
+        script.write_text('#!' + sys.executable + '\nimport sys\nassert sys.argv.pop(1) == "usage"\n' + slow_program)
+        script.chmod(0o700)
+        executable = str(script)
+
+    monkeypatch.chdir(tmp_path)
+    store = tmp_path / 'observer.sqlite'
+
+    # 1. Seed a prior fresh receipt, then hit tight budget -> usage_timeout preserving prior receipt as stale.
+    monkeypatch.setitem(collector.WORKER_USAGE_TIMEOUT_SECONDS, 'gemini', 2.0)
+    assert collector.poll_worker_usage(store, 'gemini', executable) == 'observed'
+    prior_obs = collector.status(store, now=stamp)['worker_observations'][0]['observed_at']
+
+    stamp += timedelta(minutes=5)
+    monkeypatch.setitem(collector.WORKER_USAGE_TIMEOUT_SECONDS, 'gemini', 0.15)
+    assert collector.poll_worker_usage(store, 'gemini', executable) == 'usage_timeout'
+    timed_out = collector.status(store, now=stamp)['worker_observations'][0]
+    assert timed_out['reason'] == 'usage_timeout'
+    assert timed_out['observed_at'] == prior_obs
+    assert all(w['freshness'] == 'stale' and w['reason'] == 'usage_timeout' for w in timed_out['windows'])
+
+    # 2. Next due poll with expanded budget recovers fresh windows without touching any live client.
+    stamp += timedelta(minutes=5)
+    monkeypatch.setitem(collector.WORKER_USAGE_TIMEOUT_SECONDS, 'gemini', 2.0)
+    assert collector.poll_worker_usage(store, 'gemini', executable) == 'observed'
+    recovered = collector.status(store, now=stamp)['worker_observations'][0]
+    assert recovered['reason'] is None
+    assert recovered['observed_at'] == stamp.isoformat()
+    assert sorted(w['remaining_percent'] for w in recovered['windows']) == [80.5679, 98.6335]
+    assert all(w['freshness'] == 'fresh' for w in recovered['windows'])

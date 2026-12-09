@@ -731,6 +731,7 @@ def read_usage_json(
 
 
 read_usage_json._accepts_nonzero_classifier = True  # type: ignore[attr-defined]
+read_usage_json._accepts_timeout_seconds = True  # type: ignore[attr-defined]
 
 
 def _profile_result(

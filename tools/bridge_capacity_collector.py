@@ -669,6 +669,9 @@ def quota_details(row: dict, now: datetime) -> tuple[str, list]:
 
 
 WORKER_SOURCES = {'gemini': 'agy:usage', 'grok': 'grok-usage-probe'}
+# Gemini agy.exe (~285 MB) under Priority 7 scheduled runs took 14.5s warm and >20s cold/contended;
+# 45s stays within wd_agy_capacity.MAX_TIMEOUT_SECONDS (60s) and the 120s PT2M task limit.
+WORKER_USAGE_TIMEOUT_SECONDS = {'gemini': 45.0, 'grok': 20.0}
 _GROK_CLASSIFIED_ERRORS = frozenset({
     'plan_read_failed',
     'scheduled_plan_unsupported',
@@ -687,10 +690,12 @@ def collect_worker_windows(provider: str, executable: str) -> tuple[list, str | 
     path = Path(executable)
     if not path.is_absolute() or path.suffix.lower() != '.exe':
         raise InputError('absolute native worker executable required')
+    kwargs: dict[str, Any] = {}
+    if getattr(read_usage_json, '_accepts_timeout_seconds', False):
+        kwargs['timeout_seconds'] = WORKER_USAGE_TIMEOUT_SECONDS.get(provider, 20.0)
     if provider == 'grok' and getattr(read_usage_json, '_accepts_nonzero_classifier', False):
-        raw, error = read_usage_json(str(path), classify_nonzero_exit=classify_plan_nonzero_exit)
-    else:
-        raw, error = read_usage_json(str(path))
+        kwargs['classify_nonzero_exit'] = classify_plan_nonzero_exit
+    raw, error = read_usage_json(str(path), **kwargs)
     received = _utc_now()
     if error:
         if provider == 'grok':

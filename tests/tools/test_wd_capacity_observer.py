@@ -134,6 +134,9 @@ function New-ScheduledTaskSettingsSet { param($MultipleInstances,$ExecutionTimeL
 function New-ScheduledTaskPrincipal { param($UserId,$LogonType,$RunLevel) [pscustomobject]@{UserId=$UserId;LogonType=$LogonType;RunLevel=$RunLevel} }
 function Get-ScheduledTask { param($TaskName,$ErrorAction) $global:wd_test_task }
 function Export-ScheduledTask { param($TaskName) '<Task>previous fixture</Task>' }
+# The update handover gate reads the next trigger and the process list; keep both inert here.
+function Get-ScheduledTaskInfo { param($TaskName,$ErrorAction) [pscustomobject]@{NextRunTime=(Get-Date).AddSeconds(55)} }
+function Get-CimInstance { param($ClassName,$ErrorAction) @() }
 function Register-ScheduledTask { param($TaskName,$Action,$Trigger,$Settings,$Principal,[switch]$Force)
   $global:wd_test_attempt++; if($global:wd_test_attempt -eq 1){throw 'simulated registration denial'}
   $global:wd_test_task=[pscustomobject]@{Actions=@($Action);Principal=$Principal;State='Ready'}
@@ -582,6 +585,9 @@ function New-ScheduledTaskSettingsSet { param($MultipleInstances,$ExecutionTimeL
 function New-ScheduledTaskPrincipal { param($UserId,$LogonType,$RunLevel) [pscustomobject]@{UserId=$UserId;LogonType=$LogonType;RunLevel=$RunLevel} }
 function Get-ScheduledTask { param($TaskName,$ErrorAction) $global:wd_test_task }
 function Export-ScheduledTask { param($TaskName) $global:wd_test_exports++; '<Task>previous fixture</Task>' }
+# The update handover gate reads the next trigger and the process list; keep both inert here.
+function Get-ScheduledTaskInfo { param($TaskName,$ErrorAction) [pscustomobject]@{NextRunTime=(Get-Date).AddSeconds(55)} }
+function Get-CimInstance { param($ClassName,$ErrorAction) @() }
 function Register-ScheduledTask { param($TaskName,$Action,$Trigger,$Settings,$Principal,[switch]$Force)
   $global:wd_test_attempt++
   $global:wd_test_task=[pscustomobject]@{Actions=@($Action);Principal=$Principal;State='Ready'}

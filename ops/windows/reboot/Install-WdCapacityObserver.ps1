@@ -20,6 +20,7 @@ param(
     [string]$InstallRoot = 'C:\Python\wd-capacity-observer',
     [switch]$Apply,
     [switch]$Update,
+    [switch]$StageOnly,
     [string]$SilentLauncher = 'C:\Python\wd_silent_launch.exe',
     [string]$SilentLauncherSha256 = '4CD4FBED01E3EAD1C999493212F7499137C0937F597BDD5172C0EFEEDA3F509F'
 )
@@ -75,7 +76,33 @@ function Publish-ObserverBytes([string]$Destination,[byte[]]$Bytes,[switch]$Keep
         }
     } finally { if([IO.File]::Exists($staged)){[IO.File]::Delete($staged)} }
 }
-$repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
+# An outgoing runner may predate the per-store single flight, and the task's two-minute limit can
+# leave its host alive while the task reads Ready. Checked immediately before the first update
+# write (backup, gateway, task, pointer); any doubt defers with nothing changed.
+function Assert-WdObserverHandoverWindow([string]$OutgoingRelease) {
+    try {
+        $live = Get-ScheduledTask -TaskName 'WD-CapacityObserver' -ErrorAction Stop
+        $next = (Get-ScheduledTaskInfo -TaskName 'WD-CapacityObserver' -ErrorAction Stop).NextRunTime
+    } catch { throw 'Observer handover deferred: task state unavailable' }
+    if ([string]$live.State -ceq 'Running') { throw 'Observer handover deferred: task running' }
+    if ($null -eq $next -or [datetime]$next -le [datetime]'2000-01-01') { throw 'Observer handover deferred: next trigger unknown' }
+    if (([datetime]$next).ToUniversalTime().Subtract([datetime]::UtcNow).TotalSeconds -lt 40) {
+        throw 'Observer handover deferred: next trigger too close'
+    }
+    try { $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop) }
+    catch { throw 'Observer handover deferred: process list unavailable' }
+    $needle = [IO.Path]::GetFullPath($OutgoingRelease).TrimEnd('\') + '\'
+    foreach ($process in $processes) {
+        $text = [string]$process.CommandLine + "`n" + [string]$process.ExecutablePath
+        if ($text.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw 'Observer handover deferred: outgoing observer process alive'
+        }
+        if (-not $process.CommandLine -and [string]$process.Name -in @('powershell.exe','python.exe','wd_silent_launch.exe')) {
+            throw 'Observer handover deferred: observer-shaped process unobservable'
+        }
+    }
+}
+$repo =[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
 [void](Assert-CapacityPath $repo ([IO.Path]::GetPathRoot($repo)))
 $workerExecutables=[ordered]@{}
 if($AgyExecutable){$workerExecutables['agy']=$AgyExecutable}
@@ -147,7 +174,7 @@ foreach($kind in (@('codex') + @($workerExecutables.Keys))){
         }
     }
 }
-if (-not $Apply) { $manifest | ConvertTo-Json -Depth 8; return }
+if (-not $Apply -and -not $StageOnly) { $manifest | ConvertTo-Json -Depth 8; return }
 $statusCommand=Join-Path (Split-Path $root -Parent) 'Get-WdCapacityStatus.ps1'
 [void](Assert-CapacityPath $statusCommand ([IO.Path]::GetPathRoot($statusCommand)))
 $gateway='ops\windows\reboot\Get-WdInstalledCapacity.ps1'
@@ -203,6 +230,12 @@ if (Test-Path -LiteralPath $release) {
     [IO.Directory]::Move($staging,$release)
 }
 $anchor = (Get-ObserverHash $manifestPath)
+if ($StageOnly) {
+    # The release is staged and verified while the old observer keeps running. No gateway, task or
+    # pointer write; a later -Apply -Update reuses this exact release without restaging.
+    [pscustomobject]@{state='staged';release_id=$releaseId;manifest=$manifestPath;manifest_sha256=$anchor} | ConvertTo-Json
+    return
+}
 $runner = Join-Path $release 'ops\windows\reboot\Invoke-WdCapacityObserver.ps1'
 $hostPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $arguments = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' +
@@ -293,6 +326,7 @@ if ($old) {
             $priorRunner + '" -ManifestPath "' + $priorManifest + '" -ManifestSha256 ' + $current.manifest_sha256
         if ($oldInvocation -cne $priorArguments -or $old.Actions[0].WorkingDirectory -ine $priorRelease -or
             [string]$old.State -ceq 'Running') { throw 'Existing observer differs or is still running; retry after its bounded invocation ends' }
+        Assert-WdObserverHandoverWindow $priorRelease
         $backup = Join-Path $root ('task-before-update-' + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ') + '.xml')
         Export-ScheduledTask -TaskName 'WD-CapacityObserver' | Set-Content -LiteralPath $backup -Encoding UTF8
         $register=$true

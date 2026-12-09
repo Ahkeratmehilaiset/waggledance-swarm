@@ -185,6 +185,7 @@ function Publish-WdCapacityAlert {
         $record|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $path -Encoding UTF8
     }finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
+$scheduledFlight=$null
 try {
 if($PauseNativeCronOnLimit -and ($Mode -cne 'ClaudeHookAlert' -or -not $GuardWorktree -or -not $GuardAgent)){throw 'Explicit native hook guard configuration required'}
 $ManifestPath=Assert-CapacityPath $ManifestPath ([IO.Path]::GetPathRoot($ManifestPath))
@@ -272,6 +273,23 @@ if($Mode -cne 'Scheduled'){
     # Telemetry cannot block a Stop hook or ask the model to continue.
     exit 0
 }
+# One Scheduled host per store for the host's whole lifetime. The task's IgnoreNew and two-minute
+# limit end only the launcher, so a host that outlives it would otherwise overlap the next run.
+# The name hashes the store path, not the release, so hosts of different releases sharing one
+# store exclude each other. Windows frees the mutex when its holder exits or crashes; an abandoned
+# mutex is acquired. A run that finds it held does nothing: no provider, reservation or reading.
+$storeKey=[Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath([string]$manifest.store).ToUpperInvariant())
+$keyHash=[Security.Cryptography.SHA256]::Create()
+try{$storeId=[BitConverter]::ToString($keyHash.ComputeHash($storeKey)).Replace('-','')}finally{$keyHash.Dispose()}
+$flight=[Threading.Mutex]::new($false,'Local\WD-CapacityObserverScheduled-'+$storeId)
+$held=$false
+try{$held=$flight.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true}
+if(-not $held){
+    $flight.Dispose()
+    [Console]::Error.WriteLine('WD capacity observer already running for this store; this scheduled run did nothing.')
+    exit 0
+}
+$scheduledFlight=$flight
 $workerFailed=$false
 $script:providerImage=$null
 foreach($kind in @('agy','grok')){
@@ -308,5 +326,7 @@ exit 0
         exit 0
     }
     throw
+} finally {
+    if($scheduledFlight){$scheduledFlight.ReleaseMutex();$scheduledFlight.Dispose()}
 }
 

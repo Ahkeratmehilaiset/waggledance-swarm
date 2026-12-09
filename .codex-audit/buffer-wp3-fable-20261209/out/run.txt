@@ -1,0 +1,19 @@
+OK   main_only_refresh_by_merge                 eligible=True  content_identical                            same_patch_id=True  plain_diff_equal=True
+OK   main_only_refresh_by_rebase                eligible=True  content_identical                            same_patch_id=True  plain_diff_equal=True
+OK   main_only_refresh_twice_chained            eligible=True  content_identical                            same_patch_id=True  plain_diff_equal=True
+OK   main_shifts_line_numbers_in_pr_file        eligible=False diff_bytes_differ                            same_patch_id=True  plain_diff_equal=False
+OK   content_change_same_patch_id_whitespace    eligible=False diff_bytes_differ                            same_patch_id=True  plain_diff_equal=False
+OK   binary_content_change                      eligible=False patch_id_differs                             same_patch_id=False plain_diff_equal=False
+OK   mode_change_only                           eligible=False patch_id_differs                             same_patch_id=False plain_diff_equal=False
+OK   manual_conflict_edit                       eligible=False patch_id_differs                             same_patch_id=False plain_diff_equal=False
+OK   conflict_resolved_to_pr_side               eligible=False patch_id_differs                             same_patch_id=False plain_diff_equal=False
+OK   evil_merge_extra_edit                      eligible=False patch_id_differs                             same_patch_id=False plain_diff_equal=False
+OK   evil_merge_reverts_main_change             eligible=False patch_id_differs                             same_patch_id=False plain_diff_equal=False
+OK   non_main_parent_same_content               eligible=False patch_id_differs                             same_patch_id=False plain_diff_equal=False
+OK   main_rewritten_after_review                eligible=False main_rewritten_recorded_base_not_on_main     same_patch_id=None  plain_diff_equal=None
+OK   missing_recorded_base                      eligible=False no_recorded_base                             same_patch_id=None  plain_diff_equal=None
+OK   recorded_base_not_ancestor_of_old_head     eligible=False recorded_base_not_ancestor_of_old_head       same_patch_id=None  plain_diff_equal=None
+OK   old_head_object_missing                    eligible=False old_head_missing                             same_patch_id=None  plain_diff_equal=None
+OK   net_zero_extra_commits_then_refresh        eligible=True  content_identical                            same_patch_id=True  plain_diff_equal=True
+OK   added_content_elsewhere                    eligible=False patch_id_differs                             same_patch_id=False plain_diff_equal=False
+18 cases, 0 mismatches, git version 2.54.0.windows.1

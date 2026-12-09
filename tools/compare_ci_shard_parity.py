@@ -29,6 +29,9 @@ SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 TS_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+")
 GIT_LOG_CMD_RE = re.compile(r"^\[command\](?:/usr/bin/)?git\s+log\s+-1\s+--format=%H\s*$")
 HEAD_NOW_AT_RE = re.compile(r"^HEAD is now at ([0-9a-f]{7,40})\b")
+ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 ALLOWED_PYTHONS = ("3.11", "3.12", "3.13")
 
 CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
@@ -299,20 +302,44 @@ def verify_runs_provenance(
     }
 
 
-def _gh_api_bytes(endpoint: str) -> bytes:
-    """Invoke ``gh api`` in binary mode so host default codepages (e.g. Windows cp1252) never decode stdout/stderr."""
-    proc = subprocess.run(["gh", "api", endpoint], capture_output=True)
+def _sanitize_terminal_text(text: str) -> str:
+    """Strip ANSI escape sequences and C0/C1 control characters before terminal output."""
+    cleaned = ANSI_OSC_RE.sub("", text)
+    cleaned = ANSI_CSI_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\x1b", "")
+    return CONTROL_CHARS_RE.sub("", cleaned)
+
+
+def _decode_gh_stderr(stderr: Any) -> str:
+    err_bytes = stderr if isinstance(stderr, (bytes, bytearray)) else b""
+    return _sanitize_terminal_text(err_bytes.decode("utf-8", errors="replace")).strip()
+
+
+def _gh_api_bytes(endpoint: str, *, allow_escape_sequences: bool = False) -> bytes:
+    """Invoke ``gh api`` in binary mode so host default codepages (e.g. Windows cp1252) never decode stdout/stderr.
+
+    When ``allow_escape_sequences`` is True (used for GitHub Actions job logs containing
+    ANSI color codes), passes ``--allow-escape-sequences`` first for newer gh CLI releases
+    and falls back once to plain ``gh api`` if an older gh CLI (<= 2.92) rejects the flag.
+    """
+    cmd = ["gh", "api", "--allow-escape-sequences", endpoint] if allow_escape_sequences else ["gh", "api", endpoint]
+    proc = subprocess.run(cmd, capture_output=True)
     if proc.returncode != 0:
-        err_bytes = proc.stderr if isinstance(proc.stderr, (bytes, bytearray)) else b""
-        err_text = err_bytes.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"gh api {endpoint} failed (rc={proc.returncode}): {err_text}")
+        err_text = _decode_gh_stderr(proc.stderr)
+        if allow_escape_sequences and "unknown flag" in err_text.lower() and "--allow-escape-sequences" in err_text:
+            proc = subprocess.run(["gh", "api", endpoint], capture_output=True)
+            if proc.returncode != 0:
+                err_text = _decode_gh_stderr(proc.stderr)
+                raise RuntimeError(f"gh api {endpoint} failed (rc={proc.returncode}): {err_text}")
+        else:
+            raise RuntimeError(f"gh api {endpoint} failed (rc={proc.returncode}): {err_text}")
     if not isinstance(proc.stdout, (bytes, bytearray)):
         raise RuntimeError(f"gh api {endpoint} returned unexpected stdout type {type(proc.stdout).__name__}")
     return bytes(proc.stdout)
 
 
 def _gh_api_json(endpoint: str) -> Any:
-    raw = _gh_api_bytes(endpoint)
+    raw = _gh_api_bytes(endpoint, allow_escape_sequences=False)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -324,7 +351,7 @@ def _gh_api_json(endpoint: str) -> Any:
 
 
 def _gh_api_text(endpoint: str) -> str:
-    raw = _gh_api_bytes(endpoint)
+    raw = _gh_api_bytes(endpoint, allow_escape_sequences=True)
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -894,7 +921,7 @@ def _cmd_verify_provenance(args: argparse.Namespace) -> int:
         f"ci={args.ci_run_id}#{ci_run.get('run_attempt')} tests={args.tests_run_id}#{tests_run.get('run_attempt')}"
     )
     for problem in provenance["problems"]:
-        print("ERROR:", problem)
+        print("ERROR:", _sanitize_terminal_text(str(problem)))
     return 0 if provenance["ok"] else 1
 
 
@@ -925,7 +952,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         f"mind={report['mind']['serial_executed']}/{report['mind']['sharded_executed']}"
     )
     for problem in report["problems"]:
-        print("ERROR:", problem)
+        print("ERROR:", _sanitize_terminal_text(str(problem)))
     return 0 if report["ok"] else 1
 
 
@@ -960,7 +987,7 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_verify_provenance(args)
         return _cmd_compare(args)
     except RuntimeError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        print(f"ERROR: {_sanitize_terminal_text(str(exc))}", file=sys.stderr)
         return 1
 
 

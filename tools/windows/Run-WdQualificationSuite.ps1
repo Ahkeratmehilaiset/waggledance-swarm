@@ -64,6 +64,10 @@ function Get-WdSha256Hex {
     }
 }
 
+$canonicalPhase = @('RED', 'FOCUSED', 'FULL') | Where-Object { $_ -ieq $Phase } | Select-Object -First 1
+if (-not $canonicalPhase) { throw 'Unknown phase' }
+$Phase = [string]$canonicalPhase
+
 $tuplePath = if ([IO.Path]::IsPathRooted($TupleFile)) {
     $TupleFile
 } else {

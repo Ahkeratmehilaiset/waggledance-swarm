@@ -462,3 +462,38 @@ def test_a_helper_failure_before_the_child_still_aborts(tmp_path: Path, shell: s
     assert result.returncode != 0
     assert not (tmp_path / "run" / "SHORT.running.json").exists()
     assert not (tmp_path / "run" / "SHORT.json").exists()
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+@pytest.mark.parametrize("phase", ["full", "FuLl"])
+def test_full_phase_spelling_keeps_the_suite_guard(tmp_path: Path, shell: str, fake_exe: Path, phase: str) -> None:
+    root = tmp_path / "bridge"
+    _claim(root)
+    blocked = _run(shell, tmp_path / "blocked", root, fake_exe, phase, test_paths=["one-file"], extra_env={
+        "WD_FAKE_SLEEP_MS": "0", "WD_FAKE_EXIT": "0", "WD_FAKE_STDOUT": "clean",
+    })
+    assert blocked.returncode != 0 and "Full suite must target all tests" in blocked.stderr
+    assert not (tmp_path / "blocked" / "SHORT.running.json").exists()
+    allowed = _run(shell, tmp_path / "allowed", root, fake_exe, phase, extra_env={
+        "WD_FAKE_SLEEP_MS": "0", "WD_FAKE_EXIT": "0", "WD_FAKE_STDOUT": "clean",
+    })
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+    meta = _load(tmp_path / "allowed" / "SHORT.json")
+    assert meta["phase"] == "FULL" and meta["exit_code"] == 0
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+@pytest.mark.parametrize("phase", ["red", "ReD"])
+def test_red_phase_spelling_keeps_the_red_guard(tmp_path: Path, shell: str, fake_exe: Path, phase: str) -> None:
+    root = tmp_path / "bridge"
+    _claim(root)
+    accepted = _run(shell, tmp_path / "accepted", root, fake_exe, phase, extra_env={
+        "WD_FAKE_SLEEP_MS": "0", "WD_FAKE_EXIT": "1", "WD_FAKE_STDOUT": "1 failed",
+    })
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    assert _load(tmp_path / "accepted" / "SHORT.json")["phase"] == "RED"
+    missing = _run(shell, tmp_path / "missing", root, fake_exe, phase, extra_env={
+        "WD_FAKE_SLEEP_MS": "0", "WD_FAKE_EXIT": "0", "WD_FAKE_STDOUT": "clean",
+    })
+    assert missing.returncode != 0 and "Expected RED missing" in missing.stderr
+    assert _load(tmp_path / "missing" / "SHORT.json")["phase"] == "RED"

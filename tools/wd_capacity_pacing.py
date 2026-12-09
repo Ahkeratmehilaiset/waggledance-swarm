@@ -1011,6 +1011,27 @@ def _extract_profile_brief(profile_obj: Any) -> dict[str, Any]:
     }
 
 
+def _provider_reset_records(windows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Provider reset instants already on the windows. Never invent one."""
+    records = []
+    for window in windows:
+        instant = window.get("resets_at_utc")
+        records.append({
+            "limit_id": window["limit_id"],
+            "name": window["name"],
+            "resets_at_utc": instant if type(instant) is str and instant else None,
+        })
+    return records
+
+
+def _format_provider_reset(record: dict[str, Any]) -> str:
+    label = f"{record['limit_id']}/{record['name']}"
+    instant = record.get("resets_at_utc")
+    if type(instant) is str and instant:
+        return f"{label} resets {instant}"
+    return f"{label} reset unknown"
+
+
 def _format_lane_summary_line(entry: dict[str, Any]) -> str:
     lane = entry["lane"]
     status = entry["fill_status"]
@@ -1038,6 +1059,7 @@ def _format_lane_summary_line(entry: dict[str, Any]) -> str:
     if not parts:
         parts.append(entry.get("reason") or "no_active_window")
     parts.extend(_format_stale_evidence(item) for item in entry.get("stale_evidence", []))
+    parts.extend(_format_provider_reset(item) for item in entry.get("provider_resets") or [])
     return f"{lane} [{status}] " + " | ".join(parts)
 
 
@@ -1312,6 +1334,7 @@ def summarize_lane_view_fill_reset(
             "reason": lane_reason,
             "stale_evidence": stale_evidence,
             "windows": windows,
+            "provider_resets": _provider_reset_records(windows),
         }
         entry["summary_line"] = _format_lane_summary_line(entry)
         lane_summaries.append(entry)
@@ -1354,6 +1377,7 @@ def format_fill_reset_table(summary: dict[str, Any]) -> str:
             lane["reason"] or lane["limiting_window"],
             *lane.get("unmeasured_windows", []),
             *(_format_stale_evidence(item) for item in lane.get("stale_evidence", [])),
+            *(_format_provider_reset(item) for item in lane.get("provider_resets") or []),
         ]
         note = ", ".join(filter(None, notes)) or "-"
         current_profile = lane.get("effective_profile_freshness") == "fresh"

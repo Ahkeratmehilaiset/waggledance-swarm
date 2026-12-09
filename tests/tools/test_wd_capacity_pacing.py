@@ -12,6 +12,7 @@ import pytest
 
 import tools.wd_capacity_pacing as pacing
 from tools.lane_profile_catalog import load_catalog
+from tools.wd_capacity_lane_view import native_windows
 from tools.wd_capacity_pacing import main, pace, pace_windows, read_samples, recommend
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1097,3 +1098,98 @@ def test_unknown_freshness_old_and_expired_readings_are_labeled():
     assert ("seven_day last seen 78.0% used at 2026-09-23T10:59:00Z (4d 1h ago), window reset since, "
             "current unknown") in lane["summary_line"]
     assert "provider sample time unknown" not in lane["summary_line"]
+
+
+def test_claude_fixed_resets_stay_distinct_across_successive_reads():
+    """A supplied weekly instant survives a later read, including a float epoch.
+
+    All-model and Fable windows stay separate. A window with no provider
+    timestamp stays unknown; the reader does not invent one from the clock.
+    """
+    observed = datetime(2026, 12, 9, 7, 30, tzinfo=timezone.utc)
+    five_hour_reset = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+    weekly_reset = datetime(2026, 12, 15, 0, 0, tzinfo=timezone.utc)
+    weekly_epoch = int(weekly_reset.timestamp())
+    stamp = _iso(observed)
+    row = {
+        "quota_observed_at": stamp,
+        "quota_freshness": "fresh",
+        "quota_windows": [
+            {"limit_id": "claude", "name": "five_hour", "used_percent": 12,
+             "window_duration_minutes": 300, "resets_at": int(five_hour_reset.timestamp())},
+            {"limit_id": "all-models", "name": "seven_day", "used_percent": 41,
+             "window_duration_minutes": 10080, "resets_at": weekly_epoch},
+            {"limit_id": "fable", "name": "seven_day", "used_percent": 9,
+             "window_duration_minutes": 10080, "resets_at": float(weekly_epoch)},
+            {"limit_id": "claude", "name": "seven_day_missing", "used_percent": 3,
+             "window_duration_minutes": 10080},
+        ],
+    }
+    projected = {(w["limit_id"], w["name"]): w for w in native_windows(row, "claude:statusline", observed)}
+    weekly_text = weekly_reset.isoformat()
+    assert projected[("all-models", "seven_day")]["resets_at_utc"] == weekly_text
+    assert projected[("fable", "seven_day")]["resets_at_utc"] == weekly_text
+    assert projected[("claude", "seven_day_missing")]["resets_at_utc"] is None
+    assert projected[("claude", "seven_day_missing")]["freshness"] == "unknown"
+
+    dropped = native_windows({
+        "quota_observed_at": stamp,
+        "quota_freshness": "fresh",
+        "quota_windows": [
+            {"limit_id": "claude", "name": "bad_bool", "used_percent": 1,
+             "window_duration_minutes": 10080, "resets_at": True},
+            {"limit_id": "claude", "name": "bad_nan", "used_percent": 1,
+             "window_duration_minutes": 10080, "resets_at": float("nan")},
+        ],
+    }, "claude:statusline", observed)
+    assert [w["resets_at_utc"] for w in dropped] == [None, None]
+
+    view = {
+        "schema": "wd.capacity-lane-view.v1",
+        "observed_at": stamp,
+        "execution_allowed": False,
+        "lanes": [{
+            "lane": "fable-5", "provider": "claude", "session_ref": None,
+            "pool_ref": "pool-claude", "mapping_source": "operator_declared",
+        }],
+        "pools": [{
+            "pool_ref": "pool-claude", "provider": "claude", "lanes": ["fable-5"],
+            "external_use": False, "mapping_source": "operator_declared",
+            "windows": list(native_windows(row, "claude:statusline", observed)),
+        }],
+    }
+    expected = [
+        {"limit_id": "claude", "name": "five_hour", "resets_at_utc": "2026-12-09T12:00:00Z"},
+        {"limit_id": "all-models", "name": "seven_day", "resets_at_utc": "2026-12-15T00:00:00Z"},
+        {"limit_id": "fable", "name": "seven_day", "resets_at_utc": "2026-12-15T00:00:00Z"},
+        {"limit_id": "claude", "name": "seven_day_missing", "resets_at_utc": None},
+    ]
+    facts = [
+        "claude/five_hour resets 2026-12-09T12:00:00Z",
+        "all-models/seven_day resets 2026-12-15T00:00:00Z",
+        "fable/seven_day resets 2026-12-15T00:00:00Z",
+        "claude/seven_day_missing reset unknown",
+    ]
+
+    def reader(at):
+        summary = pacing.summarize_lane_view_fill_reset(view, now=at)
+        lane = summary["lanes"][0]
+        table = pacing.format_fill_reset_table(summary)
+        lines = table.splitlines()
+        row_text = next(line for line in lines if line.startswith("fable-5 |"))
+        cells = dict(zip(lines[1].split(" | "), row_text.split(" | "), strict=True))
+        return lane, cells
+
+    first_lane, first_cells = reader(observed)
+    second_lane, second_cells = reader(observed + timedelta(minutes=10))
+    assert first_lane["provider_resets"] == expected
+    assert second_lane["provider_resets"] == expected
+    assert first_cells["NEXT_RESET_UTC"] == "2026-12-09T12:00:00Z"
+    assert second_cells["NEXT_RESET_UTC"] == "?"
+    for fact in facts:
+        assert fact in first_lane["summary_line"]
+        assert fact in second_lane["summary_line"]
+        assert fact in first_cells["NOTE"]
+        assert fact in second_cells["NOTE"]
+    assert "2026-12-09T07:40:00Z" not in second_cells["NOTE"]
+    assert second_lane["provider_resets"][3]["resets_at_utc"] is None

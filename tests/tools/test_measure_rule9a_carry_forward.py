@@ -1,17 +1,18 @@
-"""Focused positive and adverse Git topology tests for tools/measure_rule9a_carry_forward.py."""
+"""Focused positive, policy, read-only ODB, and adverse Git topology tests for tools/measure_rule9a_carry_forward.py."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import measure_rule9a_carry_forward as probe  # noqa: E402
+
+_ELIGIBLE_POLICY = {"pr_class": "b", "has_unretracted_veto": False}
 
 
 def _git_env() -> dict[str, str]:
@@ -52,10 +53,23 @@ class _GitRepo:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8", newline="\n")
 
+    def write_bytes(self, rel: str, content: bytes) -> None:
+        target = self.path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
     def commit(self, msg: str) -> str:
         self.git("add", "-A")
         self.git("commit", "-m", msg)
         return self.git("rev-parse", "HEAD").stdout.strip()
+
+
+def _snapshot_tree_hashes(root: Path) -> dict[str, str]:
+    snap: dict[str, str] = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            snap[str(p.relative_to(root))] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return snap
 
 
 def _make_base_and_pr_with_advanced_main(tmp_path: Path) -> tuple[_GitRepo, str, str, str]:
@@ -86,16 +100,27 @@ def test_eligible_update_branch_merge_both_parent_orders_and_linear_rebase(tmp_p
         "case_id": "github-update-branch",
         "old_base": old_base, "old_head": old_head,
         "new_base": new_base, "new_head": merge_head_a,
+        "pr_class": "b", "has_unretracted_veto": False,
     })
     assert res_a["verdict"] == "eligible", res_a
+    assert res_a["git_mechanical_verdict"] == "eligible"
+    assert res_a["policy_verdict"] == "eligible"
     assert res_a["topology"] == "update_branch_merge"
     assert res_a["reasons"] == []
+    assert res_a["git_mechanical_reasons"] == []
+    assert res_a["policy_reasons"] == []
     assert res_a["old_patch_id"] == res_a["new_patch_id"] and res_a["old_patch_id"] is not None
     assert res_a["old_diff_sha256"] == res_a["new_diff_sha256"]
     assert res_a["replay_tree"] == res_a["new_head_tree"]
-    assert res_a["offline_read_only"] is True and res_a["enforcement"] is False and res_a["affects_approvals"] is False
+    assert res_a["diff_options"] == list(probe._PATCH_DIFF)
+    assert res_a["offline_read_only"] is True
+    assert res_a["merge_tree_odb_isolated"] is True
+    assert res_a["enforcement"] is False and res_a["affects_approvals"] is False
+    assert res_a["ci_carries"] is False
+    assert res_a["operator_signature_carries"] is False
+    assert res_a["veto_lapses"] is False
 
-    # 2. wd_pr_base_update.py parent order: parents = [new_base, old_head].
+    # 2. wd_pr_base_update.py parent order: parents = [new_base, old_head], Mind-class PR.
     replay_tree = repo.git("merge-tree", "--write-tree", f"--merge-base={old_base}", new_base, old_head).stdout.strip()
     merge_head_b = repo.git(
         "commit-tree", replay_tree, "-p", new_base, "-p", old_head, "-m", "wd_pr_base_update refresh"
@@ -104,11 +129,13 @@ def test_eligible_update_branch_merge_both_parent_orders_and_linear_rebase(tmp_p
         "case_id": "wd-pr-base-update",
         "old_base": old_base, "old_head": old_head,
         "new_base": new_base, "new_head": merge_head_b,
+        "pr_class": "mind", "has_unretracted_veto": False,
     })
     assert res_b["verdict"] == "eligible", res_b
     assert res_b["topology"] == "update_branch_merge"
+    assert res_b["pr_class"] == "mind"
 
-    # 3. Ordinary linear `git rebase main` topology (2-commit PR cleanly replayed onto new_base).
+    # 3. Ordinary linear `git rebase main` topology, allowlist PR.
     repo.git("checkout", "-b", "pr-linear-rebase", old_head)
     repo.git("rebase", new_base)
     rebased_head = repo.git("rev-parse", "HEAD").stdout.strip()
@@ -116,12 +143,200 @@ def test_eligible_update_branch_merge_both_parent_orders_and_linear_rebase(tmp_p
         "case_id": "linear-rebase",
         "old_base": old_base, "old_head": old_head,
         "new_base": new_base, "new_head": rebased_head,
+        "pr_class": "allowlist", "has_unretracted_veto": False,
     })
     assert res_r["verdict"] == "eligible", res_r
     assert res_r["topology"] == "linear_rebase"
     assert res_r["replay_tree"] == res_r["new_head_tree"]
     assert res_r["old_patch_id"] == res_r["new_patch_id"]
     assert res_r["old_diff_sha256"] == res_r["new_diff_sha256"]
+
+
+def test_policy_evidence_missing_invalid_reject_and_cli_defaults(tmp_path):
+    repo, old_base, old_head, new_base = _make_base_and_pr_with_advanced_main(tmp_path)
+    repo.git("checkout", "-b", "pr-clean", old_head)
+    repo.git("merge", "--no-ff", new_base, "-m", "clean update")
+    clean_merge = repo.git("rev-parse", "HEAD").stdout.strip()
+
+    base_case = {
+        "old_base": old_base, "old_head": old_head,
+        "new_base": new_base, "new_head": clean_merge,
+    }
+
+    # 1. Missing BOTH class and veto -> Git mechanically eligible, policy unknown, overall unknown.
+    r_both_missing = probe.evaluate_carry_forward_case(repo.path, {**base_case, "case_id": "both-missing"})
+    assert r_both_missing["git_mechanical_verdict"] == "eligible"
+    assert r_both_missing["git_mechanical_reasons"] == []
+    assert r_both_missing["policy_verdict"] == "unknown"
+    assert set(r_both_missing["policy_reasons"]) == {
+        "missing_policy_evidence:pr_class",
+        "missing_policy_evidence:has_unretracted_veto",
+    }
+    assert r_both_missing["verdict"] == "unknown"
+
+    # 2. Missing ONLY pr_class (including empty/whitespace) -> unknown.
+    for bad_cls in (None, "", "   "):
+        r_no_cls = probe.evaluate_carry_forward_case(repo.path, {
+            **base_case, "pr_class": bad_cls, "has_unretracted_veto": False,
+        })
+        assert r_no_cls["git_mechanical_verdict"] == "eligible"
+        assert r_no_cls["policy_verdict"] == "unknown"
+        assert r_no_cls["policy_reasons"] == ["missing_policy_evidence:pr_class"]
+        assert r_no_cls["verdict"] == "unknown"
+
+    # 3. Missing ONLY has_unretracted_veto -> unknown.
+    r_no_veto = probe.evaluate_carry_forward_case(repo.path, {**base_case, "pr_class": "b"})
+    assert r_no_veto["git_mechanical_verdict"] == "eligible"
+    assert r_no_veto["policy_verdict"] == "unknown"
+    assert r_no_veto["policy_reasons"] == ["missing_policy_evidence:has_unretracted_veto"]
+    assert r_no_veto["verdict"] == "unknown"
+
+    # 4. Invalid pr_class (unrecognized string or non-string) -> unknown, never eligible.
+    for invalid_cls in ("bogus", "c", "(a)", 123, True):
+        r_inv_cls = probe.evaluate_carry_forward_case(repo.path, {
+            **base_case, "pr_class": invalid_cls, "has_unretracted_veto": False,
+        })
+        assert r_inv_cls["git_mechanical_verdict"] == "eligible"
+        assert r_inv_cls["policy_verdict"] == "unknown"
+        assert r_inv_cls["policy_reasons"] == ["invalid_policy_evidence:pr_class"]
+        assert r_inv_cls["verdict"] == "unknown"
+
+    # 5. Invalid has_unretracted_veto (non-bool strings/ints must NOT silently coerce!) -> unknown.
+    for invalid_veto in ("false", "true", "no", 0, 1):
+        r_inv_veto = probe.evaluate_carry_forward_case(repo.path, {
+            **base_case, "pr_class": "b", "has_unretracted_veto": invalid_veto,
+        })
+        assert r_inv_veto["git_mechanical_verdict"] == "eligible"
+        assert r_inv_veto["policy_verdict"] == "unknown"
+        assert r_inv_veto["policy_reasons"] == ["invalid_policy_evidence:has_unretracted_veto"]
+        assert r_inv_veto["verdict"] == "unknown"
+
+    # 6. Explicit (a)-class rejects even if veto is missing; explicit veto rejects even if class is missing.
+    r_a_only = probe.evaluate_carry_forward_case(repo.path, {**base_case, "pr_class": "A"})
+    assert r_a_only["git_mechanical_verdict"] == "eligible"
+    assert r_a_only["policy_verdict"] == "rejected"
+    assert r_a_only["verdict"] == "rejected"
+    assert "a_class_operator_signature_never_carries" in r_a_only["policy_reasons"]
+    assert "missing_policy_evidence:has_unretracted_veto" in r_a_only["policy_reasons"]
+
+    r_veto_only = probe.evaluate_carry_forward_case(repo.path, {**base_case, "has_unretracted_veto": True})
+    assert r_veto_only["git_mechanical_verdict"] == "eligible"
+    assert r_veto_only["policy_verdict"] == "rejected"
+    assert r_veto_only["verdict"] == "rejected"
+    assert "unretracted_veto_present" in r_veto_only["policy_reasons"]
+    assert "missing_policy_evidence:pr_class" in r_veto_only["policy_reasons"]
+
+    # 7. CLI `evaluate` defaults MUST fail closed to unknown (never default veto=False / eligible!).
+    base_cli = [
+        "evaluate", "--repo", str(repo.path),
+        "--old-base", old_base, "--old-head", old_head,
+        "--new-base", new_base, "--new-head", clean_merge,
+    ]
+    out_default = tmp_path / "cli_default.json"
+    assert probe.main([*base_cli, "--json-out", str(out_default)]) == 0
+    ev_default = json.loads(out_default.read_text(encoding="utf-8"))
+    assert ev_default["git_mechanical_verdict"] == "eligible"
+    assert ev_default["policy_verdict"] == "unknown"
+    assert ev_default["verdict"] == "unknown"
+    assert ev_default["has_unretracted_veto"] is None
+    assert ev_default["pr_class"] is None
+
+    # 8. CLI explicit eligible forms (`--no-unretracted-veto` and `--has-unretracted-veto false`).
+    out_elig_1 = tmp_path / "cli_elig_1.json"
+    assert probe.main([*base_cli, "--pr-class", "b", "--no-unretracted-veto", "--json-out", str(out_elig_1)]) == 0
+    assert json.loads(out_elig_1.read_text(encoding="utf-8"))["verdict"] == "eligible"
+
+    out_elig_2 = tmp_path / "cli_elig_2.json"
+    assert probe.main([*base_cli, "--pr-class", "mind", "--has-unretracted-veto", "false", "--json-out", str(out_elig_2)]) == 0
+    assert json.loads(out_elig_2.read_text(encoding="utf-8"))["verdict"] == "eligible"
+
+    # 9. CLI explicit rejection (bare `--has-unretracted-veto` before another flag, and `--pr-class a`).
+    out_veto_cli = tmp_path / "cli_veto.json"
+    assert probe.main([*base_cli, "--has-unretracted-veto", "--json-out", str(out_veto_cli)]) == 0
+    ev_veto_cli = json.loads(out_veto_cli.read_text(encoding="utf-8"))
+    assert ev_veto_cli["verdict"] == "rejected"
+    assert ev_veto_cli["has_unretracted_veto"] is True
+    assert "unretracted_veto_present" in ev_veto_cli["policy_reasons"]
+
+    out_a_cli = tmp_path / "cli_a.json"
+    assert probe.main([*base_cli, "--pr-class", "a", "--no-unretracted-veto", "--json-out", str(out_a_cli)]) == 0
+    assert json.loads(out_a_cli.read_text(encoding="utf-8"))["verdict"] == "rejected"
+
+    # 10. CLI invalid policy inputs -> unknown with invalid_policy_evidence reasons.
+    out_inv_cli = tmp_path / "cli_inv.json"
+    assert probe.main([*base_cli, "--pr-class", "bogus", "--has-unretracted-veto", "maybe", "--json-out", str(out_inv_cli)]) == 0
+    ev_inv_cli = json.loads(out_inv_cli.read_text(encoding="utf-8"))
+    assert ev_inv_cli["verdict"] == "unknown"
+    assert set(ev_inv_cli["policy_reasons"]) == {
+        "invalid_policy_evidence:pr_class",
+        "invalid_policy_evidence:has_unretracted_veto",
+    }
+
+
+def test_readonly_preserves_entire_git_dir_and_object_store_on_conflict_and_novel_replay(tmp_path):
+    # 1. Conflict case: unisolated `git merge-tree --write-tree` writes conflict blobs/trees into .git/objects.
+    c_repo = _GitRepo(tmp_path / "conflict odb repo")
+    cb = c_repo.base
+    c_repo.git("checkout", "-b", "pr", cb)
+    c_repo.write("base.txt", "line1-pr\nline2\nline3\n")
+    ch_old = c_repo.commit("pr edits line1")
+    c_repo.git("checkout", "main")
+    c_repo.write("base.txt", "line1-main\nline2\nline3\n")
+    cb_new = c_repo.commit("main edits line1")
+    c_repo.git("checkout", "-b", "pr-resolved", ch_old)
+    assert c_repo.git("merge", cb_new, check=False).returncode != 0
+    c_repo.write("base.txt", "line1-merged\nline2\nline3\n")
+    ch_resolved = c_repo.commit("resolve conflict")
+
+    snap_conflict_before = _snapshot_tree_hashes(c_repo.path / ".git")
+    res_conf = probe.evaluate_carry_forward_case(c_repo.path, {
+        "case_id": "conflict-odb-readonly",
+        "old_base": cb, "old_head": ch_old,
+        "new_base": cb_new, "new_head": ch_resolved,
+        **_ELIGIBLE_POLICY,
+    })
+    snap_conflict_after = _snapshot_tree_hashes(c_repo.path / ".git")
+    assert res_conf["verdict"] == "rejected"
+    assert "merge_conflict" in res_conf["git_mechanical_reasons"]
+    assert snap_conflict_after == snap_conflict_before
+
+    # 2. Novel clean replay tree (fresh branch from new_base without ever merging/rebasing old_head,
+    #    so the clean merge-tree replay OID does NOT exist in .git/objects beforehand).
+    repo, old_base, old_head, new_base = _make_base_and_pr_with_advanced_main(tmp_path)
+    repo.git("checkout", "-b", "pr-fresh-branch", new_base)
+    repo.write("feature.py", "def answer():\n    return 999\n")
+    repo.write("feature_test.py", "from feature import answer\nassert answer() == 42\n")
+    fresh_altered = repo.commit("fresh altered without ever creating clean replay tree")
+
+    snap_novel_before = _snapshot_tree_hashes(repo.path / ".git")
+    res_novel = probe.evaluate_carry_forward_case(repo.path, {
+        "case_id": "novel-replay-odb-readonly",
+        "old_base": old_base, "old_head": old_head,
+        "new_base": new_base, "new_head": fresh_altered,
+        **_ELIGIBLE_POLICY,
+    })
+    snap_novel_after = _snapshot_tree_hashes(repo.path / ".git")
+    assert res_novel["verdict"] == "rejected"
+    assert res_novel["replay_tree"] is not None
+    assert "replay_tree_mismatch" in res_novel["git_mechanical_reasons"]
+    # Confirm replay_tree really was novel (NOT present in target repo's ODB after the call either!).
+    assert repo.git("cat-file", "-e", res_novel["replay_tree"], check=False).returncode != 0
+    assert snap_novel_after == snap_novel_before
+
+    # 3. Linked worktree: target shared common .git/objects stays untouched on conflict too.
+    wt_path = tmp_path / "linked-wt"
+    c_repo.git("worktree", "add", "-b", "wt-check", str(wt_path), cb_new)
+    snap_wt_before = _snapshot_tree_hashes(c_repo.path / ".git")
+    res_wt = probe.evaluate_carry_forward_case(wt_path, {
+        "case_id": "linked-worktree-conflict-odb",
+        "old_base": cb, "old_head": ch_old,
+        "new_base": cb_new, "new_head": ch_resolved,
+        **_ELIGIBLE_POLICY,
+    })
+    snap_wt_after = _snapshot_tree_hashes(c_repo.path / ".git")
+    assert res_wt["verdict"] == "rejected"
+    assert "merge_conflict" in res_wt["git_mechanical_reasons"]
+    assert snap_wt_after == snap_wt_before
 
 
 def test_adverse_altered_patch_evil_merge_conflict_and_path_overlap_are_rejected(tmp_path):
@@ -136,8 +351,10 @@ def test_adverse_altered_patch_evil_merge_conflict_and_path_overlap_are_rejected
         "case_id": "altered-patch",
         "old_base": old_base, "old_head": old_head,
         "new_base": new_base, "new_head": altered_head,
+        **_ELIGIBLE_POLICY,
     })
     assert r_alt["verdict"] == "rejected"
+    assert r_alt["git_mechanical_verdict"] == "rejected"
     assert {"replay_tree_mismatch", "delta_mismatch", "patch_id_mismatch", "diff_bytes_mismatch"} <= set(r_alt["reasons"])
 
     # 2. Evil merge: valid 2-parent {old_head, new_base} topology, but secretly adds an extra file.
@@ -149,35 +366,13 @@ def test_adverse_altered_patch_evil_merge_conflict_and_path_overlap_are_rejected
         "case_id": "evil-merge",
         "old_base": old_base, "old_head": old_head,
         "new_base": new_base, "new_head": evil_head,
+        **_ELIGIBLE_POLICY,
     })
     assert r_evil["verdict"] == "rejected"
     assert r_evil["topology"] == "update_branch_merge"
     assert "replay_tree_mismatch" in r_evil["reasons"]
 
-    # 3. Conflict resolution: both main and PR edit the same line of base.txt.
-    c_repo = _GitRepo(tmp_path / "conflict-repo")
-    cb = c_repo.base
-    c_repo.git("checkout", "-b", "pr", cb)
-    c_repo.write("base.txt", "line1-pr\nline2\nline3\n")
-    ch_old = c_repo.commit("pr edits line1")
-    c_repo.git("checkout", "main")
-    c_repo.write("base.txt", "line1-main\nline2\nline3\n")
-    cb_new = c_repo.commit("main edits line1")
-    c_repo.git("checkout", "-b", "pr-resolved", ch_old)
-    m = c_repo.git("merge", cb_new, check=False)
-    assert m.returncode != 0
-    c_repo.write("base.txt", "line1-merged\nline2\nline3\n")
-    ch_resolved = c_repo.commit("resolve conflict")
-    r_conf = probe.evaluate_carry_forward_case(c_repo.path, {
-        "case_id": "conflict-resolution",
-        "old_base": cb, "old_head": ch_old,
-        "new_base": cb_new, "new_head": ch_resolved,
-    })
-    assert r_conf["verdict"] == "rejected"
-    assert "merge_conflict" in r_conf["reasons"]
-    assert "paths_overlap" in r_conf["reasons"]
-
-    # 4. Auto-merged same-file overlap (non-conflicting hunks in shared.txt -> STILL rejected by paths_overlap!).
+    # 3. Auto-merged same-file overlap (non-conflicting hunks in shared.txt -> STILL rejected by paths_overlap!).
     o_repo = _GitRepo(tmp_path / "overlap-repo")
     ob = o_repo.base
     o_repo.git("checkout", "-b", "pr", ob)
@@ -193,37 +388,179 @@ def test_adverse_altered_patch_evil_merge_conflict_and_path_overlap_are_rejected
         "case_id": "nonconflicting-same-file-overlap",
         "old_base": ob, "old_head": oh_old,
         "new_base": ob_new, "new_head": oh_new,
+        **_ELIGIBLE_POLICY,
     })
     assert r_ov["verdict"] == "rejected"
     assert "paths_overlap" in r_ov["reasons"]
     assert r_ov["overlap_paths"] == ["shared.txt"]
 
 
-def test_adverse_topologies_policy_guards_and_ambiguous_missing_evidence(tmp_path):
+def test_fable_adversarial_cases_same_patch_id_whitespace_hunk_shift_binary_evil_revert_non_main(tmp_path):
+    # 1. Python dedent on disjoint PR file: stable patch-id stays IDENTICAL (whitespace ignored!),
+    #    but canonical diff bytes, delta, and replay_tree reject it!
     repo, old_base, old_head, new_base = _make_base_and_pr_with_advanced_main(tmp_path)
+    repo.git("checkout", "-b", "pr-dedent", old_head)
+    repo.git("rebase", new_base)
+    repo.write("feature.py", "def answer():\nreturn 42\n")  # dedented line -> same stable patch-id!
+    dedent_head = repo.commit("dedent python line")
+    r_dedent = probe.evaluate_carry_forward_case(repo.path, {
+        "case_id": "fable-dedent-same-patch-id",
+        "old_base": old_base, "old_head": old_head,
+        "new_base": new_base, "new_head": dedent_head,
+        **_ELIGIBLE_POLICY,
+    })
+    assert r_dedent["old_patch_id"] == r_dedent["new_patch_id"]
+    assert r_dedent["old_diff_sha256"] != r_dedent["new_diff_sha256"]
+    assert r_dedent["overlap_paths"] == []
+    assert r_dedent["verdict"] == "rejected"
+    assert {"diff_bytes_mismatch", "delta_mismatch", "replay_tree_mismatch"} <= set(r_dedent["git_mechanical_reasons"])
 
-    # Clean merge head for policy guard checks.
+    # 2. Main inserts a line above PR hunk in the same file: stable patch-id matches, hunk header shifts -> rejected!
+    h_repo = _GitRepo(tmp_path / "hunk-shift")
+    hb = h_repo.base
+    h_repo.git("checkout", "-b", "pr", hb)
+    h_repo.write("shared.txt", "top-0\nmiddle-1\nmiddle-2\nmiddle-3\nmiddle-4\nbottom-5-pr\n")
+    hh_old = h_repo.commit("pr edits bottom")
+    h_repo.git("checkout", "main")
+    h_repo.write("shared.txt", "inserted-above\ntop-0\nmiddle-1\nmiddle-2\nmiddle-3\nmiddle-4\nbottom-5\n")
+    hb_new = h_repo.commit("main inserts above hunk")
+    h_repo.git("checkout", "-b", "pr-hunk-merged", hh_old)
+    h_repo.git("merge", "--no-ff", hb_new, "-m", "merge shifted hunk")
+    hh_new = h_repo.git("rev-parse", "HEAD").stdout.strip()
+    r_shift = probe.evaluate_carry_forward_case(h_repo.path, {
+        "case_id": "fable-hunk-shift",
+        "old_base": hb, "old_head": hh_old,
+        "new_base": hb_new, "new_head": hh_new,
+        **_ELIGIBLE_POLICY,
+    })
+    assert r_shift["old_patch_id"] == r_shift["new_patch_id"]
+    assert r_shift["old_diff_sha256"] != r_shift["new_diff_sha256"]
+    assert r_shift["verdict"] == "rejected"
+    assert {"paths_overlap", "diff_bytes_mismatch"} <= set(r_shift["git_mechanical_reasons"])
+
+    # 3. Binary content change during rebase -> rejected.
+    b_repo = _GitRepo(tmp_path / "binary-repo")
+    bb = b_repo.base
+    b_repo.git("checkout", "-b", "pr", bb)
+    b_repo.write_bytes("blob.bin", b"\x00\x01\x02\x03\xff")
+    bh_old = b_repo.commit("add binary")
+    b_repo.git("checkout", "main")
+    b_repo.write("main.txt", "advance\n")
+    bb_new = b_repo.commit("main advance")
+    b_repo.git("checkout", "-b", "pr-bin-altered", bh_old)
+    b_repo.git("rebase", bb_new)
+    b_repo.write_bytes("blob.bin", b"\x00\x01\x02\x04\xff")
+    bh_new = b_repo.commit("alter binary byte")
+    r_bin = probe.evaluate_carry_forward_case(b_repo.path, {
+        "case_id": "fable-binary-change",
+        "old_base": bb, "old_head": bh_old,
+        "new_base": bb_new, "new_head": bh_new,
+        **_ELIGIBLE_POLICY,
+    })
+    assert r_bin["verdict"] == "rejected"
+    assert {"replay_tree_mismatch", "delta_mismatch", "diff_bytes_mismatch"} <= set(r_bin["git_mechanical_reasons"])
+
+    # 4. Conflict resolved to PR side (-X ours) -> still rejected!
+    x_repo = _GitRepo(tmp_path / "conflict-ours")
+    xb = x_repo.base
+    x_repo.git("checkout", "-b", "pr", xb)
+    x_repo.write("base.txt", "line1-pr\nline2\nline3\n")
+    xh_old = x_repo.commit("pr edit")
+    x_repo.git("checkout", "main")
+    x_repo.write("base.txt", "line1-main\nline2\nline3\n")
+    xb_new = x_repo.commit("main edit")
+    x_repo.git("checkout", "-b", "pr-ours", xh_old)
+    x_repo.git("merge", "--no-ff", "-X", "ours", xb_new, "-m", "merge -X ours")
+    xh_ours = x_repo.git("rev-parse", "HEAD").stdout.strip()
+    r_ours = probe.evaluate_carry_forward_case(x_repo.path, {
+        "case_id": "fable-conflict-ours",
+        "old_base": xb, "old_head": xh_old,
+        "new_base": xb_new, "new_head": xh_ours,
+        **_ELIGIBLE_POLICY,
+    })
+    assert r_ours["verdict"] == "rejected"
+    assert {"merge_conflict", "paths_overlap"} <= set(r_ours["git_mechanical_reasons"])
+
+    # 5. Evil merge reverting a main change -> rejected.
+    repo.git("checkout", "-b", "pr-evil-revert", old_head)
+    repo.git("merge", "--no-commit", "--no-ff", new_base)
+    repo.git("rm", "-f", "main_only.txt")
+    evil_revert = repo.commit("evil merge reverts main")
+    r_erev = probe.evaluate_carry_forward_case(repo.path, {
+        "case_id": "fable-evil-merge-revert-main",
+        "old_base": old_base, "old_head": old_head,
+        "new_base": new_base, "new_head": evil_revert,
+        **_ELIGIBLE_POLICY,
+    })
+    assert r_erev["verdict"] == "rejected"
+    assert {"replay_tree_mismatch", "delta_mismatch"} <= set(r_erev["git_mechanical_reasons"])
+
+    # 6. Non-main parent with main-identical content -> rejected both with main_tip and with merge-base.
+    repo.git("checkout", "-b", "fake-main", old_base)
+    repo.write("main_only.txt", "main moved forward cleanly\n")
+    fake_main = repo.commit("fake main with identical content")
+    repo.git("checkout", "-b", "pr-fake-merge", old_head)
+    repo.git("merge", "--no-ff", fake_main, "-m", "merge non-main twin")
+    fake_merge_head = repo.git("rev-parse", "HEAD").stdout.strip()
+    r_fake_1 = probe.evaluate_carry_forward_case(repo.path, {
+        "case_id": "fable-non-main-twin-as-main-tip",
+        "old_base": old_base, "old_head": old_head,
+        "new_base": new_base, "new_head": fake_merge_head,
+        **_ELIGIBLE_POLICY,
+    })
+    assert r_fake_1["verdict"] == "rejected"
+    assert "new_base_not_ancestor_of_new_head" in r_fake_1["git_mechanical_reasons"]
+
+    r_fake_2 = probe.evaluate_carry_forward_case(repo.path, {
+        "case_id": "fable-non-main-twin-as-merge-base",
+        "old_base": old_base, "old_head": old_head,
+        "new_base": old_base, "new_head": fake_merge_head,
+        **_ELIGIBLE_POLICY,
+    })
+    assert r_fake_2["verdict"] == "rejected"
+    assert "base_did_not_advance" in r_fake_2["git_mechanical_reasons"]
+
+    # 7. Main rewritten after review (old_base not ancestor of new_base) -> rejected.
+    repo.git("checkout", "--orphan", "rewritten-main")
+    repo.write("base.txt", "rewritten\n")
+    rewritten_base = repo.commit("rewritten main")
+    r_rew = probe.evaluate_carry_forward_case(repo.path, {
+        "case_id": "fable-main-rewritten",
+        "old_base": old_base, "old_head": old_head,
+        "new_base": rewritten_base, "new_head": fake_merge_head,
+        **_ELIGIBLE_POLICY,
+    })
+    assert r_rew["verdict"] == "rejected"
+    assert "new_base_not_descendant_of_old_base" in r_rew["git_mechanical_reasons"]
+
+    # 8. Chained update-branch refresh (two hops, old_head -> head_1 -> head_2) -> conservative unsupported topology.
+    repo.git("checkout", "-b", "pr-hop1", old_head)
+    repo.git("merge", "--no-ff", new_base, "-m", "hop 1")
+    hop1 = repo.git("rev-parse", "HEAD").stdout.strip()
+    repo.git("checkout", "main")
+    repo.write("main_only_2.txt", "second main move\n")
+    new_base_2 = repo.commit("main advance 2")
+    repo.git("checkout", "-b", "pr-hop2", hop1)
+    repo.git("merge", "--no-ff", new_base_2, "-m", "hop 2")
+    hop2 = repo.git("rev-parse", "HEAD").stdout.strip()
+    r_chain = probe.evaluate_carry_forward_case(repo.path, {
+        "case_id": "chained-two-hop-merge",
+        "old_base": old_base, "old_head": old_head,
+        "new_base": new_base_2, "new_head": hop2,
+        **_ELIGIBLE_POLICY,
+    })
+    assert r_chain["verdict"] == "rejected"
+    assert r_chain["topology"] == "unsupported"
+    assert "unsupported_topology:merge_parents_mismatch" in r_chain["git_mechanical_reasons"]
+
+
+def test_adverse_topologies_and_ambiguous_missing_git_evidence(tmp_path):
+    repo, old_base, old_head, new_base = _make_base_and_pr_with_advanced_main(tmp_path)
     repo.git("checkout", "-b", "pr-clean", old_head)
     repo.git("merge", "--no-ff", new_base, "-m", "clean update")
     clean_merge = repo.git("rev-parse", "HEAD").stdout.strip()
 
-    # 1. Rule 14d: (a)-class operator signature never carries forward.
-    r_aclass = probe.evaluate_carry_forward_case(repo.path, {
-        "case_id": "a-class", "old_base": old_base, "old_head": old_head,
-        "new_base": new_base, "new_head": clean_merge, "pr_class": "a",
-    })
-    assert r_aclass["verdict"] == "rejected"
-    assert "a_class_operator_signature_never_carries" in r_aclass["reasons"]
-
-    # 2. Rule 14d: unretracted veto never lapses.
-    r_veto = probe.evaluate_carry_forward_case(repo.path, {
-        "case_id": "vetoed", "old_base": old_base, "old_head": old_head,
-        "new_base": new_base, "new_head": clean_merge, "has_unretracted_veto": True,
-    })
-    assert r_veto["verdict"] == "rejected"
-    assert "unretracted_veto_present" in r_veto["reasons"]
-
-    # 3. Octopus merge (3 parents) -> unsupported_topology.
+    # 1. Octopus merge (3 parents) -> unsupported_topology.
     repo.git("checkout", "-b", "side", old_base)
     repo.write("side.txt", "side branch\n")
     side_sha = repo.commit("side")
@@ -234,36 +571,42 @@ def test_adverse_topologies_policy_guards_and_ambiguous_missing_evidence(tmp_pat
     r_octo = probe.evaluate_carry_forward_case(repo.path, {
         "case_id": "octopus", "old_base": old_base, "old_head": old_head,
         "new_base": new_base, "new_head": octo_head,
+        **_ELIGIBLE_POLICY,
     })
     assert r_octo["verdict"] == "rejected"
     assert r_octo["topology"] == "unsupported"
     assert "unsupported_topology:parents_count_3" in r_octo["reasons"]
 
-    # 4. Missing recorded base -> unknown (Rule 14d: approval without recorded base never carries).
+    # 2. Missing recorded base -> unknown (Rule 14d: approval without recorded base never carries).
     r_missing = probe.evaluate_carry_forward_case(repo.path, {
         "case_id": "missing-base", "old_head": old_head, "new_base": new_base, "new_head": clean_merge,
+        **_ELIGIBLE_POLICY,
     })
     assert r_missing["verdict"] == "unknown"
+    assert r_missing["git_mechanical_verdict"] == "unknown"
+    assert r_missing["policy_verdict"] == "eligible"
     assert "missing_required_field:old_base" in r_missing["reasons"]
 
-    # 5. Abbreviated SHA or ref name -> unknown.
+    # 3. Abbreviated SHA or ref name -> unknown.
     r_short = probe.evaluate_carry_forward_case(repo.path, {
         "case_id": "short-sha", "old_base": old_base[:12], "old_head": old_head,
         "new_base": "main", "new_head": clean_merge,
+        **_ELIGIBLE_POLICY,
     })
     assert r_short["verdict"] == "unknown"
     assert "invalid_commit_sha:old_base" in r_short["reasons"]
     assert "invalid_commit_sha:new_base" in r_short["reasons"]
 
-    # 6. Unresolvable full 40-char SHA -> unknown.
+    # 4. Unresolvable full 40-char SHA -> unknown.
     r_unres = probe.evaluate_carry_forward_case(repo.path, {
         "case_id": "unresolvable", "old_base": old_base, "old_head": old_head,
         "new_base": new_base, "new_head": "f" * 40,
+        **_ELIGIBLE_POLICY,
     })
     assert r_unres["verdict"] == "unknown"
     assert "unresolvable_commit:new_head" in r_unres["reasons"]
 
-    # 7. Criss-cross merge producing 2 merge bases -> unknown (ambiguous_merge_base).
+    # 5. Criss-cross merge producing 2 merge bases -> unknown (ambiguous_merge_base).
     cc = _GitRepo(tmp_path / "crisscross")
     cc.git("checkout", "-b", "a", cc.base)
     cc.write("a1.txt", "a1\n")
@@ -279,90 +622,13 @@ def test_adverse_topologies_policy_guards_and_ambiguous_missing_evidence(tmp_pat
     b2 = cc.git("rev-parse", "HEAD").stdout.strip()
     r_cc = probe.evaluate_carry_forward_case(cc.path, {
         "case_id": "criss-cross", "old_base": a1, "old_head": a2,
-        "new_base": b2, "new_head": a1,  # merge-base --all a2 b2 == {a1, b1}
+        "new_base": b2, "new_head": a1,
+        **_ELIGIBLE_POLICY,
     })
     assert r_cc["verdict"] == "unknown"
     assert "ambiguous_merge_base" in r_cc["reasons"]
 
-
-def test_batch_cli_measure_aggregates_counts_reasons_frozen_churn_and_preserves_readonly(tmp_path, monkeypatch):
-    repo, old_base, old_head, new_base = _make_base_and_pr_with_advanced_main(tmp_path)
-    repo.git("checkout", "-b", "pr-clean", old_head)
-    repo.git("merge", "--no-ff", new_base, "-m", "clean update")
-    clean_merge = repo.git("rev-parse", "HEAD").stdout.strip()
-
-    repo.git("checkout", "-b", "pr-rebased", old_head)
-    repo.git("rebase", new_base)
-    rebased_head = repo.git("rev-parse", "HEAD").stdout.strip()
-
-    # Poison GIT_DIR in process environment to prove _git strips repository-override vars.
-    monkeypatch.setenv("GIT_DIR", str(tmp_path / "nonexistent-poison-git-dir"))
-
-    head_before = repo.git("rev-parse", "HEAD").stdout.strip()
-    status_before = repo.git("status", "--porcelain").stdout
-
-    cases_file = tmp_path / "cases.json"
-    cases_file.write_text(json.dumps([
-        {
-            "case_id": "pr-1", "old_base": old_base, "old_head": old_head,
-            "new_base": new_base, "new_head": clean_merge,
-            "re_review_events": 2, "re_review_wait_minutes": 18.5,
-        },
-        {
-            "case_id": "pr-2", "old_base": old_base, "old_head": old_head,
-            "new_base": new_base, "new_head": rebased_head,
-            "re_review_events": 2, "re_review_wait_minutes": 11.5,
-        },
-        {
-            "case_id": "pr-3-aclass", "old_base": old_base, "old_head": old_head,
-            "new_base": new_base, "new_head": clean_merge, "pr_class": "a",
-            "re_review_events": 2, "re_review_wait_minutes": 25.0,
-        },
-        {
-            "case_id": "pr-4-missing-base", "old_head": old_head,
-            "new_base": new_base, "new_head": clean_merge,
-            "re_review_events": 1, "re_review_wait_minutes": 5.0,
-        },
-    ]), encoding="utf-8")
-
-    out_file = tmp_path / "report.json"
-    rc = probe.main(["measure", "--repo", str(repo.path), "--cases", str(cases_file), "--json-out", str(out_file)])
-    assert rc == 0
-    report = json.loads(out_file.read_text(encoding="utf-8"))
-
-    assert report["offline_read_only"] is True
-    assert report["enforcement"] is False
-    assert report["affects_approvals"] is False
-    assert report["supported_topologies"] == ["update_branch_merge", "linear_rebase"]
-    assert report["counts"] == {"total": 4, "eligible": 2, "rejected": 1, "unknown": 1}
-    assert report["eligibility_rate"] == 0.5
-    assert report["reason_counts"] == {
-        "a_class_operator_signature_never_carries": 1,
-        "missing_required_field:old_base": 1,
-    }
-    assert report["topology_counts"] == {
-        "linear_rebase": 1,
-        "unknown": 1,
-        "update_branch_merge": 2,
-    }
-    assert report["frozen_churn_metrics"] == {
-        "cases_with_re_review_events": 4,
-        "total_re_review_events": 7,
-        "eligible_avoidable_re_review_events": 4,
-        "cases_with_re_review_wait_minutes": 4,
-        "total_re_review_wait_minutes": 60.0,
-        "eligible_avoidable_re_review_wait_minutes": 30.0,
-    }
-
-    # Verify zero repo mutation.
-    assert repo.git("rev-parse", "HEAD").stdout.strip() == head_before
-    assert repo.git("status", "--porcelain").stdout == status_before
-
-
-def test_adverse_mode_change_win32_case_overlap_nonlinear_range_and_evaluate_cli(tmp_path):
-    repo, old_base, old_head, new_base = _make_base_and_pr_with_advanced_main(tmp_path)
-
-    # 1. File mode change (100644 -> 100755) on PR file during rebase -> rejected.
+    # 6. File mode change (100644 -> 100755) on PR file during rebase -> rejected.
     repo.git("checkout", "-b", "pr-chmod", old_head)
     repo.git("rebase", new_base)
     repo.git("update-index", "--chmod=+x", "feature.py")
@@ -370,11 +636,12 @@ def test_adverse_mode_change_win32_case_overlap_nonlinear_range_and_evaluate_cli
     r_mode = probe.evaluate_carry_forward_case(repo.path, {
         "case_id": "mode-change", "old_base": old_base, "old_head": old_head,
         "new_base": new_base, "new_head": chmod_head,
+        **_ELIGIBLE_POLICY,
     })
     assert r_mode["verdict"] == "rejected"
     assert {"replay_tree_mismatch", "delta_mismatch", "diff_bytes_mismatch"} <= set(r_mode["reasons"])
 
-    # 2. Win32 case-folded path overlap (main adds Notes.txt, PR adds notes.txt).
+    # 7. Win32 case-folded path overlap (main adds Notes.txt, PR adds notes.txt).
     w_repo = _GitRepo(tmp_path / "win32-overlap")
     w_repo.git("config", "core.ignorecase", "false")
     wb = w_repo.base
@@ -391,14 +658,14 @@ def test_adverse_mode_change_win32_case_overlap_nonlinear_range_and_evaluate_cli
         r_win = probe.evaluate_carry_forward_case(w_repo.path, {
             "case_id": "win32-case-overlap", "old_base": wb, "old_head": wh_old,
             "new_base": wb_new, "new_head": wh_new,
+            **_ELIGIBLE_POLICY,
         })
         assert r_win["verdict"] == "rejected"
         assert "paths_overlap" in r_win["reasons"]
 
-    # 3. Non-linear merge commit buried inside new_base..new_head -> unsupported_topology.
+    # 8. Non-linear merge commit buried inside new_base..new_head -> unsupported_topology.
     repo.git("checkout", "-b", "pr-rebased-nl", old_head)
     repo.git("rebase", new_base)
-    rebased_parent = repo.git("rev-parse", "HEAD").stdout.strip()
     repo.git("checkout", "-b", "nl-side", new_base)
     repo.write("tmp_side.txt", "tmp\n")
     nl_side = repo.commit("temp side")
@@ -409,20 +676,93 @@ def test_adverse_mode_change_win32_case_overlap_nonlinear_range_and_evaluate_cli
     r_nl = probe.evaluate_carry_forward_case(repo.path, {
         "case_id": "nonlinear-range", "old_base": old_base, "old_head": old_head,
         "new_base": new_base, "new_head": nl_head,
+        **_ELIGIBLE_POLICY,
     })
     assert r_nl["verdict"] == "rejected"
     assert r_nl["topology"] == "unsupported"
     assert "unsupported_topology:merge_inside_rebased_range" in r_nl["reasons"]
 
-    # 4. Single-case `evaluate` CLI subcommand + JSON output.
-    ev_out = tmp_path / "single.json"
-    rc = probe.main([
-        "evaluate", "--repo", str(repo.path), "--case-id", "cli-eval",
-        "--old-base", old_base, "--old-head", old_head,
-        "--new-base", new_base, "--new-head", rebased_parent,
-        "--json-out", str(ev_out),
-    ])
-    assert rc == 0
-    ev = json.loads(ev_out.read_text(encoding="utf-8"))
-    assert ev["verdict"] == "eligible" and ev["topology"] == "linear_rebase"
 
+def test_batch_cli_measure_separates_git_mechanical_and_policy_counts_and_preserves_readonly(tmp_path, monkeypatch):
+    repo, old_base, old_head, new_base = _make_base_and_pr_with_advanced_main(tmp_path)
+    repo.git("checkout", "-b", "pr-clean", old_head)
+    repo.git("merge", "--no-ff", new_base, "-m", "clean update")
+    clean_merge = repo.git("rev-parse", "HEAD").stdout.strip()
+
+    repo.git("checkout", "-b", "pr-rebased", old_head)
+    repo.git("rebase", new_base)
+    rebased_head = repo.git("rev-parse", "HEAD").stdout.strip()
+
+    # Poison GIT_DIR in process environment to prove _git strips repository-override vars.
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "nonexistent-poison-git-dir"))
+
+    snap_before = _snapshot_tree_hashes(repo.path / ".git")
+
+    cases_file = tmp_path / "cases.json"
+    cases_file.write_text(json.dumps([
+        {
+            "case_id": "pr-1-eligible", "old_base": old_base, "old_head": old_head,
+            "new_base": new_base, "new_head": clean_merge,
+            "pr_class": "b", "has_unretracted_veto": False,
+            "re_review_events": 2, "re_review_wait_minutes": 18.5,
+        },
+        {
+            # Mechanically eligible, but missing policy evidence -> overall unknown, git_mechanical eligible!
+            "case_id": "pr-2-missing-policy", "old_base": old_base, "old_head": old_head,
+            "new_base": new_base, "new_head": rebased_head,
+            "re_review_events": 2, "re_review_wait_minutes": 11.5,
+        },
+        {
+            "case_id": "pr-3-aclass", "old_base": old_base, "old_head": old_head,
+            "new_base": new_base, "new_head": clean_merge,
+            "pr_class": "a", "has_unretracted_veto": False,
+            "re_review_events": 2, "re_review_wait_minutes": 25.0,
+        },
+        {
+            "case_id": "pr-4-missing-base", "old_head": old_head,
+            "new_base": new_base, "new_head": clean_merge,
+            "pr_class": "b", "has_unretracted_veto": False,
+            "re_review_events": 1, "re_review_wait_minutes": 5.0,
+        },
+    ]), encoding="utf-8")
+
+    out_file = tmp_path / "report.json"
+    rc = probe.main(["measure", "--repo", str(repo.path), "--cases", str(cases_file), "--json-out", str(out_file)])
+    assert rc == 0
+    report = json.loads(out_file.read_text(encoding="utf-8"))
+
+    assert report["offline_read_only"] is True
+    assert report["merge_tree_odb_isolated"] is True
+    assert report["enforcement"] is False
+    assert report["affects_approvals"] is False
+    assert report["ci_carries"] is False
+    assert report["operator_signature_carries"] is False
+    assert report["veto_lapses"] is False
+    assert report["supported_topologies"] == ["update_branch_merge", "linear_rebase"]
+    assert report["valid_pr_classes"] == ["a", "b", "mind", "allowlist"]
+    assert report["diff_options"] == list(probe._PATCH_DIFF)
+
+    assert report["counts"] == {"total": 4, "eligible": 1, "rejected": 1, "unknown": 2}
+    assert report["eligibility_rate"] == 0.25
+    assert report["git_mechanical_counts"] == {"total": 4, "eligible": 3, "rejected": 0, "unknown": 1}
+    assert report["git_mechanical_eligibility_rate"] == 0.75
+    assert report["policy_counts"] == {"total": 4, "eligible": 2, "rejected": 1, "unknown": 1}
+    assert report["reason_counts"] == {
+        "a_class_operator_signature_never_carries": 1,
+        "missing_policy_evidence:has_unretracted_veto": 1,
+        "missing_policy_evidence:pr_class": 1,
+        "missing_required_field:old_base": 1,
+    }
+    assert report["frozen_churn_metrics"] == {
+        "cases_with_re_review_events": 4,
+        "total_re_review_events": 7,
+        "eligible_avoidable_re_review_events": 2,
+        "git_mechanical_eligible_re_review_events": 6,
+        "cases_with_re_review_wait_minutes": 4,
+        "total_re_review_wait_minutes": 60.0,
+        "eligible_avoidable_re_review_wait_minutes": 18.5,
+        "git_mechanical_eligible_re_review_wait_minutes": 55.0,
+    }
+
+    # Verify zero repo mutation across the entire .git directory (refs, index, objects).
+    assert _snapshot_tree_hashes(repo.path / ".git") == snap_before

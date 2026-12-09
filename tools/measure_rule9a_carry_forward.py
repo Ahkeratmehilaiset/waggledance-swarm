@@ -21,25 +21,39 @@ All other topologies (octopus merges, merges with extraneous parents, non-linear
 rebased histories, criss-cross merge bases) fail closed as ``rejected`` or
 ``unknown``.
 
-Equivalence invariants required for ``eligible``:
-- Repository has no grafts and is not shallow; every git call runs with
-  ``--no-optional-locks --no-replace-objects``, ``GIT_TERMINAL_PROMPT=0``, and
-  inherited repository-override ``GIT_*`` variables stripped.
-- All four commit SHAs are full 40-char (SHA-1) or 64-char (SHA-256) lowercase
-  hex object names resolving to commits in the target repository.
-- ``old_base`` is an ancestor of ``old_head``, a strict ancestor of ``new_base``,
-  and the UNIQUE merge base of ``(old_head, new_base)``; ``old_head`` does not
-  already contain ``new_base``; ``old_head != new_head``; PR delta is non-empty.
-- Policy guards (Rule 14d): ``(a)``-class PRs (operator signature never carries)
-  and unretracted vetoes are always ``rejected``.
-- Conflict-free replay: ``git merge-tree --write-tree --merge-base=old_base
-  new_base old_head`` exits 0 AND its tree equals ``new_head^{tree}``.
-- Disjoint scope: zero case-folded / Win32-normalized path overlap between
-  ``old_base..old_head`` and ``old_base..new_base``, and zero Win32 case
-  collisions in ``new_head^{tree}``.
-- Exact content equality: per-file tree deltas (``diff-tree`` status/mode/oid)
-  match, ``git patch-id --stable`` matches, and raw canonical diff bytes SHA-256
-  match between ``old_base..old_head`` and ``new_base..new_head``.
+Equivalence invariants required for overall ``eligible``:
+- **Git mechanical eligibility** (``git_mechanical_verdict == "eligible"``):
+  - Repository has no grafts and is not shallow; every git call runs with
+    ``--no-optional-locks --no-replace-objects``, ``GIT_TERMINAL_PROMPT=0``, and
+    inherited repository-override ``GIT_*`` variables stripped.
+  - All four commit SHAs are full 40-char (SHA-1) or 64-char (SHA-256) lowercase
+    hex object names resolving to commits in the target repository.
+  - ``old_base`` is an ancestor of ``old_head``, a strict ancestor of ``new_base``,
+    and the UNIQUE merge base of ``(old_head, new_base)``; ``old_head`` does not
+    already contain ``new_base``; ``old_head != new_head``; PR delta is non-empty.
+  - Conflict-free replay: ``git merge-tree --write-tree --merge-base=old_base
+    new_base old_head`` runs against an ephemeral temporary ``GIT_OBJECT_DIRECTORY``
+    (with the target repo's objects attached read-only via
+    ``GIT_ALTERNATE_OBJECT_DIRECTORIES`` so the target object store is NEVER
+    mutated even on conflict), exits 0, AND its tree equals ``new_head^{tree}``.
+  - Disjoint scope: zero case-folded / Win32-normalized path overlap between
+    ``old_base..old_head`` and ``old_base..new_base``, and zero Win32 case
+    collisions in ``new_head^{tree}``.
+  - Exact content equality: per-file tree deltas (``diff-tree`` status/mode/oid)
+    match, ``git patch-id --stable`` matches, and raw canonical diff bytes SHA-256
+    (with fixed diff options recorded in the receipt) match between
+    ``old_base..old_head`` and ``new_base..new_head``.
+- **Rule 14d policy eligibility** (``policy_verdict == "eligible"``):
+  - Explicit ``pr_class`` in ``("a", "b", "mind", "allowlist")``; ``"a"`` always
+    yields ``rejected`` (operator signature never carries); missing or invalid
+    ``pr_class`` fails closed to ``unknown``.
+  - Explicit boolean ``has_unretracted_veto``; ``True`` always yields ``rejected``
+    (veto never lapses); missing or non-boolean value fails closed to ``unknown``.
+  - Constant Rule 14d invariants: CI never carries, operator signatures never
+    carry, and unretracted vetoes never lapse.
+- **Combined verdict** (``verdict``): ``rejected`` if either axis is ``rejected``;
+  ``eligible`` ONLY when BOTH ``git_mechanical_verdict`` AND ``policy_verdict``
+  are ``eligible``; otherwise ``unknown``.
 """
 from __future__ import annotations
 
@@ -53,11 +67,14 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from typing import Any, Mapping, Sequence
 
 SCHEMA_CASE = "wd.rule9a-carry-forward-case.v1"
 SCHEMA_REPORT = "wd.rule9a-carry-forward-measurement.v1"
 SUPPORTED_TOPOLOGIES = ("update_branch_merge", "linear_rebase")
+VALID_PR_CLASSES = ("a", "b", "mind", "allowlist")
+CARRY_ELIGIBLE_PR_CLASSES = frozenset({"b", "mind", "allowlist"})
 
 _OBJECT_NAME = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _RAW_META = re.compile(r"^:(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) ([A-Z])$")
@@ -76,9 +93,11 @@ _REPOSITORY_ENV = frozenset({
 _PATCH_DIFF = (
     "-c", "diff.noprefix=false",
     "-c", "diff.mnemonicPrefix=false",
+    "-c", "diff.algorithm=myers",
+    "-c", "diff.renames=false",
     "-c", "core.quotePath=true",
     "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-    "--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/",
+    "--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "-U3",
 )
 _GIT_TIMEOUT = 120.0
 
@@ -87,24 +106,70 @@ def _now_utc() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def _clean_git_env() -> dict[str, str]:
+def _clean_git_env(extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k.upper() not in _REPOSITORY_ENV}
     env["GIT_TERMINAL_PROMPT"] = "0"
+    if extra_env:
+        env.update(extra_env)
     return env
 
 
-def _git(repo: str | Path, args: Sequence[str], stdin: bytes | None = None) -> tuple[int, bytes, bytes]:
+def _git(
+    repo: str | Path,
+    args: Sequence[str],
+    stdin: bytes | None = None,
+    extra_env: Mapping[str, str] | None = None,
+) -> tuple[int, bytes, bytes]:
     try:
         proc = subprocess.run(
             ["git", "--no-optional-locks", "--no-replace-objects", "-C", str(repo), *args],
             input=stdin,
             capture_output=True,
-            env=_clean_git_env(),
+            env=_clean_git_env(extra_env),
             timeout=_GIT_TIMEOUT,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         return 127, b"", str(exc).encode("utf-8", errors="replace")
     return proc.returncode, proc.stdout, proc.stderr
+
+
+def _quote_alt_odb_dir(path: str) -> str:
+    if os.pathsep in path or '"' in path:
+        escaped = path.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return path
+
+
+def _resolve_objects_dir(repo: str | Path) -> str | None:
+    rc, out, _ = _git(repo, ["rev-parse", "--path-format=absolute", "--git-path", "objects"])
+    if rc != 0:
+        return None
+    raw = _text(out)
+    if not raw:
+        return None
+    resolved = Path(raw) if os.path.isabs(raw) else (Path(repo) / raw)
+    return str(resolved) if resolved.is_dir() else None
+
+
+def _isolated_merge_tree(
+    repo: str | Path,
+    old_base: str,
+    new_base: str,
+    old_head: str,
+) -> tuple[int, bytes, bytes]:
+    """Run ``git merge-tree --write-tree`` writing any synthesized objects into an ephemeral temp ODB."""
+    real_objects_dir = _resolve_objects_dir(repo)
+    if not real_objects_dir:
+        return 127, b"", b"unable to resolve target git objects directory"
+    with tempfile.TemporaryDirectory(prefix="wd_rule9a_odb_") as tmp_odb:
+        return _git(
+            repo,
+            ["merge-tree", "--write-tree", f"--merge-base={old_base}", new_base, old_head],
+            extra_env={
+                "GIT_OBJECT_DIRECTORY": tmp_odb,
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": _quote_alt_odb_dir(real_objects_dir),
+            },
+        )
 
 
 def _text(raw: bytes) -> str:
@@ -251,23 +316,78 @@ def _check_repo_integrity(repo: str | Path) -> list[str]:
     return reasons
 
 
+def _evaluate_policy(case: Mapping[str, Any]) -> tuple[str, list[str], Any, Any]:
+    """Fail-closed Rule 14d policy evaluation for pr_class and has_unretracted_veto."""
+    policy_rejects: list[str] = []
+    policy_unknowns: list[str] = []
+
+    pr_class_raw = case.get("pr_class")
+    norm_class: Any = pr_class_raw
+    if "pr_class" not in case or pr_class_raw is None:
+        policy_unknowns.append("missing_policy_evidence:pr_class")
+        norm_class = None
+    elif not isinstance(pr_class_raw, str):
+        policy_unknowns.append("invalid_policy_evidence:pr_class")
+    else:
+        stripped = pr_class_raw.strip().lower()
+        if not stripped:
+            policy_unknowns.append("missing_policy_evidence:pr_class")
+            norm_class = None
+        elif stripped == "a":
+            norm_class = "a"
+            policy_rejects.append("a_class_operator_signature_never_carries")
+        elif stripped in CARRY_ELIGIBLE_PR_CLASSES:
+            norm_class = stripped
+        else:
+            policy_unknowns.append("invalid_policy_evidence:pr_class")
+
+    veto_raw = case.get("has_unretracted_veto")
+    norm_veto: Any = veto_raw
+    if "has_unretracted_veto" not in case or veto_raw is None:
+        policy_unknowns.append("missing_policy_evidence:has_unretracted_veto")
+        norm_veto = None
+    elif not isinstance(veto_raw, bool):
+        policy_unknowns.append("invalid_policy_evidence:has_unretracted_veto")
+    else:
+        norm_veto = veto_raw
+        if norm_veto is True:
+            policy_rejects.append("unretracted_veto_present")
+
+    reasons = list(dict.fromkeys([*policy_rejects, *policy_unknowns]))
+    if policy_rejects:
+        return "rejected", reasons, norm_class, norm_veto
+    if policy_unknowns:
+        return "unknown", reasons, norm_class, norm_veto
+    return "eligible", [], norm_class, norm_veto
+
+
+def _combine_verdicts(git_verdict: str, policy_verdict: str) -> str:
+    """Kleene strong three-valued AND over {eligible, unknown, rejected}."""
+    if git_verdict == "rejected" or policy_verdict == "rejected":
+        return "rejected"
+    if git_verdict == "eligible" and policy_verdict == "eligible":
+        return "eligible"
+    return "unknown"
+
+
 def evaluate_carry_forward_case(
     repo: str | Path,
     case: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Evaluate one head-drift case offline (read-only, zero enforcement).
 
-    Returns a receipt with ``verdict`` in ``{"eligible", "rejected", "unknown"}``,
-    ``topology``, ``reasons``, cryptographic patch/diff/tree digests, and
-    retained churn metrics.
+    Separates purely Git mechanical eligibility (``git_mechanical_verdict``)
+    from Rule 14d policy evidence (``policy_verdict``) and combines them into
+    ``verdict`` in ``{"eligible", "rejected", "unknown"}``. Missing or invalid
+    policy evidence fails closed to ``unknown`` (never ``eligible``).
     """
     case_id = str(case.get("case_id") or case.get("pr") or "unnamed")
     old_head_in = case.get("old_head")
     old_base_in = case.get("old_base")
     new_head_in = case.get("new_head")
     new_base_in = case.get("new_base")
-    pr_class = case.get("pr_class")
-    has_veto = bool(case.get("has_unretracted_veto", False))
+
+    policy_verdict, policy_reasons, pr_class_out, veto_out = _evaluate_policy(case)
 
     churn = {
         "re_review_events": case.get("re_review_events"),
@@ -278,17 +398,26 @@ def evaluate_carry_forward_case(
         "schema": SCHEMA_CASE,
         "case_id": case_id,
         "offline_read_only": True,
+        "merge_tree_odb_isolated": True,
         "enforcement": False,
         "affects_approvals": False,
+        "ci_carries": False,
+        "operator_signature_carries": False,
+        "veto_lapses": False,
         "verdict": "unknown",
-        "topology": "unknown",
         "reasons": [],
+        "git_mechanical_verdict": "unknown",
+        "git_mechanical_reasons": [],
+        "policy_verdict": policy_verdict,
+        "policy_reasons": list(policy_reasons),
+        "topology": "unknown",
         "old_head": old_head_in,
         "old_base": old_base_in,
         "new_head": new_head_in,
         "new_base": new_base_in,
-        "pr_class": pr_class,
-        "has_unretracted_veto": has_veto,
+        "pr_class": pr_class_out,
+        "has_unretracted_veto": veto_out,
+        "diff_options": list(_PATCH_DIFF),
         "old_patch_id": None,
         "new_patch_id": None,
         "old_diff_sha256": None,
@@ -302,9 +431,12 @@ def evaluate_carry_forward_case(
         "churn": churn,
     }
 
-    def finish(verdict: str, reasons: Sequence[str]) -> dict[str, Any]:
-        receipt["verdict"] = verdict
-        receipt["reasons"] = list(dict.fromkeys(reasons))
+    def finish(git_verdict: str, git_reasons: Sequence[str]) -> dict[str, Any]:
+        dedup_git = list(dict.fromkeys(git_reasons))
+        receipt["git_mechanical_verdict"] = git_verdict
+        receipt["git_mechanical_reasons"] = dedup_git
+        receipt["verdict"] = _combine_verdicts(git_verdict, policy_verdict)
+        receipt["reasons"] = list(dict.fromkeys([*policy_reasons, *dedup_git]))
         return receipt
 
     # 1. Input completeness & strict full-SHA validation -> unknown if missing/ambiguous.
@@ -359,18 +491,11 @@ def evaluate_carry_forward_case(
     new_base = resolved["new_base"]
     assert old_head and old_base and new_head and new_base
 
-    # 4. Rule 14d hard policy rejections (evaluated alongside Git checks so reasons are retained).
-    policy_rejects: list[str] = []
-    if str(pr_class).lower() == "a":
-        policy_rejects.append("a_class_operator_signature_never_carries")
-    if has_veto:
-        policy_rejects.append("unretracted_veto_present")
-
-    # 5. Base/head ancestry and drift checks.
+    # 4. Base/head ancestry and drift checks.
     if old_head == new_head:
-        return finish("rejected", [*policy_rejects, "same_head_not_drift"])
+        return finish("rejected", ["same_head_not_drift"])
     if old_base == new_base:
-        return finish("rejected", [*policy_rejects, "base_did_not_advance"])
+        return finish("rejected", ["base_did_not_advance"])
 
     anc_old = _is_ancestor(repo, old_base, old_head)
     anc_base = _is_ancestor(repo, old_base, new_base)
@@ -386,7 +511,7 @@ def evaluate_carry_forward_case(
     if contains_new:
         anc_rejects.append("old_head_already_contains_new_base")
     if anc_rejects:
-        return finish("rejected", [*policy_rejects, *anc_rejects])
+        return finish("rejected", anc_rejects)
 
     mb_old_new = _merge_bases(repo, old_head, new_base)
     if mb_old_new is None:
@@ -394,9 +519,9 @@ def evaluate_carry_forward_case(
     if len(mb_old_new) > 1:
         return finish("unknown", ["ambiguous_merge_base"])
     if mb_old_new != [old_base]:
-        return finish("rejected", [*policy_rejects, "old_base_not_merge_base"])
+        return finish("rejected", ["old_base_not_merge_base"])
 
-    # 6. Classify refresh topology strictly (update_branch_merge vs linear_rebase).
+    # 5. Classify refresh topology strictly (update_branch_merge vs linear_rebase).
     parents = _commit_parents(repo, new_head)
     anc_new_base_head = _is_ancestor(repo, new_base, new_head)
     if parents is None or anc_new_base_head is None:
@@ -408,6 +533,9 @@ def evaluate_carry_forward_case(
         topology_rejects.append("new_base_not_ancestor_of_new_head")
     elif len(parents) == 2 and set(parents) == {old_head, new_base}:
         receipt["topology"] = "update_branch_merge"
+    elif len(parents) == 2:
+        receipt["topology"] = "unsupported"
+        topology_rejects.append("unsupported_topology:merge_parents_mismatch")
     elif len(parents) == 1:
         has_merges = _range_has_merge_commits(repo, new_base, new_head)
         mb_new = _merge_bases(repo, new_base, new_head)
@@ -425,7 +553,7 @@ def evaluate_carry_forward_case(
         receipt["topology"] = "unsupported"
         topology_rejects.append(f"unsupported_topology:parents_count_{len(parents)}")
 
-    # 7. Compute deltas, path overlap, conflict-free replay tree, patch-id, and diff digest.
+    # 6. Compute deltas, path overlap, isolated conflict-free replay tree, patch-id, and diff digest.
     pr_old_delta = _delta(repo, old_base, old_head)
     pr_new_delta = _delta(repo, new_base, new_head)
     base_delta = _delta(repo, old_base, new_base)
@@ -453,7 +581,7 @@ def evaluate_carry_forward_case(
     if collisions:
         content_rejects.append("case_collision_in_new_tree")
 
-    mt_rc, mt_out, _ = _git(repo, ["merge-tree", "--write-tree", f"--merge-base={old_base}", new_base, old_head])
+    mt_rc, mt_out, _ = _isolated_merge_tree(repo, old_base, new_base, old_head)
     if mt_rc == 0:
         first_line = _text(mt_out).splitlines()[0] if _text(mt_out) else ""
         if _OBJECT_NAME.match(first_line):
@@ -487,9 +615,9 @@ def evaluate_carry_forward_case(
     if old_diff_sha != new_diff_sha:
         content_rejects.append("diff_bytes_mismatch")
 
-    all_rejects = [*policy_rejects, *topology_rejects, *content_rejects]
-    if all_rejects:
-        return finish("rejected", all_rejects)
+    git_rejects = [*topology_rejects, *content_rejects]
+    if git_rejects:
+        return finish("rejected", git_rejects)
     return finish("eligible", [])
 
 
@@ -500,13 +628,17 @@ def measure_carry_forward_cases(
     """Evaluate a batch of cases and aggregate verdicts, reasons, topologies, and frozen churn metrics."""
     results = [evaluate_carry_forward_case(repo, c) for c in cases]
     verdict_counts = collections.Counter(r["verdict"] for r in results)
+    git_counts = collections.Counter(r["git_mechanical_verdict"] for r in results)
+    policy_counts = collections.Counter(r["policy_verdict"] for r in results)
     reason_counts = collections.Counter(reason for r in results for reason in r["reasons"])
     topology_counts = collections.Counter(r["topology"] for r in results)
 
     total_events = 0
     avoidable_events = 0
+    git_mech_events = 0
     total_wait = 0.0
     avoidable_wait = 0.0
+    git_mech_wait = 0.0
     cases_with_events = 0
     cases_with_wait = 0
 
@@ -517,25 +649,36 @@ def measure_carry_forward_cases(
             total_events += ev
             if r["verdict"] == "eligible":
                 avoidable_events += ev
+            if r["git_mechanical_verdict"] == "eligible":
+                git_mech_events += ev
         wt = r["churn"].get("re_review_wait_minutes")
         if isinstance(wt, (int, float)) and not isinstance(wt, bool) and wt >= 0:
             cases_with_wait += 1
             total_wait += float(wt)
             if r["verdict"] == "eligible":
                 avoidable_wait += float(wt)
+            if r["git_mechanical_verdict"] == "eligible":
+                git_mech_wait += float(wt)
 
     total = len(results)
     eligible = verdict_counts.get("eligible", 0)
     rejected = verdict_counts.get("rejected", 0)
     unknown = verdict_counts.get("unknown", 0)
+    git_eligible = git_counts.get("eligible", 0)
 
     return {
         "schema": SCHEMA_REPORT,
         "generated_at_utc": _now_utc(),
         "offline_read_only": True,
+        "merge_tree_odb_isolated": True,
         "enforcement": False,
         "affects_approvals": False,
+        "ci_carries": False,
+        "operator_signature_carries": False,
+        "veto_lapses": False,
         "supported_topologies": list(SUPPORTED_TOPOLOGIES),
+        "valid_pr_classes": list(VALID_PR_CLASSES),
+        "diff_options": list(_PATCH_DIFF),
         "counts": {
             "total": total,
             "eligible": eligible,
@@ -543,18 +686,45 @@ def measure_carry_forward_cases(
             "unknown": unknown,
         },
         "eligibility_rate": round(eligible / total, 4) if total else None,
+        "git_mechanical_counts": {
+            "total": total,
+            "eligible": git_eligible,
+            "rejected": git_counts.get("rejected", 0),
+            "unknown": git_counts.get("unknown", 0),
+        },
+        "git_mechanical_eligibility_rate": round(git_eligible / total, 4) if total else None,
+        "policy_counts": {
+            "total": total,
+            "eligible": policy_counts.get("eligible", 0),
+            "rejected": policy_counts.get("rejected", 0),
+            "unknown": policy_counts.get("unknown", 0),
+        },
         "reason_counts": dict(sorted(reason_counts.items())),
         "topology_counts": dict(sorted(topology_counts.items())),
         "frozen_churn_metrics": {
             "cases_with_re_review_events": cases_with_events,
             "total_re_review_events": total_events if cases_with_events else None,
             "eligible_avoidable_re_review_events": avoidable_events if cases_with_events else None,
+            "git_mechanical_eligible_re_review_events": git_mech_events if cases_with_events else None,
             "cases_with_re_review_wait_minutes": cases_with_wait,
             "total_re_review_wait_minutes": round(total_wait, 3) if cases_with_wait else None,
             "eligible_avoidable_re_review_wait_minutes": round(avoidable_wait, 3) if cases_with_wait else None,
+            "git_mechanical_eligible_re_review_wait_minutes": round(git_mech_wait, 3) if cases_with_wait else None,
         },
         "cases": results,
     }
+
+
+def _parse_cli_veto_arg(raw: Any) -> Any:
+    if raw is None or isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    return raw
 
 
 def _load_cases_file(path: Path) -> list[dict[str, Any]]:
@@ -587,8 +757,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     ev.add_argument("--old-base", default=None)
     ev.add_argument("--new-head", default=None)
     ev.add_argument("--new-base", default=None)
-    ev.add_argument("--pr-class", default=None)
-    ev.add_argument("--has-unretracted-veto", action="store_true")
+    ev.add_argument(
+        "--pr-class",
+        default=None,
+        help=f"Explicit PR class ({', '.join(VALID_PR_CLASSES)}); omit when unknown.",
+    )
+    veto_group = ev.add_mutually_exclusive_group()
+    veto_group.add_argument(
+        "--has-unretracted-veto",
+        dest="has_unretracted_veto",
+        nargs="?",
+        const="true",
+        default=None,
+        help="Explicit veto evidence (true/false, or bare flag for true); omit when unknown.",
+    )
+    veto_group.add_argument(
+        "--no-unretracted-veto",
+        dest="has_unretracted_veto",
+        action="store_const",
+        const=False,
+        help="Explicitly assert no unretracted RCO veto exists.",
+    )
     ev.add_argument("--re-review-events", type=int, default=None)
     ev.add_argument("--re-review-wait-minutes", type=float, default=None)
     ev.add_argument("--json-out", type=Path, default=None)
@@ -609,7 +798,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "new_head": args.new_head,
                 "new_base": args.new_base,
                 "pr_class": args.pr_class,
-                "has_unretracted_veto": args.has_unretracted_veto,
+                "has_unretracted_veto": _parse_cli_veto_arg(args.has_unretracted_veto),
                 "re_review_events": args.re_review_events,
                 "re_review_wait_minutes": args.re_review_wait_minutes,
             },

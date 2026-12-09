@@ -6,10 +6,15 @@ param(
     [ValidateSet('Scheduled','ClaudeHook','ClaudeHookAlert','ClaudeStatusline')][string]$Mode='Scheduled',
     [switch]$PauseNativeCronOnLimit,
     [string]$GuardWorktree='',
-    [ValidateSet('','claude-rco-1','claude-rco-2','claude-rco-3','fable-5')][string]$GuardAgent=''
+    [ValidateSet('','claude-rco-1','claude-rco-2','claude-rco-3','fable-5')][string]$GuardAgent='',
+    # Scheduled mode only. Install-WdCapacityObserver.ps1 registers a two-minute
+    # ExecutionTimeLimit; a smaller value can only make stage admission stricter.
+    [ValidateRange(1,120)][int]$CycleLimitSeconds=120
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+# Monotonic: wall-clock changes cannot stretch or shrink the cycle budget.
+$script:cycleClock = [Diagnostics.Stopwatch]::StartNew()
 # Keep this bootstrap guard local: no unverified helper executes before pin checks.
 function Assert-CapacityPath([string]$Path,[string]$Root) {
     $full=[IO.Path]::GetFullPath($Path)
@@ -185,6 +190,95 @@ function Publish-WdCapacityAlert {
         $record|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $path -Encoding UTF8
     }finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
+# Scheduled cycle admission. On expiry of the task limit Task Scheduler ends only
+# the launcher, and a host that keeps running loses the IgnoreNew guarantee that
+# no second host starts. A stage, the first one included, starts only while its
+# worst case still fits; otherwise it waits for a later cycle.
+$script:WdCycleStages = @('gemini','grok','codex')
+$script:WdCycleExitMarginSeconds = 3.0
+function Get-WdCycleStageCost {
+    param([Parameter(Mandatory)][string]$Provider,[switch]$PinUnavailable)
+    # Seconds one admitted collector run may take, for the collector at this release.
+    # Cold start 5 (measured 2.6-3.8 below normal priority on a busy host).
+    # SQLite: the 5 s busy timeout applies to each lock a write takes in turn, shared
+    # (schema and reads), reserved (write) and exclusive (commit), so each store
+    # connection may wait 3 x 5. A worker stage opens 2 (reservation, result), Codex 2
+    # (poll reservation, observation), a stage without a verified executable 1 (the
+    # collector only records the failed pin).
+    # Provider read with teardown:
+    #   gemini: 45 read + 2 kill wait + 2 reap wait + 5 job drain + 4 x 0.05 reader joins = 54.2
+    #   grok:   20 read + 2 kill wait + 2 reap wait + 2 x 0.05 reader joins = 24.1
+    #   codex:  45 whole call + 2 exit wait after closing stdin + 2 reap wait after the kill = 49
+    #           (the collector's reap fix bounds that last wait; before it, it has no bound)
+    $coldStart = 5.0
+    $connection = 3 * 5.0
+    if($PinUnavailable){return $coldStart + 1 * $connection}
+    switch -CaseSensitive ($Provider) {
+        'gemini' { return $coldStart + 2 * $connection + 54.2 }
+        'grok' { return $coldStart + 2 * $connection + 24.1 }
+        'codex' { return $coldStart + 2 * $connection + 49.0 }
+    }
+    throw 'Unknown capacity cycle stage'
+}
+function Get-WdCycleOrder {
+    param([string[]]$Deferred,[Parameter(Mandatory)][string[]]$Configured)
+    # Deferred stages first, oldest deferral first, then the usual order.
+    $order = New-Object Collections.Generic.List[string]
+    foreach($stage in @($Deferred)){
+        if($Configured -ccontains $stage -and -not $order.Contains($stage)){$order.Add($stage)}
+    }
+    foreach($stage in $Configured){if(-not $order.Contains($stage)){$order.Add($stage)}}
+    return ,$order.ToArray()
+}
+function Get-WdCyclePreScriptSeconds {
+    param([Parameter(Mandatory)][double]$LimitSeconds)
+    # Host start before this script's first line (one wall-clock read, clamped).
+    try{
+        $started = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()
+        $seconds = ([DateTime]::UtcNow - $started).TotalSeconds - $script:cycleClock.Elapsed.TotalSeconds
+    }catch{return 5.0}
+    if($seconds -lt 0){return 0.0}
+    if($seconds -gt $LimitSeconds){return $LimitSeconds}
+    return $seconds
+}
+function Read-WdCycleDeferrals {
+    param([Parameter(Mandatory)][string]$Path)
+    if(-not [IO.File]::Exists($Path)){return ,@()}
+    try{
+        $record = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
+        if($null -eq $record -or $null -eq $record.PSObject.Properties['schema'] -or
+           $record.schema -cne 'wd.capacity-cycle-deferrals.v1' -or
+           $null -eq $record.PSObject.Properties['deferred']){throw 'unsupported record'}
+        $list = New-Object Collections.Generic.List[string]
+        foreach($stage in @($record.deferred)){
+            if($stage -is [string] -and $script:WdCycleStages -ccontains $stage -and -not $list.Contains($stage)){$list.Add($stage)}
+        }
+        return ,$list.ToArray()
+    }catch{
+        [Console]::Error.WriteLine('WD capacity cycle deferral record unreadable; usual stage order used.')
+        return ,@()
+    }
+}
+function Save-WdCycleDeferrals {
+    param([Parameter(Mandatory)][string]$Path,[string[]]$Deferred)
+    $record = [ordered]@{schema='wd.capacity-cycle-deferrals.v1';deferred=@($Deferred);
+        updated_at_utc=[DateTime]::UtcNow.ToString('o')}
+    $temporary = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try{
+        [IO.File]::WriteAllText($temporary,($record | ConvertTo-Json -Compress),(New-Object Text.UTF8Encoding($false)))
+        if([IO.File]::Exists($Path)){[IO.File]::Replace($temporary,$Path,[NullString]::Value)}
+        else{[IO.File]::Move($temporary,$Path)}
+    }catch{
+        # Losing the record only loses priority; the collector still finds the stage due.
+        [Console]::Error.WriteLine('WD capacity cycle deferral record not saved: ' + $_.Exception.Message)
+    }finally{if([IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}}
+}
+function Write-WdCycleDecision {
+    param([string]$Decision,[string]$Provider,[double]$Elapsed,[double]$Cost,[double]$Deadline)
+    $line = [ordered]@{cycle_admission=$Decision;provider=$Provider;elapsed_s=[Math]::Round($Elapsed,1);
+        cost_s=[Math]::Round($Cost,1);deadline_s=[Math]::Round($Deadline,1)}
+    [Console]::Out.WriteLine(($line | ConvertTo-Json -Compress))
+}
 try {
 if($PauseNativeCronOnLimit -and ($Mode -cne 'ClaudeHookAlert' -or -not $GuardWorktree -or -not $GuardAgent)){throw 'Explicit native hook guard configuration required'}
 $ManifestPath=Assert-CapacityPath $ManifestPath ([IO.Path]::GetPathRoot($ManifestPath))
@@ -273,32 +367,67 @@ if($Mode -cne 'Scheduled'){
     exit 0
 }
 $workerFailed=$false
+$codexExit=0
 $script:providerImage=$null
+$configured=@()
 foreach($kind in @('agy','grok')){
     if($null -eq $manifest.PSObject.Properties[$kind]){continue}
     foreach($leaf in @('tools\bridge_capacity_collector.py','tools\bridge_capacity_advisor.py',
                        'tools\wd_agy_capacity.py','tools\wd_grok_capacity.py')){
         if($null -eq $manifest.files.PSObject.Properties[$leaf]){throw 'Worker usage adapter is not pinned'}
     }
-    $provider=if($kind -ceq 'agy'){'gemini'}else{'grok'}
-    $arguments=@('-E','-s','-S','-B',$collector,'--store',[string]$manifest.store,'--worker-usage',$provider)
-    try{
-        $arguments+=@('--worker-executable',(Get-ObserverProviderExecutable $kind))
-    }catch{
+    $configured+=$(if($kind -ceq 'agy'){'gemini'}else{'grok'})
+}
+$configured+='codex'
+$storeDirectory=Split-Path ([IO.Path]::GetFullPath([string]$manifest.store)) -Parent
+$deferralPath=Assert-CapacityPath (Join-Path $storeDirectory 'capacity-cycle-deferrals.json') $storeDirectory
+$deferredBefore=Read-WdCycleDeferrals $deferralPath
+$order=Get-WdCycleOrder -Deferred $deferredBefore -Configured $configured
+# Seconds on the monotonic clock by which every admitted stage must have ended.
+$deadline=$CycleLimitSeconds-(Get-WdCyclePreScriptSeconds $CycleLimitSeconds)-$script:WdCycleExitMarginSeconds
+$deferred=New-Object Collections.Generic.List[string]
+$started=$false
+foreach($provider in $order){
+    # A stage not started writes no reservation or row: its previous observation
+    # stays, the collector still finds it due, and it keeps its place ahead of the
+    # usual order next cycle. insufficient_time: no stage of this cycle had started
+    # yet (host start, pin checks and hashing left too little). deferred: earlier
+    # stages of this cycle used the time.
+    $cost=Get-WdCycleStageCost $provider
+    $decision=if($started){'deferred'}else{'insufficient_time'}
+    if($script:cycleClock.Elapsed.TotalSeconds+$cost -gt $deadline){
+        Write-WdCycleDecision $decision $provider $script:cycleClock.Elapsed.TotalSeconds $cost $deadline
+        $deferred.Add($provider)
+        continue
+    }
+    $kind=if($provider -ceq 'gemini'){'agy'}else{$provider}
+    $executable=$null
+    try{$executable=Get-ObserverProviderExecutable $kind}catch{
         # Omit the executable so the collector records the failed pin.
         # Its exit code reports whether the observation could be persisted.
+        if($provider -ceq 'codex'){[Console]::Error.WriteLine('Codex capacity executable pin unavailable. Verify the CLI before updating the observer.')}
+        $cost=Get-WdCycleStageCost $provider -PinUnavailable
+    }
+    # Hashing a large executable takes real time; decide again before starting.
+    if($script:cycleClock.Elapsed.TotalSeconds+$cost -gt $deadline){
+        if($script:providerImage){$script:providerImage.Dispose();$script:providerImage=$null}
+        Write-WdCycleDecision $decision $provider $script:cycleClock.Elapsed.TotalSeconds $cost $deadline
+        $deferred.Add($provider)
+        continue
+    }
+    $started=$true
+    if($provider -ceq 'codex'){
+        $arguments=@('-E','-s','-S','-B',$collector,'--provider','codex','--store',[string]$manifest.store,'--scheduled')
+        if($null -ne $executable){$arguments+=@('--codex-executable',$executable)}
+    }else{
+        $arguments=@('-E','-s','-S','-B',$collector,'--store',[string]$manifest.store,'--worker-usage',$provider)
+        if($null -ne $executable){$arguments+=@('--worker-executable',$executable)}
     }
     try{& $manifest.python @arguments}finally{if($script:providerImage){$script:providerImage.Dispose();$script:providerImage=$null}}
-    if($LASTEXITCODE -ne 0){$workerFailed=$true}
+    if($LASTEXITCODE -ne 0){if($provider -ceq 'codex'){$codexExit=$LASTEXITCODE}else{$workerFailed=$true}}
 }
-$arguments=@('-E','-s','-S','-B',$collector,'--provider','codex','--store',[string]$manifest.store,'--scheduled')
-try{
-    $arguments+=@('--codex-executable',(Get-ObserverProviderExecutable 'codex'))
-}catch{
-    [Console]::Error.WriteLine('Codex capacity executable pin unavailable. Verify the CLI before updating the observer.')
-}
-try{& $manifest.python @arguments}finally{if($script:providerImage){$script:providerImage.Dispose()}}
-if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+if((@($deferredBefore) -join ',') -cne (@($deferred) -join ',')){Save-WdCycleDeferrals $deferralPath $deferred.ToArray()}
+if($codexExit -ne 0){exit $codexExit}
 if($workerFailed){exit 2}
 exit 0
 } catch {

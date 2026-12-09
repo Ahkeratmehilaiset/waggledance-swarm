@@ -13,18 +13,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  unified:
+  unified-shard:
     runs-on: ubuntu-latest
-    # In 39 runs (2026-09-29..10-05) passing runs took 24.7-29.9 min and 20 runs
-    # were cancelled at the old 30-minute limit (30.25-30.35 min), one measured
-    # at 84% about a minute from the end; 60 matches branches that used it.
-    # On 2026-10-12 the 60-minute limit cancelled PR #1864 (job 38228348100) at
-    # the [ 95%] pytest mark after 56.2 min in pytest (29,344 items); main's run
-    # 38221355158 spent 53.2 min in pytest, and the ci.yml matrix jobs (-q, no
-    # limit) 49.2-55.6 min in tests. The need is about 64 min (3.3 before pytest,
-    # about 60 in it); 90 is a bounded margin, pinned by
-    # tests/tools/test_ci_unified_budget_contract.py.
-    timeout-minutes: 90
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
 
     steps:
     - uses: actions/checkout@v7
@@ -35,7 +30,193 @@ jobs:
       uses: actions/setup-python@v6
       with:
         python-version: '3.13'
-        cache: 'pip'
+
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libvoikko1 voikko-fi
+
+    - name: Install Python dependencies
+      run: |
+        pip install -r requirements-ci.txt 2>&1 | tee /tmp/pip-install.log
+        echo "--- pip install completed ---"
+
+    - name: Upload pip log on failure
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: pip-install-log-shard-${{ matrix.shard }}
+        path: /tmp/pip-install.log
+
+    - name: Run sharded pytest
+      run: |
+        python - "${{ matrix.shard }}" 4 "3.13" <<'EOF'
+        import json
+        import os
+        import pathlib
+        import subprocess
+        import sys
+        import time
+
+        MIND_TESTS = [
+            "sandbox/mind/test_mind_capture_producer_reader.py",
+            "sandbox/mind/test_mind_capture_producer_state.py",
+            "sandbox/mind/test_join_turn.py",
+            "sandbox/mind/test_join_card.py",
+            "sandbox/mind/test_join_card_delivery.py",
+            "sandbox/mind/step1/test_adapter.py",
+            "sandbox/mind/step1/test_lane_view.py",
+            "sandbox/mind/capture/test_capacity_lens.py",
+            "sandbox/mind/capture/test_overlap_lens.py",
+            "sandbox/mind/test_mind_chain_driver.py",
+        ]
+
+        shard_index = int(sys.argv[1])
+        shard_count = int(sys.argv[2])
+        python_version = sys.argv[3]
+        out_dir = pathlib.Path("shard")
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        plugin_path = out_dir / "wd_shard_plugin.py"
+        plugin_path.write_text(
+            "import json, os, pytest\n"
+            "_rep = None\n"
+            "def pytest_configure(config):\n"
+            "    global _rep\n"
+            "    path = os.environ.get('WD_REPORTS_OUT')\n"
+            "    if path:\n"
+            "        _rep = open(path, 'w', encoding='utf-8')\n"
+            "@pytest.hookimpl(trylast=True)\n"
+            "def pytest_collection_modifyitems(session, config, items):\n"
+            "    if os.environ.get('WD_SHARD_INDEX') is not None:\n"
+            "        shard_index = int(os.environ['WD_SHARD_INDEX'])\n"
+            "        shard_count = int(os.environ['WD_SHARD_COUNT'])\n"
+            "        full_nodeids = [item.nodeid for item in items]\n"
+            "        all_files = sorted({nid.split('::', 1)[0] for nid in full_nodeids})\n"
+            "        shard_files = [f for idx, f in enumerate(all_files) if idx % shard_count == shard_index]\n"
+            "        keep = set(shard_files)\n"
+            "        selected = [item for item in items if item.nodeid.split('::', 1)[0] in keep]\n"
+            "        deselected = [item for item in items if item.nodeid.split('::', 1)[0] not in keep]\n"
+            "        if deselected:\n"
+            "            config.hook.pytest_deselected(items=deselected)\n"
+            "        items[:] = selected\n"
+            "        sf_path = os.environ.get('WD_SHARD_FILES_OUT')\n"
+            "        if sf_path:\n"
+            "            with open(sf_path, 'w', encoding='utf-8') as f:\n"
+            "                json.dump(shard_files, f)\n"
+            "    path = os.environ.get('WD_COLLECT_OUT')\n"
+            "    if path:\n"
+            "        with open(path, 'w', encoding='utf-8') as f:\n"
+            "            json.dump([item.nodeid for item in items], f)\n"
+            "def pytest_runtest_logreport(report):\n"
+            "    if _rep is not None:\n"
+            "        _rep.write(json.dumps({\n"
+            "            'nodeid': report.nodeid,\n"
+            "            'when': report.when,\n"
+            "            'outcome': report.outcome,\n"
+            "            'subtest': type(report).__name__ == 'SubtestReport',\n"
+            "        }) + '\\n')\n"
+            "        _rep.flush()\n"
+            "def pytest_unconfigure(config):\n"
+            "    if _rep is not None:\n"
+            "        _rep.close()\n",
+            encoding="utf-8",
+        )
+
+        base_env = dict(os.environ)
+        base_env["PYTHONPATH"] = str(out_dir.resolve()) + (os.pathsep + base_env["PYTHONPATH"] if base_env.get("PYTHONPATH") else "")
+
+        shard_files_file = out_dir / "shard-files.json"
+        tests_collect_file = out_dir / "tests-collected.json"
+        tests_reports_file = out_dir / "tests-reports.jsonl"
+        run_env = dict(
+            base_env,
+            WD_SHARD_INDEX=str(shard_index),
+            WD_SHARD_COUNT=str(shard_count),
+            WD_SHARD_FILES_OUT=str(shard_files_file.resolve()),
+            WD_COLLECT_OUT=str(tests_collect_file.resolve()),
+            WD_REPORTS_OUT=str(tests_reports_file.resolve()),
+        )
+        t0 = time.monotonic()
+        tests_proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "tests/", "-v", "--tb=short", "-p", "wd_shard_plugin"],
+            env=run_env,
+        )
+        elapsed_tests = round(time.monotonic() - t0, 3)
+        shard_files = json.loads(shard_files_file.read_text(encoding="utf-8")) if shard_files_file.is_file() else []
+        if not shard_files:
+            raise SystemExit(f"shard {shard_index}/{shard_count} received no test files")
+
+        mind_exit = None
+        elapsed_mind = None
+        if shard_index == 0:
+            mind_collect_file = out_dir / "mind-collected.json"
+            mind_reports_file = out_dir / "mind-reports.jsonl"
+            mind_env = dict(
+                base_env,
+                WD_COLLECT_OUT=str(mind_collect_file.resolve()),
+                WD_REPORTS_OUT=str(mind_reports_file.resolve()),
+            )
+            m0 = time.monotonic()
+            mind_proc = subprocess.run(
+                [sys.executable, "-m", "pytest", *MIND_TESTS, "-v", "--tb=short", "-p", "wd_shard_plugin"],
+                env=mind_env,
+            )
+            elapsed_mind = round(time.monotonic() - m0, 3)
+            mind_exit = mind_proc.returncode
+
+        meta = {
+            "workflow": "tests",
+            "python_version": python_version,
+            "shard_index": shard_index,
+            "shard_count": shard_count,
+            "shard_files": shard_files,
+            "pytest_exit_tests": tests_proc.returncode,
+            "elapsed_seconds_tests": elapsed_tests,
+            "pytest_exit_mind": mind_exit,
+            "elapsed_seconds_mind": elapsed_mind,
+        }
+        (out_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        print(json.dumps({k: v for k, v in meta.items() if k != "shard_files"}))
+        worst = tests_proc.returncode if tests_proc.returncode != 0 else (mind_exit or 0)
+        raise SystemExit(worst)
+        EOF
+
+    - name: Upload shard evidence
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: unified-shard-${{ matrix.shard }}
+        path: shard/
+        retention-days: 5
+
+  unified:
+    needs: [unified-shard]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    # Preserves every non-overlapping step of unified (compileall, legacy run,
+    # benchmark baseline and artifact upload) while aggregating the 4 isolated
+    # Python 3.13 file shards with exact node-ID and multiplicity parity.
+    timeout-minutes: 30
+
+    steps:
+    - name: Require upstream shards succeeded
+      if: ${{ always() }}
+      run: |
+        RESULT="${{ needs.unified-shard.result }}"
+        if [ "$RESULT" != "success" ]; then
+          echo "Upstream shard job did not succeed (result=$RESULT)"
+          exit 1
+        fi
+
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0  # full history needed by tests/phase10/test_truth_regression.py (merge-base --is-ancestor against squash-merge SHAs)
+
+    - name: Set up Python 3.13
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.13'
 
     - name: Install system dependencies
       run: |
@@ -62,10 +243,210 @@ jobs:
       run: |
         python tests/run_all.py --skip-ollama || echo "Legacy tests exited $? (expected without Ollama)"
 
-    - name: Run pytest
+    - name: Download shard evidence
+      uses: actions/download-artifact@v7
+      with:
+        pattern: unified-shard-*
+        path: shard-artifacts
+
+    - name: Verify sharded pytest parity and results
       run: |
-        python -m pytest tests/ -v --tb=short
-        python -m pytest sandbox/mind/test_mind_capture_producer_reader.py sandbox/mind/test_mind_capture_producer_state.py sandbox/mind/test_join_turn.py sandbox/mind/test_join_card.py sandbox/mind/test_join_card_delivery.py sandbox/mind/step1/test_adapter.py sandbox/mind/step1/test_lane_view.py sandbox/mind/capture/test_capacity_lens.py sandbox/mind/capture/test_overlap_lens.py sandbox/mind/test_mind_chain_driver.py -v --tb=short
+        python - "shard-artifacts" "unified-shard-" 4 "3.13" "${{ needs.unified-shard.result }}" 4200 <<'EOF'
+        import collections
+        import json
+        import os
+        import pathlib
+        import subprocess
+        import sys
+
+        MIND_TESTS = [
+            "sandbox/mind/test_mind_capture_producer_reader.py",
+            "sandbox/mind/test_mind_capture_producer_state.py",
+            "sandbox/mind/test_join_turn.py",
+            "sandbox/mind/test_join_card.py",
+            "sandbox/mind/test_join_card_delivery.py",
+            "sandbox/mind/step1/test_adapter.py",
+            "sandbox/mind/step1/test_lane_view.py",
+            "sandbox/mind/capture/test_capacity_lens.py",
+            "sandbox/mind/capture/test_overlap_lens.py",
+            "sandbox/mind/test_mind_chain_driver.py",
+        ]
+
+        artifacts_root = pathlib.Path(sys.argv[1])
+        prefix = sys.argv[2]
+        shard_count = int(sys.argv[3])
+        expected_py = sys.argv[4]
+        shard_job_result = sys.argv[5]
+        min_tests_floor = int(sys.argv[6])
+        problems = []
+
+        if min_tests_floor < 1:
+            problems.append(f"invalid min_tests_floor={min_tests_floor!r}")
+
+        if shard_job_result != "success":
+            problems.append(f"upstream shard job result is {shard_job_result!r}, not 'success'")
+
+        probe_dir = pathlib.Path(".wd-shard-verify")
+        probe_dir.mkdir(parents=True, exist_ok=True)
+        (probe_dir / "wd_shard_plugin.py").write_text(
+            "import json, os\n"
+            "def pytest_collection_modifyitems(session, config, items):\n"
+            "    path = os.environ.get('WD_COLLECT_OUT')\n"
+            "    if path:\n"
+            "        with open(path, 'w', encoding='utf-8') as f:\n"
+            "            json.dump([item.nodeid for item in items], f)\n",
+            encoding="utf-8",
+        )
+        base_env = dict(os.environ)
+        base_env["PYTHONPATH"] = str(probe_dir.resolve()) + (os.pathsep + base_env["PYTHONPATH"] if base_env.get("PYTHONPATH") else "")
+
+        def collect_exact(paths, out_name):
+            out_file = probe_dir / out_name
+            env = dict(base_env, WD_COLLECT_OUT=str(out_file.resolve()))
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", *paths, "--collect-only", "-q", "-p", "no:warnings", "-p", "wd_shard_plugin"],
+                env=env,
+            )
+            if proc.returncode != 0 or not out_file.is_file():
+                problems.append(f"fresh collection failed for {out_name} (exit={proc.returncode})")
+                return collections.Counter()
+            return collections.Counter(json.loads(out_file.read_text(encoding="utf-8")))
+
+        def verify_reports(report_file, label):
+            runs = collections.defaultdict(list)
+            subtest_failures = []
+            subtest_counts = collections.Counter()
+            for line in report_file.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                if entry.get("subtest"):
+                    outcome = entry.get("outcome")
+                    subtest_counts[outcome] += 1
+                    if outcome not in ("passed", "skipped"):
+                        subtest_failures.append((entry.get("nodeid"), entry.get("when"), outcome))
+                    continue
+                nodeid = entry["nodeid"]
+                when = entry["when"]
+                outcome = entry["outcome"]
+                if when == "setup" or not runs[nodeid]:
+                    runs[nodeid].append([])
+                runs[nodeid][-1].append((when, outcome))
+            incomplete = []
+            failures = []
+            outcomes = collections.Counter()
+            for nodeid, executions in runs.items():
+                for phases in executions:
+                    whens = [w for w, _ in phases]
+                    setup = [o for w, o in phases if w == "setup"]
+                    ok_phases = (
+                        whens.count("setup") == 1
+                        and whens.count("teardown") == 1
+                        and whens[0] == "setup"
+                        and whens[-1] == "teardown"
+                        and whens.count("call") == (1 if setup == ["passed"] else 0)
+                    )
+                    if not ok_phases:
+                        incomplete.append((nodeid, phases))
+                        continue
+                    if any(o not in ("passed", "skipped") for _, o in phases):
+                        failures.append((nodeid, phases))
+                        outcomes["failed"] += 1
+                    elif any(o == "skipped" for _, o in phases):
+                        outcomes["skipped"] += 1
+                    else:
+                        outcomes["passed"] += 1
+            if incomplete:
+                problems.append(f"{label}: {len(incomplete)} tests with incomplete phase evidence, e.g. {incomplete[:10]}")
+            if failures:
+                problems.append(f"{label}: {len(failures)} failed/errored tests, e.g. {[n for n, _ in failures[:20]]}")
+            if subtest_failures:
+                problems.append(f"{label}: {len(subtest_failures)} failed subtests, e.g. {subtest_failures[:20]}")
+            executed = collections.Counter({nodeid: len(items) for nodeid, items in runs.items()})
+            return executed, outcomes, subtest_counts
+
+        fresh_tests = collect_exact(["tests/"], "fresh-tests.json")
+        fresh_mind = collect_exact(MIND_TESTS, "fresh-mind.json")
+        if sum(fresh_tests.values()) < min_tests_floor:
+            problems.append(f"fresh tests/ collection dropped below {min_tests_floor} ({sum(fresh_tests.values())})")
+        if sum(fresh_mind.values()) < 1:
+            problems.append("fresh Mind collection is empty")
+
+        shard_tests_collected = collections.Counter()
+        shard_tests_executed = collections.Counter()
+        shard_tests_outcomes = collections.Counter()
+        shard_subtests = collections.Counter()
+        seen_files = collections.Counter()
+        shard_timings = []
+        mind_collected = collections.Counter()
+        mind_executed = collections.Counter()
+        mind_outcomes = collections.Counter()
+
+        for idx in range(shard_count):
+            folder = artifacts_root / f"{prefix}{idx}"
+            meta_file = folder / "meta.json"
+            col_file = folder / "tests-collected.json"
+            rep_file = folder / "tests-reports.jsonl"
+            if not (meta_file.is_file() and col_file.is_file() and rep_file.is_file()):
+                problems.append(f"shard {idx}: missing artifact files in {folder}")
+                continue
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if meta.get("shard_index") != idx or meta.get("shard_count") != shard_count:
+                problems.append(f"shard {idx}: metadata shard index/count mismatch: {meta}")
+            if str(meta.get("python_version")) != expected_py:
+                problems.append(f"shard {idx}: python_version {meta.get('python_version')!r} != {expected_py!r}")
+            if meta.get("pytest_exit_tests") != 0:
+                problems.append(f"shard {idx}: pytest_exit_tests={meta.get('pytest_exit_tests')}")
+            shard_timings.append(float(meta.get("elapsed_seconds_tests") or 0.0))
+            for f in meta.get("shard_files") or []:
+                seen_files[f] += 1
+            sc = collections.Counter(json.loads(col_file.read_text(encoding="utf-8")))
+            shard_tests_collected += sc
+            se, so, ss = verify_reports(rep_file, f"shard-{idx}/tests")
+            if sc != se:
+                missing = sorted((sc - se).elements())
+                extra = sorted((se - sc).elements())
+                problems.append(f"shard {idx}/tests: collected vs executed mismatch ({len(missing)} missing, {len(extra)} extra)")
+            shard_tests_executed += se
+            shard_tests_outcomes += so
+            shard_subtests += ss
+            m_col = folder / "mind-collected.json"
+            m_rep = folder / "mind-reports.jsonl"
+            if idx == 0:
+                if meta.get("pytest_exit_mind") != 0:
+                    problems.append(f"shard 0: pytest_exit_mind={meta.get('pytest_exit_mind')}")
+                if not (m_col.is_file() and m_rep.is_file()):
+                    problems.append("shard 0: missing Mind evidence files")
+                else:
+                    mind_collected = collections.Counter(json.loads(m_col.read_text(encoding="utf-8")))
+                    mind_executed, mind_outcomes, _ = verify_reports(m_rep, "shard-0/mind")
+            elif m_col.exists() or m_rep.exists() or meta.get("pytest_exit_mind") is not None:
+                problems.append(f"shard {idx}: unexpected duplicate Mind execution")
+
+        dup_files = sorted(f for f, c in seen_files.items() if c != 1)
+        if dup_files:
+            problems.append(f"duplicate file assignment across shards: {dup_files[:10]}")
+        if shard_tests_collected != fresh_tests:
+            missing = sorted((fresh_tests - shard_tests_collected).elements())
+            extra = sorted((shard_tests_collected - fresh_tests).elements())
+            problems.append(f"tests/ collected parity mismatch ({len(missing)} missing, {len(extra)} extra): {missing[:10]} {extra[:10]}")
+        if shard_tests_executed != fresh_tests:
+            missing = sorted((fresh_tests - shard_tests_executed).elements())
+            extra = sorted((shard_tests_executed - fresh_tests).elements())
+            problems.append(f"tests/ executed parity mismatch ({len(missing)} missing, {len(extra)} extra): {missing[:10]} {extra[:10]}")
+        if mind_collected != fresh_mind or mind_executed != fresh_mind:
+            problems.append(f"Mind parity mismatch: fresh={sum(fresh_mind.values())} collected={sum(mind_collected.values())} executed={sum(mind_executed.values())}")
+
+        print(f"PARITY tests/: fresh={sum(fresh_tests.values())} sharded_collected={sum(shard_tests_collected.values())} sharded_executed={sum(shard_tests_executed.values())} outcomes={dict(shard_tests_outcomes)} subtests={dict(shard_subtests)}")
+        print(f"PARITY mind: fresh={sum(fresh_mind.values())} collected={sum(mind_collected.values())} executed={sum(mind_executed.values())} outcomes={dict(mind_outcomes)}")
+        if shard_timings:
+            print(f"SHARD_SECONDS={shard_timings} max={max(shard_timings):.1f}s sum={sum(shard_timings):.1f}s")
+        for p in problems:
+            print("ERROR:", p)
+        if problems:
+            raise SystemExit(1)
+        print("ALL SHARD PARITY AND RESULT CHECKS PASSED")
+        EOF
 
     - name: Run benchmark baseline
       run: |
@@ -81,11 +462,318 @@ jobs:
           data/benchmark_v1_18.json
           data/benchmark_v1_18_summary.md
 
+  test-py313:
+    # Preserves required GitHub check context "test (3.13)" backed by the exact
+    # same Python 3.13 unified-shard execution (no duplicate 3.13 suite run).
+    name: test (3.13)
+    needs: [unified-shard]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+    - name: Require upstream shards succeeded
+      if: ${{ always() }}
+      run: |
+        RESULT="${{ needs.unified-shard.result }}"
+        if [ "$RESULT" != "success" ]; then
+          echo "Upstream shard job did not succeed (result=$RESULT)"
+          exit 1
+        fi
+
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+
+    - name: Set up Python 3.13
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.13'
+
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libvoikko1 voikko-fi
+
+    - name: Install dependencies
+      run: |
+        pip install --upgrade pip
+        pip install -r requirements-ci.txt
+
+    - name: Security check — no eval() in solver
+      run: |
+        HITS=$(grep -cn '[^_]eval(' core/symbolic_solver.py | grep -v safe_eval || true)
+        RAW=$(grep -n 'eval(' core/symbolic_solver.py | grep -v safe_eval | wc -l)
+        if [ "$RAW" -gt 0 ]; then
+          grep -n 'eval(' core/symbolic_solver.py | grep -v safe_eval
+          echo "Raw eval() found in symbolic_solver.py!"
+          exit 1
+        fi
+        echo "No raw eval() in solver"
+
+    - name: Security check — safe_eval blocks RCE
+      run: |
+        python -c "
+        from core.safe_eval import safe_eval, SafeEvalError
+        assert safe_eval('2+3', {}) == 5
+        try:
+            safe_eval('__import__(\"os\")', {})
+            exit(1)
+        except SafeEvalError:
+            pass
+        print('Security OK')
+        "
+
+    - name: Check test count
+      run: |
+        if ! OUT=$(pytest tests/ --collect-only -q 2>/dev/null); then
+          echo "Test collection failed"
+          exit 1
+        fi
+        SUMMARIES=$(printf '%s\n' "$OUT" | grep -cE '^[0-9]+ tests? collected' || true)
+        if [ "$SUMMARIES" != "1" ]; then
+          echo "Expected exactly one collection summary, found: $SUMMARIES"
+          exit 1
+        fi
+        LAST=$(printf '%s\n' "$OUT" | tail -1)
+        if ! [[ "$LAST" =~ ^([1-9][0-9]{0,8})\ tests?\ collected\ in\ [0-9]+(\.[0-9]+)?s(\ \([0-9]{1,2}:[0-5][0-9]:[0-5][0-9]\))?$ ]]; then
+          echo "Unrecognized collection summary: $LAST"
+          exit 1
+        fi
+        COUNT=${BASH_REMATCH[1]}
+        echo "Test count: $COUNT"
+        if ! [ "$COUNT" -ge 4200 ]; then
+          echo "Test count dropped below 4200!"
+          exit 1
+        fi
+        if ! MIND_OUT=$(python -m pytest sandbox/mind/test_mind_capture_producer_reader.py sandbox/mind/test_mind_capture_producer_state.py sandbox/mind/test_join_turn.py sandbox/mind/test_join_card.py sandbox/mind/test_join_card_delivery.py sandbox/mind/step1/test_adapter.py sandbox/mind/step1/test_lane_view.py sandbox/mind/capture/test_capacity_lens.py sandbox/mind/capture/test_overlap_lens.py sandbox/mind/test_mind_chain_driver.py --collect-only -q 2>/dev/null); then
+          echo "Mind test collection failed"
+          exit 1
+        fi
+        MIND_SUMMARIES=$(printf '%s\n' "$MIND_OUT" | grep -cE '^[0-9]+ tests? collected' || true)
+        if [ "$MIND_SUMMARIES" != "1" ]; then
+          echo "Expected exactly one Mind collection summary"
+          exit 1
+        fi
+        MIND_LAST=$(printf '%s\n' "$MIND_OUT" | tail -1)
+        if ! [[ "$MIND_LAST" =~ ^([1-9][0-9]{0,8})\ tests?\ collected\ in\ [0-9]+(\.[0-9]+)?s(\ \([0-9]{1,2}:[0-5][0-9]:[0-5][0-9]\))?$ ]]; then
+          echo "Unrecognized Mind collection summary: $MIND_LAST"
+          exit 1
+        fi
+        echo "Mind test count: ${BASH_REMATCH[1]}"
+
+    - name: Download shard evidence
+      uses: actions/download-artifact@v7
+      with:
+        pattern: unified-shard-*
+        path: shard-artifacts
+
+    - name: Verify sharded pytest parity and results
+      run: |
+        python - "shard-artifacts" "unified-shard-" 4 "3.13" "${{ needs.unified-shard.result }}" 4200 <<'EOF'
+        import collections
+        import json
+        import os
+        import pathlib
+        import subprocess
+        import sys
+
+        MIND_TESTS = [
+            "sandbox/mind/test_mind_capture_producer_reader.py",
+            "sandbox/mind/test_mind_capture_producer_state.py",
+            "sandbox/mind/test_join_turn.py",
+            "sandbox/mind/test_join_card.py",
+            "sandbox/mind/test_join_card_delivery.py",
+            "sandbox/mind/step1/test_adapter.py",
+            "sandbox/mind/step1/test_lane_view.py",
+            "sandbox/mind/capture/test_capacity_lens.py",
+            "sandbox/mind/capture/test_overlap_lens.py",
+            "sandbox/mind/test_mind_chain_driver.py",
+        ]
+
+        artifacts_root = pathlib.Path(sys.argv[1])
+        prefix = sys.argv[2]
+        shard_count = int(sys.argv[3])
+        expected_py = sys.argv[4]
+        shard_job_result = sys.argv[5]
+        min_tests_floor = int(sys.argv[6])
+        problems = []
+
+        if min_tests_floor < 1:
+            problems.append(f"invalid min_tests_floor={min_tests_floor!r}")
+
+        if shard_job_result != "success":
+            problems.append(f"upstream shard job result is {shard_job_result!r}, not 'success'")
+
+        probe_dir = pathlib.Path(".wd-shard-verify")
+        probe_dir.mkdir(parents=True, exist_ok=True)
+        (probe_dir / "wd_shard_plugin.py").write_text(
+            "import json, os\n"
+            "def pytest_collection_modifyitems(session, config, items):\n"
+            "    path = os.environ.get('WD_COLLECT_OUT')\n"
+            "    if path:\n"
+            "        with open(path, 'w', encoding='utf-8') as f:\n"
+            "            json.dump([item.nodeid for item in items], f)\n",
+            encoding="utf-8",
+        )
+        base_env = dict(os.environ)
+        base_env["PYTHONPATH"] = str(probe_dir.resolve()) + (os.pathsep + base_env["PYTHONPATH"] if base_env.get("PYTHONPATH") else "")
+
+        def collect_exact(paths, out_name):
+            out_file = probe_dir / out_name
+            env = dict(base_env, WD_COLLECT_OUT=str(out_file.resolve()))
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", *paths, "--collect-only", "-q", "-p", "no:warnings", "-p", "wd_shard_plugin"],
+                env=env,
+            )
+            if proc.returncode != 0 or not out_file.is_file():
+                problems.append(f"fresh collection failed for {out_name} (exit={proc.returncode})")
+                return collections.Counter()
+            return collections.Counter(json.loads(out_file.read_text(encoding="utf-8")))
+
+        def verify_reports(report_file, label):
+            runs = collections.defaultdict(list)
+            subtest_failures = []
+            subtest_counts = collections.Counter()
+            for line in report_file.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                if entry.get("subtest"):
+                    outcome = entry.get("outcome")
+                    subtest_counts[outcome] += 1
+                    if outcome not in ("passed", "skipped"):
+                        subtest_failures.append((entry.get("nodeid"), entry.get("when"), outcome))
+                    continue
+                nodeid = entry["nodeid"]
+                when = entry["when"]
+                outcome = entry["outcome"]
+                if when == "setup" or not runs[nodeid]:
+                    runs[nodeid].append([])
+                runs[nodeid][-1].append((when, outcome))
+            incomplete = []
+            failures = []
+            outcomes = collections.Counter()
+            for nodeid, executions in runs.items():
+                for phases in executions:
+                    whens = [w for w, _ in phases]
+                    setup = [o for w, o in phases if w == "setup"]
+                    ok_phases = (
+                        whens.count("setup") == 1
+                        and whens.count("teardown") == 1
+                        and whens[0] == "setup"
+                        and whens[-1] == "teardown"
+                        and whens.count("call") == (1 if setup == ["passed"] else 0)
+                    )
+                    if not ok_phases:
+                        incomplete.append((nodeid, phases))
+                        continue
+                    if any(o not in ("passed", "skipped") for _, o in phases):
+                        failures.append((nodeid, phases))
+                        outcomes["failed"] += 1
+                    elif any(o == "skipped" for _, o in phases):
+                        outcomes["skipped"] += 1
+                    else:
+                        outcomes["passed"] += 1
+            if incomplete:
+                problems.append(f"{label}: {len(incomplete)} tests with incomplete phase evidence, e.g. {incomplete[:10]}")
+            if failures:
+                problems.append(f"{label}: {len(failures)} failed/errored tests, e.g. {[n for n, _ in failures[:20]]}")
+            if subtest_failures:
+                problems.append(f"{label}: {len(subtest_failures)} failed subtests, e.g. {subtest_failures[:20]}")
+            executed = collections.Counter({nodeid: len(items) for nodeid, items in runs.items()})
+            return executed, outcomes, subtest_counts
+
+        fresh_tests = collect_exact(["tests/"], "fresh-tests.json")
+        fresh_mind = collect_exact(MIND_TESTS, "fresh-mind.json")
+        if sum(fresh_tests.values()) < min_tests_floor:
+            problems.append(f"fresh tests/ collection dropped below {min_tests_floor} ({sum(fresh_tests.values())})")
+        if sum(fresh_mind.values()) < 1:
+            problems.append("fresh Mind collection is empty")
+
+        shard_tests_collected = collections.Counter()
+        shard_tests_executed = collections.Counter()
+        shard_tests_outcomes = collections.Counter()
+        shard_subtests = collections.Counter()
+        seen_files = collections.Counter()
+        shard_timings = []
+        mind_collected = collections.Counter()
+        mind_executed = collections.Counter()
+        mind_outcomes = collections.Counter()
+
+        for idx in range(shard_count):
+            folder = artifacts_root / f"{prefix}{idx}"
+            meta_file = folder / "meta.json"
+            col_file = folder / "tests-collected.json"
+            rep_file = folder / "tests-reports.jsonl"
+            if not (meta_file.is_file() and col_file.is_file() and rep_file.is_file()):
+                problems.append(f"shard {idx}: missing artifact files in {folder}")
+                continue
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if meta.get("shard_index") != idx or meta.get("shard_count") != shard_count:
+                problems.append(f"shard {idx}: metadata shard index/count mismatch: {meta}")
+            if str(meta.get("python_version")) != expected_py:
+                problems.append(f"shard {idx}: python_version {meta.get('python_version')!r} != {expected_py!r}")
+            if meta.get("pytest_exit_tests") != 0:
+                problems.append(f"shard {idx}: pytest_exit_tests={meta.get('pytest_exit_tests')}")
+            shard_timings.append(float(meta.get("elapsed_seconds_tests") or 0.0))
+            for f in meta.get("shard_files") or []:
+                seen_files[f] += 1
+            sc = collections.Counter(json.loads(col_file.read_text(encoding="utf-8")))
+            shard_tests_collected += sc
+            se, so, ss = verify_reports(rep_file, f"shard-{idx}/tests")
+            if sc != se:
+                missing = sorted((sc - se).elements())
+                extra = sorted((se - sc).elements())
+                problems.append(f"shard {idx}/tests: collected vs executed mismatch ({len(missing)} missing, {len(extra)} extra)")
+            shard_tests_executed += se
+            shard_tests_outcomes += so
+            shard_subtests += ss
+            m_col = folder / "mind-collected.json"
+            m_rep = folder / "mind-reports.jsonl"
+            if idx == 0:
+                if meta.get("pytest_exit_mind") != 0:
+                    problems.append(f"shard 0: pytest_exit_mind={meta.get('pytest_exit_mind')}")
+                if not (m_col.is_file() and m_rep.is_file()):
+                    problems.append("shard 0: missing Mind evidence files")
+                else:
+                    mind_collected = collections.Counter(json.loads(m_col.read_text(encoding="utf-8")))
+                    mind_executed, mind_outcomes, _ = verify_reports(m_rep, "shard-0/mind")
+            elif m_col.exists() or m_rep.exists() or meta.get("pytest_exit_mind") is not None:
+                problems.append(f"shard {idx}: unexpected duplicate Mind execution")
+
+        dup_files = sorted(f for f, c in seen_files.items() if c != 1)
+        if dup_files:
+            problems.append(f"duplicate file assignment across shards: {dup_files[:10]}")
+        if shard_tests_collected != fresh_tests:
+            missing = sorted((fresh_tests - shard_tests_collected).elements())
+            extra = sorted((shard_tests_collected - fresh_tests).elements())
+            problems.append(f"tests/ collected parity mismatch ({len(missing)} missing, {len(extra)} extra): {missing[:10]} {extra[:10]}")
+        if shard_tests_executed != fresh_tests:
+            missing = sorted((fresh_tests - shard_tests_executed).elements())
+            extra = sorted((shard_tests_executed - fresh_tests).elements())
+            problems.append(f"tests/ executed parity mismatch ({len(missing)} missing, {len(extra)} extra): {missing[:10]} {extra[:10]}")
+        if mind_collected != fresh_mind or mind_executed != fresh_mind:
+            problems.append(f"Mind parity mismatch: fresh={sum(fresh_mind.values())} collected={sum(mind_collected.values())} executed={sum(mind_executed.values())}")
+
+        print(f"PARITY tests/: fresh={sum(fresh_tests.values())} sharded_collected={sum(shard_tests_collected.values())} sharded_executed={sum(shard_tests_executed.values())} outcomes={dict(shard_tests_outcomes)} subtests={dict(shard_subtests)}")
+        print(f"PARITY mind: fresh={sum(fresh_mind.values())} collected={sum(mind_collected.values())} executed={sum(mind_executed.values())} outcomes={dict(mind_outcomes)}")
+        if shard_timings:
+            print(f"SHARD_SECONDS={shard_timings} max={max(shard_timings):.1f}s sum={sum(shard_timings):.1f}s")
+        for p in problems:
+            print("ERROR:", p)
+        if problems:
+            raise SystemExit(1)
+        print("ALL SHARD PARITY AND RESULT CHECKS PASSED")
+        EOF
+
   lock-resolver-check:
     # Catches cross-package resolver conflicts in requirements.lock.txt at
     # PR time (e.g. PR #584's moviepy<12.0 vs pillow==12.2.0 conflict that
     # the static lock-floor tests cannot surface). See
     # tools/check_lock_resolves.py for the implementation contract.
+    # Omit setup-python pip cache: PR #2287 job 147838361216 timed out at 10m
+    # restoring a 3.05 GB pip cache before the resolver step even ran.
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -96,7 +784,6 @@ jobs:
       uses: actions/setup-python@v6
       with:
         python-version: '3.13'
-        cache: 'pip'
 
     - name: Run lock resolver gate (dry-run, fail-closed)
       run: |

@@ -4,8 +4,9 @@ K 011920df job 113510581050 printed ``[: 28144\\n13\\n80: integer expression
 expected`` and still passed: ``grep -oP '\\d+'`` also took the duration digits of
 ``28144 tests collected in 13.80s``, the ``[`` error made the ``if`` false, and a
 failed collection was never checked. These tests run the real step script from
-``.github/workflows/ci.yml`` under bash with fake ``pytest`` and module-entrypoint
-``python`` commands first on PATH. Neither command imports or runs real tests.
+``.github/workflows/ci.yml`` and ``.github/workflows/tests.yml`` under bash with
+fake ``pytest`` and module-entrypoint ``python`` commands first on PATH. Neither
+command imports or runs real tests.
 """
 
 from __future__ import annotations
@@ -20,7 +21,12 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+WORKFLOW_DIR = ROOT / ".github" / "workflows"
+COUNT_GUARD_TARGETS = (
+    ("ci.yml", "test-py311"),
+    ("ci.yml", "test-py312"),
+    ("tests.yml", "test-py313"),
+)
 STEP_NAME = "Check test count"
 FLOOR = 4200
 
@@ -39,15 +45,20 @@ def _bash() -> str:
     return found
 
 
-def _step_script() -> str:
-    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    steps = [step for step in workflow["jobs"]["test"]["steps"] if step.get("name") == STEP_NAME]
-    assert len(steps) == 1, f"exactly one {STEP_NAME!r} step expected"
+def _step_script(filename: str = "ci.yml", job_id: str = "test-py311") -> str:
+    workflow = yaml.safe_load((WORKFLOW_DIR / filename).read_text(encoding="utf-8"))
+    steps = [step for step in workflow["jobs"][job_id]["steps"] if step.get("name") == STEP_NAME]
+    assert len(steps) == 1, f"exactly one {STEP_NAME!r} step expected in {filename}::{job_id}"
     return steps[0]["run"]
 
 
+def _non_comment_lines(script: str) -> list[str]:
+    return [line.strip() for line in script.splitlines() if line.strip() and not line.strip().startswith("#")]
+
+
 def _run(tmp_path: Path, stdout: str, exit_code: int = 0, *,
-         mind_exit_code: int = 0) -> subprocess.CompletedProcess[str]:
+         mind_exit_code: int = 0, filename: str = "ci.yml",
+         job_id: str = "test-py311") -> subprocess.CompletedProcess[str]:
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     fake_program = (
@@ -66,7 +77,7 @@ def _run(tmp_path: Path, stdout: str, exit_code: int = 0, *,
         fake.write_bytes(fake_program)
         fake.chmod(0o755)
     script = tmp_path / "step.sh"
-    script.write_bytes(_step_script().encode("utf-8"))
+    script.write_bytes(_step_script(filename, job_id).encode("utf-8"))
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("WD_", "AGENT_BRIDGE_"))}
     env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
@@ -78,6 +89,26 @@ def _run(tmp_path: Path, stdout: str, exit_code: int = 0, *,
     # GitHub runs an unannotated run step as ``bash -e {0}`` (see the job log).
     return subprocess.run([_bash(), "-e", script.name], cwd=tmp_path, env=env,
                           capture_output=True, text=True, timeout=60)
+
+
+def test_all_three_python_versions_share_the_exact_same_count_guard_logic():
+    baseline = _non_comment_lines(_step_script(*COUNT_GUARD_TARGETS[0]))
+    for filename, job_id in COUNT_GUARD_TARGETS[1:]:
+        assert _non_comment_lines(_step_script(filename, job_id)) == baseline, (filename, job_id)
+
+
+@pytest.mark.parametrize("filename,job_id", COUNT_GUARD_TARGETS)
+def test_each_python_version_target_passes_at_floor_and_fails_below(tmp_path, filename, job_id):
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    ok = _run(ok_dir, f"{FLOOR} tests collected in 13.80s\n", filename=filename, job_id=job_id)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert f"Test count: {FLOOR}\n" in ok.stdout
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    bad = _run(bad_dir, f"{FLOOR - 1} tests collected in 9.99s\n", filename=filename, job_id=job_id)
+    assert bad.returncode != 0
+    assert "dropped below" in bad.stdout
 
 
 @pytest.mark.parametrize("duration", ["13.80s", "60.00s (0:01:00)", "61.23s (0:01:01)", "3601.00s (1:00:01)"])

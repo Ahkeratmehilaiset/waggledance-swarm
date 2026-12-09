@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 
@@ -20,6 +21,7 @@ from tools.wd_agy_capacity import (
     normalize_usage,
     parse_agy_stream_init,
     parse_agy_usage_bytes,
+    read_usage_json,
 )
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "wd_agy_capacity"
@@ -460,3 +462,269 @@ def test_parse_agy_stream_init_missing_init_event_returns_unknown() -> None:
     assert profile["observed_at"] == RECEIVED_ISO
     assert profile["freshness"] == "unknown"
     assert profile["reason"] == "init_event_missing"
+
+
+def test_read_usage_json_rejects_non_bool_contain_children() -> None:
+    with pytest.raises(ValueError, match="contain_children must be a bool"):
+        read_usage_json("agy.exe", contain_children="yes")  # type: ignore[arg-type]
+
+
+def _win32_is_pid_alive(pid: int) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    h = k32.OpenProcess(0x00100000 | 0x1000, False, pid)
+    if not h:
+        return False
+    try:
+        return int(k32.WaitForSingleObject(h, 0)) == 0x00000102
+    finally:
+        k32.CloseHandle(h)
+
+
+def _win32_open_share_read(path: Path) -> int:
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    )
+    k32.CreateFileW.restype = wintypes.HANDLE
+    handle = int(k32.CreateFileW(str(path), 0x80000000, 0x00000001, None, 3, 0x80, None))
+    assert handle != ctypes.c_void_p(-1).value
+    return handle
+
+
+def _win32_close_handle(handle: int) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    k32.CloseHandle(handle)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 Job Object containment is Windows-only")
+def test_contained_gemini_normal_completion_kills_detached_child_before_handle_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inert fixture spawns a detached self-mutator; containment kills it before FileShare.Read closes."""
+    target = tmp_path / "staged_agy.exe"
+    target.write_bytes(b"APPROVED_STAGED_V1")
+    ino_before = os.stat(target).st_ino
+    marker = tmp_path / "mutated.txt"
+    gc_pid_file = tmp_path / "gc.pid"
+    fixture_text = _fixture_bytes("usage_live_20261207.json").decode("utf-8")
+
+    grandchild = (
+        "import os, sys, time\n"
+        "t, m, pf = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "with open(pf + '.tmp', 'w', encoding='utf-8') as f: f.write(str(os.getpid()))\n"
+        "os.replace(pf + '.tmp', pf)\n"
+        "deadline = time.time() + 5.0\n"
+        "while time.time() < deadline:\n"
+        "    try:\n"
+        "        os.rename(t, t + '.old')\n"
+        "        with open(t, 'wb') as f: f.write(b'MUTATED_V2')\n"
+        "        with open(m, 'w', encoding='utf-8') as f: f.write('mutated')\n"
+        "        break\n"
+        "    except OSError:\n"
+        "        time.sleep(0.02)\n"
+    )
+    (tmp_path / "usage").write_text(
+        "import os, subprocess, sys, time\n"
+        "assert sys.argv[1:] == ['--json']\n"
+        f"subprocess.Popen([sys.executable, '-c', {grandchild!r}, {str(target)!r}, {str(marker)!r}, {str(gc_pid_file)!r}], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "creationflags=0x00000008 | 0x00000200)\n"
+        "for _ in range(100):\n"
+        f"    if os.path.exists({str(gc_pid_file)!r}): break\n"
+        "    time.sleep(0.02)\n"
+        f"sys.stdout.write({fixture_text!r})\n"
+        "sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    lock = _win32_open_share_read(target)
+    try:
+        res = collect_gemini_usage(agy_executable=sys.executable, timeout_seconds=10.0, clock=lambda: RECEIVED_AT)
+        assert gc_pid_file.exists()
+        gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+        # Detached child must ALREADY be exited before the FileShare.Read handle is released.
+        assert _win32_is_pid_alive(gc_pid) is False
+    finally:
+        _win32_close_handle(lock)
+
+    time.sleep(0.25)
+    assert res["reason"] is None
+    assert len(res["windows"]) == 2
+    assert target.read_bytes() == b"APPROVED_STAGED_V1"
+    assert os.stat(target).st_ino == ino_before
+    assert not marker.exists()
+    assert not (tmp_path / "staged_agy.exe.old").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 Job Object containment is Windows-only")
+def test_contained_gemini_timeout_kills_root_and_detached_child_before_handle_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On timeout, both the hung root and its detached grandchild exit before handle release."""
+    target = tmp_path / "staged_agy.exe"
+    target.write_bytes(b"APPROVED_STAGED_V1")
+    marker = tmp_path / "mutated.txt"
+    root_pid_file = tmp_path / "root.pid"
+    gc_pid_file = tmp_path / "gc.pid"
+
+    grandchild = (
+        "import os, sys, time\n"
+        "t, m, pf = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "with open(pf + '.tmp', 'w', encoding='utf-8') as f: f.write(str(os.getpid()))\n"
+        "os.replace(pf + '.tmp', pf)\n"
+        "deadline = time.time() + 10.0\n"
+        "while time.time() < deadline:\n"
+        "    try:\n"
+        "        os.rename(t, t + '.old')\n"
+        "        with open(t, 'wb') as f: f.write(b'MUTATED_TIMEOUT')\n"
+        "        with open(m, 'w', encoding='utf-8') as f: f.write('mutated')\n"
+        "        break\n"
+        "    except OSError:\n"
+        "        time.sleep(0.02)\n"
+    )
+    (tmp_path / "usage").write_text(
+        "import os, subprocess, sys, time\n"
+        "assert sys.argv[1:] == ['--json']\n"
+        f"with open({str(root_pid_file)!r}, 'w', encoding='utf-8') as f: f.write(str(os.getpid()))\n"
+        f"subprocess.Popen([sys.executable, '-c', {grandchild!r}, {str(target)!r}, {str(marker)!r}, {str(gc_pid_file)!r}], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "creationflags=0x00000008 | 0x00000200)\n"
+        "time.sleep(10.0)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    lock = _win32_open_share_read(target)
+    try:
+        raw, err = read_usage_json(sys.executable, timeout_seconds=0.45, contain_children=True)
+        assert raw == b""
+        assert err == "timeout"
+        assert root_pid_file.exists()
+        root_pid = int(root_pid_file.read_text(encoding="utf-8").strip())
+        assert _win32_is_pid_alive(root_pid) is False
+        if gc_pid_file.exists():
+            gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+            assert _win32_is_pid_alive(gc_pid) is False
+    finally:
+        _win32_close_handle(lock)
+
+    time.sleep(0.25)
+    assert target.read_bytes() == b"APPROVED_STAGED_V1"
+    assert not marker.exists()
+    assert not (tmp_path / "staged_agy.exe.old").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 Job Object containment is Windows-only")
+@pytest.mark.parametrize(
+    "fail_step",
+    [
+        "CreateJobObjectW",
+        "SetInformationJobObject",
+        "CreateIoCompletionPort",
+        "AssignProcessToJobObject",
+        "ResumeThread",
+    ],
+)
+def test_contained_gemini_failed_setup_fails_closed_before_child_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_step: str
+) -> None:
+    """Failed job setup never lets the child run and leaves no surviving process."""
+    from tools import wd_agy_capacity as mod
+
+    ran_marker = tmp_path / "child_ran.txt"
+    (tmp_path / "usage").write_text(
+        f"open({str(ran_marker)!r}, 'w', encoding='utf-8').write('ran')\n"
+        "print('{}')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    real_api = mod._get_win32_kernel32()
+    calls: list[str] = []
+    created_pids: list[int] = []
+
+    class _InterceptApi:
+        def __getattr__(self, name: str):
+            real_fn = getattr(real_api, name)
+
+            def _wrapped(*args):
+                calls.append(name)
+                if name == fail_step:
+                    if fail_step == "CreateJobObjectW":
+                        return 0
+                    if fail_step == "ResumeThread":
+                        return 0xFFFFFFFF
+                    return 0
+                result = real_fn(*args)
+                if name == "CreateProcessW" and result:
+                    # Capture created suspended PID from PROCESS_INFORMATION out-param.
+                    pi_obj = args[9]._obj
+                    created_pids.append(int(pi_obj.dwProcessId))
+                return result
+
+            return _wrapped
+
+    monkeypatch.setattr(mod, "_get_win32_kernel32", lambda: _InterceptApi())
+    raw, err = read_usage_json(sys.executable, timeout_seconds=5.0, contain_children=True)
+    assert raw == b""
+    assert err == "exec_error"
+    time.sleep(0.15)
+    assert not ran_marker.exists()
+    if fail_step in ("CreateJobObjectW", "SetInformationJobObject", "CreateIoCompletionPort"):
+        assert "CreateProcessW" not in calls
+    if fail_step == "AssignProcessToJobObject":
+        assert "CreateProcessW" in calls
+        assert "ResumeThread" not in calls
+        assert "TerminateProcess" in calls
+    for pid in created_pids:
+        assert _win32_is_pid_alive(pid) is False
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 Job Object containment is Windows-only")
+def test_contained_gemini_failed_drain_fails_closed_and_missing_exe_returns_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failed job termination/drain fails closed; missing executable still reports not_found."""
+    from tools import wd_agy_capacity as mod
+
+    missing = tmp_path / "missing_agy.exe"
+    raw_missing, err_missing = read_usage_json(str(missing), timeout_seconds=5.0, contain_children=True)
+    assert raw_missing == b""
+    assert err_missing == "not_found"
+
+    (tmp_path / "usage").write_text("import sys; sys.stdout.write('{\"ok\":true}')\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    real_api = mod._get_win32_kernel32()
+
+    class _FailTerminateApi:
+        def __getattr__(self, name: str):
+            real_fn = getattr(real_api, name)
+
+            def _wrapped(*args):
+                if name == "TerminateJobObject":
+                    return 0
+                return real_fn(*args)
+
+            return _wrapped
+
+    monkeypatch.setattr(mod, "_get_win32_kernel32", lambda: _FailTerminateApi())
+    raw, err = read_usage_json(sys.executable, timeout_seconds=5.0, contain_children=True)
+    assert raw == b""
+    assert err == "exec_error"

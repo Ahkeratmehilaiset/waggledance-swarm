@@ -128,7 +128,38 @@ READ_CHUNK_BYTES = 8192
 MAX_STREAM_LINES = 4096
 MAX_TIMEOUT_SECONDS = 60.0
 READER_JOIN_GRACE_SECONDS = 0.05
+JOB_DRAIN_TIMEOUT_SECONDS = 5.0
 _CLASSIFIER_REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
+
+_WIN_CREATE_NO_WINDOW = 0x08000000
+_WIN_CREATE_SUSPENDED = 0x00000004
+_WIN_EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+_WIN_STARTF_USESTDHANDLES = 0x00000100
+_WIN_HANDLE_FLAG_INHERIT = 0x00000001
+_WIN_PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+_WIN_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_WIN_JOB_INFO_BASIC_ACCOUNTING = 1
+_WIN_JOB_INFO_BASIC_PROCESS_ID_LIST = 3
+_WIN_JOB_INFO_ASSOCIATE_COMPLETION_PORT = 7
+_WIN_JOB_INFO_EXTENDED_LIMIT = 9
+_WIN_JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO = 4
+_WIN_GENERIC_READ = 0x80000000
+_WIN_GENERIC_WRITE = 0x40000000
+_WIN_FILE_SHARE_READ = 0x00000001
+_WIN_FILE_SHARE_WRITE = 0x00000002
+_WIN_OPEN_EXISTING = 3
+_WIN_FILE_ATTRIBUTE_NORMAL = 0x00000080
+_WIN_SYNCHRONIZE = 0x00100000
+_WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN_WAIT_OBJECT_0 = 0x00000000
+_WIN_WAIT_TIMEOUT = 0x00000102
+_WIN_INFINITE = 0xFFFFFFFF
+_WIN_RESUME_FAILED = 0xFFFFFFFF
+_WIN_ERROR_FILE_NOT_FOUND = 2
+_WIN_ERROR_PATH_NOT_FOUND = 3
+_WIN_ERROR_INVALID_PARAMETER = 87
+_WIN_ERROR_MORE_DATA = 234
+_WIN_MAX_JOB_PIDS = 4096
 
 # Epoch 0 sentinel emitted by agy usage --json when a bucket has not been
 # activated yet. Never treated as an expired reset or an error.
@@ -512,6 +543,655 @@ def parse_agy_usage_bytes(
     return normalize_usage(decoded, received_at=received_utc)
 
 
+def _build_win32_kernel32() -> Any:
+    """Configure kernel32 Win32 process/job APIs (mirrors Invoke-WdLaneTurnLoop.ps1)."""
+    import ctypes
+    from ctypes import wintypes
+
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+    api.CreateJobObjectW.restype = wintypes.HANDLE
+    api.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    api.SetInformationJobObject.restype = wintypes.BOOL
+    api.QueryInformationJobObject.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    )
+    api.QueryInformationJobObject.restype = wintypes.BOOL
+    api.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    api.AssignProcessToJobObject.restype = wintypes.BOOL
+    api.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    api.TerminateJobObject.restype = wintypes.BOOL
+    api.CreateFileW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    )
+    api.CreateFileW.restype = wintypes.HANDLE
+    api.SetHandleInformation.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD)
+    api.SetHandleInformation.restype = wintypes.BOOL
+    api.InitializeProcThreadAttributeList.argtypes = (
+        wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t),
+    )
+    api.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+    api.UpdateProcThreadAttribute.argtypes = (
+        wintypes.LPVOID, wintypes.DWORD, ctypes.c_size_t, wintypes.LPVOID,
+        ctypes.c_size_t, wintypes.LPVOID, wintypes.LPVOID,
+    )
+    api.UpdateProcThreadAttribute.restype = wintypes.BOOL
+    api.DeleteProcThreadAttributeList.argtypes = (wintypes.LPVOID,)
+    api.DeleteProcThreadAttributeList.restype = None
+    api.CreateProcessW.argtypes = (
+        wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.LPVOID, wintypes.LPVOID,
+        wintypes.BOOL, wintypes.DWORD, wintypes.LPVOID, wintypes.LPCWSTR,
+        wintypes.LPVOID, wintypes.LPVOID,
+    )
+    api.CreateProcessW.restype = wintypes.BOOL
+    api.ResumeThread.argtypes = (wintypes.HANDLE,)
+    api.ResumeThread.restype = wintypes.DWORD
+    api.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    api.WaitForSingleObject.restype = wintypes.DWORD
+    api.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    api.GetExitCodeProcess.restype = wintypes.BOOL
+    api.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    api.TerminateProcess.restype = wintypes.BOOL
+    api.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    api.OpenProcess.restype = wintypes.HANDLE
+    api.IsProcessInJob.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL))
+    api.IsProcessInJob.restype = wintypes.BOOL
+    api.CreateIoCompletionPort.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.c_size_t, wintypes.DWORD)
+    api.CreateIoCompletionPort.restype = wintypes.HANDLE
+    api.GetQueuedCompletionStatus.argtypes = (
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(wintypes.LPVOID),
+        wintypes.DWORD,
+    )
+    api.GetQueuedCompletionStatus.restype = wintypes.BOOL
+    api.CloseHandle.argtypes = (wintypes.HANDLE,)
+    api.CloseHandle.restype = wintypes.BOOL
+    return api
+
+
+_WIN32_KERNEL32: Any = None
+
+
+def _get_win32_kernel32() -> Any:
+    global _WIN32_KERNEL32
+    if _WIN32_KERNEL32 is None:
+        _WIN32_KERNEL32 = _build_win32_kernel32()
+    return _WIN32_KERNEL32
+
+
+def _win32_last_error(api: Any) -> int:
+    import ctypes
+
+    getter = getattr(api, "get_last_error", None)
+    if callable(getter):
+        return int(getter())
+    return int(ctypes.get_last_error())
+
+
+class _WindowsContainedUsageProcess:
+    """Windows Job-Object-contained process for Gemini quota queries only.
+
+    Creates the child suspended with an explicit stdio-only handle list,
+    assigns it to an owned Job Object (``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``
+    without breakaway) before resuming the primary thread, and on cleanup
+    terminates the job and confirms every process in the job has exited
+    before returning.
+    """
+
+    def __init__(
+        self,
+        cmd: list[str],
+        *,
+        capture_stderr: bool,
+        api: Any | None = None,
+    ) -> None:
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+
+        class _SecurityAttributes(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", wintypes.LPVOID),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        class _StartupInfoW(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("lpReserved", wintypes.LPWSTR),
+                ("lpDesktop", wintypes.LPWSTR),
+                ("lpTitle", wintypes.LPWSTR),
+                ("dwX", wintypes.DWORD),
+                ("dwY", wintypes.DWORD),
+                ("dwXSize", wintypes.DWORD),
+                ("dwYSize", wintypes.DWORD),
+                ("dwXCountChars", wintypes.DWORD),
+                ("dwYCountChars", wintypes.DWORD),
+                ("dwFillAttribute", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD),
+                ("wShowWindow", wintypes.WORD),
+                ("cbReserved2", wintypes.WORD),
+                ("lpReserved2", ctypes.c_void_p),
+                ("hStdInput", wintypes.HANDLE),
+                ("hStdOutput", wintypes.HANDLE),
+                ("hStdError", wintypes.HANDLE),
+            ]
+
+        class _StartupInfoExW(ctypes.Structure):
+            _fields_ = [
+                ("StartupInfo", _StartupInfoW),
+                ("lpAttributeList", wintypes.LPVOID),
+            ]
+
+        class _ProcessInformation(ctypes.Structure):
+            _fields_ = [
+                ("hProcess", wintypes.HANDLE),
+                ("hThread", wintypes.HANDLE),
+                ("dwProcessId", wintypes.DWORD),
+                ("dwThreadId", wintypes.DWORD),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [
+                (name, ctypes.c_uint64)
+                for name in (
+                    "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                    "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+                )
+            ]
+
+        class _BasicLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _ExtendedLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimitInfo),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        class _AssociateCompletionPort(ctypes.Structure):
+            _fields_ = [
+                ("CompletionKey", wintypes.LPVOID),
+                ("CompletionPort", wintypes.HANDLE),
+            ]
+
+        class _AccountingInfo(ctypes.Structure):
+            _fields_ = [
+                ("TotalUserTime", ctypes.c_int64),
+                ("TotalKernelTime", ctypes.c_int64),
+                ("ThisPeriodTotalUserTime", ctypes.c_int64),
+                ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+                ("TotalPageFaultCount", wintypes.DWORD),
+                ("TotalProcesses", wintypes.DWORD),
+                ("ActiveProcesses", wintypes.DWORD),
+                ("TotalTerminatedProcesses", wintypes.DWORD),
+            ]
+
+        self._ctypes = ctypes
+        self._wintypes = wintypes
+        self._AccountingInfo = _AccountingInfo
+        self._cmd = list(cmd)
+        self._api = _get_win32_kernel32() if api is None else api
+        self._job: int | None = None
+        self._iocp: int | None = None
+        self._job_zero_seen = False
+        self._process: int | None = None
+        self.pid: int | None = None
+        self.returncode: int | None = None
+        self.stdout: Any = None
+        self.stderr: Any = None
+
+        invalid_handle = ctypes.c_void_p(-1).value
+        nul_handle: int | None = None
+        out_r_fd: int | None = None
+        out_w_fd: int | None = None
+        err_r_fd: int | None = None
+        err_w_fd: int | None = None
+        thread_handle: int | None = None
+        attr_buf: Any = None
+        attr_initialized = False
+
+        try:
+            job = self._api.CreateJobObjectW(None, None)
+            if not job or job == invalid_handle:
+                raise OSError(_win32_last_error(self._api), "CreateJobObjectW failed")
+            self._job = int(job)
+
+            limits = _ExtendedLimitInfo()
+            limits.BasicLimitInformation.LimitFlags = _WIN_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not self._api.SetInformationJobObject(
+                self._job, _WIN_JOB_INFO_EXTENDED_LIMIT, ctypes.byref(limits), ctypes.sizeof(limits),
+            ):
+                raise OSError(_win32_last_error(self._api), "SetInformationJobObject failed")
+
+            iocp = self._api.CreateIoCompletionPort(invalid_handle, None, 0, 1)
+            if not iocp or iocp == invalid_handle:
+                raise OSError(_win32_last_error(self._api), "CreateIoCompletionPort failed")
+            self._iocp = int(iocp)
+
+            assoc = _AssociateCompletionPort(CompletionKey=ctypes.c_void_p(1), CompletionPort=self._iocp)
+            if not self._api.SetInformationJobObject(
+                self._job,
+                _WIN_JOB_INFO_ASSOCIATE_COMPLETION_PORT,
+                ctypes.byref(assoc),
+                ctypes.sizeof(assoc),
+            ):
+                raise OSError(_win32_last_error(self._api), "SetInformationJobObject(IOCP) failed")
+
+            sa_inherit = _SecurityAttributes(
+                nLength=ctypes.sizeof(_SecurityAttributes),
+                lpSecurityDescriptor=None,
+                bInheritHandle=1,
+            )
+            nul = self._api.CreateFileW(
+                "NUL",
+                _WIN_GENERIC_READ | _WIN_GENERIC_WRITE,
+                _WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE,
+                ctypes.byref(sa_inherit),
+                _WIN_OPEN_EXISTING,
+                _WIN_FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            if not nul or nul == invalid_handle:
+                raise OSError(_win32_last_error(self._api), "CreateFileW(NUL) failed")
+            nul_handle = int(nul)
+
+            out_r_fd, out_w_fd = os.pipe()
+            out_w_handle = int(msvcrt.get_osfhandle(out_w_fd))
+            if not self._api.SetHandleInformation(out_w_handle, _WIN_HANDLE_FLAG_INHERIT, _WIN_HANDLE_FLAG_INHERIT):
+                raise OSError(_win32_last_error(self._api), "SetHandleInformation(stdout) failed")
+
+            if capture_stderr:
+                err_r_fd, err_w_fd = os.pipe()
+                err_w_handle = int(msvcrt.get_osfhandle(err_w_fd))
+                if not self._api.SetHandleInformation(
+                    err_w_handle, _WIN_HANDLE_FLAG_INHERIT, _WIN_HANDLE_FLAG_INHERIT,
+                ):
+                    raise OSError(_win32_last_error(self._api), "SetHandleInformation(stderr) failed")
+            else:
+                err_w_handle = nul_handle
+
+            inherit_list = list(dict.fromkeys([nul_handle, out_w_handle, err_w_handle]))
+            handle_array = (wintypes.HANDLE * len(inherit_list))(*inherit_list)
+            attr_size = ctypes.c_size_t(0)
+            self._api.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+            if attr_size.value == 0:
+                raise OSError(_win32_last_error(self._api), "InitializeProcThreadAttributeList size failed")
+            attr_buf = ctypes.create_string_buffer(attr_size.value)
+            if not self._api.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(attr_size)):
+                raise OSError(_win32_last_error(self._api), "InitializeProcThreadAttributeList failed")
+            attr_initialized = True
+            if not self._api.UpdateProcThreadAttribute(
+                attr_buf,
+                0,
+                _WIN_PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handle_array,
+                ctypes.sizeof(handle_array),
+                None,
+                None,
+            ):
+                raise OSError(_win32_last_error(self._api), "UpdateProcThreadAttribute failed")
+
+            siex = _StartupInfoExW()
+            siex.StartupInfo.cb = ctypes.sizeof(_StartupInfoExW)
+            siex.StartupInfo.dwFlags = _WIN_STARTF_USESTDHANDLES
+            siex.StartupInfo.hStdInput = nul_handle
+            siex.StartupInfo.hStdOutput = out_w_handle
+            siex.StartupInfo.hStdError = err_w_handle
+            siex.lpAttributeList = ctypes.cast(attr_buf, wintypes.LPVOID)
+
+            cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(self._cmd))
+            pi = _ProcessInformation()
+            creation_flags = (
+                _WIN_CREATE_NO_WINDOW | _WIN_CREATE_SUSPENDED | _WIN_EXTENDED_STARTUPINFO_PRESENT
+            )
+            ok = self._api.CreateProcessW(
+                self._cmd[0],
+                cmdline,
+                None,
+                None,
+                True,
+                creation_flags,
+                None,
+                None,
+                ctypes.byref(siex),
+                ctypes.byref(pi),
+            )
+            if not ok:
+                err_code = _win32_last_error(self._api)
+                if err_code in (_WIN_ERROR_FILE_NOT_FOUND, _WIN_ERROR_PATH_NOT_FOUND):
+                    raise FileNotFoundError(err_code, "executable not found", self._cmd[0])
+                raise OSError(err_code, "CreateProcessW failed")
+
+            self._process = int(pi.hProcess)
+            thread_handle = int(pi.hThread)
+            self.pid = int(pi.dwProcessId)
+
+            if not self._api.AssignProcessToJobObject(self._job, self._process):
+                raise OSError(_win32_last_error(self._api), "AssignProcessToJobObject failed")
+
+            if int(self._api.ResumeThread(thread_handle)) == _WIN_RESUME_FAILED:
+                raise OSError(_win32_last_error(self._api), "ResumeThread failed")
+
+            self.stdout = os.fdopen(out_r_fd, "rb")
+            out_r_fd = None
+            if err_r_fd is not None:
+                self.stderr = os.fdopen(err_r_fd, "rb")
+                err_r_fd = None
+        except Exception:
+            if self._process is not None:
+                try:
+                    self._api.TerminateProcess(self._process, 125)
+                    self._api.WaitForSingleObject(self._process, 5000)
+                except Exception:  # noqa: BLE001
+                    pass
+            if self._job is not None:
+                try:
+                    self._api.TerminateJobObject(self._job, 125)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    self._api.CloseHandle(self._job)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._job = None
+            if self._iocp is not None:
+                try:
+                    self._api.CloseHandle(self._iocp)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._iocp = None
+            if self._process is not None:
+                try:
+                    self._api.CloseHandle(self._process)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._process = None
+            for stream in (self.stdout, self.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            self.stdout = None
+            self.stderr = None
+            for fd in (out_r_fd, err_r_fd):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            raise
+        finally:
+            if attr_initialized and attr_buf is not None:
+                try:
+                    self._api.DeleteProcThreadAttributeList(attr_buf)
+                except Exception:  # noqa: BLE001
+                    pass
+            if thread_handle is not None:
+                try:
+                    self._api.CloseHandle(thread_handle)
+                except Exception:  # noqa: BLE001
+                    pass
+            if nul_handle is not None:
+                try:
+                    self._api.CloseHandle(nul_handle)
+                except Exception:  # noqa: BLE001
+                    pass
+            for fd in (out_w_fd, err_w_fd):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+    def _read_exit_code(self) -> int:
+        code = self._wintypes.DWORD(0)
+        if not self._api.GetExitCodeProcess(self._process, self._ctypes.byref(code)):
+            raise OSError(_win32_last_error(self._api), "GetExitCodeProcess failed")
+        self.returncode = int(code.value)
+        return self.returncode
+
+    def poll(self) -> int | None:
+        if self.returncode is not None:
+            return self.returncode
+        if self._process is None:
+            return None
+        res = int(self._api.WaitForSingleObject(self._process, 0))
+        if res == _WIN_WAIT_TIMEOUT:
+            return None
+        if res != _WIN_WAIT_OBJECT_0:
+            raise OSError(_win32_last_error(self._api), "WaitForSingleObject failed")
+        return self._read_exit_code()
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is not None:
+            return self.returncode
+        if self._process is None:
+            raise OSError("process handle closed")
+        ms = _WIN_INFINITE if timeout is None else max(0, int(math.ceil(timeout * 1000.0)))
+        res = int(self._api.WaitForSingleObject(self._process, ms))
+        if res == _WIN_WAIT_TIMEOUT:
+            raise subprocess.TimeoutExpired(self._cmd, timeout if timeout is not None else 0.0)
+        if res != _WIN_WAIT_OBJECT_0:
+            raise OSError(_win32_last_error(self._api), "WaitForSingleObject failed")
+        return self._read_exit_code()
+
+    def kill(self) -> None:
+        killed_job = False
+        if self._job is not None:
+            try:
+                killed_job = bool(self._api.TerminateJobObject(self._job, 1))
+            except Exception:  # noqa: BLE001
+                killed_job = False
+        if not killed_job and self._process is not None:
+            try:
+                self._api.TerminateProcess(self._process, 1)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _query_job_pids(self) -> tuple[list[int], bool]:
+        if self._job is None:
+            return [], True
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        capacity = 64
+        while capacity <= _WIN_MAX_JOB_PIDS:
+            class _PidList(ctypes.Structure):
+                _fields_ = [
+                    ("NumberOfAssignedProcesses", wintypes.DWORD),
+                    ("NumberOfProcessIdsInList", wintypes.DWORD),
+                    ("ProcessIdList", ctypes.c_size_t * capacity),
+                ]
+
+            buf = _PidList()
+            ok = bool(
+                self._api.QueryInformationJobObject(
+                    self._job, _WIN_JOB_INFO_BASIC_PROCESS_ID_LIST,
+                    ctypes.byref(buf), ctypes.sizeof(buf), None,
+                )
+            )
+            if ok:
+                count = min(int(buf.NumberOfProcessIdsInList), capacity)
+                return [int(buf.ProcessIdList[i]) for i in range(count)], True
+            err = _win32_last_error(self._api)
+            if err == _WIN_ERROR_MORE_DATA and capacity < _WIN_MAX_JOB_PIDS:
+                needed = max(capacity * 2, int(buf.NumberOfAssignedProcesses) + 16)
+                capacity = min(_WIN_MAX_JOB_PIDS, needed)
+                continue
+            return [], False
+        return [], False
+
+    def _snapshot_job_handles(self) -> tuple[list[int], bool]:
+        """Open SYNCHRONIZE handles for currently assigned job PIDs before TerminateJobObject."""
+        if self._job is None:
+            return [], True
+        pids, pid_ok = self._query_job_pids()
+        if not pid_ok:
+            return [], False
+        handles: list[int] = []
+        ctypes = self._ctypes
+        wintypes = self._wintypes
+        for pid in pids:
+            h_child = self._api.OpenProcess(
+                _WIN_SYNCHRONIZE | _WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid,
+            )
+            if not h_child:
+                err = _win32_last_error(self._api)
+                if err == _WIN_ERROR_INVALID_PARAMETER:
+                    continue
+                for h in handles:
+                    try:
+                        self._api.CloseHandle(h)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return [], False
+            in_job = wintypes.BOOL(0)
+            if self._api.IsProcessInJob(h_child, self._job, ctypes.byref(in_job)) and in_job.value:
+                handles.append(int(h_child))
+            else:
+                try:
+                    self._api.CloseHandle(h_child)
+                except Exception:  # noqa: BLE001
+                    pass
+        return handles, True
+
+    def close_and_drain(self, timeout: float = JOB_DRAIN_TIMEOUT_SECONDS) -> bool:
+        """Terminate all job descendants and confirm every process has exited before closing handles."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        term_ok = True
+        root_exited = True
+        drained = False
+        child_handles: list[int] = []
+
+        try:
+            ctypes = self._ctypes
+            wintypes = self._wintypes
+
+            # Snapshot live descendant handles BEFORE TerminateJobObject, because
+            # Windows removes terminating PIDs from BasicProcessIdList before
+            # their kernel process handles finish signaling.
+            child_handles, snap_ok = self._snapshot_job_handles()
+            if not snap_ok:
+                term_ok = False
+
+            if self._job is not None:
+                if not self._api.TerminateJobObject(self._job, 1):
+                    term_ok = False
+
+            if self._process is not None:
+                if not term_ok:
+                    try:
+                        self._api.TerminateProcess(self._process, 1)
+                    except Exception:  # noqa: BLE001
+                        pass
+                rem_ms = max(0, int(math.ceil((deadline - time.monotonic()) * 1000.0)))
+                res = int(self._api.WaitForSingleObject(self._process, rem_ms))
+                root_exited = res == _WIN_WAIT_OBJECT_0
+                if root_exited and self.returncode is None:
+                    try:
+                        self._read_exit_code()
+                    except OSError:
+                        pass
+
+            # Wait for every pre-termination contained descendant handle to signal exit.
+            children_exited = True
+            for h_child in child_handles:
+                rem_ms = max(0, int(math.ceil((deadline - time.monotonic()) * 1000.0)))
+                if int(self._api.WaitForSingleObject(h_child, rem_ms)) != _WIN_WAIT_OBJECT_0:
+                    children_exited = False
+
+            # Wait for the kernel JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO notification on our IOCP,
+            # which guarantees even grandchildren spawned immediately before TerminateJobObject
+            # have completed kernel exit teardown.
+            if self._iocp is not None and not self._job_zero_seen:
+                while True:
+                    rem_ms = max(0, int(math.ceil((deadline - time.monotonic()) * 1000.0)))
+                    msg_id = wintypes.DWORD(0)
+                    comp_key = ctypes.c_size_t(0)
+                    overlapped = wintypes.LPVOID(0)
+                    got = bool(
+                        self._api.GetQueuedCompletionStatus(
+                            self._iocp,
+                            ctypes.byref(msg_id),
+                            ctypes.byref(comp_key),
+                            ctypes.byref(overlapped),
+                            rem_ms,
+                        )
+                    )
+                    if not got:
+                        break
+                    if int(msg_id.value) == _WIN_JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO:
+                        self._job_zero_seen = True
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+
+            if self._job is None:
+                drained = root_exited and children_exited
+            else:
+                acct = self._AccountingInfo()
+                acct_ok = bool(
+                    self._api.QueryInformationJobObject(
+                        self._job, _WIN_JOB_INFO_BASIC_ACCOUNTING,
+                        ctypes.byref(acct), ctypes.sizeof(acct), None,
+                    )
+                )
+                drained = bool(
+                    acct_ok
+                    and int(acct.ActiveProcesses) == 0
+                    and children_exited
+                    and (self._iocp is None or self._job_zero_seen)
+                )
+        except OSError:
+            term_ok = False
+            drained = False
+        finally:
+            for h_child in child_handles:
+                try:
+                    self._api.CloseHandle(h_child)
+                except Exception:  # noqa: BLE001
+                    pass
+            if self._iocp is not None:
+                try:
+                    self._api.CloseHandle(self._iocp)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._iocp = None
+            if self._job is not None:
+                try:
+                    self._api.CloseHandle(self._job)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._job = None
+            if self._process is not None:
+                try:
+                    self._api.CloseHandle(self._process)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._process = None
+
+        return bool(term_ok and root_exited and drained)
+
+
 def _kill_and_reap(proc: Any) -> None:
     try:
         proc.kill()
@@ -536,10 +1216,16 @@ def collect_gemini_usage(
     Enforces a streaming byte cap (reads at most ``max_bytes + 1`` bytes in
     chunks, killing the child immediately if exceeded), discards stderr to
     ``DEVNULL``, closes stdin, uses ``shell=False``, makes zero model calls,
-    and reads no credentials or ``.gemini`` files.
+    and reads no credentials or ``.gemini`` files. On Windows, contains the
+    child process tree in a dedicated Job Object when spawning directly.
     """
-    raw, reason = read_usage_json(agy_executable, timeout_seconds=timeout_seconds,
-                                  max_bytes=max_bytes, popen=popen)
+    raw, reason = read_usage_json(
+        agy_executable,
+        timeout_seconds=timeout_seconds,
+        max_bytes=max_bytes,
+        popen=popen,
+        contain_children=(popen is None),
+    )
     received = _aware_utc(datetime.now(timezone.utc) if clock is None else clock())
     if reason:
         return _failed_usage(_format_utc(received), reason if reason == "payload_too_large" else "agy_" + reason)
@@ -550,12 +1236,19 @@ def read_usage_json(
     executable: str, *, timeout_seconds: float = 20.0, max_bytes: int = MAX_PAYLOAD_BYTES,
     popen: Callable[..., Any] | None = None,
     classify_nonzero_exit: Callable[[int, bytes, bytes], str | None] | None = None,
+    contain_children: bool = False,
 ) -> tuple[bytes, str | None]:
     """Read only the native usage subcommand, with the same stream bound for either worker.
 
     When ``classify_nonzero_exit`` is supplied, stderr is drained in a bounded pipe
     and inspected in-memory on non-zero exit to return a bounded reason token only;
     raw stderr is never returned or stored. By default stderr goes to ``DEVNULL``.
+
+    When ``contain_children`` is True on Windows (used for Gemini only), the child
+    is created suspended, assigned to a dedicated Win32 Job Object
+    (``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` without breakaway) before resuming,
+    and all processes in the job are terminated and confirmed exited before this
+    function returns.
     """
     if type(executable) is not str or not executable.strip() or "\x00" in executable:
         raise ValueError("executable must be a non-empty string without NUL bytes")
@@ -565,28 +1258,45 @@ def read_usage_json(
         raise ValueError("max_bytes must be a positive integer within MAX_PAYLOAD_BYTES")
     if classify_nonzero_exit is not None and not callable(classify_nonzero_exit):
         raise ValueError("classify_nonzero_exit must be callable or None")
+    if type(contain_children) is not bool:
+        raise ValueError("contain_children must be a bool")
 
     timeout_f = float(timeout_seconds)
     capture_stderr = classify_nonzero_exit is not None
+    contained_proc: _WindowsContainedUsageProcess | None = None
 
-    popen_fn = subprocess.Popen if popen is None else popen
-    try:
-        proc = popen_fn(
-            [executable, "usage", "--json"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
-            shell=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except FileNotFoundError:
-        return b"", "not_found"
-    except OSError:
-        return b"", "exec_error"
+    if contain_children and popen is None and os.name == "nt":
+        try:
+            contained_proc = _WindowsContainedUsageProcess(
+                [executable, "usage", "--json"],
+                capture_stderr=capture_stderr,
+            )
+            proc: Any = contained_proc
+        except FileNotFoundError:
+            return b"", "not_found"
+        except OSError:
+            return b"", "exec_error"
+    else:
+        popen_fn = subprocess.Popen if popen is None else popen
+        try:
+            proc = popen_fn(
+                [executable, "usage", "--json"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
+                shell=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except FileNotFoundError:
+            return b"", "not_found"
+        except OSError:
+            return b"", "exec_error"
 
     stdout_pipe = getattr(proc, "stdout", None)
     if stdout_pipe is None:
         _kill_and_reap(proc)
+        if contained_proc is not None:
+            contained_proc.close_and_drain()
         return b"", "exec_error"
     stderr_pipe = getattr(proc, "stderr", None) if capture_stderr else None
 
@@ -661,6 +1371,7 @@ def read_usage_json(
     stderr_thread = threading.Thread(target=_stderr_reader, daemon=True) if stderr_pipe is not None else None
     reader_started = False
     stderr_started = False
+    cleanup_ok = True
     try:
         reader_thread.start()
         reader_started = True
@@ -713,6 +1424,16 @@ def read_usage_json(
                 _kill_and_reap(proc)
         except OSError:
             pass
+        if contained_proc is not None:
+            cleanup_ok = contained_proc.close_and_drain()
+            # Ensure reader threads see EOF if any descendant held a pipe open.
+            if reader_started and reader_thread.is_alive():
+                reader_thread.join(timeout=READER_JOIN_GRACE_SECONDS)
+            if stderr_thread is not None and stderr_started and stderr_thread.is_alive():
+                stderr_thread.join(timeout=READER_JOIN_GRACE_SECONDS)
+
+    if not cleanup_ok:
+        return b"", "exec_error"
 
     if type(returncode) is not int or returncode != 0:
         if classify_nonzero_exit is not None and type(returncode) is int:
@@ -732,6 +1453,7 @@ def read_usage_json(
 
 read_usage_json._accepts_nonzero_classifier = True  # type: ignore[attr-defined]
 read_usage_json._accepts_timeout_seconds = True  # type: ignore[attr-defined]
+read_usage_json._accepts_contain_children = True  # type: ignore[attr-defined]
 
 
 def _profile_result(

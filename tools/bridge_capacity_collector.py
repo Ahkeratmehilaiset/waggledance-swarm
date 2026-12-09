@@ -693,6 +693,8 @@ def collect_worker_windows(provider: str, executable: str) -> tuple[list, str | 
     kwargs: dict[str, Any] = {}
     if getattr(read_usage_json, '_accepts_timeout_seconds', False):
         kwargs['timeout_seconds'] = WORKER_USAGE_TIMEOUT_SECONDS.get(provider, 20.0)
+    if provider == 'gemini' and getattr(read_usage_json, '_accepts_contain_children', False):
+        kwargs['contain_children'] = True
     if provider == 'grok' and getattr(read_usage_json, '_accepts_nonzero_classifier', False):
         kwargs['classify_nonzero_exit'] = classify_plan_nonzero_exit
     raw, error = read_usage_json(str(path), **kwargs)

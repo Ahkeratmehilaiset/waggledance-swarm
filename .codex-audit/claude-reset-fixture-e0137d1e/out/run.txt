@@ -1,0 +1,22 @@
+read1_fresh_receipt              seven_day       used=79    resets_at_utc=2026-12-09T18:00:00+00:00 received_at=2026-12-09T07:00:00+00:00 provider_observed_at=None freshness=unknown
+read1_fresh_receipt              seven_day_fable used=100   resets_at_utc=2026-12-11T06:00:00+00:00 received_at=2026-12-09T07:00:00+00:00 provider_observed_at=None freshness=unknown
+                                 pacer claude/claude/seven_day resets_at_utc=2026-12-09T18:00:00Z countdown=10h 59m
+                                 pacer claude/claude/seven_day_fable resets_at_utc=2026-12-11T06:00:00Z countdown=1d 22h
+read2_after_second_receipt       seven_day       used=79    resets_at_utc=2026-12-09T18:00:00+00:00 received_at=2026-12-09T07:02:00+00:00 provider_observed_at=None freshness=unknown
+read2_after_second_receipt       seven_day_fable used=100   resets_at_utc=2026-12-11T06:00:00+00:00 received_at=2026-12-09T07:02:00+00:00 provider_observed_at=None freshness=unknown
+                                 pacer claude/claude/seven_day resets_at_utc=2026-12-09T18:00:00Z countdown=10h 57m
+                                 pacer claude/claude/seven_day_fable resets_at_utc=2026-12-11T06:00:00Z countdown=1d 22h
+read3_receipt_older_than_5min    seven_day       used=79    resets_at_utc=2026-12-09T18:00:00+00:00 received_at=2026-12-09T07:02:00+00:00 provider_observed_at=None freshness=stale
+read3_receipt_older_than_5min    seven_day_fable used=100   resets_at_utc=2026-12-11T06:00:00+00:00 received_at=2026-12-09T07:02:00+00:00 provider_observed_at=None freshness=stale
+                                 pacer claude/claude/seven_day resets_at_utc=2026-12-09T18:00:00Z countdown=unknown
+                                 pacer claude/claude/seven_day_fable resets_at_utc=2026-12-11T06:00:00Z countdown=unknown
+read4_after_newer_sample         seven_day       used=80    resets_at_utc=2026-12-09T18:00:00+00:00 received_at=2026-12-09T07:30:00+00:00 provider_observed_at=None freshness=unknown
+read4_after_newer_sample         seven_day_fable used=100   resets_at_utc=2026-12-11T06:00:00+00:00 received_at=2026-12-09T07:30:00+00:00 provider_observed_at=None freshness=unknown
+                                 pacer claude/claude/seven_day resets_at_utc=2026-12-09T18:00:00Z countdown=10h 29m
+                                 pacer claude/claude/seven_day_fable resets_at_utc=2026-12-11T06:00:00Z countdown=1d 22h
+read5_after_all_model_reset      seven_day       used=80    resets_at_utc=2026-12-09T18:00:00+00:00 received_at=2026-12-09T07:30:00+00:00 provider_observed_at=None freshness=stale
+read5_after_all_model_reset      seven_day_fable used=100   resets_at_utc=2026-12-11T06:00:00+00:00 received_at=2026-12-09T07:30:00+00:00 provider_observed_at=None freshness=stale
+                                 pacer claude/claude/seven_day resets_at_utc=2026-12-09T18:00:00Z countdown=unknown
+                                 pacer claude/claude/seven_day_fable resets_at_utc=2026-12-11T06:00:00Z countdown=unknown
+missing_reset                    seven_day       used=79    resets_at_utc=None received_at=2026-12-09T07:00:00+00:00 provider_observed_at=None freshness=unknown
+missing_reset                    seven_day_fable used=100   resets_at_utc=2026-12-11T06:00:00+00:00 received_at=2026-12-09T07:00:00+00:00 provider_observed_at=None freshness=unknown

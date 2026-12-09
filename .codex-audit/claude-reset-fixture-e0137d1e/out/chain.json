@@ -1,0 +1,527 @@
+{
+ "inputs": [
+  {
+   "label": "T1",
+   "callback_at": "2026-12-09T07:00:00+00:00",
+   "statusline": {
+    "session_id": "fixture-session-0001",
+    "model": {
+     "id": "claude-opus-5-5"
+    },
+    "effort": {
+     "level": "high"
+    },
+    "context_window": {
+     "total_input_tokens": 1,
+     "total_output_tokens": 1
+    },
+    "rate_limits": {
+     "seven_day": {
+      "used_percentage": 79,
+      "resets_at": 1796839200
+     },
+     "seven_day_fable": {
+      "used_percentage": 100,
+      "resets_at": 1796968800
+     }
+    }
+   }
+  },
+  {
+   "label": "T2",
+   "callback_at": "2026-12-09T07:02:00+00:00",
+   "statusline": {
+    "session_id": "fixture-session-0001",
+    "model": {
+     "id": "claude-opus-5-5"
+    },
+    "effort": {
+     "level": "high"
+    },
+    "context_window": {
+     "total_input_tokens": 1,
+     "total_output_tokens": 1
+    },
+    "rate_limits": {
+     "seven_day": {
+      "used_percentage": 79,
+      "resets_at": 1796839200
+     },
+     "seven_day_fable": {
+      "used_percentage": 100,
+      "resets_at": 1796968800
+     }
+    }
+   }
+  },
+  {
+   "label": "T3",
+   "callback_at": "2026-12-09T07:30:00+00:00",
+   "statusline": {
+    "session_id": "fixture-session-0001",
+    "model": {
+     "id": "claude-opus-5-5"
+    },
+    "effort": {
+     "level": "high"
+    },
+    "context_window": {
+     "total_input_tokens": 1,
+     "total_output_tokens": 1
+    },
+    "rate_limits": {
+     "seven_day": {
+      "used_percentage": 80,
+      "resets_at": 1796839200
+     },
+     "seven_day_fable": {
+      "used_percentage": 100,
+      "resets_at": 1796968800
+     }
+    }
+   }
+  }
+ ],
+ "reads": {
+  "read1_fresh_receipt": {
+   "now": "2026-12-09T07:00:30+00:00",
+   "status_row": {
+    "observed_at": "2026-12-09T07:00:00+00:00",
+    "freshness": "provider_timestamp_unknown",
+    "quota_state": "unknown",
+    "quota_windows": [
+     {
+      "limit_id": "claude",
+      "name": "seven_day",
+      "used_percent": 79,
+      "resets_at": 1796839200,
+      "window_duration_minutes": null,
+      "window_duration_state": "not_supplied"
+     },
+     {
+      "limit_id": "claude",
+      "name": "seven_day_fable",
+      "used_percent": 100,
+      "resets_at": 1796968800,
+      "window_duration_minutes": null,
+      "window_duration_state": "not_supplied"
+     }
+    ]
+   },
+   "lane_view_windows": [
+    {
+     "limit_id": "claude",
+     "name": "seven_day",
+     "used_percent": 79,
+     "remaining_percent": 21,
+     "duration_minutes": null,
+     "resets_at_utc": "2026-12-09T18:00:00+00:00",
+     "source": "claude:statusline",
+     "received_at": "2026-12-09T07:00:00+00:00",
+     "provider_observed_at": null,
+     "freshness": "unknown",
+     "state": "unknown",
+     "reason": "quota_age_unverified_or_stale"
+    },
+    {
+     "limit_id": "claude",
+     "name": "seven_day_fable",
+     "used_percent": 100,
+     "remaining_percent": 0,
+     "duration_minutes": null,
+     "resets_at_utc": "2026-12-11T06:00:00+00:00",
+     "source": "claude:statusline",
+     "received_at": "2026-12-09T07:00:00+00:00",
+     "provider_observed_at": null,
+     "freshness": "unknown",
+     "state": "unknown",
+     "reason": "quota_age_unverified_or_stale"
+    }
+   ],
+   "pacer": [
+    {
+     "used_percent": 79.0,
+     "resets_at_utc": "2026-12-09T18:00:00Z",
+     "reset_countdown": "10h 59m",
+     "hours_to_reset": 10.992,
+     "observed_at": "2026-12-09T07:00:00+00:00",
+     "window": "claude/claude/seven_day"
+    },
+    {
+     "used_percent": 100.0,
+     "resets_at_utc": "2026-12-11T06:00:00Z",
+     "reset_countdown": "1d 22h",
+     "hours_to_reset": null,
+     "observed_at": "2026-12-09T07:00:00+00:00",
+     "window": "claude/claude/seven_day_fable"
+    }
+   ]
+  },
+  "read2_after_second_receipt": {
+   "now": "2026-12-09T07:02:30+00:00",
+   "status_row": {
+    "observed_at": "2026-12-09T07:02:00+00:00",
+    "freshness": "provider_timestamp_unknown",
+    "quota_state": "unknown",
+    "quota_windows": [
+     {
+      "limit_id": "claude",
+      "name": "seven_day",
+      "used_percent": 79,
+      "resets_at": 1796839200,
+      "window_duration_minutes": null,
+      "window_duration_state": "not_supplied"
+     },
+     {
+      "limit_id": "claude",
+      "name": "seven_day_fable",
+      "used_percent": 100,
+      "resets_at": 1796968800,
+      "window_duration_minutes": null,
+      "window_duration_state": "not_supplied"
+     }
+    ]
+   },
+   "lane_view_windows": [
+    {
+     "limit_id": "claude",
+     "name": "seven_day",
+     "used_percent": 79,
+     "remaining_percent": 21,
+     "duration_minutes": null,
+     "resets_at_utc": "2026-12-09T18:00:00+00:00",
+     "source": "claude:statusline",
+     "received_at": "2026-12-09T07:02:00+00:00",
+     "provider_observed_at": null,
+     "freshness": "unknown",
+     "state": "unknown",
+     "reason": "quota_age_unverified_or_stale"
+    },
+    {
+     "limit_id": "claude",
+     "name": "seven_day_fable",
+     "used_percent": 100,
+     "remaining_percent": 0,
+     "duration_minutes": null,
+     "resets_at_utc": "2026-12-11T06:00:00+00:00",
+     "source": "claude:statusline",
+     "received_at": "2026-12-09T07:02:00+00:00",
+     "provider_observed_at": null,
+     "freshness": "unknown",
+     "state": "unknown",
+     "reason": "quota_age_unverified_or_stale"
+    }
+   ],
+   "pacer": [
+    {
+     "used_percent": 79.0,
+     "resets_at_utc": "2026-12-09T18:00:00Z",
+     "reset_countdown": "10h 57m",
+     "hours_to_reset": 10.958,
+     "observed_at": "2026-12-09T07:02:00+00:00",
+     "window": "claude/claude/seven_day"
+    },
+    {
+     "used_percent": 100.0,
+     "resets_at_utc": "2026-12-11T06:00:00Z",
+     "reset_countdown": "1d 22h",
+     "hours_to_reset": null,
+     "observed_at": "2026-12-09T07:02:00+00:00",
+     "window": "claude/claude/seven_day_fable"
+    }
+   ]
+  },
+  "read3_receipt_older_than_5min": {
+   "now": "2026-12-09T07:22:00+00:00",
+   "status_row": {
+    "observed_at": "2026-12-09T07:02:00+00:00",
+    "freshness": "provider_timestamp_unknown",
+    "quota_state": "unknown",
+    "quota_windows": [
+     {
+      "limit_id": "claude",
+      "name": "seven_day",
+      "used_percent": 79,
+      "resets_at": 1796839200,
+      "window_duration_minutes": null,
+      "window_duration_state": "not_supplied"
+     },
+     {
+      "limit_id": "claude",
+      "name": "seven_day_fable",
+      "used_percent": 100,
+      "resets_at": 1796968800,
+      "window_duration_minutes": null,
+      "window_duration_state": "not_supplied"
+     }
+    ]
+   },
+   "lane_view_windows": [
+    {
+     "limit_id": "claude",
+     "name": "seven_day",
+     "used_percent": 79,
+     "remaining_percent": 21,
+     "duration_minutes": null,
+     "resets_at_utc": "2026-12-09T18:00:00+00:00",
+     "source": "claude:statusline",
+     "received_at": "2026-12-09T07:02:00+00:00",
+     "provider_observed_at": null,
+     "freshness": "stale",
+     "state": "unknown",
+     "reason": "quota_age_unverified_or_stale"
+    },
+    {
+     "limit_id": "claude",
+     "name": "seven_day_fable",
+     "used_percent": 100,
+     "remaining_percent": 0,
+     "duration_minutes": null,
+     "resets_at_utc": "2026-12-11T06:00:00+00:00",
+     "source": "claude:statusline",
+     "received_at": "2026-12-09T07:02:00+00:00",
+     "provider_observed_at": null,
+     "freshness": "stale",
+     "state": "unknown",
+     "reason": "quota_age_unverified_or_stale"
+    }
+   ],
+   "pacer": [
+    {
+     "used_percent": 79.0,
+     "resets_at_utc": "2026-12-09T18:00:00Z",
+     "reset_countdown": "unknown",
+     "hours_to_reset": null,
+     "observed_at": "2026-12-09T07:02:00+00:00",
+     "window": "claude/claude/seven_day"
+    },
+    {
+     "used_percent": 100.0,
+     "resets_at_utc": "2026-12-11T06:00:00Z",
+     "reset_countdown": "unknown",
+     "hours_to_reset": null,
+     "observed_at": "2026-12-09T07:02:00+00:00",
+     "window": "claude/claude/seven_day_fable"
+    }
+   ]
+  },
+  "read4_after_newer_sample": {
+   "now": "2026-12-09T07:30:30+00:00",
+   "status_row": {
+    "observed_at": "2026-12-09T07:30:00+00:00",
+    "freshness": "provider_timestamp_unknown",
+    "quota_state": "unknown",
+    "quota_windows": [
+     {
+      "limit_id": "claude",
+      "name": "seven_day",
+      "used_percent": 80,
+      "resets_at": 1796839200,
+      "window_duration_minutes": null,
+      "window_duration_state": "not_supplied"
+     },
+     {
+      "limit_id": "claude",
+      "name": "seven_day_fable",
+      "used_percent": 100,
+      "resets_at": 1796968800,
+      "window_duration_minutes": null,
+      "window_duration_state": "not_supplied"
+     }
+    ]
+   },
+   "lane_view_windows": [
+    {
+     "limit_id": "claude",
+     "name": "seven_day",
+     "used_percent": 80,
+     "remaining_percent": 20,
+     "duration_minutes": null,
+     "resets_at_utc": "2026-12-09T18:00:00+00:00",
+     "source": "claude:statusline",
+     "received_at": "2026-12-09T07:30:00+00:00",
+     "provider_observed_at": null,
+     "freshness": "unknown",
+     "state": "unknown",
+     "reason": "quota_age_unverified_or_stale"
+    },
+    {
+     "limit_id": "claude",
+     "name": "seven_day_fable",
+     "used_percent": 100,
+     "remaining_percent": 0,
+     "duration_minutes": null,
+     "resets_at_utc": "2026-12-11T06:00:00+00:00",
+     "source": "claude:statusline",
+     "received_at": "2026-12-09T07:30:00+00:00",
+     "provider_observed_at": null,
+     "freshness": "unknown",
+     "state": "unknown",
+     "reason": "quota_age_unverified_or_stale"
+    }
+   ],
+   "pacer": [
+    {
+     "used_percent": 80.0,
+     "resets_at_utc": "2026-12-09T18:00:00Z",
+     "reset_countdown": "10h 29m",
+     "hours_to_reset": 10.492,
+     "observed_at": "2026-12-09T07:30:00+00:00",
+     "window": "claude/claude/seven_day"
+    },
+    {
+     "used_percent": 100.0,
+     "resets_at_utc": "2026-12-11T06:00:00Z",
+     "reset_countdown": "1d 22h",
+     "hours_to_reset": null,
+     "observed_at": "2026-12-09T07:30:00+00:00",
+     "window": "claude/claude/seven_day_fable"
+    }
+   ]
+  },
+  "read5_after_all_model_reset": {
+   "now": "2026-12-09T18:10:00+00:00",
+   "status_row": {
+    "observed_at": "2026-12-09T07:30:00+00:00",
+    "freshness": "provider_timestamp_unknown",
+    "quota_state": "unknown",
+    "quota_windows": [
+     {
+      "limit_id": "claude",
+      "name": "seven_day",
+      "used_percent": 80,
+      "resets_at": 1796839200,
+      "window_duration_minutes": null,
+      "window_duration_state": "not_supplied"
+     },
+     {
+      "limit_id": "claude",
+      "name": "seven_day_fable",
+      "used_percent": 100,
+      "resets_at": 1796968800,
+      "window_duration_minutes": null,
+      "window_duration_state": "not_supplied"
+     }
+    ]
+   },
+   "lane_view_windows": [
+    {
+     "limit_id": "claude",
+     "name": "seven_day",
+     "used_percent": 80,
+     "remaining_percent": 20,
+     "duration_minutes": null,
+     "resets_at_utc": "2026-12-09T18:00:00+00:00",
+     "source": "claude:statusline",
+     "received_at": "2026-12-09T07:30:00+00:00",
+     "provider_observed_at": null,
+     "freshness": "stale",
+     "state": "unknown",
+     "reason": "quota_age_unverified_or_stale"
+    },
+    {
+     "limit_id": "claude",
+     "name": "seven_day_fable",
+     "used_percent": 100,
+     "remaining_percent": 0,
+     "duration_minutes": null,
+     "resets_at_utc": "2026-12-11T06:00:00+00:00",
+     "source": "claude:statusline",
+     "received_at": "2026-12-09T07:30:00+00:00",
+     "provider_observed_at": null,
+     "freshness": "stale",
+     "state": "unknown",
+     "reason": "quota_age_unverified_or_stale"
+    }
+   ],
+   "pacer": [
+    {
+     "used_percent": 80.0,
+     "resets_at_utc": "2026-12-09T18:00:00Z",
+     "reset_countdown": "unknown",
+     "hours_to_reset": null,
+     "observed_at": "2026-12-09T07:30:00+00:00",
+     "window": "claude/claude/seven_day"
+    },
+    {
+     "used_percent": 100.0,
+     "resets_at_utc": "2026-12-11T06:00:00Z",
+     "reset_countdown": "unknown",
+     "hours_to_reset": null,
+     "observed_at": "2026-12-09T07:30:00+00:00",
+     "window": "claude/claude/seven_day_fable"
+    }
+   ]
+  },
+  "missing_reset": {
+   "status_row": {
+    "quota_state": "unknown",
+    "quota_windows": [
+     {
+      "limit_id": "claude",
+      "name": "seven_day",
+      "used_percent": 79,
+      "resets_at": null,
+      "window_duration_minutes": null,
+      "window_duration_state": "not_supplied"
+     },
+     {
+      "limit_id": "claude",
+      "name": "seven_day_fable",
+      "used_percent": 100,
+      "resets_at": 1796968800,
+      "window_duration_minutes": null,
+      "window_duration_state": "not_supplied"
+     }
+    ]
+   },
+   "lane_view_windows": [
+    {
+     "limit_id": "claude",
+     "name": "seven_day",
+     "used_percent": 79,
+     "remaining_percent": 21,
+     "duration_minutes": null,
+     "resets_at_utc": null,
+     "source": "claude:statusline",
+     "received_at": "2026-12-09T07:00:00+00:00",
+     "provider_observed_at": null,
+     "freshness": "unknown",
+     "state": "unknown",
+     "reason": "quota_age_unverified_or_stale"
+    },
+    {
+     "limit_id": "claude",
+     "name": "seven_day_fable",
+     "used_percent": 100,
+     "remaining_percent": 0,
+     "duration_minutes": null,
+     "resets_at_utc": "2026-12-11T06:00:00+00:00",
+     "source": "claude:statusline",
+     "received_at": "2026-12-09T07:00:00+00:00",
+     "provider_observed_at": null,
+     "freshness": "unknown",
+     "state": "unknown",
+     "reason": "quota_age_unverified_or_stale"
+    }
+   ]
+  }
+ },
+ "stored_row_T1": {
+  "source_ref": "claude:statusline",
+  "observed_at": "2026-12-09T07:00:00+00:00",
+  "quota_freshness_basis": "statusline_callback_provider_timestamp_unknown",
+  "payload": {
+   "rate_limits": {
+    "seven_day": {
+     "used_percentage": 79,
+     "resets_at": 1796839200
+    },
+    "seven_day_fable": {
+     "used_percentage": 100,
+     "resets_at": 1796968800
+    }
+   }
+  }
+ }
+}

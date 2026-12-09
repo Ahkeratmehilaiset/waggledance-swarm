@@ -133,11 +133,15 @@ def native_windows(row, source, now):
         duration = window.get("window_duration_minutes")
         reset = window.get("resets_at")
         end = None
-        # A provider epoch may be a whole number or a finite float. A bool is
-        # not an epoch. A missing or non-finite value stays unknown.
-        if (type(reset) in (int, float) and type(reset) is not bool
-                and math.isfinite(reset) and 0 <= reset <= 253402300799):
-            end = datetime.fromtimestamp(reset, timezone.utc)
+        # Integers are ranged before any float conversion. math.isfinite on a
+        # huge int raises OverflowError, and that value is not a timestamp.
+        epoch = None
+        if type(reset) is int and 0 <= reset <= 253402300799:
+            epoch = reset
+        elif type(reset) is float and math.isfinite(reset) and 0 <= reset <= 253402300799:
+            epoch = reset
+        if epoch is not None:
+            end = datetime.fromtimestamp(epoch, timezone.utc)
         quality = "stale" if end and end <= now else age
         if quality == "fresh" and (end is None or used is None):
             quality = "unknown"

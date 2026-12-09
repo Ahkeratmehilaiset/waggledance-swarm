@@ -1250,9 +1250,18 @@ def summarize_lane_view_fill_reset(
             else None
         )
         resettable_windows = [w for w in measured_windows if w["seconds_to_reset"] is not None]
+        # The next reset is the soonest supplied future instant, including when
+        # fill is unknown or stale. An elapsed instant is not a future reset
+        # and does not restore the last fill.
+        future_resets = [
+            w for w in windows
+            if w.get("resets_at_utc")
+            and type(w.get("seconds_to_reset")) in (int, float)
+            and w["seconds_to_reset"] > 0
+        ]
         soonest = (
-            min(resettable_windows, key=lambda w: (w["seconds_to_reset"], w["name"]))
-            if resettable_windows
+            min(future_resets, key=lambda w: (w["seconds_to_reset"], w["name"], w["limit_id"]))
+            if future_resets
             else None
         )
         longest = (

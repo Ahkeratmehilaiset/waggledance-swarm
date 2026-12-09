@@ -1089,5 +1089,3 @@ def test_setup_skips_setup_errors_and_subtests_count_as_complete_without_double_
     # 0.02 + 0.01 + 0.04 + 0.01 + 0.05 + 0.9 + 0.02 = 1.05 (two 0.4s subtests excluded!)
     assert mixed["duration_s"] == pytest.approx(1.05)
     assert mixed["subtest_outcomes"] == {"passed": 1, "skipped": 1}
-
-

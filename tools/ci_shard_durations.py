@@ -11,7 +11,7 @@ Operates on two inputs without altering test selection, outcomes, or parity chec
 2. Optional standalone pytest plugin (``-p ci_shard_durations --wd-durations-out=...``)
    using only public pytest hooks and ``TestReport`` attributes.
 
-Provenance invariants:
+Provenance and shard-coverage invariants:
 - Native pytest 9 ``SubtestReport`` entries (``subtest: true`` or ``SubtestReport``)
   are excluded from per-file duration sums because the enclosing parent
   ``TestReport(when="call")`` already includes subtest elapsed time.
@@ -21,6 +21,24 @@ Provenance invariants:
   ``"measured"``, ``"partial_missing_duration"``, ``"missing_duration"``, or
   ``"unexecuted"``; ``duration_s`` is ``None`` whenever any phase duration for
   that file is missing or invalid).
+- Per-version ``weights_complete`` is ``True`` (``coverage_status == "usable_weights"``)
+  ONLY when shard coverage is complete AND every collected file has complete measured
+  durations with zero missing/invalid duration reports:
+  * ``scope == "tests"`` with ``shard_count == N`` requires all shard indices
+    ``0..N-1`` to be present with complete reports.
+  * ``scope == "mind"`` follows actual CI layout (Mind runs only on shard ``0``):
+    shard ``0`` must be present with complete reports; non-0 shards without Mind
+    artifacts are recorded as ``non_applicable_shard_indices``, while unexpected
+    Mind artifacts on any non-0 shard fail closed.
+  * Intentional single-shard runs (``shard_count == 1, shard_index == 0``) and
+    intentional standalone pytest plugin sessions (``source_kind == "pytest_plugin"``,
+    ``shard_index is None``, ``shard_count is None``) remain valid usable weights
+    when all collected files are measured.
+  * Duplicate shard indices, out-of-range shard indices, conflicting shard counts,
+    duplicate files within a Python version, and malformed inputs fail closed.
+  * Partial shard sets or shard artifacts present without reports are preserved as
+    explicit ``partial_sample`` records (``weights_complete == False``) and never
+    masquerade as usable weights.
 """
 from __future__ import annotations
 
@@ -53,6 +71,10 @@ def _norm_file_from_nodeid(nodeid: str) -> str:
     return nodeid.split("::", 1)[0].replace("\\", "/")
 
 
+def _is_exact_int(val: Any) -> bool:
+    return type(val) is int
+
+
 def _is_valid_nonneg_float(val: Any) -> bool:
     return (
         isinstance(val, (int, float))
@@ -71,12 +93,46 @@ def _normalize_python_minor(value: Any) -> str:
     return match.group(1)
 
 
+def _validate_shard_coords(
+    shard_index: Any,
+    shard_count: Any,
+    *,
+    require_sharded: bool,
+    context: str,
+) -> tuple[int | None, int | None]:
+    if shard_index is None and shard_count is None:
+        if require_sharded:
+            raise ValueError(f"{context}: shard_index and shard_count are required")
+        return None, None
+    if shard_index is None or shard_count is None:
+        raise ValueError(
+            f"{context}: shard_index ({shard_index!r}) and shard_count ({shard_count!r}) must both be set or both None"
+        )
+    if not _is_exact_int(shard_count) or shard_count < 1:
+        raise ValueError(f"{context}: invalid shard_count {shard_count!r}; expected int >= 1")
+    if not _is_exact_int(shard_index) or shard_index < 0 or shard_index >= shard_count:
+        raise ValueError(
+            f"{context}: out-of-range shard_index {shard_index!r} for shard_count {shard_count!r}"
+        )
+    return shard_index, shard_count
+
+
 def _is_subtest_report(report: Any) -> bool:
     """Detect native pytest 9 SubtestReport so subtest durations are never double-counted."""
     subtest_cls = getattr(_pytest, "SubtestReport", None)
     if subtest_cls is not None and isinstance(report, subtest_cls):
         return True
     return type(report).__name__ == "SubtestReport"
+
+
+def _find_collected_file(folder: Path, scope: str) -> Path | None:
+    json_path = folder / f"{scope}-collected.json"
+    if json_path.is_file():
+        return json_path
+    txt_path = folder / f"{scope}-collected.txt"
+    if txt_path.is_file():
+        return txt_path
+    return None
 
 
 def _load_collected_files(folder: Path, scope: str) -> tuple[set[str], int]:
@@ -203,14 +259,31 @@ def _finalize_file_records(
     return files_out, coverage, total_measured_s
 
 
+def _empty_coverage() -> dict[str, Any]:
+    return {
+        "collected_files_count": 0,
+        "executed_files_count": 0,
+        "measured_files_count": 0,
+        "partial_missing_duration_files_count": 0,
+        "missing_duration_files_count": 0,
+        "unexecuted_files_count": 0,
+        "coverage_ratio": None,
+        "missing_duration_files": [],
+        "partial_missing_duration_files": [],
+        "unexecuted_files": [],
+        "uncollected_measured_files": [],
+    }
+
+
 def extract_shard_file_durations(
     shard_dir: Path,
     *,
     scope: str = "tests",
     python_version_override: str | None = None,
     shard_label: str | None = None,
+    allow_missing_reports: bool = False,
 ) -> dict[str, Any]:
-    """Extract per-file durations and explicit missing-duration provenance from a CI shard directory."""
+    """Extract per-file durations and explicit missing-duration/shard provenance from a CI shard directory."""
     if scope not in ("tests", "mind"):
         raise ValueError(f"unsupported scope {scope!r}; expected 'tests' or 'mind'")
     folder = Path(shard_dir)
@@ -224,9 +297,109 @@ def extract_shard_file_durations(
     raw_py = python_version_override if python_version_override is not None else meta.get("python_version")
     py_minor = _normalize_python_minor(raw_py)
 
+    shard_idx, shard_cnt = _validate_shard_coords(
+        meta.get("shard_index"),
+        meta.get("shard_count"),
+        require_sharded=True,
+        context=str(folder),
+    )
+    assert shard_idx is not None and shard_cnt is not None
+
+    wf = meta.get("workflow")
+    computed_label = shard_label or f"{wf or 'shard'}-py{py_minor}-{shard_idx}"
+
     report_file = folder / f"{scope}-reports.jsonl"
+    collected_file = _find_collected_file(folder, scope)
+
+    # In actual CI (.github/workflows/ci.yml and tests.yml), Mind executes ONLY on shard 0.
+    if scope == "mind" and shard_idx != 0:
+        unexpected_mind = (
+            report_file.is_file()
+            or collected_file is not None
+            or meta.get("pytest_exit_mind") is not None
+        )
+        if unexpected_mind:
+            raise ValueError(
+                f"{folder}: unexpected mind artifact or exit code on non-zero shard {shard_idx}"
+            )
+        return {
+            "schema": SCHEMA_SHARD_DURATIONS,
+            "generated_at_utc": _now_utc(),
+            "source_kind": "shard_artifact",
+            "artifact_status": "non_applicable_shard",
+            "missing_artifact_files": [],
+            "scope": scope,
+            "workflow": wf,
+            "python_minor": py_minor,
+            "python_version": str(raw_py),
+            "pytest_version": meta.get("pytest_version"),
+            "report_duration_captured": meta.get("report_duration_captured"),
+            "shard_label": computed_label,
+            "shard_index": shard_idx,
+            "shard_count": shard_cnt,
+            "pytest_exit": None,
+            "elapsed_seconds": None,
+            "collected_nodeids_count": 0,
+            "sum_measured_duration_s": 0.0,
+            "valid_duration_reports": 0,
+            "missing_duration_reports": 0,
+            "missing_duration_provenance": {
+                "absent_key_reports": 0,
+                "null_value_reports": 0,
+                "invalid_value_reports": 0,
+            },
+            "invalid_duration_reports": 0,
+            "subtest_reports_excluded": 0,
+            "shard_files_complete": False,
+            "weights_complete": False,
+            "coverage_status": "non_applicable_shard",
+            "coverage": _empty_coverage(),
+            "files": {},
+        }
+
+    missing_artifacts: list[str] = []
+    if collected_file is None:
+        missing_artifacts.append(f"{scope}-collected.json")
     if not report_file.is_file():
-        raise ValueError(f"missing {report_file}")
+        missing_artifacts.append(f"{scope}-reports.jsonl")
+
+    if missing_artifacts:
+        if not allow_missing_reports:
+            raise ValueError(f"{folder}: missing required shard artifact files: {', '.join(missing_artifacts)}")
+        return {
+            "schema": SCHEMA_SHARD_DURATIONS,
+            "generated_at_utc": _now_utc(),
+            "source_kind": "shard_artifact",
+            "artifact_status": "missing_reports",
+            "missing_artifact_files": missing_artifacts,
+            "scope": scope,
+            "workflow": wf,
+            "python_minor": py_minor,
+            "python_version": str(raw_py),
+            "pytest_version": meta.get("pytest_version"),
+            "report_duration_captured": meta.get("report_duration_captured"),
+            "shard_label": computed_label,
+            "shard_index": shard_idx,
+            "shard_count": shard_cnt,
+            "pytest_exit": meta.get(f"pytest_exit_{scope}"),
+            "elapsed_seconds": meta.get(f"elapsed_seconds_{scope}"),
+            "collected_nodeids_count": 0,
+            "sum_measured_duration_s": 0.0,
+            "valid_duration_reports": 0,
+            "missing_duration_reports": 0,
+            "missing_duration_provenance": {
+                "absent_key_reports": 0,
+                "null_value_reports": 0,
+                "invalid_value_reports": 0,
+            },
+            "invalid_duration_reports": 0,
+            "subtest_reports_excluded": 0,
+            "shard_files_complete": False,
+            "weights_complete": False,
+            "coverage_status": "partial_sample",
+            "coverage": _empty_coverage(),
+            "files": {},
+        }
 
     collected_files, collected_nodeids_count = _load_collected_files(folder, scope)
 
@@ -313,24 +486,21 @@ def extract_shard_file_durations(
         subtest_outcomes_by_file=subtest_outcomes_by_file,
     )
 
-    shard_idx = meta.get("shard_index")
-    shard_cnt = meta.get("shard_count")
-    wf = meta.get("workflow")
-    computed_label = shard_label or (
-        f"{wf or 'shard'}-py{py_minor}-{shard_idx}" if shard_idx is not None else folder.name
-    )
-
-    weights_complete = bool(
+    shard_files_complete = bool(
         coverage["collected_files_count"] > 0
         and coverage["measured_files_count"] == coverage["collected_files_count"]
         and missing_duration_reports == 0
         and invalid_duration_reports == 0
     )
+    single_record_covers_scope = (scope == "mind" and shard_idx == 0) or (scope == "tests" and shard_cnt == 1)
+    weights_complete = bool(shard_files_complete and single_record_covers_scope)
 
     return {
         "schema": SCHEMA_SHARD_DURATIONS,
         "generated_at_utc": _now_utc(),
         "source_kind": "shard_artifact",
+        "artifact_status": "ok",
+        "missing_artifact_files": [],
         "scope": scope,
         "workflow": wf,
         "python_minor": py_minor,
@@ -353,7 +523,9 @@ def extract_shard_file_durations(
         },
         "invalid_duration_reports": invalid_duration_reports,
         "subtest_reports_excluded": subtest_reports_excluded,
+        "shard_files_complete": shard_files_complete,
         "weights_complete": weights_complete,
+        "coverage_status": "usable_weights" if weights_complete else "partial_sample",
         "coverage": coverage,
         "files": files_out,
     }
@@ -362,8 +534,11 @@ def extract_shard_file_durations(
 def merge_python_version_durations(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Merge per-shard duration records into strictly separate per-Python-version tables.
 
-    Never pools or averages durations across Python versions. Preserves explicit
-    missing-duration provenance and fails closed on duplicate files or malformed inputs.
+    Never pools or averages durations across Python versions. Enforces per-version
+    shard coverage (including Mind shard-0 scope), distinguishes partial samples from
+    usable weights, preserves intentional single-shard and standalone plugin runs, and
+    fails closed on duplicate/out-of-range shard indices, conflicting shard counts,
+    duplicate files, or malformed inputs.
     """
     if not records:
         raise ValueError("at least one shard duration record is required")
@@ -377,14 +552,47 @@ def merge_python_version_durations(records: Sequence[Mapping[str, Any]]) -> dict
         if not isinstance(files, Mapping):
             raise ValueError(f"record[{idx}] missing files mapping")
 
+        scope = rec.get("scope", "tests")
+        if scope not in ("tests", "mind"):
+            raise ValueError(f"record[{idx}] has unsupported scope: {scope!r}")
+
+        source_kind = rec.get("source_kind", "shard_artifact")
+        if source_kind not in ("shard_artifact", "pytest_plugin"):
+            raise ValueError(f"record[{idx}] has unsupported source_kind: {source_kind!r}")
+
+        artifact_status = rec.get("artifact_status", "ok")
+        if artifact_status not in ("ok", "missing_reports", "non_applicable_shard"):
+            raise ValueError(f"record[{idx}] has unsupported artifact_status: {artifact_status!r}")
+
+        shard_idx, shard_cnt = _validate_shard_coords(
+            rec.get("shard_index"),
+            rec.get("shard_count"),
+            require_sharded=(source_kind == "shard_artifact"),
+            context=f"record[{idx}] (python {py_minor})",
+        )
+
+        if scope == "mind" and shard_idx is not None and shard_idx != 0:
+            if artifact_status != "non_applicable_shard" or len(files) > 0:
+                raise ValueError(
+                    f"record[{idx}] (python {py_minor}): unexpected mind reports/files on non-zero shard {shard_idx}"
+                )
+
         bucket = by_py.setdefault(
             py_minor,
             {
                 "python_minor": py_minor,
+                "scopes": set(),
                 "pytest_versions": set(),
                 "workflows": set(),
                 "source_shards": [],
                 "shard_counts": set(),
+                "standalone_plugin_records": 0,
+                "sharded_records": 0,
+                "observed_shard_indices": [],
+                "reported_shard_indices": [],
+                "shards_missing_reports": [],
+                "empty_shard_indices": [],
+                "non_applicable_shard_indices": [],
                 "collected_files_count": 0,
                 "executed_files_count": 0,
                 "measured_files_count": 0,
@@ -401,20 +609,51 @@ def merge_python_version_durations(records: Sequence[Mapping[str, Any]]) -> dict
             },
         )
 
+        bucket["scopes"].add(scope)
+        if len(bucket["scopes"]) > 1:
+            raise ValueError(f"conflicting scopes for python {py_minor}: {sorted(bucket['scopes'])}")
+
+        if shard_idx is None:
+            bucket["standalone_plugin_records"] += 1
+        else:
+            bucket["sharded_records"] += 1
+            assert shard_cnt is not None
+            bucket["shard_counts"].add(shard_cnt)
+            if len(bucket["shard_counts"]) > 1:
+                raise ValueError(
+                    f"conflicting shard_count values for python {py_minor}: {sorted(bucket['shard_counts'])}"
+                )
+            if shard_idx in bucket["observed_shard_indices"]:
+                raise ValueError(f"duplicate shard_index {shard_idx} in python {py_minor}")
+            bucket["observed_shard_indices"].append(shard_idx)
+            if artifact_status == "missing_reports":
+                bucket["shards_missing_reports"].append(shard_idx)
+            elif artifact_status == "non_applicable_shard":
+                bucket["non_applicable_shard_indices"].append(shard_idx)
+            else:
+                bucket["reported_shard_indices"].append(shard_idx)
+
+        if bucket["standalone_plugin_records"] > 0 and bucket["sharded_records"] > 0:
+            raise ValueError(f"cannot mix standalone pytest_plugin and sharded records for python {py_minor}")
+        if bucket["standalone_plugin_records"] > 1:
+            raise ValueError(f"multiple unsharded pytest_plugin records for python {py_minor}")
+
         pt_ver = rec.get("pytest_version")
         if isinstance(pt_ver, str) and pt_ver.strip():
             bucket["pytest_versions"].add(pt_ver.strip())
         wf = rec.get("workflow")
         if isinstance(wf, str) and wf.strip():
             bucket["workflows"].add(wf.strip())
-        sc = rec.get("shard_count")
-        if isinstance(sc, int) and not isinstance(sc, bool):
-            bucket["shard_counts"].add(sc)
         bucket["source_shards"].append(str(rec.get("shard_label") or f"record-{idx}"))
+
+        if artifact_status != "ok":
+            continue
 
         cov = rec.get("coverage") or {}
         if isinstance(cov.get("collected_files_count"), int):
             bucket["collected_files_count"] += cov["collected_files_count"]
+            if cov["collected_files_count"] == 0 and shard_idx is not None:
+                bucket["empty_shard_indices"].append(shard_idx)
         if isinstance(cov.get("executed_files_count"), int):
             bucket["executed_files_count"] += cov["executed_files_count"]
         if isinstance(cov.get("partial_missing_duration_files"), list):
@@ -458,8 +697,7 @@ def merge_python_version_durations(records: Sequence[Mapping[str, Any]]) -> dict
     final_by_py: dict[str, Any] = {}
     for py_minor in sorted(by_py):
         b = by_py[py_minor]
-        if len(b["shard_counts"]) > 1:
-            raise ValueError(f"conflicting shard_count values for python {py_minor}: {sorted(b['shard_counts'])}")
+        scope_val = next(iter(b["scopes"]))
         missing_sorted = sorted(set(b["missing_duration_files"]))
         partial_sorted = sorted(set(b["partial_missing_duration_files"]))
         unexec_sorted = sorted(set(b["unexecuted_files"]))
@@ -469,8 +707,69 @@ def merge_python_version_durations(records: Sequence[Mapping[str, Any]]) -> dict
             sum(float(v["duration_s"]) for v in b["files"].values() if v.get("duration_status") == "measured"),
             6,
         )
+
+        incomplete_reasons: list[str] = []
+        if b["standalone_plugin_records"] == 1:
+            shard_coverage: dict[str, Any] = {
+                "mode": "standalone_plugin",
+                "scope": scope_val,
+                "expected_shard_count": None,
+                "expected_shard_indices": None,
+                "observed_shard_indices": [],
+                "reported_shard_indices": [],
+                "missing_shard_indices": [],
+                "shards_missing_reports": [],
+                "non_applicable_shard_indices": [],
+                "complete": True,
+            }
+            shard_complete = True
+        else:
+            expected_count = next(iter(b["shard_counts"]))
+            expected_indices = [0] if scope_val == "mind" else list(range(expected_count))
+            observed_sorted = sorted(b["observed_shard_indices"])
+            reported_sorted = sorted(b["reported_shard_indices"])
+            missing_reports_sorted = sorted(b["shards_missing_reports"])
+            empty_shards_sorted = sorted(b["empty_shard_indices"])
+            non_app_sorted = sorted(b["non_applicable_shard_indices"])
+            missing_indices = sorted(set(expected_indices) - set(observed_sorted))
+            shard_complete = bool(
+                reported_sorted == expected_indices
+                and not missing_indices
+                and not missing_reports_sorted
+                and not empty_shards_sorted
+            )
+            if missing_indices:
+                incomplete_reasons.append(f"missing_shard_indices:{missing_indices}")
+            if missing_reports_sorted:
+                incomplete_reasons.append(f"shards_missing_reports:{missing_reports_sorted}")
+            if empty_shards_sorted:
+                incomplete_reasons.append(f"empty_shard_indices:{empty_shards_sorted}")
+            shard_coverage = {
+                "mode": "single_shard" if expected_count == 1 else ("mind_shard0" if scope_val == "mind" else "sharded"),
+                "scope": scope_val,
+                "expected_shard_count": expected_count,
+                "expected_shard_indices": expected_indices,
+                "observed_shard_indices": observed_sorted,
+                "reported_shard_indices": reported_sorted,
+                "missing_shard_indices": missing_indices,
+                "shards_missing_reports": missing_reports_sorted,
+                "empty_shard_indices": empty_shards_sorted,
+                "non_applicable_shard_indices": non_app_sorted,
+                "complete": shard_complete,
+            }
+
+        if denom == 0:
+            incomplete_reasons.append("empty_collection")
+        if missing_sorted:
+            incomplete_reasons.append(f"missing_duration_files:{len(missing_sorted)}")
+        if b["missing_duration_reports"] > 0:
+            incomplete_reasons.append(f"missing_duration_reports:{b['missing_duration_reports']}")
+        if b["invalid_duration_reports"] > 0:
+            incomplete_reasons.append(f"invalid_duration_reports:{b['invalid_duration_reports']}")
+
         weights_complete = bool(
-            denom > 0
+            shard_complete
+            and denom > 0
             and b["measured_files_count"] == denom
             and len(missing_sorted) == 0
             and b["missing_duration_reports"] == 0
@@ -478,9 +777,11 @@ def merge_python_version_durations(records: Sequence[Mapping[str, Any]]) -> dict
         )
         final_by_py[py_minor] = {
             "python_minor": py_minor,
+            "scope": scope_val,
             "pytest_versions": sorted(b["pytest_versions"]),
             "workflows": sorted(b["workflows"]),
             "source_shards": b["source_shards"],
+            "shard_coverage": shard_coverage,
             "collected_files_count": denom,
             "executed_files_count": b["executed_files_count"],
             "measured_files_count": b["measured_files_count"],
@@ -488,7 +789,9 @@ def merge_python_version_durations(records: Sequence[Mapping[str, Any]]) -> dict
             "missing_duration_files_count": len(missing_sorted),
             "unexecuted_files_count": len(unexec_sorted),
             "coverage_ratio": cov_ratio,
+            "coverage_status": "usable_weights" if weights_complete else "partial_sample",
             "weights_complete": weights_complete,
+            "incomplete_reasons": incomplete_reasons,
             "missing_duration_files": missing_sorted,
             "partial_missing_duration_files": partial_sorted,
             "unexecuted_files": unexec_sorted,
@@ -505,10 +808,12 @@ def merge_python_version_durations(records: Sequence[Mapping[str, Any]]) -> dict
             "files": dict(sorted(b["files"].items())),
         }
 
+    all_usable = bool(final_by_py) and all(v["weights_complete"] for v in final_by_py.values())
     return {
         "schema": SCHEMA_MERGED_DURATIONS,
         "generated_at_utc": _now_utc(),
         "python_versions": sorted(final_by_py),
+        "all_versions_usable_weights": all_usable,
         "by_python_version": final_by_py,
     }
 
@@ -613,6 +918,8 @@ class FileDurationCollector:
             "schema": SCHEMA_SHARD_DURATIONS,
             "generated_at_utc": _now_utc(),
             "source_kind": "pytest_plugin",
+            "artifact_status": "ok",
+            "missing_artifact_files": [],
             "scope": "tests",
             "workflow": None,
             "python_minor": py_minor,
@@ -635,7 +942,9 @@ class FileDurationCollector:
             },
             "invalid_duration_reports": self._invalid_duration_reports,
             "subtest_reports_excluded": self._subtest_reports_excluded,
+            "shard_files_complete": weights_complete,
             "weights_complete": weights_complete,
+            "coverage_status": "usable_weights" if weights_complete else "partial_sample",
             "coverage": coverage,
             "files": files_out,
         }
@@ -669,13 +978,9 @@ def pytest_configure(config: Any) -> None:
         )
 
 
-def _discover_shard_dirs(artifacts_root: Path, scope: str) -> list[Path]:
-    found: list[Path] = []
-    for meta_path in sorted(artifacts_root.rglob("meta.json")):
-        folder = meta_path.parent
-        if (folder / f"{scope}-reports.jsonl").is_file():
-            found.append(folder)
-    return found
+def _discover_shard_dirs(artifacts_root: Path) -> list[Path]:
+    """Discover every shard directory carrying meta.json so artifacts without reports are never silently dropped."""
+    return [meta_path.parent for meta_path in sorted(artifacts_root.rglob("meta.json"))]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -686,21 +991,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_extract.add_argument("--shard-dir", action="append", default=[], help="Explicit shard artifact directory.")
     p_extract.add_argument("--artifacts-root", default=None, help="Root directory containing shard artifact subdirectories.")
     p_extract.add_argument("--scope", choices=("tests", "mind"), default="tests")
+    p_extract.add_argument(
+        "--require-complete",
+        action="store_true",
+        help="Exit non-zero (2) if any Python version is a partial sample rather than complete usable weights.",
+    )
     p_extract.add_argument("--json-out", default=None)
 
     p_merge = sub.add_parser("merge", help="Merge previously extracted shard duration JSON files.")
     p_merge.add_argument("--input", action="append", required=True)
+    p_merge.add_argument(
+        "--require-complete",
+        action="store_true",
+        help="Exit non-zero (2) if any Python version is a partial sample rather than complete usable weights.",
+    )
     p_merge.add_argument("--json-out", default=None)
 
     args = parser.parse_args(argv)
     if args.cmd == "extract-shards":
         dirs = [Path(d) for d in args.shard_dir]
         if args.artifacts_root:
-            dirs.extend(_discover_shard_dirs(Path(args.artifacts_root), args.scope))
+            dirs.extend(_discover_shard_dirs(Path(args.artifacts_root)))
         unique_dirs = sorted({d.resolve() for d in dirs})
         if not unique_dirs:
             raise SystemExit("no shard artifact directories found")
-        shard_records = [extract_shard_file_durations(d, scope=args.scope) for d in unique_dirs]
+        shard_records = [
+            extract_shard_file_durations(d, scope=args.scope, allow_missing_reports=True)
+            for d in unique_dirs
+        ]
         result = merge_python_version_durations(shard_records)
     else:
         records = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.input]
@@ -713,6 +1031,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_path.write_text(out_text, encoding="utf-8")
     else:
         sys.stdout.write(out_text)
+
+    if args.require_complete and not result.get("all_versions_usable_weights"):
+        return 2
     return 0
 
 

@@ -342,6 +342,7 @@ def test_parity_comparator_accepts_duration_bearing_shards_against_legacy_serial
 def test_supported_pytest_version_fixtures_and_explicit_missing_duration_provenance(tmp_path: Path) -> None:
     """Inert fixtures across pytest 7/8, legacy pre-WP-2.1, and pytest 9 preserve explicit provenance."""
     # 1. Pytest 7/8 style fixture (no 'subtest' key on TestReport rows, valid durations).
+    # Single shard of a 2-shard run is shard_files_complete=True, but NOT complete per-version weights.
     s_py7 = tmp_path / "shard_py7"
     s_py7.mkdir()
     (s_py7 / "meta.json").write_text(
@@ -358,7 +359,9 @@ def test_supported_pytest_version_fixtures_and_explicit_missing_duration_provena
         encoding="utf-8",
     )
     rec_py7 = dur.extract_shard_file_durations(s_py7)
-    assert rec_py7["weights_complete"] is True
+    assert rec_py7["shard_files_complete"] is True
+    assert rec_py7["weights_complete"] is False
+    assert rec_py7["coverage_status"] == "partial_sample"
     assert rec_py7["pytest_version"] == "7.4.4"
     assert rec_py7["subtest_reports_excluded"] == 0
     assert rec_py7["files"]["tests/test_old.py"]["duration_status"] == "measured"
@@ -479,10 +482,20 @@ def test_cli_stdlib_only_extract_shards_separates_python_versions_and_fails_clos
     assert merged["by_python_version"]["3.13"]["files"]["tests/test_shared.py"]["duration_s"] == 8.25
     assert all(merged["by_python_version"][v]["weights_complete"] is True for v in ("3.11", "3.12", "3.13"))
 
-    # Duplicate file within one Python version must fail closed.
+    # Duplicate shard_index within one Python version must fail closed.
     rec_311 = dur.extract_shard_file_durations(root / "shard-py3.11-0")
-    with pytest.raises(ValueError, match="duplicate file"):
+    with pytest.raises(ValueError, match="duplicate shard_index"):
         dur.merge_python_version_durations([rec_311, rec_311])
+
+    # Duplicate file across distinct shard indices within one Python version must also fail closed.
+    rec_311_s0 = json.loads(json.dumps(rec_311))
+    rec_311_s0["shard_index"] = 0
+    rec_311_s0["shard_count"] = 2
+    rec_311_s1 = json.loads(json.dumps(rec_311))
+    rec_311_s1["shard_index"] = 1
+    rec_311_s1["shard_count"] = 2
+    with pytest.raises(ValueError, match="duplicate file"):
+        dur.merge_python_version_durations([rec_311_s0, rec_311_s1])
 
     # Non-None duration_s on non-measured file must fail closed.
     bad = json.loads(json.dumps(rec_311))
@@ -530,3 +543,355 @@ def test_standalone_plugin_portable_with_nested_basetemp_and_maxfail_provenance(
     assert data["files"]["test_01_fail.py"]["duration_status"] == "measured"
     assert data["files"]["test_02_unrun.py"]["duration_status"] == "unexecuted"
     assert data["files"]["test_02_unrun.py"]["duration_s"] is None
+
+    # Intentional complete standalone plugin session remains usable_weights when all collected files are measured.
+    ok_suite = tmp_path / "suite_ok"
+    ok_suite.mkdir()
+    (ok_suite / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (ok_suite / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    ok_json = tmp_path / "plugin_ok.json"
+    ok_bt = tmp_path / "bt_ok"
+    ok_proc = subprocess.run(
+        [
+            sys.executable, "-m", "pytest",
+            "-c", str(ok_suite / "pytest.ini"),
+            "--rootdir", str(ok_suite),
+            "-o", f"cache_dir={ok_bt / 'cache'}",
+            "-p", "ci_shard_durations",
+            f"--wd-durations-out={ok_json}",
+            "--wd-durations-shard-label=standalone-ok",
+            "-q", "--basetemp", str(ok_bt),
+            str(ok_suite),
+        ],
+        cwd=ok_suite,
+        env=_clean_env(ROOT / "tools"),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert ok_proc.returncode == 0
+    ok_rec = json.loads(ok_json.read_text(encoding="utf-8"))
+    assert ok_rec["weights_complete"] is True
+    assert ok_rec["coverage_status"] == "usable_weights"
+    merged_plugin = dur.merge_python_version_durations([ok_rec])
+    assert merged_plugin["all_versions_usable_weights"] is True
+    py_key = ok_rec["python_minor"]
+    assert merged_plugin["by_python_version"][py_key]["shard_coverage"]["mode"] == "standalone_plugin"
+    assert merged_plugin["by_python_version"][py_key]["coverage_status"] == "usable_weights"
+    assert merged_plugin["by_python_version"][py_key]["weights_complete"] is True
+
+
+def _write_synthetic_shard(
+    folder: Path,
+    *,
+    python_version: str = "3.11",
+    shard_index: int = 0,
+    shard_count: int = 4,
+    workflow: str = "ci",
+    files: list[tuple[str, float]] | None = None,
+    write_tests_reports: bool = True,
+    write_tests_collected: bool = True,
+    mind_files: list[tuple[str, float]] | None = None,
+    pytest_exit_mind: int | None = None,
+) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "workflow": workflow,
+        "python_version": python_version,
+        "pytest_version": "9.0.3",
+        "report_duration_captured": True,
+        "shard_index": shard_index,
+        "shard_count": shard_count,
+        "pytest_exit_tests": 0,
+        "pytest_exit_mind": pytest_exit_mind,
+    }
+    (folder / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    if files is not None:
+        nodeids = [f"{fpath}::test_case" for fpath, _ in files]
+        if write_tests_collected:
+            (folder / "tests-collected.json").write_text(json.dumps(nodeids), encoding="utf-8")
+        if write_tests_reports:
+            lines = []
+            for fpath, total_s in files:
+                part = round(total_s / 3.0, 6)
+                for phase in ("setup", "call", "teardown"):
+                    lines.append(
+                        json.dumps({
+                            "nodeid": f"{fpath}::test_case",
+                            "when": phase,
+                            "outcome": "passed",
+                            "subtest": False,
+                            "duration": part,
+                        })
+                    )
+            (folder / "tests-reports.jsonl").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    if mind_files is not None:
+        m_nodes = [f"{fpath}::test_mind" for fpath, _ in mind_files]
+        (folder / "mind-collected.json").write_text(json.dumps(m_nodes), encoding="utf-8")
+        m_lines = []
+        for fpath, total_s in mind_files:
+            part = round(total_s / 3.0, 6)
+            for phase in ("setup", "call", "teardown"):
+                m_lines.append(
+                    json.dumps({
+                        "nodeid": f"{fpath}::test_mind",
+                        "when": phase,
+                        "outcome": "passed",
+                        "subtest": False,
+                        "duration": part,
+                    })
+                )
+        (folder / "mind-reports.jsonl").write_text("\n".join(m_lines) + "\n", encoding="utf-8")
+    return folder
+
+
+def test_per_version_shard_coverage_four_shard_positive_control_and_partial_missing_shards(tmp_path: Path) -> None:
+    """Repro of missing shards (1 of 4) is partial_sample; full 4-shard positive control is usable_weights."""
+    # 1. Exact Lead repro: only ci-shard-py3.11-0 out of shard_count=4.
+    partial_root = tmp_path / "partial"
+    _write_synthetic_shard(
+        partial_root / "ci-shard-py3.11-0",
+        python_version="3.11",
+        shard_index=0,
+        shard_count=4,
+        files=[("tests/test_a.py", 0.3)],
+    )
+    partial_out = tmp_path / "partial_result.json"
+    p_default = subprocess.run(
+        [sys.executable, "-I", "-B", str(ROOT / "tools" / "ci_shard_durations.py"),
+         "extract-shards", "--artifacts-root", str(partial_root), "--json-out", str(partial_out)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert p_default.returncode == 0, p_default.stderr
+    partial_data = json.loads(partial_out.read_text(encoding="utf-8"))
+    assert partial_data["all_versions_usable_weights"] is False
+    py311 = partial_data["by_python_version"]["3.11"]
+    assert py311["weights_complete"] is False
+    assert py311["coverage_status"] == "partial_sample"
+    assert py311["shard_coverage"] == {
+        "mode": "sharded",
+        "scope": "tests",
+        "expected_shard_count": 4,
+        "expected_shard_indices": [0, 1, 2, 3],
+        "observed_shard_indices": [0],
+        "reported_shard_indices": [0],
+        "missing_shard_indices": [1, 2, 3],
+        "shards_missing_reports": [],
+        "empty_shard_indices": [],
+        "non_applicable_shard_indices": [],
+        "complete": False,
+    }
+    assert "missing_shard_indices:[1, 2, 3]" in py311["incomplete_reasons"]
+
+    p_strict = subprocess.run(
+        [sys.executable, "-I", "-B", str(ROOT / "tools" / "ci_shard_durations.py"),
+         "extract-shards", "--artifacts-root", str(partial_root), "--require-complete"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert p_strict.returncode == 2
+
+    # 2. Four-shard positive control: shards 0..3 present and complete -> usable_weights.
+    full_root = tmp_path / "full4"
+    for idx in range(4):
+        _write_synthetic_shard(
+            full_root / f"ci-shard-py3.11-{idx}",
+            python_version="3.11",
+            shard_index=idx,
+            shard_count=4,
+            files=[(f"tests/test_s{idx}.py", 0.3 + idx * 0.3)],
+        )
+    full_out = tmp_path / "full_result.json"
+    p_full = subprocess.run(
+        [sys.executable, "-I", "-B", str(ROOT / "tools" / "ci_shard_durations.py"),
+         "extract-shards", "--artifacts-root", str(full_root), "--require-complete", "--json-out", str(full_out)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert p_full.returncode == 0, (p_full.stdout, p_full.stderr)
+    full_data = json.loads(full_out.read_text(encoding="utf-8"))
+    assert full_data["all_versions_usable_weights"] is True
+    py311_full = full_data["by_python_version"]["3.11"]
+    assert py311_full["weights_complete"] is True
+    assert py311_full["coverage_status"] == "usable_weights"
+    assert py311_full["incomplete_reasons"] == []
+    assert py311_full["shard_coverage"]["complete"] is True
+    assert py311_full["shard_coverage"]["reported_shard_indices"] == [0, 1, 2, 3]
+    assert py311_full["shard_coverage"]["missing_shard_indices"] == []
+    assert py311_full["measured_files_count"] == 4
+
+
+def test_shard_coverage_rejects_duplicate_out_of_range_conflicting_and_tracks_missing_reports(tmp_path: Path) -> None:
+    """Duplicate/out-of-range shard indices and conflicting shard_count fail closed; missing reports mark partial."""
+    # 1. Duplicate shard_index even with disjoint files -> fail closed.
+    dup_root = tmp_path / "dup_idx"
+    _write_synthetic_shard(dup_root / "a", shard_index=0, shard_count=4, files=[("tests/test_a.py", 0.3)])
+    _write_synthetic_shard(dup_root / "b", shard_index=0, shard_count=4, files=[("tests/test_b.py", 0.3)])
+    recs = [dur.extract_shard_file_durations(dup_root / "a"), dur.extract_shard_file_durations(dup_root / "b")]
+    with pytest.raises(ValueError, match="duplicate shard_index"):
+        dur.merge_python_version_durations(recs)
+
+    # 2. Out-of-range shard_index and invalid shard_count -> fail closed.
+    for bad_name, bad_idx, bad_cnt in (
+        ("neg", -1, 4),
+        ("oob", 4, 4),
+        ("zero_cnt", 0, 0),
+    ):
+        d = _write_synthetic_shard(
+            tmp_path / f"bad_{bad_name}",
+            shard_index=bad_idx,
+            shard_count=bad_cnt,
+            files=[("tests/test_x.py", 0.3)],
+        )
+        with pytest.raises(ValueError, match="shard_index|shard_count"):
+            dur.extract_shard_file_durations(d)
+
+    # Missing shard_index in shard meta.json -> fail closed.
+    d_missing_idx = tmp_path / "missing_idx"
+    d_missing_idx.mkdir()
+    (d_missing_idx / "meta.json").write_text(json.dumps({"workflow": "ci", "python_version": "3.11", "shard_count": 4}), encoding="utf-8")
+    (d_missing_idx / "tests-collected.json").write_text(json.dumps(["tests/t.py::test_1"]), encoding="utf-8")
+    (d_missing_idx / "tests-reports.jsonl").write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="shard_index"):
+        dur.extract_shard_file_durations(d_missing_idx)
+
+    # 3. Conflicting shard_count across shards of same Python version -> fail closed.
+    conf_root = tmp_path / "conflict_cnt"
+    _write_synthetic_shard(conf_root / "s0", shard_index=0, shard_count=4, files=[("tests/test_a.py", 0.3)])
+    _write_synthetic_shard(conf_root / "s1", shard_index=1, shard_count=2, files=[("tests/test_b.py", 0.3)])
+    conf_recs = [dur.extract_shard_file_durations(conf_root / "s0"), dur.extract_shard_file_durations(conf_root / "s1")]
+    with pytest.raises(ValueError, match="conflicting shard_count"):
+        dur.merge_python_version_durations(conf_recs)
+
+    # 4. Artifact present with meta.json but WITHOUT tests-reports.jsonl is never silently skipped.
+    norep_root = tmp_path / "missing_report"
+    for idx in range(4):
+        _write_synthetic_shard(
+            norep_root / f"ci-shard-py3.11-{idx}",
+            shard_index=idx,
+            shard_count=4,
+            files=[(f"tests/test_{idx}.py", 0.3)],
+            write_tests_reports=(idx != 2),
+        )
+    norep_out = tmp_path / "norep.json"
+    p_norep = subprocess.run(
+        [sys.executable, "-I", "-B", str(ROOT / "tools" / "ci_shard_durations.py"),
+         "extract-shards", "--artifacts-root", str(norep_root), "--json-out", str(norep_out)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert p_norep.returncode == 0, p_norep.stderr
+    norep_data = json.loads(norep_out.read_text(encoding="utf-8"))
+    assert norep_data["all_versions_usable_weights"] is False
+    py311_nr = norep_data["by_python_version"]["3.11"]
+    assert py311_nr["weights_complete"] is False
+    assert py311_nr["coverage_status"] == "partial_sample"
+    assert py311_nr["shard_coverage"]["observed_shard_indices"] == [0, 1, 2, 3]
+    assert py311_nr["shard_coverage"]["reported_shard_indices"] == [0, 1, 3]
+    assert py311_nr["shard_coverage"]["shards_missing_reports"] == [2]
+    assert py311_nr["shard_coverage"]["missing_shard_indices"] == []
+    assert py311_nr["shard_coverage"]["complete"] is False
+    assert "shards_missing_reports:[2]" in py311_nr["incomplete_reasons"]
+
+    p_norep_strict = subprocess.run(
+        [sys.executable, "-I", "-B", str(ROOT / "tools" / "ci_shard_durations.py"),
+         "extract-shards", "--artifacts-root", str(norep_root), "--require-complete"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert p_norep_strict.returncode == 2
+
+
+def test_mind_scope_shard0_coverage_rules_and_unexpected_nonzero_shard_refusal(tmp_path: Path) -> None:
+    """Actual CI Mind scope runs only on shard 0: 4-shard dir with mind on shard 0 is usable_weights."""
+    # 1. Positive control: 4 shards (0..3); only shard 0 has mind-* artifacts, shards 1..3 have tests-* only.
+    mind_ok = tmp_path / "mind_ok"
+    for idx in range(4):
+        _write_synthetic_shard(
+            mind_ok / f"ci-shard-py3.12-{idx}",
+            python_version="3.12",
+            shard_index=idx,
+            shard_count=4,
+            files=[(f"tests/test_{idx}.py", 0.3)],
+            mind_files=[("sandbox/mind/test_join_turn.py", 0.9)] if idx == 0 else None,
+            pytest_exit_mind=0 if idx == 0 else None,
+        )
+    ok_out = tmp_path / "mind_ok.json"
+    p_ok = subprocess.run(
+        [sys.executable, "-I", "-B", str(ROOT / "tools" / "ci_shard_durations.py"),
+         "extract-shards", "--artifacts-root", str(mind_ok), "--scope", "mind", "--require-complete", "--json-out", str(ok_out)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert p_ok.returncode == 0, (p_ok.stdout, p_ok.stderr)
+    ok_data = json.loads(ok_out.read_text(encoding="utf-8"))
+    assert ok_data["all_versions_usable_weights"] is True
+    py312 = ok_data["by_python_version"]["3.12"]
+    assert py312["weights_complete"] is True
+    assert py312["coverage_status"] == "usable_weights"
+    assert py312["shard_coverage"] == {
+        "mode": "mind_shard0",
+        "scope": "mind",
+        "expected_shard_count": 4,
+        "expected_shard_indices": [0],
+        "observed_shard_indices": [0, 1, 2, 3],
+        "reported_shard_indices": [0],
+        "missing_shard_indices": [],
+        "shards_missing_reports": [],
+        "empty_shard_indices": [],
+        "non_applicable_shard_indices": [1, 2, 3],
+        "complete": True,
+    }
+    assert py312["files"]["sandbox/mind/test_join_turn.py"]["duration_s"] == pytest.approx(0.9)
+
+    # 2. Missing shard 0 (only shards 1..3 present) -> partial_sample, missing_shard_indices=[0].
+    mind_no0 = tmp_path / "mind_no0"
+    for idx in (1, 2, 3):
+        _write_synthetic_shard(
+            mind_no0 / f"ci-shard-py3.12-{idx}",
+            python_version="3.12",
+            shard_index=idx,
+            shard_count=4,
+            files=[(f"tests/test_{idx}.py", 0.3)],
+        )
+    no0_out = tmp_path / "mind_no0.json"
+    p_no0 = subprocess.run(
+        [sys.executable, "-I", "-B", str(ROOT / "tools" / "ci_shard_durations.py"),
+         "extract-shards", "--artifacts-root", str(mind_no0), "--scope", "mind", "--json-out", str(no0_out)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert p_no0.returncode == 0, p_no0.stderr
+    no0_data = json.loads(no0_out.read_text(encoding="utf-8"))
+    assert no0_data["all_versions_usable_weights"] is False
+    assert no0_data["by_python_version"]["3.12"]["weights_complete"] is False
+    assert no0_data["by_python_version"]["3.12"]["shard_coverage"]["missing_shard_indices"] == [0]
+
+    # 3. Shard 0 present WITHOUT mind-reports.jsonl -> shards_missing_reports=[0], partial_sample.
+    mind_s0_norep = tmp_path / "mind_s0_norep"
+    _write_synthetic_shard(
+        mind_s0_norep / "ci-shard-py3.12-0",
+        python_version="3.12",
+        shard_index=0,
+        shard_count=4,
+        files=[("tests/test_0.py", 0.3)],
+    )
+    s0_out = tmp_path / "mind_s0_norep.json"
+    p_s0 = subprocess.run(
+        [sys.executable, "-I", "-B", str(ROOT / "tools" / "ci_shard_durations.py"),
+         "extract-shards", "--artifacts-root", str(mind_s0_norep), "--scope", "mind", "--json-out", str(s0_out)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert p_s0.returncode == 0, p_s0.stderr
+    s0_data = json.loads(s0_out.read_text(encoding="utf-8"))
+    assert s0_data["by_python_version"]["3.12"]["weights_complete"] is False
+    assert s0_data["by_python_version"]["3.12"]["shard_coverage"]["shards_missing_reports"] == [0]
+
+    # 4. Unexpected Mind artifact on non-zero shard -> fail closed (ValueError / non-zero CLI exit).
+    mind_dup = tmp_path / "mind_dup"
+    _write_synthetic_shard(
+        mind_dup / "ci-shard-py3.12-2",
+        python_version="3.12",
+        shard_index=2,
+        shard_count=4,
+        files=[("tests/test_2.py", 0.3)],
+        mind_files=[("sandbox/mind/test_join_turn.py", 0.9)],
+        pytest_exit_mind=0,
+    )
+    with pytest.raises(ValueError, match="unexpected mind artifact"):
+        dur.extract_shard_file_durations(mind_dup / "ci-shard-py3.12-2", scope="mind", allow_missing_reports=True)
+

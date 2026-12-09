@@ -2,11 +2,18 @@
 # SPDX-License-Identifier: BUSL-1.1
 """Offline, read-only Rule 9a / 14d carry-forward eligibility measurement probe (WP-3 B).
 
-This tool is strictly read-only and non-enforcing: it NEVER mutates Git refs,
-NEVER pushes, NEVER writes bridge events, and NEVER grants, renews, or affects
-merge approvals. It measures whether an observed PR head drift
-``(old_base, old_head) -> (new_base, new_head)`` satisfies the strict mechanical
-preconditions of CLAUDE.md Rule 9a / 14d carry-forward eligibility.
+This tool is read-only and non-enforcing. It NEVER writes Git refs or objects
+to the target repository, NEVER pushes, NEVER writes bridge events, and NEVER
+grants, renews, or affects merge approvals. It measures whether an observed PR
+head drift ``(old_base, old_head) -> (new_base, new_head)`` would let the
+build/RCO content approvals recorded at ``old_head`` carry forward under
+CLAUDE.md Rule 14d. The live gate stays exact-head (Rule 9a); this probe only
+measures.
+
+``verdict`` is the Rule 14d content-approval verdict. It never covers the
+operator signature (never carries; every new (a)-class head needs a fresh one,
+reported as ``fresh_operator_signature_required``), CI (never carries) or a
+veto (never lapses).
 
 Supported refresh topologies (only these two can classify as ``eligible``):
 1. ``update_branch_merge``: ``new_head`` is a 2-parent merge commit whose exact
@@ -32,10 +39,13 @@ Equivalence invariants required for overall ``eligible``:
     and the UNIQUE merge base of ``(old_head, new_base)``; ``old_head`` does not
     already contain ``new_base``; ``old_head != new_head``; PR delta is non-empty.
   - Conflict-free replay: ``git merge-tree --write-tree --merge-base=old_base
-    new_base old_head`` runs against an ephemeral temporary ``GIT_OBJECT_DIRECTORY``
-    (with the target repo's objects attached read-only via
-    ``GIT_ALTERNATE_OBJECT_DIRECTORIES`` so the target object store is NEVER
-    mutated even on conflict), exits 0, AND its tree equals ``new_head^{tree}``.
+    new_base old_head`` runs with an ephemeral temporary ``GIT_OBJECT_DIRECTORY``
+    and the target repo's objects attached via ``GIT_ALTERNATE_OBJECT_DIRECTORIES``,
+    so no new object or ref is ever written to the target store, even on
+    conflict. When merge-tree re-creates an object the target already holds, git
+    may refresh the modification time of that existing pack or loose object
+    (metadata only: object set, contents and refs stay unchanged). The replay
+    must exit 0 AND its tree must equal ``new_head^{tree}``.
   - Disjoint scope: zero case-folded / Win32-normalized path overlap between
     ``old_base..old_head`` and ``old_base..new_base``, and zero Win32 case
     collisions in ``new_head^{tree}``.
@@ -43,17 +53,38 @@ Equivalence invariants required for overall ``eligible``:
     match, ``git patch-id --stable`` matches, and raw canonical diff bytes SHA-256
     (with fixed diff options recorded in the receipt) match between
     ``old_base..old_head`` and ``new_base..new_head``.
-- **Rule 14d policy eligibility** (``policy_verdict == "eligible"``):
-  - Explicit ``pr_class`` in ``("a", "b", "mind", "allowlist")``; ``"a"`` always
-    yields ``rejected`` (operator signature never carries); missing or invalid
-    ``pr_class`` fails closed to ``unknown``.
+- **Main anchor** (``main_anchor_verdict == "eligible"``): the probe resolves
+  main itself from ``main_ref`` (default ``refs/remotes/origin/main``); an
+  optional ``main_tip`` pin must lie on that ref's first-parent chain. The
+  recorded base and ``new_base`` must both lie on the anchor's first-parent
+  chain, and ``new_base`` must be the unique merge base of the anchor and
+  ``new_head``. A caller-supplied ``new_base`` is therefore never trusted: a
+  head that merged a side branch copying main's content is refused. An
+  unresolvable or invalid anchor fails closed to ``unknown``.
+- **Recorded approvals** (``approval_verdict`` and per-entry ``approvals``):
+  ``approvals`` lists the approval events at ``old_head`` as
+  ``{"approval_id", "agent", "kind", "head", "recorded_base"}``. A ``build`` or
+  ``rco`` approval can carry only if its ``head`` is ``old_head`` and its
+  ``recorded_base`` is the full object name of ``old_base``: the base recorded in
+  the approval event at review time, never derived later. An approval without
+  a recorded base does not carry. A missing ``approvals`` field fails closed to
+  ``unknown``; an empty list (nothing approved at ``old_head``) is ``rejected``.
+  ``operator_signature`` entries never carry and are reported separately in
+  ``operator_signature_entries``; they never decide the content verdict.
+- **Rule 14d policy evidence** (``policy_verdict == "eligible"``):
+  - Explicit ``pr_class`` in ``("a", "b", "mind", "allowlist")``. Class ``"a"``
+    does not refuse content approvals; it sets
+    ``fresh_operator_signature_required``. Missing or invalid ``pr_class``
+    fails closed to ``unknown``.
   - Explicit boolean ``has_unretracted_veto``; ``True`` always yields ``rejected``
     (veto never lapses); missing or non-boolean value fails closed to ``unknown``.
   - Constant Rule 14d invariants: CI never carries, operator signatures never
     carry, and unretracted vetoes never lapse.
-- **Combined verdict** (``verdict``): ``rejected`` if either axis is ``rejected``;
-  ``eligible`` ONLY when BOTH ``git_mechanical_verdict`` AND ``policy_verdict``
-  are ``eligible``; otherwise ``unknown``.
+- **Combined verdict** (``verdict``): Kleene AND over the Git, main-anchor,
+  policy and approval-set axes: ``rejected`` if any axis is ``rejected``;
+  ``eligible`` ONLY when all four are ``eligible``; otherwise ``unknown``. Each
+  approval entry gets its own ``verdict`` (shared axes AND its own checks), so
+  per-approval denominators are measurable.
 """
 from __future__ import annotations
 
@@ -70,11 +101,14 @@ import sys
 import tempfile
 from typing import Any, Mapping, Sequence
 
-SCHEMA_CASE = "wd.rule9a-carry-forward-case.v1"
-SCHEMA_REPORT = "wd.rule9a-carry-forward-measurement.v1"
+SCHEMA_CASE = "wd.rule9a-carry-forward-case.v2"
+SCHEMA_REPORT = "wd.rule9a-carry-forward-measurement.v2"
 SUPPORTED_TOPOLOGIES = ("update_branch_merge", "linear_rebase")
 VALID_PR_CLASSES = ("a", "b", "mind", "allowlist")
-CARRY_ELIGIBLE_PR_CLASSES = frozenset({"b", "mind", "allowlist"})
+DEFAULT_MAIN_REF = "refs/remotes/origin/main"
+CONTENT_APPROVAL_KINDS = ("build", "rco")
+OPERATOR_SIGNATURE_KIND = "operator_signature"
+OBJECT_STORE_EFFECT = "no_new_objects_or_refs; existing pack or loose object mtime may be refreshed"
 
 _OBJECT_NAME = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _RAW_META = re.compile(r"^:(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) ([A-Z])$")
@@ -317,7 +351,11 @@ def _check_repo_integrity(repo: str | Path) -> list[str]:
 
 
 def _evaluate_policy(case: Mapping[str, Any]) -> tuple[str, list[str], Any, Any]:
-    """Fail-closed Rule 14d policy evaluation for pr_class and has_unretracted_veto."""
+    """Fail-closed Rule 14d policy evaluation for pr_class and has_unretracted_veto.
+
+    The class only decides whether a fresh operator signature is required; it
+    never refuses build/RCO content approvals.
+    """
     policy_rejects: list[str] = []
     policy_unknowns: list[str] = []
 
@@ -333,10 +371,9 @@ def _evaluate_policy(case: Mapping[str, Any]) -> tuple[str, list[str], Any, Any]
         if not stripped:
             policy_unknowns.append("missing_policy_evidence:pr_class")
             norm_class = None
-        elif stripped == "a":
-            norm_class = "a"
-            policy_rejects.append("a_class_operator_signature_never_carries")
-        elif stripped in CARRY_ELIGIBLE_PR_CLASSES:
+        elif stripped in VALID_PR_CLASSES:
+            # Rule 14d: class (a) keeps its content approvals; only the operator
+            # signature never carries (see fresh_operator_signature_required).
             norm_class = stripped
         else:
             policy_unknowns.append("invalid_policy_evidence:pr_class")
@@ -361,13 +398,154 @@ def _evaluate_policy(case: Mapping[str, Any]) -> tuple[str, list[str], Any, Any]
     return "eligible", [], norm_class, norm_veto
 
 
-def _combine_verdicts(git_verdict: str, policy_verdict: str) -> str:
+def _combine_verdicts(*verdicts: str) -> str:
     """Kleene strong three-valued AND over {eligible, unknown, rejected}."""
-    if git_verdict == "rejected" or policy_verdict == "rejected":
+    if any(v == "rejected" for v in verdicts):
         return "rejected"
-    if git_verdict == "eligible" and policy_verdict == "eligible":
+    if verdicts and all(v == "eligible" for v in verdicts):
         return "eligible"
     return "unknown"
+
+
+def _first_parent_chain(repo: str | Path, tip: str) -> set[str] | None:
+    rc, out, _ = _git(repo, ["rev-list", "--first-parent", tip])
+    if rc != 0:
+        return None
+    return {line.strip() for line in _text(out).splitlines() if line.strip()}
+
+
+def _evaluate_main_anchor(
+    repo: str | Path,
+    case: Mapping[str, Any],
+    old_base: str,
+    new_base: str,
+    new_head: str,
+) -> tuple[str, list[str], dict[str, Any]]:
+    """Anchor the recorded base and new base to main, resolved by the probe itself."""
+    info: dict[str, Any] = {"main_ref": None, "main_ref_tip": None, "main_tip": None}
+    raw_ref = case.get("main_ref")
+    if raw_ref is None:
+        raw_ref = DEFAULT_MAIN_REF
+    if (
+        not isinstance(raw_ref, str)
+        or not raw_ref.startswith("refs/")
+        or ".." in raw_ref
+        or any(ch.isspace() for ch in raw_ref)
+    ):
+        return "unknown", ["invalid_main_ref"], info
+    info["main_ref"] = raw_ref
+    ref_tip = _resolve_commit(repo, raw_ref)
+    if ref_tip is None:
+        return "unknown", ["main_ref_unresolvable"], info
+    info["main_ref_tip"] = ref_tip
+    ref_chain = _first_parent_chain(repo, ref_tip)
+    if ref_chain is None:
+        return "unknown", ["git_failed"], info
+
+    anchor, chain = ref_tip, ref_chain
+    pin = case.get("main_tip")
+    if pin is not None:
+        if not isinstance(pin, str) or not _OBJECT_NAME.match(pin):
+            return "unknown", ["invalid_commit_sha:main_tip"], info
+        pinned = _resolve_commit(repo, pin)
+        if pinned is None:
+            return "unknown", ["unresolvable_commit:main_tip"], info
+        info["main_tip"] = pinned
+        if pinned not in ref_chain:
+            return "rejected", ["main_tip_not_on_main_first_parent"], info
+        pinned_chain = _first_parent_chain(repo, pinned)
+        if pinned_chain is None:
+            return "unknown", ["git_failed"], info
+        anchor, chain = pinned, pinned_chain
+    info["main_tip"] = anchor
+
+    rejects: list[str] = []
+    if old_base not in chain:
+        rejects.append("recorded_base_not_on_main_first_parent")
+    if new_base not in chain:
+        rejects.append("new_base_not_on_main_first_parent")
+    bases = _merge_bases(repo, anchor, new_head)
+    if bases is None:
+        return ("rejected", rejects, info) if rejects else ("unknown", ["git_failed"], info)
+    if len(bases) > 1:
+        return ("rejected", rejects, info) if rejects else ("unknown", ["ambiguous_main_merge_base"], info)
+    if bases != [new_base]:
+        rejects.append("new_base_not_main_merge_base_of_new_head")
+    if rejects:
+        return "rejected", rejects, info
+    return "eligible", [], info
+
+
+def _evaluate_approvals(
+    case: Mapping[str, Any],
+    old_head: str | None,
+    old_base: str | None,
+) -> tuple[str, list[str], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Per-approval Rule 14d checks: bound to old_head with a recorded full base equal to old_base."""
+    if case.get("approvals") is None:
+        return "unknown", ["missing_approval_evidence"], [], []
+    raw = case.get("approvals")
+    if not isinstance(raw, list):
+        return "unknown", ["invalid_approval_evidence"], [], []
+
+    content: list[dict[str, Any]] = []
+    signatures: list[dict[str, Any]] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            content.append({
+                "index": index, "approval_id": None, "agent": None, "kind": None,
+                "head": None, "recorded_base": None,
+                "check_verdict": "unknown", "check_reasons": ["invalid_approval_entry"],
+            })
+            continue
+        entry: dict[str, Any] = {
+            "index": index,
+            "approval_id": item.get("approval_id"),
+            "agent": item.get("agent"),
+            "kind": item.get("kind"),
+            "head": item.get("head"),
+            "recorded_base": item.get("recorded_base"),
+        }
+        kind = item.get("kind")
+        if kind == OPERATOR_SIGNATURE_KIND:
+            entry.update({"verdict": "rejected", "reasons": ["operator_signature_never_carries"]})
+            signatures.append(entry)
+            continue
+        if kind not in CONTENT_APPROVAL_KINDS:
+            entry.update({"check_verdict": "unknown", "check_reasons": ["invalid_approval_kind"]})
+            content.append(entry)
+            continue
+
+        rejects: list[str] = []
+        unknowns: list[str] = []
+        head = item.get("head")
+        if not isinstance(head, str) or not head.strip():
+            unknowns.append("approval_head_missing")
+        elif not _OBJECT_NAME.match(head):
+            unknowns.append("approval_head_not_full_object_name")
+        elif old_head is None:
+            unknowns.append("old_head_unresolved")
+        elif head != old_head:
+            rejects.append("approval_head_not_old_head")
+
+        base = item.get("recorded_base")
+        if base is None or (isinstance(base, str) and not base.strip()):
+            rejects.append("approval_without_recorded_base")
+        elif not isinstance(base, str) or not _OBJECT_NAME.match(base):
+            rejects.append("recorded_base_not_full_object_name")
+        elif old_base is None:
+            unknowns.append("old_base_unresolved")
+        elif base != old_base:
+            rejects.append("recorded_base_differs_from_old_base")
+
+        verdict = "rejected" if rejects else ("unknown" if unknowns else "eligible")
+        entry.update({"check_verdict": verdict, "check_reasons": [*rejects, *unknowns]})
+        content.append(entry)
+
+    if not content:
+        return "rejected", ["no_content_approval_at_old_head"], content, signatures
+    reasons = list(dict.fromkeys(r for e in content for r in e["check_reasons"]))
+    return _combine_verdicts(*(e["check_verdict"] for e in content)), reasons, content, signatures
 
 
 def evaluate_carry_forward_case(
@@ -376,10 +554,12 @@ def evaluate_carry_forward_case(
 ) -> dict[str, Any]:
     """Evaluate one head-drift case offline (read-only, zero enforcement).
 
-    Separates purely Git mechanical eligibility (``git_mechanical_verdict``)
-    from Rule 14d policy evidence (``policy_verdict``) and combines them into
-    ``verdict`` in ``{"eligible", "rejected", "unknown"}``. Missing or invalid
-    policy evidence fails closed to ``unknown`` (never ``eligible``).
+    Separates Git mechanical eligibility (``git_mechanical_verdict``), the main
+    anchor (``main_anchor_verdict``), Rule 14d policy evidence (``policy_verdict``)
+    and the recorded approvals (``approval_verdict``), and combines them into the
+    content-approval ``verdict`` in ``{"eligible", "rejected", "unknown"}``.
+    Missing or invalid evidence fails closed to ``unknown`` or ``rejected``,
+    never ``eligible``.
     """
     case_id = str(case.get("case_id") or case.get("pr") or "unnamed")
     old_head_in = case.get("old_head")
@@ -399,17 +579,30 @@ def evaluate_carry_forward_case(
         "case_id": case_id,
         "offline_read_only": True,
         "merge_tree_odb_isolated": True,
+        "object_store_effect": OBJECT_STORE_EFFECT,
         "enforcement": False,
         "affects_approvals": False,
         "ci_carries": False,
         "operator_signature_carries": False,
+        "fresh_operator_signature_required": (
+            True if pr_class_out == "a" else (False if pr_class_out in VALID_PR_CLASSES else None)
+        ),
         "veto_lapses": False,
         "verdict": "unknown",
         "reasons": [],
         "git_mechanical_verdict": "unknown",
         "git_mechanical_reasons": [],
+        "main_anchor_verdict": "unknown",
+        "main_anchor_reasons": ["main_anchor_not_evaluated"],
+        "main_ref": None,
+        "main_ref_tip": None,
+        "main_tip": None,
         "policy_verdict": policy_verdict,
         "policy_reasons": list(policy_reasons),
+        "approval_verdict": "unknown",
+        "approval_reasons": [],
+        "approvals": [],
+        "operator_signature_entries": [],
         "topology": "unknown",
         "old_head": old_head_in,
         "old_base": old_base_in,
@@ -431,12 +624,27 @@ def evaluate_carry_forward_case(
         "churn": churn,
     }
 
+    resolved_bases: dict[str, str | None] = {"old_head": None, "old_base": None}
+
     def finish(git_verdict: str, git_reasons: Sequence[str]) -> dict[str, Any]:
         dedup_git = list(dict.fromkeys(git_reasons))
         receipt["git_mechanical_verdict"] = git_verdict
         receipt["git_mechanical_reasons"] = dedup_git
-        receipt["verdict"] = _combine_verdicts(git_verdict, policy_verdict)
-        receipt["reasons"] = list(dict.fromkeys([*policy_reasons, *dedup_git]))
+        anchor_verdict = receipt["main_anchor_verdict"]
+        anchor_reasons = list(receipt["main_anchor_reasons"])
+        approval_verdict, approval_reasons, content, signatures = _evaluate_approvals(
+            case, resolved_bases["old_head"], resolved_bases["old_base"]
+        )
+        shared = _combine_verdicts(git_verdict, anchor_verdict, policy_verdict)
+        for entry in content:
+            entry["verdict"] = _combine_verdicts(shared, entry["check_verdict"])
+            entry["reasons"] = list(entry["check_reasons"])
+        receipt["approval_verdict"] = approval_verdict
+        receipt["approval_reasons"] = approval_reasons
+        receipt["approvals"] = content
+        receipt["operator_signature_entries"] = signatures
+        receipt["verdict"] = _combine_verdicts(shared, approval_verdict)
+        receipt["reasons"] = list(dict.fromkeys([*policy_reasons, *dedup_git, *anchor_reasons, *approval_reasons]))
         return receipt
 
     # 1. Input completeness & strict full-SHA validation -> unknown if missing/ambiguous.
@@ -490,6 +698,14 @@ def evaluate_carry_forward_case(
     new_head = resolved["new_head"]
     new_base = resolved["new_base"]
     assert old_head and old_base and new_head and new_base
+    resolved_bases["old_head"] = old_head
+    resolved_bases["old_base"] = old_base
+
+    # 3b. Anchor the recorded base and the new base to main (never trust a caller new_base).
+    anchor_verdict, anchor_reasons, anchor_info = _evaluate_main_anchor(repo, case, old_base, new_base, new_head)
+    receipt.update(anchor_info)
+    receipt["main_anchor_verdict"] = anchor_verdict
+    receipt["main_anchor_reasons"] = anchor_reasons
 
     # 4. Base/head ancestry and drift checks.
     if old_head == new_head:
@@ -660,6 +876,17 @@ def measure_carry_forward_cases(
             if r["git_mechanical_verdict"] == "eligible":
                 git_mech_wait += float(wt)
 
+    approval_rows = [a for r in results for a in r["approvals"]]
+    approval_counts = collections.Counter(a["verdict"] for a in approval_rows)
+    approval_reason_counts = collections.Counter(reason for a in approval_rows for reason in a["reasons"])
+    approvals_by_kind: dict[str, dict[str, int]] = {}
+    for a in approval_rows:
+        bucket = approvals_by_kind.setdefault(str(a.get("kind")), {"total": 0, "eligible": 0, "rejected": 0, "unknown": 0})
+        bucket["total"] += 1
+        bucket[a["verdict"]] += 1
+    anchor_counts = collections.Counter(r["main_anchor_verdict"] for r in results)
+    approval_set_counts = collections.Counter(r["approval_verdict"] for r in results)
+
     total = len(results)
     eligible = verdict_counts.get("eligible", 0)
     rejected = verdict_counts.get("rejected", 0)
@@ -671,6 +898,7 @@ def measure_carry_forward_cases(
         "generated_at_utc": _now_utc(),
         "offline_read_only": True,
         "merge_tree_odb_isolated": True,
+        "object_store_effect": OBJECT_STORE_EFFECT,
         "enforcement": False,
         "affects_approvals": False,
         "ci_carries": False,
@@ -699,6 +927,28 @@ def measure_carry_forward_cases(
             "rejected": policy_counts.get("rejected", 0),
             "unknown": policy_counts.get("unknown", 0),
         },
+        "main_anchor_counts": {
+            "total": total,
+            "eligible": anchor_counts.get("eligible", 0),
+            "rejected": anchor_counts.get("rejected", 0),
+            "unknown": anchor_counts.get("unknown", 0),
+        },
+        "approval_set_counts": {
+            "total": total,
+            "eligible": approval_set_counts.get("eligible", 0),
+            "rejected": approval_set_counts.get("rejected", 0),
+            "unknown": approval_set_counts.get("unknown", 0),
+        },
+        "approval_counts": {
+            "total": len(approval_rows),
+            "eligible": approval_counts.get("eligible", 0),
+            "rejected": approval_counts.get("rejected", 0),
+            "unknown": approval_counts.get("unknown", 0),
+        },
+        "approval_counts_by_kind": dict(sorted(approvals_by_kind.items())),
+        "approval_reason_counts": dict(sorted(approval_reason_counts.items())),
+        "operator_signature_entries": sum(len(r["operator_signature_entries"]) for r in results),
+        "fresh_operator_signature_required_cases": sum(1 for r in results if r["fresh_operator_signature_required"] is True),
         "reason_counts": dict(sorted(reason_counts.items())),
         "topology_counts": dict(sorted(topology_counts.items())),
         "frozen_churn_metrics": {
@@ -778,6 +1028,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         const=False,
         help="Explicitly assert no unretracted RCO veto exists.",
     )
+    ev.add_argument(
+        "--main-ref",
+        default=None,
+        help=f"Ref the probe resolves as main (default {DEFAULT_MAIN_REF}).",
+    )
+    ev.add_argument("--main-tip", default=None, help="Optional full SHA pin that must lie on the main ref's first-parent chain.")
+    ev.add_argument(
+        "--approvals-file",
+        type=Path,
+        default=None,
+        help="JSON list of approval events at old_head; omit when unknown (fails closed to unknown).",
+    )
     ev.add_argument("--re-review-events", type=int, default=None)
     ev.add_argument("--re-review-wait-minutes", type=float, default=None)
     ev.add_argument("--json-out", type=Path, default=None)
@@ -789,10 +1051,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "evaluate":
+        approvals = (
+            json.loads(args.approvals_file.read_text(encoding="utf-8")) if args.approvals_file is not None else None
+        )
         payload = evaluate_carry_forward_case(
             args.repo,
             {
                 "case_id": args.case_id,
+                "main_ref": args.main_ref,
+                "main_tip": args.main_tip,
+                "approvals": approvals,
                 "old_head": args.old_head,
                 "old_base": args.old_base,
                 "new_head": args.new_head,

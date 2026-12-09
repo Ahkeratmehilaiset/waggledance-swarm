@@ -15,6 +15,21 @@ import measure_rule9a_carry_forward as probe  # noqa: E402
 _ELIGIBLE_POLICY = {"pr_class": "b", "has_unretracted_veto": False}
 
 
+def _approvals(old_base: str, old_head: str, kind: str = "rco") -> list[dict[str, str]]:
+    return [{
+        "approval_id": f"{kind}-pass-1",
+        "agent": "claude-rco-2" if kind == "rco" else "codex-lead-1",
+        "kind": kind,
+        "head": old_head,
+        "recorded_base": old_base,
+    }]
+
+
+def _anchored(old_base: str, old_head: str, **extra: object) -> dict[str, object]:
+    """Anchor to the fixture's local main and record one approval at old_head with its reviewed base."""
+    return {"main_ref": "refs/heads/main", "approvals": _approvals(old_base, old_head), **extra}
+
+
 def _git_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k.upper() not in probe._REPOSITORY_ENV}
     env.update({
@@ -101,8 +116,15 @@ def test_eligible_update_branch_merge_both_parent_orders_and_linear_rebase(tmp_p
         "old_base": old_base, "old_head": old_head,
         "new_base": new_base, "new_head": merge_head_a,
         "pr_class": "b", "has_unretracted_veto": False,
+        **_anchored(old_base, old_head),
     })
     assert res_a["verdict"] == "eligible", res_a
+    assert res_a["main_anchor_verdict"] == "eligible"
+    assert res_a["main_tip"] == new_base
+    assert res_a["approval_verdict"] == "eligible"
+    assert [a["verdict"] for a in res_a["approvals"]] == ["eligible"]
+    assert res_a["fresh_operator_signature_required"] is False
+    assert res_a["object_store_effect"] == probe.OBJECT_STORE_EFFECT
     assert res_a["git_mechanical_verdict"] == "eligible"
     assert res_a["policy_verdict"] == "eligible"
     assert res_a["topology"] == "update_branch_merge"
@@ -130,6 +152,7 @@ def test_eligible_update_branch_merge_both_parent_orders_and_linear_rebase(tmp_p
         "old_base": old_base, "old_head": old_head,
         "new_base": new_base, "new_head": merge_head_b,
         "pr_class": "mind", "has_unretracted_veto": False,
+        **_anchored(old_base, old_head),
     })
     assert res_b["verdict"] == "eligible", res_b
     assert res_b["topology"] == "update_branch_merge"
@@ -144,6 +167,7 @@ def test_eligible_update_branch_merge_both_parent_orders_and_linear_rebase(tmp_p
         "old_base": old_base, "old_head": old_head,
         "new_base": new_base, "new_head": rebased_head,
         "pr_class": "allowlist", "has_unretracted_veto": False,
+        **_anchored(old_base, old_head),
     })
     assert res_r["verdict"] == "eligible", res_r
     assert res_r["topology"] == "linear_rebase"
@@ -161,6 +185,7 @@ def test_policy_evidence_missing_invalid_reject_and_cli_defaults(tmp_path):
     base_case = {
         "old_base": old_base, "old_head": old_head,
         "new_base": new_base, "new_head": clean_merge,
+        **_anchored(old_base, old_head),
     }
 
     # 1. Missing BOTH class and veto -> Git mechanically eligible, policy unknown, overall unknown.
@@ -211,13 +236,20 @@ def test_policy_evidence_missing_invalid_reject_and_cli_defaults(tmp_path):
         assert r_inv_veto["policy_reasons"] == ["invalid_policy_evidence:has_unretracted_veto"]
         assert r_inv_veto["verdict"] == "unknown"
 
-    # 6. Explicit (a)-class rejects even if veto is missing; explicit veto rejects even if class is missing.
+    # 6. Rule 14d: (a)-class does not refuse content approvals, it requires a fresh operator signature;
+    #    missing veto evidence still fails closed; explicit veto rejects even if class is missing.
     r_a_only = probe.evaluate_carry_forward_case(repo.path, {**base_case, "pr_class": "A"})
     assert r_a_only["git_mechanical_verdict"] == "eligible"
-    assert r_a_only["policy_verdict"] == "rejected"
-    assert r_a_only["verdict"] == "rejected"
-    assert "a_class_operator_signature_never_carries" in r_a_only["policy_reasons"]
-    assert "missing_policy_evidence:has_unretracted_veto" in r_a_only["policy_reasons"]
+    assert r_a_only["policy_verdict"] == "unknown"
+    assert r_a_only["verdict"] == "unknown"
+    assert r_a_only["policy_reasons"] == ["missing_policy_evidence:has_unretracted_veto"]
+    assert r_a_only["pr_class"] == "a"
+    assert r_a_only["fresh_operator_signature_required"] is True
+
+    r_a_clear = probe.evaluate_carry_forward_case(repo.path, {**base_case, "pr_class": "a", "has_unretracted_veto": False})
+    assert r_a_clear["verdict"] == "eligible", r_a_clear
+    assert r_a_clear["fresh_operator_signature_required"] is True
+    assert r_a_clear["operator_signature_carries"] is False
 
     r_veto_only = probe.evaluate_carry_forward_case(repo.path, {**base_case, "has_unretracted_veto": True})
     assert r_veto_only["git_mechanical_verdict"] == "eligible"
@@ -242,13 +274,28 @@ def test_policy_evidence_missing_invalid_reject_and_cli_defaults(tmp_path):
     assert ev_default["pr_class"] is None
 
     # 8. CLI explicit eligible forms (`--no-unretracted-veto` and `--has-unretracted-veto false`).
+    approvals_file = tmp_path / "approvals.json"
+    approvals_file.write_text(json.dumps(_approvals(old_base, old_head)), encoding="utf-8")
+    anchored_cli = [*base_cli, "--main-ref", "refs/heads/main", "--approvals-file", str(approvals_file)]
     out_elig_1 = tmp_path / "cli_elig_1.json"
-    assert probe.main([*base_cli, "--pr-class", "b", "--no-unretracted-veto", "--json-out", str(out_elig_1)]) == 0
+    assert probe.main([*anchored_cli, "--pr-class", "b", "--no-unretracted-veto", "--json-out", str(out_elig_1)]) == 0
     assert json.loads(out_elig_1.read_text(encoding="utf-8"))["verdict"] == "eligible"
 
     out_elig_2 = tmp_path / "cli_elig_2.json"
-    assert probe.main([*base_cli, "--pr-class", "mind", "--has-unretracted-veto", "false", "--json-out", str(out_elig_2)]) == 0
+    assert probe.main([*anchored_cli, "--pr-class", "mind", "--has-unretracted-veto", "false", "--json-out", str(out_elig_2)]) == 0
     assert json.loads(out_elig_2.read_text(encoding="utf-8"))["verdict"] == "eligible"
+
+    # Without approval evidence or a resolvable main ref the CLI stays unknown even with full policy evidence.
+    out_no_appr = tmp_path / "cli_no_approvals.json"
+    assert probe.main([*base_cli, "--main-ref", "refs/heads/main", "--pr-class", "b", "--no-unretracted-veto", "--json-out", str(out_no_appr)]) == 0
+    ev_no_appr = json.loads(out_no_appr.read_text(encoding="utf-8"))
+    assert ev_no_appr["verdict"] == "unknown"
+    assert ev_no_appr["approval_reasons"] == ["missing_approval_evidence"]
+    out_no_main = tmp_path / "cli_no_main.json"
+    assert probe.main([*base_cli, "--approvals-file", str(approvals_file), "--pr-class", "b", "--no-unretracted-veto", "--json-out", str(out_no_main)]) == 0
+    ev_no_main = json.loads(out_no_main.read_text(encoding="utf-8"))
+    assert ev_no_main["verdict"] == "unknown"
+    assert ev_no_main["main_anchor_reasons"] == ["main_ref_unresolvable"]
 
     # 9. CLI explicit rejection (bare `--has-unretracted-veto` before another flag, and `--pr-class a`).
     out_veto_cli = tmp_path / "cli_veto.json"
@@ -259,8 +306,11 @@ def test_policy_evidence_missing_invalid_reject_and_cli_defaults(tmp_path):
     assert "unretracted_veto_present" in ev_veto_cli["policy_reasons"]
 
     out_a_cli = tmp_path / "cli_a.json"
-    assert probe.main([*base_cli, "--pr-class", "a", "--no-unretracted-veto", "--json-out", str(out_a_cli)]) == 0
-    assert json.loads(out_a_cli.read_text(encoding="utf-8"))["verdict"] == "rejected"
+    assert probe.main([*anchored_cli, "--pr-class", "a", "--no-unretracted-veto", "--json-out", str(out_a_cli)]) == 0
+    ev_a_cli = json.loads(out_a_cli.read_text(encoding="utf-8"))
+    assert ev_a_cli["verdict"] == "eligible"
+    assert ev_a_cli["fresh_operator_signature_required"] is True
+    assert ev_a_cli["operator_signature_carries"] is False
 
     # 10. CLI invalid policy inputs -> unknown with invalid_policy_evidence reasons.
     out_inv_cli = tmp_path / "cli_inv.json"
@@ -705,24 +755,47 @@ def test_batch_cli_measure_separates_git_mechanical_and_policy_counts_and_preser
             "new_base": new_base, "new_head": clean_merge,
             "pr_class": "b", "has_unretracted_veto": False,
             "re_review_events": 2, "re_review_wait_minutes": 18.5,
+            **_anchored(old_base, old_head),
         },
         {
             # Mechanically eligible, but missing policy evidence -> overall unknown, git_mechanical eligible!
             "case_id": "pr-2-missing-policy", "old_base": old_base, "old_head": old_head,
             "new_base": new_base, "new_head": rebased_head,
             "re_review_events": 2, "re_review_wait_minutes": 11.5,
+            **_anchored(old_base, old_head),
         },
         {
+            # (a)-class: content approvals carry, the operator signature listed here never does.
             "case_id": "pr-3-aclass", "old_base": old_base, "old_head": old_head,
             "new_base": new_base, "new_head": clean_merge,
             "pr_class": "a", "has_unretracted_veto": False,
             "re_review_events": 2, "re_review_wait_minutes": 25.0,
+            "main_ref": "refs/heads/main",
+            "approvals": [
+                *_approvals(old_base, old_head),
+                {"approval_id": "op-sign-1", "agent": "operator", "kind": "operator_signature",
+                 "head": old_head, "recorded_base": old_base},
+            ],
         },
         {
             "case_id": "pr-4-missing-base", "old_head": old_head,
             "new_base": new_base, "new_head": clean_merge,
             "pr_class": "b", "has_unretracted_veto": False,
             "re_review_events": 1, "re_review_wait_minutes": 5.0,
+            **_anchored(old_base, old_head),
+        },
+        {
+            # One approval recorded its base, the other did not: only the recorded one can carry.
+            "case_id": "pr-5-one-unrecorded-base", "old_base": old_base, "old_head": old_head,
+            "new_base": new_base, "new_head": clean_merge,
+            "pr_class": "a", "has_unretracted_veto": False,
+            "re_review_events": 2, "re_review_wait_minutes": 10.0,
+            "main_ref": "refs/heads/main",
+            "approvals": [
+                *_approvals(old_base, old_head),
+                {"approval_id": "rco-pass-2", "agent": "claude-rco-1", "kind": "rco",
+                 "head": old_head, "recorded_base": None},
+            ],
         },
     ]), encoding="utf-8")
 
@@ -742,27 +815,182 @@ def test_batch_cli_measure_separates_git_mechanical_and_policy_counts_and_preser
     assert report["valid_pr_classes"] == ["a", "b", "mind", "allowlist"]
     assert report["diff_options"] == list(probe._PATCH_DIFF)
 
-    assert report["counts"] == {"total": 4, "eligible": 1, "rejected": 1, "unknown": 2}
-    assert report["eligibility_rate"] == 0.25
-    assert report["git_mechanical_counts"] == {"total": 4, "eligible": 3, "rejected": 0, "unknown": 1}
-    assert report["git_mechanical_eligibility_rate"] == 0.75
-    assert report["policy_counts"] == {"total": 4, "eligible": 2, "rejected": 1, "unknown": 1}
+    assert report["schema"] == "wd.rule9a-carry-forward-measurement.v2"
+    assert report["counts"] == {"total": 5, "eligible": 2, "rejected": 1, "unknown": 2}
+    assert report["eligibility_rate"] == 0.4
+    assert report["git_mechanical_counts"] == {"total": 5, "eligible": 4, "rejected": 0, "unknown": 1}
+    assert report["git_mechanical_eligibility_rate"] == 0.8
+    assert report["policy_counts"] == {"total": 5, "eligible": 4, "rejected": 0, "unknown": 1}
+    assert report["main_anchor_counts"] == {"total": 5, "eligible": 4, "rejected": 0, "unknown": 1}
+    assert report["approval_set_counts"] == {"total": 5, "eligible": 3, "rejected": 1, "unknown": 1}
+    # Per-approval denominators: 6 build/RCO approvals; the operator signature is counted apart.
+    assert report["approval_counts"] == {"total": 6, "eligible": 3, "rejected": 1, "unknown": 2}
+    assert report["approval_counts_by_kind"] == {"rco": {"total": 6, "eligible": 3, "rejected": 1, "unknown": 2}}
+    assert report["approval_reason_counts"] == {
+        "approval_without_recorded_base": 1,
+        "old_base_unresolved": 1,
+        "old_head_unresolved": 1,
+    }
+    assert report["operator_signature_entries"] == 1
+    assert report["fresh_operator_signature_required_cases"] == 2
     assert report["reason_counts"] == {
-        "a_class_operator_signature_never_carries": 1,
+        "approval_without_recorded_base": 1,
+        "main_anchor_not_evaluated": 1,
         "missing_policy_evidence:has_unretracted_veto": 1,
         "missing_policy_evidence:pr_class": 1,
         "missing_required_field:old_base": 1,
+        "old_base_unresolved": 1,
+        "old_head_unresolved": 1,
     }
+    by_id = {c["case_id"]: c for c in report["cases"]}
+    assert by_id["pr-3-aclass"]["verdict"] == "eligible"
+    assert by_id["pr-3-aclass"]["fresh_operator_signature_required"] is True
+    assert [e["reasons"] for e in by_id["pr-3-aclass"]["operator_signature_entries"]] == [["operator_signature_never_carries"]]
+    assert by_id["pr-5-one-unrecorded-base"]["verdict"] == "rejected"
+    assert [a["verdict"] for a in by_id["pr-5-one-unrecorded-base"]["approvals"]] == ["eligible", "rejected"]
     assert report["frozen_churn_metrics"] == {
-        "cases_with_re_review_events": 4,
-        "total_re_review_events": 7,
-        "eligible_avoidable_re_review_events": 2,
-        "git_mechanical_eligible_re_review_events": 6,
-        "cases_with_re_review_wait_minutes": 4,
-        "total_re_review_wait_minutes": 60.0,
-        "eligible_avoidable_re_review_wait_minutes": 18.5,
-        "git_mechanical_eligible_re_review_wait_minutes": 55.0,
+        "cases_with_re_review_events": 5,
+        "total_re_review_events": 9,
+        "eligible_avoidable_re_review_events": 4,
+        "git_mechanical_eligible_re_review_events": 8,
+        "cases_with_re_review_wait_minutes": 5,
+        "total_re_review_wait_minutes": 70.0,
+        "eligible_avoidable_re_review_wait_minutes": 43.5,
+        "git_mechanical_eligible_re_review_wait_minutes": 65.0,
     }
 
     # Verify zero repo mutation across the entire .git directory (refs, index, objects).
     assert _snapshot_tree_hashes(repo.path / ".git") == snap_before
+
+
+def test_copied_main_side_parent_is_refused_by_the_independent_main_anchor(tmp_path):
+    """Regression: a head merging a side branch that copies main's content was eligible when the caller supplied it as new_base."""
+    repo, old_base, old_head, main_tip = _make_base_and_pr_with_advanced_main(tmp_path)
+    repo.git("checkout", "-b", "copy-of-main", old_base)
+    repo.write("main_only.txt", "main moved forward cleanly\n")
+    side = repo.commit("same content as main, off main")
+    assert repo.git("rev-parse", f"{side}^{{tree}}").stdout.strip() == repo.git("rev-parse", f"{main_tip}^{{tree}}").stdout.strip()
+    repo.git("checkout", "-b", "pr-side-merge", old_head)
+    repo.git("merge", "--no-ff", side, "-m", "merge copied main")
+    new_head = repo.git("rev-parse", "HEAD").stdout.strip()
+    case = {
+        "case_id": "copied-main-side-parent",
+        "old_base": old_base, "old_head": old_head, "new_base": side, "new_head": new_head,
+        **_ELIGIBLE_POLICY, **_anchored(old_base, old_head),
+    }
+
+    res = probe.evaluate_carry_forward_case(repo.path, case)
+    # Relative to the caller's new_base the content looks identical; only the anchor can tell.
+    assert res["git_mechanical_verdict"] == "eligible"
+    assert res["topology"] == "update_branch_merge"
+    assert res["main_anchor_verdict"] == "rejected"
+    assert res["main_anchor_reasons"] == [
+        "new_base_not_on_main_first_parent",
+        "new_base_not_main_merge_base_of_new_head",
+    ]
+    assert res["main_tip"] == main_tip
+    assert res["verdict"] == "rejected"
+    assert [a["verdict"] for a in res["approvals"]] == ["rejected"]
+
+    # Supplying the real main tip as new_base is refused as well (the head never met main).
+    res_main = probe.evaluate_carry_forward_case(repo.path, {**case, "new_base": main_tip})
+    assert res_main["verdict"] == "rejected"
+    assert "new_base_not_main_merge_base_of_new_head" in res_main["main_anchor_reasons"]
+
+
+def test_main_anchor_fails_closed_on_missing_pinned_or_stale_main(tmp_path):
+    repo, old_base, old_head, new_base = _make_base_and_pr_with_advanced_main(tmp_path)
+    repo.git("checkout", "-b", "pr-clean", old_head)
+    repo.git("merge", "--no-ff", new_base, "-m", "clean update")
+    clean_merge = repo.git("rev-parse", "HEAD").stdout.strip()
+    case = {
+        "old_base": old_base, "old_head": old_head, "new_base": new_base, "new_head": clean_merge,
+        **_ELIGIBLE_POLICY, **_anchored(old_base, old_head),
+    }
+    assert probe.evaluate_carry_forward_case(repo.path, case)["verdict"] == "eligible"
+
+    # Default ref (refs/remotes/origin/main) is absent in the fixture -> unknown, never eligible.
+    r_default = probe.evaluate_carry_forward_case(repo.path, {**case, "main_ref": None})
+    assert r_default["main_ref"] == probe.DEFAULT_MAIN_REF
+    assert r_default["main_anchor_reasons"] == ["main_ref_unresolvable"]
+    assert r_default["verdict"] == "unknown"
+    for bad_ref in ("main", "refs/heads/../main", "refs/heads/ma in", 7):
+        r_bad = probe.evaluate_carry_forward_case(repo.path, {**case, "main_ref": bad_ref})
+        assert r_bad["main_anchor_reasons"] == ["invalid_main_ref"], bad_ref
+        assert r_bad["verdict"] == "unknown"
+
+    # A pinned main tip must lie on the main ref's first-parent chain.
+    r_pin_ok = probe.evaluate_carry_forward_case(repo.path, {**case, "main_tip": new_base})
+    assert r_pin_ok["verdict"] == "eligible"
+    r_pin_off = probe.evaluate_carry_forward_case(repo.path, {**case, "main_tip": old_head})
+    assert r_pin_off["main_anchor_reasons"] == ["main_tip_not_on_main_first_parent"]
+    assert r_pin_off["verdict"] == "rejected"
+    r_pin_short = probe.evaluate_carry_forward_case(repo.path, {**case, "main_tip": new_base[:12]})
+    assert r_pin_short["main_anchor_reasons"] == ["invalid_commit_sha:main_tip"]
+    assert r_pin_short["verdict"] == "unknown"
+
+    # Main moves on after the refresh: the anchor still finds the refresh base.
+    repo.git("checkout", "main")
+    repo.write("later.txt", "later main\n")
+    repo.commit("later main")
+    assert probe.evaluate_carry_forward_case(repo.path, case)["verdict"] == "eligible"
+
+    # A pinned anchor older than the refresh base cannot see it on its first-parent chain.
+    r_old_pin = probe.evaluate_carry_forward_case(repo.path, {**case, "main_tip": old_base})
+    assert r_old_pin["verdict"] == "rejected"
+    assert "new_base_not_on_main_first_parent" in r_old_pin["main_anchor_reasons"]
+
+
+def test_recorded_base_per_approval_and_operator_signature_are_kept_apart(tmp_path):
+    repo, old_base, old_head, new_base = _make_base_and_pr_with_advanced_main(tmp_path)
+    repo.git("checkout", "-b", "pr-clean", old_head)
+    repo.git("merge", "--no-ff", new_base, "-m", "clean update")
+    clean_merge = repo.git("rev-parse", "HEAD").stdout.strip()
+    case = {
+        "old_base": old_base, "old_head": old_head, "new_base": new_base, "new_head": clean_merge,
+        "pr_class": "a", "has_unretracted_veto": False, "main_ref": "refs/heads/main",
+    }
+
+    def run(approvals):
+        return probe.evaluate_carry_forward_case(repo.path, {**case, "approvals": approvals})
+
+    good = _approvals(old_base, old_head)[0]
+    assert run(None)["approval_reasons"] == ["missing_approval_evidence"]
+    assert run(None)["verdict"] == "unknown"
+    assert run("rco")["approval_reasons"] == ["invalid_approval_evidence"]
+    assert run([])["approval_reasons"] == ["no_content_approval_at_old_head"]
+    assert run([])["verdict"] == "rejected"
+
+    cases = {
+        "approval_without_recorded_base": ({**good, "recorded_base": None}, "rejected"),
+        "recorded_base_not_full_object_name": ({**good, "recorded_base": old_base[:8]}, "rejected"),
+        "recorded_base_differs_from_old_base": ({**good, "recorded_base": new_base}, "rejected"),
+        "approval_head_not_old_head": ({**good, "head": clean_merge}, "rejected"),
+        "approval_head_missing": ({**good, "head": None}, "unknown"),
+        "approval_head_not_full_object_name": ({**good, "head": old_head.upper()}, "unknown"),
+        "invalid_approval_kind": ({**good, "kind": "operator"}, "unknown"),
+    }
+    for reason, (entry, expected) in cases.items():
+        res = run([entry])
+        assert res["approvals"][0]["reasons"] == [reason], (reason, res["approvals"])
+        assert res["approvals"][0]["verdict"] == expected, reason
+        assert res["verdict"] == expected, reason
+    assert run(["not-a-mapping"])["approvals"][0]["reasons"] == ["invalid_approval_entry"]
+
+    # Build and RCO approvals at the old head with the recorded base carry for an (a)-class PR,
+    # while the operator signature never carries and does not decide the content verdict.
+    signature = {"approval_id": "op-1", "agent": "operator", "kind": "operator_signature",
+                 "head": old_head, "recorded_base": old_base}
+    res = run([good, {**good, "approval_id": "build-1", "kind": "build", "agent": "codex-lead-1"}, signature])
+    assert res["verdict"] == "eligible", res
+    assert [a["kind"] for a in res["approvals"]] == ["rco", "build"]
+    assert [a["verdict"] for a in res["approvals"]] == ["eligible", "eligible"]
+    assert res["operator_signature_entries"][0]["reasons"] == ["operator_signature_never_carries"]
+    assert res["fresh_operator_signature_required"] is True
+    assert res["operator_signature_carries"] is False
+    assert run([signature])["approval_reasons"] == ["no_content_approval_at_old_head"]
+
+    # A veto still refuses every approval.
+    vetoed = probe.evaluate_carry_forward_case(repo.path, {**case, "has_unretracted_veto": True, "approvals": [good]})
+    assert vetoed["verdict"] == "rejected"
+    assert [a["verdict"] for a in vetoed["approvals"]] == ["rejected"]

@@ -540,13 +540,14 @@ def test_gh_api_helpers_decode_utf8_with_cp1252_undefined_byte_under_non_utf8_ho
         "import compare_ci_shard_parity as parity\n"
         "orig_run = subprocess.run\n"
         "payload_map = {\n"
-        "    'repos/o/r/actions/jobs/1/logs': ('2026-12-08T23:12:41Z \\u2081 ok\\n').encode('utf-8'),\n"
+        "    'repos/o/r/actions/jobs/1/logs': ('2026-12-08T23:12:41Z \\x1b[36;1m\\u2081\\x1b[0m ok\\n').encode('utf-8'),\n"
         "    'repos/o/r/actions/runs/1': json.dumps({'name': 'CI \\u2081', 'ok': True}, ensure_ascii=False).encode('utf-8'),\n"
         "}\n"
         "def fake_gh_run(cmd, *args, **kwargs):\n"
         "    assert cmd[:2] == ['gh', 'api'], cmd\n"
         "    assert not kwargs.get('text') and not kwargs.get('universal_newlines'), kwargs\n"
-        "    data = payload_map[cmd[2]]\n"
+        "    endpoint = cmd[-1]\n"
+        "    data = payload_map[endpoint]\n"
         "    emitter = f'import sys; sys.stdout.buffer.write({data!r})'\n"
         "    return orig_run([sys.executable, '-c', emitter], *args, **kwargs)\n"
         "parity.subprocess.run = fake_gh_run\n"
@@ -608,4 +609,90 @@ def test_gh_api_helpers_fail_clearly_on_invalid_utf8_invalid_json_and_errors(mon
     ])
     assert rc == 1
     assert "ERROR: gh api repos/o/r/actions/runs/1 failed (rc=22)" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("cli_mode", ["hosted_gh_2_93_plus", "local_gh_2_92"])
+def test_gh_api_text_covers_both_hosted_escape_flag_and_local_gh_2_92_without_leaking_controls(
+    monkeypatch, capsys, cli_mode
+):
+    """Reproduce run 48245975580/job 148104434410: hosted gh requires --allow-escape-sequences, gh 2.92 rejects it."""
+    log_with_ansi = (
+        "2026-12-09T05:09:37.1000000Z \x1b[36;1mRun actions/checkout@v7\x1b[0m\n"
+        + _sample_checkout_log(MERGE_COMMIT_SHA)
+    ).encode("utf-8")
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, *args, **kwargs):
+        assert not kwargs.get("text") and not kwargs.get("universal_newlines")
+        seen_cmds.append(list(cmd))
+        has_flag = "--allow-escape-sequences" in cmd
+        endpoint = cmd[-1]
+        if endpoint.endswith("/logs"):
+            if cli_mode == "hosted_gh_2_93_plus":
+                if not has_flag:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        stdout=b"",
+                        stderr=b"the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway\n",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout=log_with_ansi, stderr=b"")
+            # local_gh_2_92: rejects --allow-escape-sequences as an unknown flag, succeeds on plain gh api.
+            if has_flag:
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout=b"", stderr=b"unknown flag: --allow-escape-sequences\nUsage:  gh api <endpoint> [flags]\n"
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout=log_with_ansi, stderr=b"")
+        # JSON endpoints must never receive --allow-escape-sequences.
+        assert not has_flag, cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout=b'{"ok": true}', stderr=b"")
+
+    monkeypatch.setattr(parity.subprocess, "run", _fake_run)
+
+    # 1. Job log fetch succeeds across both CLI versions and parses exact checkout SHA cleanly.
+    text = parity._gh_api_text("repos/o/r/actions/jobs/148063971787/logs")
+    sha, probs = parity.parse_checkout_sha_from_log(text)
+    assert sha == MERGE_COMMIT_SHA and probs == []
+    if cli_mode == "hosted_gh_2_93_plus":
+        assert seen_cmds == [["gh", "api", "--allow-escape-sequences", "repos/o/r/actions/jobs/148063971787/logs"]]
+    else:
+        assert seen_cmds == [
+            ["gh", "api", "--allow-escape-sequences", "repos/o/r/actions/jobs/148063971787/logs"],
+            ["gh", "api", "repos/o/r/actions/jobs/148063971787/logs"],
+        ]
+
+    # 2. JSON helper never passes --allow-escape-sequences.
+    assert parity._gh_api_json("repos/o/r/actions/runs/1") == {"ok": True}
+
+    # 3. Strict validation still refuses ANSI/control sequences injected into the checkout SHA line itself.
+    corrupted = (
+        "2026-12-09T05:09:37.9507525Z [command]/usr/bin/git log -1 --format=%H\n"
+        f"2026-12-09T05:09:37.9508910Z \x1b[31m{MERGE_COMMIT_SHA}\x1b[0m\n"
+    )
+    bad_sha, bad_probs = parity.parse_checkout_sha_from_log(corrupted)
+    assert bad_sha is None and bad_probs
+
+    # 4. Raw terminal escapes/controls in gh stderr never reach stdout/stderr when failing closed.
+    def _fail_with_esc(cmd, *args, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout=b"",
+            stderr=b"HTTP 502 \x1b[31m\x1b]0;pwn\x07boom\x1b[0m\x07\n",
+        )
+
+    monkeypatch.setattr(parity.subprocess, "run", _fail_with_esc)
+    rc = parity.main([
+        "verify-provenance",
+        "--repo", "o/r",
+        "--pr-head", PR_HEAD_SHA,
+        "--ci-run-id", "1",
+        "--tests-run-id", "2",
+    ])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "\x1b" not in captured.out and "\x1b" not in captured.err
+    assert "\x07" not in captured.out and "\x07" not in captured.err
+    assert "HTTP 502 boom" in captured.err
+
 

@@ -461,7 +461,11 @@ def test_cli_stdlib_only_extract_shards_separates_python_versions_and_fails_clos
         )
         (d / "tests-collected.json").write_text(json.dumps(["tests/test_shared.py::test_one"]), encoding="utf-8")
         (d / "tests-reports.jsonl").write_text(
-            json.dumps({"nodeid": "tests/test_shared.py::test_one", "when": "call", "outcome": "passed", "subtest": False, "duration": dur_val}) + "\n",
+            "\n".join([
+                json.dumps({"nodeid": "tests/test_shared.py::test_one", "when": "setup", "outcome": "passed", "subtest": False, "duration": 0.0}),
+                json.dumps({"nodeid": "tests/test_shared.py::test_one", "when": "call", "outcome": "passed", "subtest": False, "duration": dur_val}),
+                json.dumps({"nodeid": "tests/test_shared.py::test_one", "when": "teardown", "outcome": "passed", "subtest": False, "duration": 0.0}),
+            ]) + "\n",
             encoding="utf-8",
         )
 
@@ -894,4 +898,196 @@ def test_mind_scope_shard0_coverage_rules_and_unexpected_nonzero_shard_refusal(t
     )
     with pytest.raises(ValueError, match="unexpected mind artifact"):
         dur.extract_shard_file_durations(mind_dup / "ci-shard-py3.12-2", scope="mind", allow_missing_reports=True)
+
+
+def test_partial_nodeids_interrupted_run_and_multiplicity_are_rejected_as_usable_weights(tmp_path: Path) -> None:
+    """Two collected node IDs in one file with only the first executed (exit 2 or exit 0) must be partial_sample."""
+    # 1. Exact Lead counterexample: 2 collected node IDs in tests/test_a.py, only test_a ran, pytest_exit_tests=2.
+    repro_root = tmp_path / "partial_nodeids"
+    s0 = repro_root / "shard-0"
+    s0.mkdir(parents=True)
+    (s0 / "meta.json").write_text(
+        json.dumps({"workflow": "ci", "shard_index": 0, "shard_count": 1, "python_version": "3.11", "pytest_exit_tests": 2}),
+        encoding="utf-8",
+    )
+    (s0 / "tests-collected.json").write_text(
+        json.dumps(["tests/test_a.py::test_a", "tests/test_a.py::test_b"]),
+        encoding="utf-8",
+    )
+    (s0 / "tests-reports.jsonl").write_text(
+        "\n".join([
+            json.dumps({"duration": 0.1, "nodeid": "tests/test_a.py::test_a", "when": "setup", "outcome": "passed"}),
+            json.dumps({"duration": 0.1, "nodeid": "tests/test_a.py::test_a", "when": "call", "outcome": "passed"}),
+            json.dumps({"duration": 0.1, "nodeid": "tests/test_a.py::test_a", "when": "teardown", "outcome": "passed"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    out_json = tmp_path / "partial_nodeids_out.json"
+    p_strict = subprocess.run(
+        [sys.executable, "-I", "-B", str(ROOT / "tools" / "ci_shard_durations.py"),
+         "extract-shards", "--artifacts-root", str(repro_root), "--require-complete", "--json-out", str(out_json)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert p_strict.returncode == 2
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert data["all_versions_usable_weights"] is False
+    py311 = data["by_python_version"]["3.11"]
+    assert py311["weights_complete"] is False
+    assert py311["coverage_status"] == "partial_sample"
+    assert py311["collected_executions_count"] == 2
+    assert py311["complete_executions_count"] == 1
+    assert py311["missing_executions_count"] == 1
+    assert py311["execution_coverage_ratio"] == 0.5
+    assert py311["interrupted_shards"] == [{"shard_label": "ci-py3.11-0", "shard_index": 0, "pytest_exit": 2}]
+    f_a = py311["files"]["tests/test_a.py"]
+    assert f_a["duration_status"] == "incomplete_execution"
+    assert f_a["duration_s"] is None
+    assert f_a["partial_duration_s"] == pytest.approx(0.3)
+    assert f_a["missing_nodeids"] == ["tests/test_a.py::test_b"]
+
+    # 2. Same partial node-ID case even if pytest_exit_tests == 0 -> still rejected by execution coverage!
+    (s0 / "meta.json").write_text(
+        json.dumps({"workflow": "ci", "shard_index": 0, "shard_count": 1, "python_version": "3.11", "pytest_exit_tests": 0}),
+        encoding="utf-8",
+    )
+    rec_exit0 = dur.extract_shard_file_durations(s0)
+    assert rec_exit0["weights_complete"] is False
+    assert rec_exit0["files"]["tests/test_a.py"]["duration_status"] == "incomplete_execution"
+    assert rec_exit0["files"]["tests/test_a.py"]["duration_s"] is None
+
+    # 3. Interrupted exit 2 even if collected/executed match -> still not usable_weights.
+    (s0 / "meta.json").write_text(
+        json.dumps({"workflow": "ci", "shard_index": 0, "shard_count": 1, "python_version": "3.11", "pytest_exit_tests": 2}),
+        encoding="utf-8",
+    )
+    (s0 / "tests-collected.json").write_text(json.dumps(["tests/test_a.py::test_a"]), encoding="utf-8")
+    rec_int = dur.extract_shard_file_durations(s0)
+    assert rec_int["interrupted_exit"] is True
+    assert rec_int["weights_complete"] is False
+    assert rec_int["files"]["tests/test_a.py"]["duration_status"] == "measured"
+    assert rec_int["files"]["tests/test_a.py"]["duration_s"] == pytest.approx(0.3)
+
+    # 4. Duplicate collected multiplicity (2 collected, 1 executed) -> incomplete_execution.
+    (s0 / "meta.json").write_text(
+        json.dumps({"workflow": "ci", "shard_index": 0, "shard_count": 1, "python_version": "3.11", "pytest_exit_tests": 0}),
+        encoding="utf-8",
+    )
+    (s0 / "tests-collected.json").write_text(
+        json.dumps(["tests/test_a.py::test_a", "tests/test_a.py::test_a"]),
+        encoding="utf-8",
+    )
+    rec_mult = dur.extract_shard_file_durations(s0)
+    assert rec_mult["weights_complete"] is False
+    assert rec_mult["files"]["tests/test_a.py"]["duration_status"] == "incomplete_execution"
+    assert rec_mult["files"]["tests/test_a.py"]["missing_executions"] == 1
+
+
+def test_truncated_reports_preserve_valid_file_measurements_and_mark_truncated_file_incomplete(tmp_path: Path) -> None:
+    """A truncated phase sequence + truncated JSONL line must keep unaffected valid files while failing completeness."""
+    root = tmp_path / "trunc"
+    s0 = root / "ci-shard-py3.13-0"
+    s0.mkdir(parents=True)
+    (s0 / "meta.json").write_text(
+        json.dumps({"workflow": "tests", "shard_index": 0, "shard_count": 1, "python_version": "3.13", "pytest_exit_tests": 2}),
+        encoding="utf-8",
+    )
+    (s0 / "tests-collected.json").write_text(
+        json.dumps(["tests/test_good.py::test_ok", "tests/test_cut.py::test_cut"]),
+        encoding="utf-8",
+    )
+    (s0 / "tests-reports.jsonl").write_text(
+        "\n".join([
+            json.dumps({"nodeid": "tests/test_good.py::test_ok", "when": "setup", "outcome": "passed", "subtest": False, "duration": 0.1}),
+            json.dumps({"nodeid": "tests/test_good.py::test_ok", "when": "call", "outcome": "passed", "subtest": False, "duration": 0.4}),
+            json.dumps({"nodeid": "tests/test_good.py::test_ok", "when": "teardown", "outcome": "passed", "subtest": False, "duration": 0.1}),
+            json.dumps({"nodeid": "tests/test_cut.py::test_cut", "when": "setup", "outcome": "passed", "subtest": False, "duration": 0.05}),
+            json.dumps({"nodeid": "tests/test_cut.py::test_cut", "when": "call", "outcome": "passed", "subtest": False, "duration": 0.3}),
+            '{"nodeid": "tests/test_cut.py::test_cut", "when": "tear',
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    out_json = tmp_path / "trunc_out.json"
+    p_def = subprocess.run(
+        [sys.executable, "-I", "-B", str(ROOT / "tools" / "ci_shard_durations.py"),
+         "extract-shards", "--artifacts-root", str(root), "--json-out", str(out_json)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert p_def.returncode == 0, p_def.stderr
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert data["all_versions_usable_weights"] is False
+    py313 = data["by_python_version"]["3.13"]
+    assert py313["weights_complete"] is False
+    assert py313["coverage_status"] == "partial_sample"
+    assert py313["truncated_or_malformed_report_lines"] == 1
+    assert py313["incomplete_phase_executions_count"] == 1
+    # Unaffected file keeps its exact valid measurement intact!
+    assert py313["files"]["tests/test_good.py"]["duration_status"] == "measured"
+    assert py313["files"]["tests/test_good.py"]["duration_s"] == pytest.approx(0.6)
+    # Truncated file is explicitly incomplete with partial_duration_s preserved and duration_s=None.
+    cut = py313["files"]["tests/test_cut.py"]
+    assert cut["duration_status"] == "incomplete_execution"
+    assert cut["duration_s"] is None
+    assert cut["partial_duration_s"] == pytest.approx(0.35)
+    assert cut["incomplete_phase_executions"] == 1
+
+
+def test_setup_skips_setup_errors_and_subtests_count_as_complete_without_double_counting(tmp_path: Path) -> None:
+    """Setup skips and setup errors have no call phase and are complete; native subtests are never double-counted."""
+    root = tmp_path / "setup_skips"
+    s0 = root / "ci-shard-py3.13-0"
+    s0.mkdir(parents=True)
+    (s0 / "meta.json").write_text(
+        json.dumps({"workflow": "tests", "shard_index": 0, "shard_count": 1, "python_version": "3.13", "pytest_exit_tests": 1}),
+        encoding="utf-8",
+    )
+    (s0 / "tests-collected.json").write_text(
+        json.dumps([
+            "tests/test_mixed.py::test_setup_skip",
+            "tests/test_mixed.py::test_setup_error",
+            "tests/test_mixed.py::test_with_subtests",
+        ]),
+        encoding="utf-8",
+    )
+    (s0 / "tests-reports.jsonl").write_text(
+        "\n".join([
+            # Setup skip: setup + teardown only (no call phase) -> complete!
+            json.dumps({"nodeid": "tests/test_mixed.py::test_setup_skip", "when": "setup", "outcome": "skipped", "subtest": False, "duration": 0.02}),
+            json.dumps({"nodeid": "tests/test_mixed.py::test_setup_skip", "when": "teardown", "outcome": "passed", "subtest": False, "duration": 0.01}),
+            # Setup error: setup + teardown only (no call phase) -> complete!
+            json.dumps({"nodeid": "tests/test_mixed.py::test_setup_error", "when": "setup", "outcome": "failed", "subtest": False, "duration": 0.04}),
+            json.dumps({"nodeid": "tests/test_mixed.py::test_setup_error", "when": "teardown", "outcome": "passed", "subtest": False, "duration": 0.01}),
+            # Passing test with 2 native SubtestReports -> excluded from duration sum!
+            json.dumps({"nodeid": "tests/test_mixed.py::test_with_subtests", "when": "setup", "outcome": "passed", "subtest": False, "duration": 0.05}),
+            json.dumps({"nodeid": "tests/test_mixed.py::test_with_subtests", "when": "call", "outcome": "passed", "subtest": True, "duration": 0.4}),
+            json.dumps({"nodeid": "tests/test_mixed.py::test_with_subtests", "when": "call", "outcome": "skipped", "subtest": True, "duration": 0.4}),
+            json.dumps({"nodeid": "tests/test_mixed.py::test_with_subtests", "when": "call", "outcome": "passed", "subtest": False, "duration": 0.9}),
+            json.dumps({"nodeid": "tests/test_mixed.py::test_with_subtests", "when": "teardown", "outcome": "passed", "subtest": False, "duration": 0.02}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    out_json = tmp_path / "setup_skips_out.json"
+    p_ok = subprocess.run(
+        [sys.executable, "-I", "-B", str(ROOT / "tools" / "ci_shard_durations.py"),
+         "extract-shards", "--artifacts-root", str(root), "--require-complete", "--json-out", str(out_json)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert p_ok.returncode == 0, (p_ok.stdout, p_ok.stderr)
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert data["all_versions_usable_weights"] is True
+    py313 = data["by_python_version"]["3.13"]
+    assert py313["weights_complete"] is True
+    assert py313["coverage_status"] == "usable_weights"
+    assert py313["collected_executions_count"] == 3
+    assert py313["complete_executions_count"] == 3
+    assert py313["incomplete_phase_executions_count"] == 0
+    assert py313["subtest_reports_excluded"] == 2
+    mixed = py313["files"]["tests/test_mixed.py"]
+    assert mixed["duration_status"] == "measured"
+    # 0.02 + 0.01 + 0.04 + 0.01 + 0.05 + 0.9 + 0.02 = 1.05 (two 0.4s subtests excluded!)
+    assert mixed["duration_s"] == pytest.approx(1.05)
+    assert mixed["subtest_outcomes"] == {"passed": 1, "skipped": 1}
+
 

@@ -333,3 +333,152 @@ def test_scheduled_main_preserves_prior_sample_as_superseded_when_cleanup_stalls
     assert codex_rows[0]["quota_state"] == "unknown"
     assert len(codex_rows[0]["quota_windows"]) == 1
     gc.collect()
+
+
+def test_kill_permission_error_preserves_original_error_and_cancellation_and_fails_on_normal_path() -> None:
+    class _DeniedKillProc(_FakeProcess):
+        def kill(self) -> None:
+            self.kill_calls += 1
+            raise PermissionError("inert denied termination")
+
+    async def scenario() -> None:
+        # 1. During exception unwind: original ValueError preserved, reaped=False
+        proc_err = _DeniedKillProc(exit_on_stdin_close=False, exit_on_kill=False)
+        client_err = MetadataClient("unused", exit_wait_timeout=0.02, kill_reap_timeout=0.02)
+        client_err.process = proc_err
+
+        async def run_value_error() -> None:
+            try:
+                raise ValueError("original")
+            except ValueError as exc:
+                suppressed = await client_err.__aexit__(type(exc), exc, exc.__traceback__)
+                if not suppressed:
+                    raise
+
+        with pytest.raises(ValueError, match="original"):
+            await run_value_error()
+        assert proc_err.kill_calls == 1
+        assert client_err.reaped is False
+        assert client_err.cleanup_error == "child_kill_failed"
+
+        # 2. During cancellation unwind: CancelledError preserved, reaped=False
+        proc_cancel = _DeniedKillProc(exit_on_stdin_close=False, exit_on_kill=False)
+        client_cancel = MetadataClient("unused", exit_wait_timeout=0.02, kill_reap_timeout=0.02)
+        client_cancel.process = proc_cancel
+        started = asyncio.Event()
+
+        async def task_body() -> None:
+            try:
+                started.set()
+                await asyncio.Future()
+            except BaseException as exc:
+                suppressed = await client_cancel.__aexit__(type(exc), exc, exc.__traceback__)
+                if not suppressed:
+                    raise
+
+        task = asyncio.create_task(task_body())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1.0)
+        assert proc_cancel.kill_calls == 1
+        assert client_cancel.reaped is False
+        assert client_cancel.cleanup_error == "child_kill_failed"
+
+        # 3. Normal path (exc_type is None): signals failure via InputError, reaped=False
+        proc_ok = _DeniedKillProc(exit_on_stdin_close=False, exit_on_kill=False)
+        client_ok = MetadataClient("unused", exit_wait_timeout=0.02, kill_reap_timeout=0.02)
+        client_ok.process = proc_ok
+        with pytest.raises(InputError, match="kill failed"):
+            await client_ok.__aexit__(None, None, None)
+        assert proc_ok.kill_calls == 1
+        assert client_ok.reaped is False
+        assert client_ok.cleanup_error == "child_kill_failed"
+
+    asyncio.run(scenario())
+
+
+def test_wait_oserror_preserves_original_error_and_cancellation_and_fails_on_normal_path() -> None:
+    class _FailingWaitProc(_FakeProcess):
+        def __init__(self, *, fail_first_only: bool = False) -> None:
+            super().__init__(exit_on_stdin_close=False, exit_on_kill=True)
+            self._fail_first_only = fail_first_only
+
+        async def wait(self) -> int | None:
+            self.wait_calls += 1
+            if not self._fail_first_only or self.wait_calls == 1:
+                raise OSError("inert wait failure")
+            await self._exit_event.wait()
+            return self.returncode
+
+    async def scenario() -> None:
+        # 1. Both graceful and post-kill wait raise OSError during ValueError unwind:
+        #    kill() is still attempted, original ValueError propagates, reaped=False.
+        proc_err = _FailingWaitProc(fail_first_only=False)
+        proc_err._exit_on_kill = False
+        client_err = MetadataClient("unused", exit_wait_timeout=0.02, kill_reap_timeout=0.02)
+        client_err.process = proc_err
+
+        async def run_value_error() -> None:
+            try:
+                raise ValueError("original_wait")
+            except ValueError as exc:
+                suppressed = await client_err.__aexit__(type(exc), exc, exc.__traceback__)
+                if not suppressed:
+                    raise
+
+        with pytest.raises(ValueError, match="original_wait"):
+            await run_value_error()
+        assert proc_err.kill_calls == 1
+        assert proc_err.wait_calls == 2
+        assert client_err.reaped is False
+        assert client_err.cleanup_error == "child_wait_failed"
+
+        # 2. Both waits raise OSError during cancellation unwind: CancelledError preserved, reaped=False.
+        proc_cancel = _FailingWaitProc(fail_first_only=False)
+        proc_cancel._exit_on_kill = False
+        client_cancel = MetadataClient("unused", exit_wait_timeout=0.02, kill_reap_timeout=0.02)
+        client_cancel.process = proc_cancel
+        started = asyncio.Event()
+
+        async def task_body() -> None:
+            try:
+                started.set()
+                await asyncio.Future()
+            except BaseException as exc:
+                suppressed = await client_cancel.__aexit__(type(exc), exc, exc.__traceback__)
+                if not suppressed:
+                    raise
+
+        task = asyncio.create_task(task_body())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1.0)
+        assert proc_cancel.kill_calls == 1
+        assert client_cancel.reaped is False
+        assert client_cancel.cleanup_error == "child_wait_failed"
+
+        # 3. Normal path (exc_type is None): wait OSError signals failure via InputError, reaped=False.
+        proc_norm = _FailingWaitProc(fail_first_only=False)
+        proc_norm._exit_on_kill = False
+        client_norm = MetadataClient("unused", exit_wait_timeout=0.02, kill_reap_timeout=0.02)
+        client_norm.process = proc_norm
+        with pytest.raises(InputError, match="wait failed"):
+            await client_norm.__aexit__(None, None, None)
+        assert proc_norm.kill_calls == 1
+        assert client_norm.reaped is False
+        assert client_norm.cleanup_error == "child_wait_failed"
+
+        # 4. First wait raises OSError, then kill() + second wait succeed cleanly -> reaped=True.
+        proc_recover = _FailingWaitProc(fail_first_only=True)
+        client_recover = MetadataClient("unused", exit_wait_timeout=0.02, kill_reap_timeout=0.02)
+        client_recover.process = proc_recover
+        result = await client_recover.__aexit__(None, None, None)
+        assert result is False
+        assert proc_recover.kill_calls == 1
+        assert proc_recover.wait_calls == 2
+        assert client_recover.reaped is True
+        assert client_recover.cleanup_error is None
+
+    asyncio.run(scenario())

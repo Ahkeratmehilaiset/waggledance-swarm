@@ -264,31 +264,37 @@ class MetadataClient:
             return self._finish_reap(
                 exc_type, 'child_returncode_missing', 'metadata client child did not exit cleanly'
             )
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, OSError):
             pass
         except asyncio.CancelledError:
             self.reaped = False
             self.cleanup_error = 'cleanup_cancelled'
             try:
                 self.process.kill()
-            except (ProcessLookupError, OSError):
+            except OSError:
                 pass
             raise
         try:
             self.process.kill()  # Only the exact child this client created.
         except ProcessLookupError:
             pass
+        except OSError:
+            return self._finish_reap(
+                exc_type, 'child_kill_failed', 'metadata client child kill failed'
+            )
         try:
             await asyncio.wait_for(self.process.wait(), self.kill_reap_timeout)
             return self._finish_reap(
                 exc_type, 'child_returncode_missing', 'metadata client child did not exit after kill'
             )
         except asyncio.TimeoutError:
-            self.reaped = False
-            self.cleanup_error = 'child_reap_timeout'
-            if exc_type is None:
-                raise InputError('metadata client child did not exit after kill')
-            return False
+            return self._finish_reap(
+                exc_type, 'child_reap_timeout', 'metadata client child did not exit after kill'
+            )
+        except OSError:
+            return self._finish_reap(
+                exc_type, 'child_wait_failed', 'metadata client child wait failed after kill'
+            )
         except asyncio.CancelledError:
             self.reaped = False
             self.cleanup_error = 'cleanup_cancelled'

@@ -587,3 +587,221 @@ def test_cli_plan_and_compare_under_isolated_python(tmp_path: Path) -> None:
     )
     assert bad_proc.returncode == 2
     assert "not present in weights" in bad_proc.stderr
+
+
+def test_reconciles_provenance_rejects_conflicts_and_preserves_compatible_inputs() -> None:
+    measured = {"tests/a.py": 1.0}
+    embedded_pr = {
+        "measurement_scope": "pr_test_merge",
+        "source_commit": "a" * 40,
+        "checked_out_sha": "b" * 40,
+        "run_ids": {"ci": 11},
+    }
+    external_main = {
+        "measurement_scope": "main_commit",
+        "source_commit": "c" * 40,
+        "checked_out_sha": "c" * 40,
+        "run_ids": {"ci": 22},
+    }
+    weights_with_pr = _make_compact_weights_input({"3.11": measured}, {"3.11": 1.0}, provenance=embedded_pr)
+
+    # Exact conflict repro: embedded pr_test_merge vs external main_commit MUST fail closed
+    with pytest.raises(planner.ShardPlanError, match="conflicting provenance fields"):
+        planner.plan_shards(
+            current_files=["tests/a.py"],
+            weights_data=weights_with_pr,
+            python_version="3.11",
+            provenance=external_main,
+        )
+
+    # Normalized run_id alias conflict (ci_run_id=11 vs run_ids={"ci": 22}) rejected
+    weights_alias = _make_compact_weights_input(
+        {"3.11": measured},
+        {"3.11": 1.0},
+        provenance={
+            "measurement_scope": "main_commit",
+            "source_commit": "c" * 40,
+            "ci_run_id": 11,
+        },
+    )
+    with pytest.raises(planner.ShardPlanError, match="run_ids.ci"):
+        planner.plan_shards(
+            current_files=["tests/a.py"],
+            weights_data=weights_alias,
+            python_version="3.11",
+            provenance=external_main,
+        )
+
+    # Invalid embedded provenance cannot be bypassed by a valid external provenance
+    weights_bad_embedded = _make_compact_weights_input(
+        {"3.11": measured},
+        {"3.11": 1.0},
+        provenance={"measurement_scope": "pr_test_merge", "source_commit": "a" * 40, "run_ids": {"ci": 11}},
+    )
+    with pytest.raises(planner.ShardPlanError, match="weights_embedded provenance invalid"):
+        planner.plan_shards(
+            current_files=["tests/a.py"],
+            weights_data=weights_bad_embedded,
+            python_version="3.11",
+            provenance=external_main,
+        )
+
+    # Conflicting mind_weights_data embedded provenance rejected
+    mind_conflict = _make_durations_input({"3.11": {"tests/mind/test_m.py": 1.0}}, scope="mind")
+    mind_conflict["provenance"] = external_main
+    weights_no_mind = _make_durations_input({"3.11": measured})
+    weights_no_mind["provenance"] = embedded_pr
+    with pytest.raises(planner.ShardPlanError, match="conflicting provenance fields"):
+        planner.plan_shards(
+            current_files=["tests/a.py"],
+            weights_data=weights_no_mind,
+            mind_weights_data=mind_conflict,
+            python_version="3.11",
+        )
+
+    # Compatible multi-source provenance (normalized alias + complementary run_ids/metadata) merges cleanly
+    compatible_external = {
+        "measurement_scope": "pr_test_merge",
+        "source_commit": "a" * 40,
+        "checked_out_sha": "b" * 40,
+        "ci_run_id": 11,
+        "tests_run_id": 12,
+        "pr_number": 2292,
+        "repo": "Ahkeratmehilaiset/waggledance-swarm",
+    }
+    merged_plan = planner.plan_shards(
+        current_files=["tests/a.py"],
+        weights_data=weights_with_pr,
+        python_version="3.11",
+        provenance=compatible_external,
+    )
+    assert merged_plan["provenance"]["measurement_scope"] == "pr_test_merge"
+    assert merged_plan["provenance"]["is_pr_only_validation"] is True
+    assert merged_plan["provenance"]["run_ids"] == {"ci": 11, "tests": 12}
+    assert merged_plan["provenance"]["pr_number"] == 2292
+
+    # Single-source embedded provenance alone remains valid
+    single_embedded = planner.plan_shards(
+        current_files=["tests/a.py"],
+        weights_data=weights_with_pr,
+        python_version="3.11",
+    )
+    assert single_embedded["provenance"]["measurement_scope"] == "pr_test_merge"
+    assert single_embedded["provenance"]["run_ids"] == {"ci": 11}
+
+
+def test_cli_provenance_conflict_and_compatible_paths(tmp_path: Path) -> None:
+    files_json = tmp_path / "files.json"
+    weights_json = tmp_path / "weights.json"
+    conflict_prov_json = tmp_path / "conflict_prov.json"
+    compat_prov_json = tmp_path / "compat_prov.json"
+    out_json = tmp_path / "plan.json"
+
+    embedded_pr = {
+        "measurement_scope": "pr_test_merge",
+        "source_commit": "a" * 40,
+        "checked_out_sha": "b" * 40,
+        "run_ids": {"ci": 11},
+    }
+    weights_doc = _make_compact_weights_input({"3.11": {"tests/a.py": 1.0}}, {"3.11": 1.0}, provenance=embedded_pr)
+    files_json.write_text(json.dumps(["tests/a.py"]), encoding="utf-8")
+    weights_json.write_text(json.dumps(weights_doc), encoding="utf-8")
+    conflict_prov_json.write_text(
+        json.dumps(
+            {
+                "measurement_scope": "main_commit",
+                "source_commit": "c" * 40,
+                "checked_out_sha": "c" * 40,
+                "run_ids": {"ci": 22},
+            }
+        ),
+        encoding="utf-8",
+    )
+    compat_prov_json.write_text(
+        json.dumps(
+            {
+                "measurement_scope": "pr_test_merge",
+                "source_commit": "a" * 40,
+                "checked_out_sha": "b" * 40,
+                "ci_run_id": 11,
+                "tests_run_id": 12,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Normal CLI path MUST reject conflicting embedded vs --provenance-json (exit 2)
+    conflict_proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(REPO_ROOT / "tools" / "ci_shard_plan.py"),
+            "plan",
+            "--python-version",
+            "3.11",
+            "--files-json",
+            str(files_json),
+            "--weights-json",
+            str(weights_json),
+            "--provenance-json",
+            str(conflict_prov_json),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert conflict_proc.returncode == 2
+    assert "conflicting provenance fields" in conflict_proc.stderr
+
+    # Normal CLI path accepts compatible embedded + --provenance-json and preserves is_pr_only_validation=True
+    compat_proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(REPO_ROOT / "tools" / "ci_shard_plan.py"),
+            "plan",
+            "--python-version",
+            "3.11",
+            "--files-json",
+            str(files_json),
+            "--weights-json",
+            str(weights_json),
+            "--provenance-json",
+            str(compat_prov_json),
+            "--json-out",
+            str(out_json),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert compat_proc.returncode == 0, compat_proc.stderr
+    plan = json.loads(out_json.read_text(encoding="utf-8"))
+    assert plan["provenance"]["is_pr_only_validation"] is True
+    assert plan["provenance"]["run_ids"] == {"ci": 11, "tests": 12}
+
+    # Normal CLI path accepts single-source embedded provenance without --provenance-json
+    single_proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(REPO_ROOT / "tools" / "ci_shard_plan.py"),
+            "plan",
+            "--python-version",
+            "3.11",
+            "--files-json",
+            str(files_json),
+            "--weights-json",
+            str(weights_json),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert single_proc.returncode == 0, single_proc.stderr
+    single_plan = json.loads(single_proc.stdout)
+    assert single_plan["provenance"]["measurement_scope"] == "pr_test_merge"
+    assert single_plan["provenance"]["run_ids"] == {"ci": 11}

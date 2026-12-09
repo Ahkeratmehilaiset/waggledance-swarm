@@ -27,7 +27,10 @@ error adds a second letter, and a missing xdist banner does not prove a serial r
 (same interpreter, version and hook roots; the account shows only through its
 roots and is kept as a hash). A different or unknown environment (any identity
 field missing on either side) is ``incomparable``: the failures are still listed,
-never classified as new or known. A baseline failure absent now counts as
+never classified as new or known. A node failing in both runs is ``known`` only
+with the same outcome and the same set of redacted refusal details (compared as
+one digest); otherwise ``changed``, or ``known_unverified`` when the baseline has
+no usable digest (older baselines). A baseline failure absent now counts as
 ``fixed`` only with node-bound proof that this node passed in this run (a
 ``PASSED <node id>`` summary line and no other result for it; progress dots carry
 no node id and are never used, see ``pass_evidence``), and as ``not_run`` only
@@ -124,8 +127,8 @@ def parse_hook_report(text: str) -> dict[str, Any]:
         elif kind == "refused":
             test = row.get("test")
             if isinstance(test, str) and "::" in test:
-                node(test)["refusals"].append(
-                    f"{row.get('event', 'unknown')} {redact_path(str(row.get('path', '')))}")
+                event = row.get("event") if isinstance(row.get("event"), str) and row.get("event") else "unknown"
+                node(test)["refusals"].append(f"{event} {redact_path(str(row.get('path', '')))}".casefold())
     failures = {test: info for test, info in nodes.items() if info["phases"] or info["collect_error"]}
     environment = None
     pytest_exit = None
@@ -160,8 +163,31 @@ def environment_identity(summary: dict[str, Any]) -> str | None:
 def _outcome(info: dict[str, Any]) -> dict[str, Any]:
     phases = info["phases"]
     outcome = "failed" if "call" in phases else "error"
+    # Refusal details are compared as one digest of the whole sorted, de-duplicated, case-folded and
+    # redacted set, so order, repeats and the three-item display cut never change the comparison.
+    details = sorted(set(info["refusals"]))
+    digest = (hashlib.sha256(json.dumps(details).encode()).hexdigest() if details else None)
     return {"outcome": outcome, "phases": sorted(set(phases)) or ["collect"], "reports": max(len(phases), 1),
-            "refusals": info["refusals"][:3], "refused": bool(info["refusals"])}
+            "refusals": details[:3], "refusal_count": len(details), "refusal_sha256": digest,
+            "refused": bool(details)}
+
+
+def compare_failure(old: Any, new: dict[str, Any]) -> str:
+    """known, changed or known_unverified for a node failing in both the baseline and this run.
+
+    A baseline entry without a usable refusal digest (older baselines kept only a flag and three
+    details) cannot show that the same refusals happened, so a refused node is never called known then.
+    """
+    if not isinstance(old, dict) or not isinstance(old.get("outcome"), str) or type(old.get("refused")) is not bool:
+        return "known_unverified"
+    if old["outcome"] != new["outcome"] or old["refused"] != new["refused"]:
+        return "changed"
+    if not new["refused"]:
+        return "known"
+    digest = old.get("refusal_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return "known_unverified"
+    return "known" if digest == new["refusal_sha256"] else "changed"
 
 
 def parse_progress(text: str) -> dict[str, Any]:
@@ -209,7 +235,8 @@ def map_progress(progress: dict[str, Any], collection: list[str]) -> dict[str, A
         if letter in FAIL_LETTERS:
             test = collection[index]
             entry = failures.setdefault(test, {"outcome": FAIL_LETTERS[letter], "phases": ["index"], "reports": 0,
-                                               "refusals": [], "refused": False})
+                                               "refusals": [], "refusal_count": 0, "refusal_sha256": None,
+                                               "refused": False})
             entry["reports"] += 1
     return {"status": "consistent", "failures": failures, "seen": len(letters), "total": total}
 
@@ -341,8 +368,8 @@ def build_report(*, hook_text: str | None = None, stdout_text: str | None = None
     env_label = _environment_label(environment, baseline)
 
     duplicates = sorted(t for t, n in Counter(collection or []).items() if n > 1)
-    classes: dict[str, list[str]] = {"new": [], "known": [], "changed": [], "fixed": [], "not_run": [],
-                                     "baseline_unverified": [], "unclassified": []}
+    classes: dict[str, list[str]] = {"new": [], "known": [], "changed": [], "known_unverified": [], "fixed": [],
+                                     "not_run": [], "baseline_unverified": [], "unclassified": []}
     # A baseline failure absent now is fixed only with node-bound proof that this node passed in this run,
     # and not run only when this run's collection does not list it; anything else stays
     # baseline_unverified. Neither a normal exit nor progress dots say which nodes ran (-x, skips, xdist).
@@ -364,12 +391,7 @@ def build_report(*, hook_text: str | None = None, stdout_text: str | None = None
         known = baseline["failures"]
         collected = set(collection) if collection is not None else set()
         for test, info in failures.items():
-            if test not in known:
-                classes["new"].append(test)
-            elif (known[test].get("outcome"), known[test].get("refused")) != (info["outcome"], info["refused"]):
-                classes["changed"].append(test)
-            else:
-                classes["known"].append(test)
+            classes["new" if test not in known else compare_failure(known[test], info)].append(test)
         for test in known:
             if test not in failures:
                 if collection is not None and test not in collected:
@@ -429,7 +451,7 @@ def format_text(report: dict[str, Any], *, limit: int = 200) -> str:
     if report.get("pass_evidence"):
         head += f" pass_evidence={report['pass_evidence']['status']}"
     lines = [head]
-    label = {test: name.upper() for name, tests in report["classes"].items() for test in tests}
+    label = {test: name.upper().replace("_", " ") for name, tests in report["classes"].items() for test in tests}
     for test, info in report["failures"].items():
         prefix = label.get(test, "UNCLASSIFIED")
         if prefix == "UNCLASSIFIED":
@@ -439,6 +461,8 @@ def format_text(report: dict[str, Any], *, limit: int = 200) -> str:
             text += f" x{info['reports']}"
         if info["refusals"]:
             text += " refused " + "; ".join(info["refusals"])
+            if info.get("refusal_count", 0) > len(info["refusals"]):
+                text += f" (+{info['refusal_count'] - len(info['refusals'])} more)"
         lines.append(text)
     for name in ("fixed", "not_run", "baseline_unverified"):
         lines.extend(f"{name.upper().replace('_', ' ')} {test}" for test in report["classes"][name])

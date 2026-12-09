@@ -111,7 +111,7 @@ def test_baseline_diff_separates_new_known_changed_fixed_and_not_run():
     assert report["pass_evidence"] == {"status": "consistent", "passed_nodes": 2}
     assert report["baseline"] == "comparable" and report["baseline_head"] == "main-head"
     assert report["classes"] == {
-        "new": [COLLECTION[7]], "known": [COLLECTION[3]], "changed": [COLLECTION[12]],
+        "new": [COLLECTION[7]], "known": [COLLECTION[3]], "changed": [COLLECTION[12]], "known_unverified": [],
         "fixed": [COLLECTION[5]], "not_run": [gone], "baseline_unverified": [], "unclassified": [],
     }
     text = format_text(report)
@@ -344,6 +344,65 @@ def test_missing_environment_identity_is_unknown_and_incomparable(missing):
         assert exit_status(compared) == 2
 
 
+def refused(node, path, event="open"):
+    return {"kind": "refused", "test": node, "event": event, "path": path}
+
+
+PY_EXE = r"c:\users\operator-name\appdata\local\programs\python\python313\python.exe"
+OTHER_DB = r"c:\python\project-x\inert-fixture.db"
+
+
+def test_a_different_refusal_on_a_known_failure_is_changed():
+    # Review thread PRRT_kwDORYf3RM7Bdk4H: same outcome, both refused, different blocked operation.
+    base = baseline_from([FAILED_A3, refused(COLLECTION[3], PY_EXE)])
+    report = build_report(hook_text=hook_text([FAILED_A3, refused(COLLECTION[3], OTHER_DB)]), baseline=base)
+    assert report["classes"]["changed"] == [COLLECTION[3]] and report["classes"]["known"] == []
+    # A different event on the same path is also a different refusal.
+    report = build_report(hook_text=hook_text([FAILED_A3, refused(COLLECTION[3], PY_EXE, "os.listdir")]),
+                          baseline=base)
+    assert report["classes"]["changed"] == [COLLECTION[3]]
+    # An extra refusal next to the old one is a change too.
+    report = build_report(hook_text=hook_text([FAILED_A3, refused(COLLECTION[3], PY_EXE),
+                                               refused(COLLECTION[3], OTHER_DB)]), baseline=base)
+    assert report["classes"]["changed"] == [COLLECTION[3]]
+    # The baseline keeps only the digest and redacted details, never the profile name.
+    assert "operator-name" not in json.dumps(base) and "operator-name" not in json.dumps(report)
+
+
+def test_refusal_order_repeats_and_case_do_not_change_a_known_failure():
+    paths = [PY_EXE, OTHER_DB, r"c:\python\project-x\b.log", r"c:\python\project-x\c.log"]
+    base = baseline_from([FAILED_A3] + [refused(COLLECTION[3], p) for p in paths])
+    shuffled = [refused(COLLECTION[3], p.upper() if i % 2 else p) for i, p in enumerate(reversed(paths * 2))]
+    report = build_report(hook_text=hook_text([FAILED_A3] + shuffled), baseline=base)
+    assert report["classes"]["known"] == [COLLECTION[3]]
+    entry = report["failures"][COLLECTION[3]]
+    assert entry["refusal_count"] == 4 and len(entry["refusals"]) == 3
+    assert "(+1 more)" in format_text(report)
+    # Only the fourth (not displayed) detail differs: still a change, the display cut is not the comparison.
+    differing = [refused(COLLECTION[3], p) for p in paths[1:]] + [refused(COLLECTION[3], r"c:\zz\d.log")]
+    report = build_report(hook_text=hook_text([FAILED_A3] + differing), baseline=base)
+    assert report["failures"][COLLECTION[3]]["refusals"] == entry["refusals"]  # same three shown
+    assert report["classes"]["changed"] == [COLLECTION[3]]
+
+
+def test_older_baseline_without_refusal_digest_is_never_called_known():
+    base = baseline_from([FAILED_A3, refused(COLLECTION[3], PY_EXE), FAILED_B2])
+    for entry in base["failures"].values():
+        del entry["refusal_sha256"], entry["refusal_count"]
+    current = hook_text([FAILED_A3, refused(COLLECTION[3], PY_EXE), FAILED_B2])
+    report = build_report(hook_text=current, baseline=base)
+    # The refused node cannot be compared; the unrefused one still can.
+    assert report["classes"]["known_unverified"] == [COLLECTION[3]]
+    assert report["classes"]["known"] == [COLLECTION[12]]
+    assert f"KNOWN UNVERIFIED FAILED {COLLECTION[3]}" in format_text(report)
+    assert exit_status(report) == 1
+    # A malformed digest or entry is unverified too, never known.
+    base["failures"][COLLECTION[3]]["refusal_sha256"] = "not-a-digest"
+    base["failures"][COLLECTION[12]] = "garbage"
+    report = build_report(hook_text=current, baseline=base)
+    assert report["classes"]["known_unverified"] == [COLLECTION[3], COLLECTION[12]]
+
+
 def test_other_environment_is_incomparable_and_never_classified():
     base = baseline_from([FAILED_A3])
     other = hook_text([FAILED_A3, FAILED_B2],
@@ -364,7 +423,8 @@ def test_multiplicity_and_duplicate_node_ids_are_reported():
             {"kind": "collect_error", "test": "tests/test_broken.py"}]
     report = build_report(hook_text=hook_text(rows), collection_text=COLLECT_TEXT + COLLECTION[0] + "\n")
     assert report["failures"][COLLECTION[3]] == {"outcome": "failed", "phases": ["call", "teardown"], "reports": 2,
-                                                  "refusals": [], "refused": False}
+                                                  "refusals": [], "refusal_count": 0, "refusal_sha256": None,
+                                                  "refused": False}
     assert report["failures"]["tests/test_broken.py"]["phases"] == ["collect"]
     assert report["duplicate_node_ids"] == [COLLECTION[0]]
     text = format_text(report)

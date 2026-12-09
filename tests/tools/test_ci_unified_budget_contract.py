@@ -39,6 +39,7 @@ AGGREGATOR_MIN_BUDGET_MINUTES = 20
 AGGREGATOR_MAX_BUDGET_MINUTES = 45
 
 UNIFIED_STEPS = [
+    "Require upstream shards succeeded",
     "actions/checkout@v7",
     "Set up Python 3.13",
     "Install system dependencies",
@@ -51,6 +52,13 @@ UNIFIED_STEPS = [
     "Run benchmark baseline",
     "Upload benchmark artifacts",
 ]
+
+ALL_FOUR_AGGREGATORS = (
+    (CI_WORKFLOW, "test-shard-311", "Run sharded tests", "test-py311", "ci-shard-py3.11-", "3.11"),
+    (CI_WORKFLOW, "test-shard-312", "Run sharded tests", "test-py312", "ci-shard-py3.12-", "3.12"),
+    (WORKFLOW, "unified-shard", "Run sharded pytest", "unified", "unified-shard-", "3.13"),
+    (WORKFLOW, "unified-shard", "Run sharded pytest", "test-py313", "unified-shard-", "3.13"),
+)
 
 MIND_TESTS = (
     "sandbox/mind/test_mind_capture_producer_reader.py",
@@ -250,7 +258,11 @@ def test_the_sharded_pytest_steps_run_full_suite_and_can_fail():
     for agg_id in ("unified", "test-py313"):
         agg_job = jobs[agg_id]
         assert agg_job["needs"] == ["unified-shard"]
-        assert agg_job["if"] == "${{ !cancelled() }}"
+        assert agg_job["if"] == "${{ always() }}"
+        gate_step = agg_job["steps"][0]
+        assert gate_step["name"] == "Require upstream shards succeeded"
+        assert gate_step["if"] == "${{ always() }}"
+        assert "continue-on-error" not in gate_step
         verify_step = _step(agg_job, "Verify sharded pytest parity and results")
         assert "continue-on-error" not in verify_step and "continue-on-error" not in agg_job
         assert "if" not in verify_step and "timeout-minutes" not in verify_step
@@ -303,12 +315,69 @@ def test_nothing_in_the_workflow_can_skip_or_narrow_the_pytest_run():
         assert token not in text, token
 
 
+def _bash() -> str:
+    if sys.platform == "win32":
+        exec_path = subprocess.run(["git", "--exec-path"], capture_output=True, text=True, check=True).stdout
+        candidate = Path(exec_path.strip()).parents[2] / "bin" / "bash.exe"
+        if candidate.is_file():
+            return str(candidate)
+        pytest.fail(f"Git Bash not found at {candidate}")
+    found = shutil.which("bash")
+    assert found, "bash is required"
+    return found
+
+
+def test_all_four_verify_scripts_are_byte_identical_and_guard_cancelled_upstream():
+    """RCO2 finding on #2289: pin all four aggregators' upstream gate and verify scripts."""
+    scripts = []
+    for wf_path, shard_job, _, agg_job, _, _ in ALL_FOUR_AGGREGATORS:
+        wf = _load(wf_path)
+        job = wf["jobs"][agg_job]
+        assert job["if"] == "${{ always() }}", (wf_path.name, agg_job)
+        gate = job["steps"][0]
+        assert gate["name"] == "Require upstream shards succeeded"
+        assert gate["if"] == "${{ always() }}"
+        assert f'RESULT="${{{{ needs.{shard_job}.result }}}}"' in gate["run"]
+        scripts.append(_extract_heredoc_python(_step(job, "Verify sharded pytest parity and results")["run"]))
+    assert len(set(scripts)) == 1, "all four aggregators must share byte-identical verify logic"
+
+
+@pytest.mark.parametrize("wf_path,shard_job,_,agg_job,__,___", ALL_FOUR_AGGREGATORS)
+@pytest.mark.parametrize("upstream_result,expect_ok", [
+    ("success", True),
+    ("cancelled", False),
+    ("failure", False),
+    ("skipped", False),
+    ("", False),
+])
+def test_all_four_upstream_gates_pass_only_on_success_and_fail_on_cancel_or_incomplete(
+    tmp_path, wf_path, shard_job, _, agg_job, __, ___, upstream_result, expect_ok
+):
+    """Execute the verbatim Require upstream shards succeeded bash step from every aggregator."""
+    wf = _load(wf_path)
+    gate_run = wf["jobs"][agg_job]["steps"][0]["run"]
+    expr = f"${{{{ needs.{shard_job}.result }}}}"
+    assert expr in gate_run
+    rendered = gate_run.replace(expr, upstream_result)
+    proc = subprocess.run(
+        [_bash(), "-e"],
+        input=rendered,
+        cwd=tmp_path,
+        env=_clean_env(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if expect_ok:
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+    else:
+        assert proc.returncode != 0, f"expected fail-closed on {upstream_result!r}: {proc.stdout}"
+        assert f"result={upstream_result}" in proc.stdout
+
+
 @pytest.mark.parametrize(
     "wf_path,shard_job,shard_step,agg_job,prefix,py_ver",
-    [
-        (CI_WORKFLOW, "test-shard-311", "Run sharded tests", "test-py311", "ci-shard-py3.11-", "3.11"),
-        (WORKFLOW, "unified-shard", "Run sharded pytest", "unified", "unified-shard-", "3.13"),
-    ],
+    ALL_FOUR_AGGREGATORS,
 )
 def test_verbatim_sharded_scripts_prove_exact_serial_nodeid_multiplicity_and_outcome_parity(
     tmp_path, wf_path, shard_job, shard_step, agg_job, prefix, py_ver
@@ -396,9 +465,12 @@ def test_verbatim_aggregator_fails_closed_on_tampering_missing_and_floor(tmp_pat
     too_few = _run_aggregator(tmp_path, verify_py, prefix, "3.13", min_tests_floor=4200)
     assert too_few.returncode != 0 and "dropped below 4200" in too_few.stdout
 
-    # 2. Upstream shard job failure (even if all artifacts look green).
-    upstream_fail = _run_aggregator(tmp_path, verify_py, prefix, "3.13", shard_job_result="failure", min_tests_floor=4)
-    assert upstream_fail.returncode != 0 and "upstream shard job result is 'failure'" in upstream_fail.stdout
+    # 2. Upstream shard job non-success (cancelled, failure, skipped) even if artifacts look green.
+    for non_success in ("cancelled", "failure", "skipped"):
+        upstream_fail = _run_aggregator(
+            tmp_path, verify_py, prefix, "3.13", shard_job_result=non_success, min_tests_floor=4
+        )
+        assert upstream_fail.returncode != 0 and f"upstream shard job result is {non_success!r}" in upstream_fail.stdout
 
     # 3. Snapshot artifacts for mutation cases.
     backup = tmp_path / "backup-artifacts"

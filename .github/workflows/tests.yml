@@ -192,7 +192,7 @@ jobs:
 
   unified:
     needs: [unified-shard]
-    if: ${{ !cancelled() }}
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     # Preserves every non-overlapping step of unified (compileall, legacy run,
     # benchmark baseline and artifact upload) while aggregating the 4 isolated
@@ -200,6 +200,15 @@ jobs:
     timeout-minutes: 30
 
     steps:
+    - name: Require upstream shards succeeded
+      if: ${{ always() }}
+      run: |
+        RESULT="${{ needs.unified-shard.result }}"
+        if [ "$RESULT" != "success" ]; then
+          echo "Upstream shard job did not succeed (result=$RESULT)"
+          exit 1
+        fi
+
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0  # full history needed by tests/phase10/test_truth_regression.py (merge-base --is-ancestor against squash-merge SHAs)
@@ -458,11 +467,20 @@ jobs:
     # same Python 3.13 unified-shard execution (no duplicate 3.13 suite run).
     name: test (3.13)
     needs: [unified-shard]
-    if: ${{ !cancelled() }}
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
     steps:
+    - name: Require upstream shards succeeded
+      if: ${{ always() }}
+      run: |
+        RESULT="${{ needs.unified-shard.result }}"
+        if [ "$RESULT" != "success" ]; then
+          echo "Upstream shard job did not succeed (result=$RESULT)"
+          exit 1
+        fi
+
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0

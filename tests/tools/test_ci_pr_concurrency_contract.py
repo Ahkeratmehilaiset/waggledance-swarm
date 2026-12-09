@@ -77,20 +77,36 @@ def _assert_sharded_checks(ci, unified):
         assert "if" not in steps[0] and "continue-on-error" not in steps[0]
         assert f'"{py_ver}"' in steps[0]["run"]
 
-    # Every required check backed by shards runs even if a shard fails (!cancelled()) so
-    # branch protection sees a RED failure instead of a neutral skipped job.
+    # Every required check backed by shards uses if: always() at job level AND an
+    # always()-guarded first step so cancelled, timed-out, failed, or skipped
+    # upstream shards force a RED failure instead of a neutral skipped check.
     agg_specs = [
         (ci, "test-py311", "test (3.11)", "test-shard-311"),
         (ci, "test-py312", "test (3.12)", "test-shard-312"),
         (unified, "unified", "unified", "unified-shard"),
         (unified, "test-py313", "test (3.13)", "unified-shard"),
     ]
+    for workflow in (ci, unified):
+        perms = workflow.get("permissions")
+        if perms is not None:
+            assert isinstance(perms, dict) and all(v == "read" for v in perms.values()), "MUTANT_WRITE_PERMISSION"
+        for job in workflow["jobs"].values():
+            jperms = job.get("permissions")
+            if jperms is not None:
+                assert isinstance(jperms, dict) and all(v == "read" for v in jperms.values()), "MUTANT_WRITE_PERMISSION"
+
     for workflow, job_id, expected_name, shard_job in agg_specs:
         job = workflow["jobs"][job_id]
         assert job.get("name", job_id) == expected_name
         assert job.get("needs") == [shard_job]
-        assert job.get("if") == "${{ !cancelled() }}", "MUTANT_SKIP_AGGREGATOR_ON_SHARD_FAILURE"
+        assert job.get("if") == "${{ always() }}", "MUTANT_SKIP_AGGREGATOR_ON_CANCEL"
         assert "continue-on-error" not in job
+        first_step = job["steps"][0]
+        assert first_step.get("name") == "Require upstream shards succeeded", "MUTANT_DROP_UPSTREAM_GATE_STEP"
+        assert first_step.get("if") == "${{ always() }}", "MUTANT_DROP_STEP_ALWAYS_GUARD"
+        assert "continue-on-error" not in first_step
+        assert f'RESULT="${{{{ needs.{shard_job}.result }}}}"' in first_step["run"]
+        assert 'if [ "$RESULT" != "success" ]; then' in first_step["run"]
         verify_steps = [s for s in job["steps"] if s.get("name") == "Verify sharded pytest parity and results"]
         assert len(verify_steps) == 1
         assert "if" not in verify_steps[0] and "continue-on-error" not in verify_steps[0]
@@ -124,6 +140,9 @@ def test_six_required_check_names_and_full_test_commands_are_unchanged():
     "MUTANT_RENAME_REQUIRED_CHECK",
     "MUTANT_DUPLICATE_PY313_SHARD",
     "MUTANT_SKIP_AGGREGATOR_ON_SHARD_FAILURE",
+    "MUTANT_SKIP_AGGREGATOR_ON_CANCEL",
+    "MUTANT_DROP_STEP_ALWAYS_GUARD",
+    "MUTANT_WRITE_PERMISSION",
 ])
 def test_sharded_required_check_mutants_are_rejected(mutant):
     ci, unified = (deepcopy(_workflow(name)) for name in WORKFLOWS)
@@ -132,8 +151,14 @@ def test_sharded_required_check_mutants_are_rejected(mutant):
         unified["jobs"]["test-py313"]["name"] = "test (3.13-sharded)"
     elif mutant == "MUTANT_DUPLICATE_PY313_SHARD":
         ci["jobs"]["test-shard-313"] = deepcopy(ci["jobs"]["test-shard-312"])
-    else:
+    elif mutant == "MUTANT_SKIP_AGGREGATOR_ON_SHARD_FAILURE":
         del unified["jobs"]["unified"]["if"]
+    elif mutant == "MUTANT_SKIP_AGGREGATOR_ON_CANCEL":
+        unified["jobs"]["unified"]["if"] = "${{ !cancelled() }}"
+    elif mutant == "MUTANT_DROP_STEP_ALWAYS_GUARD":
+        del ci["jobs"]["test-py311"]["steps"][0]["if"]
+    else:
+        unified["permissions"] = {"contents": "write"}
     with pytest.raises(AssertionError):
         _assert_sharded_checks(ci, unified)
 

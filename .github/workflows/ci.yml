@@ -181,11 +181,20 @@ jobs:
   test-py311:
     name: test (3.11)
     needs: [test-shard-311]
-    if: ${{ !cancelled() }}
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
     steps:
+      - name: Require upstream shards succeeded
+        if: ${{ always() }}
+        run: |
+          RESULT="${{ needs.test-shard-311.result }}"
+          if [ "$RESULT" != "success" ]; then
+            echo "Upstream shard job did not succeed (result=$RESULT)"
+            exit 1
+          fi
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # full history needed by tests/phase10/test_truth_regression.py (merge-base --is-ancestor against squash-merge SHAs)
@@ -642,11 +651,20 @@ jobs:
   test-py312:
     name: test (3.12)
     needs: [test-shard-312]
-    if: ${{ !cancelled() }}
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
     steps:
+      - name: Require upstream shards succeeded
+        if: ${{ always() }}
+        run: |
+          RESULT="${{ needs.test-shard-312.result }}"
+          if [ "$RESULT" != "success" ]; then
+            echo "Upstream shard job did not succeed (result=$RESULT)"
+            exit 1
+          fi
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # full history needed by tests/phase10/test_truth_regression.py (merge-base --is-ancestor against squash-merge SHAs)

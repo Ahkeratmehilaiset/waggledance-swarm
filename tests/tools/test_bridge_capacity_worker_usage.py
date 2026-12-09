@@ -232,7 +232,8 @@ def test_installed_runner_preserves_staged_gemini_copy_across_source_update_and_
     host = shutil.which('powershell')
     if not host:
         pytest.skip('PowerShell unavailable')
-    python = Path(sys.executable)
+    # The interpreter is copied below as the staged agy.exe; a venv launcher cannot run from a copy.
+    python = Path(sys._base_executable)
     if 'WindowsApps' in str(python):
         python = Path(os.environ['LOCALAPPDATA']) / 'Programs/Python/Python313/python.exe'
     if not python.is_file():

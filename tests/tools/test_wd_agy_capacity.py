@@ -606,22 +606,26 @@ def test_contained_gemini_timeout_kills_root_and_detached_child_before_handle_re
         f"subprocess.Popen([sys.executable, '-c', {grandchild!r}, {str(target)!r}, {str(marker)!r}, {str(gc_pid_file)!r}], "
         "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
         "creationflags=0x00000008 | 0x00000200)\n"
-        "time.sleep(10.0)\n",
+        # Hang only once the detached grandchild runs, so the timeout path must end it.
+        "for _ in range(250):\n"
+        f"    if os.path.exists({str(gc_pid_file)!r}): break\n"
+        "    time.sleep(0.02)\n"
+        "time.sleep(30.0)\n",
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
 
     lock = _win32_open_share_read(target)
     try:
-        raw, err = read_usage_json(sys.executable, timeout_seconds=0.45, contain_children=True)
+        raw, err = read_usage_json(sys.executable, timeout_seconds=3.0, contain_children=True)
         assert raw == b""
         assert err == "timeout"
         assert root_pid_file.exists()
         root_pid = int(root_pid_file.read_text(encoding="utf-8").strip())
         assert _win32_is_pid_alive(root_pid) is False
-        if gc_pid_file.exists():
-            gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
-            assert _win32_is_pid_alive(gc_pid) is False
+        assert gc_pid_file.exists(), "the detached grandchild must have started before the timeout"
+        gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+        assert _win32_is_pid_alive(gc_pid) is False
     finally:
         _win32_close_handle(lock)
 
@@ -728,3 +732,66 @@ def test_contained_gemini_failed_drain_fails_closed_and_missing_exe_returns_not_
     raw, err = read_usage_json(sys.executable, timeout_seconds=5.0, contain_children=True)
     assert raw == b""
     assert err == "exec_error"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 Job Object containment is Windows-only")
+def test_contained_gemini_releases_every_handle_after_success_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Job, completion port, process, thread, NUL and pipe handles are all closed on both paths."""
+    import ctypes
+    import gc
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.GetProcessHandleCount.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    k32.GetProcessHandleCount.restype = wintypes.BOOL
+
+    def handle_count() -> int:
+        gc.collect()
+        time.sleep(0.3)
+        count = wintypes.DWORD(0)
+        assert k32.GetProcessHandleCount(k32.GetCurrentProcess(), ctypes.byref(count))
+        return int(count.value)
+
+    fixture_text = _fixture_bytes("usage_live_20261207.json").decode("utf-8")
+    spawn_grandchild = (
+        "import os, subprocess, sys, time\n"
+        "assert sys.argv[1:] == ['--json']\n"
+        "pid_file = 'gc-%d.pid' % os.getpid()\n"
+        "subprocess.Popen([sys.executable, '-c', "
+        "'import os, sys, time; open(sys.argv[1], \"w\").write(str(os.getpid())); time.sleep(30)', pid_file], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "creationflags=0x00000008 | 0x00000200)\n"
+        "for _ in range(250):\n"
+        "    if os.path.exists(pid_file): break\n"
+        "    time.sleep(0.02)\n"
+    )
+    folders = {"success": tmp_path / "success", "timeout": tmp_path / "timeout"}
+    for kind, folder in folders.items():
+        folder.mkdir()
+        tail = f"sys.stdout.write({fixture_text!r})\nsys.stdout.flush()\n" if kind == "success" else "time.sleep(30)\n"
+        (folder / "usage").write_text(spawn_grandchild + tail, encoding="utf-8")
+
+    def run(kind: str) -> tuple[bytes, str | None]:
+        monkeypatch.chdir(folders[kind])
+        return read_usage_json(
+            sys.executable, timeout_seconds=10.0 if kind == "success" else 2.0, contain_children=True,
+        )
+
+    # Warm up both paths once (module-level ctypes setup), then measure.
+    assert run("success")[1] is None
+    assert run("timeout")[1] == "timeout"
+    before = handle_count()
+    for _ in range(2):
+        raw, err = run("success")
+        assert err is None and raw
+        assert run("timeout") == (b"", "timeout")
+    after = handle_count()
+    # Each contained call opens at least seven handles; a leak on either path would show here.
+    assert after - before <= 2, (before, after)
+    for folder in folders.values():
+        pids = [int(p.read_text()) for p in folder.glob("gc-*.pid")]
+        assert len(pids) == 3
+        assert not any(_win32_is_pid_alive(pid) for pid in pids)

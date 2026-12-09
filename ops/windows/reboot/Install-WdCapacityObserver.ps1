@@ -243,7 +243,11 @@ $triggers = @(
     (New-ScheduledTaskTrigger -AtLogOn -User $identity),
     (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1))
 )
-$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -StartWhenAvailable
+# Task Scheduler defaults Priority to 7 (BelowNormal CPU/IO/memory), which can
+# starve pre-admission hashing under host load. Use Normal priority (4) while
+# keeping the Limited principal, idle/power defaults, and 2-minute bound.
+$taskPriority = 4
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -StartWhenAvailable -Priority $taskPriority
 $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
 $old = Get-ScheduledTask -TaskName 'WD-CapacityObserver' -ErrorAction SilentlyContinue
 $register=$false
@@ -271,12 +275,20 @@ if ($old) {
         # quietly turn a silent task back into a once-a-minute console flash.
         throw 'Silent task launcher is missing; refusing to downgrade the observer task'
     }
+    $oldPriority = if ($null -ne $old.PSObject.Properties['Settings'] -and
+                       $null -ne $old.Settings -and
+                       $null -ne $old.Settings.PSObject.Properties['Priority']) {
+        [int]$old.Settings.Priority
+    } else { $null }
+    $launchShapeDiffers = ($old.Actions[0].Execute -ine $taskExecute)
+    $priorityDiffers = ($null -ne $oldPriority -and $oldPriority -ne $taskPriority)
     if ($oldInvocation -ceq $arguments -and $old.Actions[0].WorkingDirectory -ieq $release -and
-        $old.Actions[0].Execute -ine $taskExecute) {
-        # Same release, only the launch shape differs: no code changes, so this
-        # needs no -Update, but keep the prior registration as a backup.
+        ($launchShapeDiffers -or $priorityDiffers)) {
+        # Same release, only the launch shape or task priority differs: no code
+        # changes, so this needs no -Update, but keep the prior registration as a backup.
         if ([string]$old.State -ceq 'Running') { throw 'Existing observer is still running; retry after its bounded invocation ends' }
-        $backup = Join-Path $root ('task-before-launch-shape-' + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ') + '.xml')
+        $backupPrefix = if ($launchShapeDiffers) { 'task-before-launch-shape-' } else { 'task-before-priority-' }
+        $backup = Join-Path $root ($backupPrefix + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ') + '.xml')
         Export-ScheduledTask -TaskName 'WD-CapacityObserver' | Set-Content -LiteralPath $backup -Encoding UTF8
         $register=$true
     } elseif ($oldInvocation -cne $arguments -or $old.Actions[0].WorkingDirectory -ine $release) {

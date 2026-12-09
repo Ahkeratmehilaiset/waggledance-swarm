@@ -299,18 +299,36 @@ def verify_runs_provenance(
     }
 
 
-def _gh_api_json(endpoint: str) -> Any:
-    proc = subprocess.run(["gh", "api", endpoint], capture_output=True, text=True)
+def _gh_api_bytes(endpoint: str) -> bytes:
+    """Invoke ``gh api`` in binary mode so host default codepages (e.g. Windows cp1252) never decode stdout/stderr."""
+    proc = subprocess.run(["gh", "api", endpoint], capture_output=True)
     if proc.returncode != 0:
-        raise RuntimeError(f"gh api {endpoint} failed (rc={proc.returncode}): {proc.stderr.strip()}")
-    return json.loads(proc.stdout)
+        err_bytes = proc.stderr if isinstance(proc.stderr, (bytes, bytearray)) else b""
+        err_text = err_bytes.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"gh api {endpoint} failed (rc={proc.returncode}): {err_text}")
+    if not isinstance(proc.stdout, (bytes, bytearray)):
+        raise RuntimeError(f"gh api {endpoint} returned unexpected stdout type {type(proc.stdout).__name__}")
+    return bytes(proc.stdout)
+
+
+def _gh_api_json(endpoint: str) -> Any:
+    raw = _gh_api_bytes(endpoint)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"gh api {endpoint} returned invalid UTF-8 JSON bytes: {exc}") from exc
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"gh api {endpoint} returned invalid JSON: {exc}") from exc
 
 
 def _gh_api_text(endpoint: str) -> str:
-    proc = subprocess.run(["gh", "api", endpoint], capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"gh api {endpoint} failed (rc={proc.returncode}): {proc.stderr.strip()}")
-    return proc.stdout
+    raw = _gh_api_bytes(endpoint)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"gh api {endpoint} returned invalid UTF-8 text bytes: {exc}") from exc
 
 
 def _fetch_attempt_jobs(repo: str, run_id: int, attempt: int) -> list[dict[str, Any]]:
@@ -937,9 +955,13 @@ def main(argv: list[str] | None = None) -> int:
     cp.add_argument("--json-out", type=Path, default=None)
 
     args = parser.parse_args(argv)
-    if args.command == "verify-provenance":
-        return _cmd_verify_provenance(args)
-    return _cmd_compare(args)
+    try:
+        if args.command == "verify-provenance":
+            return _cmd_verify_provenance(args)
+        return _cmd_compare(args)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

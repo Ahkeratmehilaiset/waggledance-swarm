@@ -521,3 +521,91 @@ def test_end_to_end_real_merge_commit_serial_vs_four_shard_parity_and_refusals(t
     (shards_root / "unified-shard-4").mkdir()
     extra_dir = run_cli()
     assert extra_dir.returncode != 0 and "shard directories mismatch" in extra_dir.stdout
+
+
+def test_gh_api_helpers_decode_utf8_with_cp1252_undefined_byte_under_non_utf8_host_default(tmp_path):
+    """Regression for Windows cp1252 byte 0x81 crash in subprocess._readerthread on real job logs."""
+    # U+2081 ('₁') encodes to UTF-8 b'\xe2\x82\x81', whose byte 0x81 is undefined in cp1252.
+    utf8_with_0x81 = "2026-12-08T23:12:41Z \u2081 log line\n"
+    raw_bytes = utf8_with_0x81.encode("utf-8")
+    assert b"\x81" in raw_bytes
+    with pytest.raises(UnicodeDecodeError):
+        raw_bytes.decode("cp1252")
+
+    # Run inside a real child Python process with PYTHONUTF8=0 (and LC_ALL=C on POSIX)
+    # driving a real OS pipe via subprocess.run so _readerthread is exercised end-to-end.
+    probe = (
+        "import json, subprocess, sys\n"
+        f"sys.path.insert(0, {str(ROOT / 'tools')!r})\n"
+        "import compare_ci_shard_parity as parity\n"
+        "orig_run = subprocess.run\n"
+        "payload_map = {\n"
+        "    'repos/o/r/actions/jobs/1/logs': ('2026-12-08T23:12:41Z \\u2081 ok\\n').encode('utf-8'),\n"
+        "    'repos/o/r/actions/runs/1': json.dumps({'name': 'CI \\u2081', 'ok': True}, ensure_ascii=False).encode('utf-8'),\n"
+        "}\n"
+        "def fake_gh_run(cmd, *args, **kwargs):\n"
+        "    assert cmd[:2] == ['gh', 'api'], cmd\n"
+        "    assert not kwargs.get('text') and not kwargs.get('universal_newlines'), kwargs\n"
+        "    data = payload_map[cmd[2]]\n"
+        "    emitter = f'import sys; sys.stdout.buffer.write({data!r})'\n"
+        "    return orig_run([sys.executable, '-c', emitter], *args, **kwargs)\n"
+        "parity.subprocess.run = fake_gh_run\n"
+        "txt = parity._gh_api_text('repos/o/r/actions/jobs/1/logs')\n"
+        "assert '\\u2081' in txt, repr(txt)\n"
+        "obj = parity._gh_api_json('repos/o/r/actions/runs/1')\n"
+        "assert obj == {'name': 'CI \\u2081', 'ok': True}, repr(obj)\n"
+        "print('NON_UTF8_HOST_OK')\n"
+    )
+    env = _clean_env()
+    env["PYTHONUTF8"] = "0"
+    env["LC_ALL"] = "C"
+    done = subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-c", probe],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "NON_UTF8_HOST_OK" in done.stdout
+
+
+def test_gh_api_helpers_fail_clearly_on_invalid_utf8_invalid_json_and_errors(monkeypatch, capsys):
+    def _stub(stdout: bytes, stderr: bytes = b"", returncode: int = 0):
+        def _fake_run(cmd, *args, **kwargs):
+            assert not kwargs.get("text") and not kwargs.get("universal_newlines")
+            return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr=stderr)
+        monkeypatch.setattr(parity.subprocess, "run", _fake_run)
+
+    # Invalid UTF-8 in _gh_api_text.
+    _stub(b"prefix\xff\x81suffix")
+    with pytest.raises(RuntimeError, match="repos/o/r/logs.*invalid UTF-8 text bytes"):
+        parity._gh_api_text("repos/o/r/logs")
+
+    # Invalid UTF-8 in _gh_api_json.
+    _stub(b'{"k":"\xff\x81"}')
+    with pytest.raises(RuntimeError, match="repos/o/r/run.*invalid UTF-8 JSON bytes"):
+        parity._gh_api_json("repos/o/r/run")
+
+    # Invalid JSON in _gh_api_json.
+    _stub(b"{not-valid-json")
+    with pytest.raises(RuntimeError, match="repos/o/r/run.*invalid JSON"):
+        parity._gh_api_json("repos/o/r/run")
+
+    # Non-zero exit with non-UTF-8 stderr bytes still fails clearly without UnicodeDecodeError.
+    _stub(b"", stderr=b"http 500 \xff\x81 fail", returncode=22)
+    with pytest.raises(RuntimeError, match=r"repos/o/r/err failed \(rc=22\)"):
+        parity._gh_api_text("repos/o/r/err")
+
+    # CLI main() converts RuntimeError into a clean exit 1 with ERROR on stderr.
+    rc = parity.main([
+        "verify-provenance",
+        "--repo", "o/r",
+        "--pr-head", PR_HEAD_SHA,
+        "--ci-run-id", "1",
+        "--tests-run-id", "2",
+    ])
+    assert rc == 1
+    assert "ERROR: gh api repos/o/r/actions/runs/1 failed (rc=22)" in capsys.readouterr().err
+

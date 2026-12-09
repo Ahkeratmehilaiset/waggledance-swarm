@@ -120,8 +120,21 @@ def _validate_python_minor(python_version: Any) -> str:
     return python_version
 
 
+_RUN_ID_KEY_ALIASES: dict[str, str] = {
+    "ci_run_id": "ci",
+    "tests_run_id": "tests",
+}
+
+
+def _normalize_run_id_key(key: Any, *, field: str) -> str:
+    if not isinstance(key, str) or not key.strip():
+        raise ShardPlanError(f"{field} key must be a non-empty string, got {key!r}")
+    norm = key.strip()
+    return _RUN_ID_KEY_ALIASES.get(norm, norm)
+
+
 def validate_provenance(provenance: Any) -> dict[str, Any]:
-    """Validate explicit measurement provenance; fail closed on missing or ambiguous origin."""
+    """Validate and normalize explicit measurement provenance; fail closed on missing/ambiguous origin."""
     if not isinstance(provenance, Mapping):
         raise ShardPlanError("provenance is required and must be a JSON object")
 
@@ -155,20 +168,30 @@ def validate_provenance(provenance: Any) -> dict[str, Any]:
 
     run_ids: dict[str, int] = {}
     raw_runs = provenance.get("run_ids")
-    if isinstance(raw_runs, Mapping):
+    if raw_runs is not None:
+        if not isinstance(raw_runs, Mapping):
+            raise ShardPlanError("provenance.run_ids must be a JSON object when provided")
         for k, v in sorted(raw_runs.items()):
-            if not isinstance(k, str) or not k.strip():
-                raise ShardPlanError(f"provenance.run_ids key must be non-empty string, got {k!r}")
+            norm_k = _normalize_run_id_key(k, field="provenance.run_ids")
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:
                 raise ShardPlanError(f"provenance.run_ids[{k!r}] must be a positive int, got {v!r}")
-            run_ids[k] = v
-    else:
-        for key in ("ci_run_id", "tests_run_id"):
-            if key in provenance and provenance[key] is not None:
-                v = provenance[key]
-                if isinstance(v, bool) or not isinstance(v, int) or v < 1:
-                    raise ShardPlanError(f"provenance.{key} must be a positive int, got {v!r}")
-                run_ids[key] = v
+            if norm_k in run_ids and run_ids[norm_k] != v:
+                raise ShardPlanError(
+                    f"conflicting normalized provenance.run_ids[{norm_k!r}]: {run_ids[norm_k]} vs {v}"
+                )
+            run_ids[norm_k] = v
+
+    for top_key, norm_k in sorted(_RUN_ID_KEY_ALIASES.items()):
+        if top_key in provenance and provenance[top_key] is not None:
+            v = provenance[top_key]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ShardPlanError(f"provenance.{top_key} must be a positive int, got {v!r}")
+            if norm_k in run_ids and run_ids[norm_k] != v:
+                raise ShardPlanError(
+                    f"conflicting provenance.{top_key}={v} vs provenance.run_ids[{norm_k!r}]={run_ids[norm_k]}"
+                )
+            run_ids[norm_k] = v
+
     if not run_ids:
         raise ShardPlanError("provenance must include at least one positive workflow run ID (run_ids or ci_run_id/tests_run_id)")
 
@@ -177,20 +200,75 @@ def validate_provenance(provenance: Any) -> dict[str, Any]:
         "is_pr_only_validation": (scope == "pr_test_merge"),
         "source_commit": source_commit,
         "checked_out_sha": checked_out_sha if checked_out_sha is not None else source_commit,
-        "run_ids": run_ids,
+        "run_ids": dict(sorted(run_ids.items())),
     }
     for optional_str in ("repo", "label", "pr_head_sha", "base_sha", "source_artifact_sha256"):
         if optional_str in provenance and provenance[optional_str] is not None:
             val = provenance[optional_str]
             if not isinstance(val, str) or not val.strip():
                 raise ShardPlanError(f"provenance.{optional_str} must be a non-empty string when provided")
-            out[optional_str] = val
+            out[optional_str] = val.strip()
     if "pr_number" in provenance and provenance["pr_number"] is not None:
         prn = provenance["pr_number"]
         if isinstance(prn, bool) or not isinstance(prn, int) or prn < 1:
             raise ShardPlanError(f"provenance.pr_number must be a positive int, got {prn!r}")
         out["pr_number"] = prn
     return out
+
+
+def reconcile_provenances(
+    sources: Sequence[tuple[str, Mapping[str, Any] | None]],
+) -> dict[str, Any]:
+    """Validate and reconcile all provided provenance sources; fail closed on any overlap conflict."""
+    validated: list[tuple[str, dict[str, Any]]] = []
+    for label, raw in sources:
+        if raw is None:
+            continue
+        try:
+            validated.append((label, validate_provenance(raw)))
+        except ShardPlanError as exc:
+            raise ShardPlanError(f"{label} provenance invalid: {exc}") from exc
+
+    if not validated:
+        raise ShardPlanError(
+            "explicit provenance is required (pass provenance or embed provenance in weights input)"
+        )
+
+    merged_label, merged = validated[0][0], dict(validated[0][1])
+    merged["run_ids"] = dict(merged["run_ids"])
+    field_origins: dict[str, str] = {k: merged_label for k in merged.keys() if k != "run_ids"}
+    run_id_origins: dict[str, str] = {k: merged_label for k in merged["run_ids"].keys()}
+
+    conflicts: list[str] = []
+    for label, other in validated[1:]:
+        for key, other_val in sorted(other.items()):
+            if key == "run_ids":
+                for rk, rv in sorted(other_val.items()):
+                    if rk in merged["run_ids"]:
+                        if merged["run_ids"][rk] != rv:
+                            conflicts.append(
+                                f"run_ids.{rk}: {run_id_origins[rk]}={merged['run_ids'][rk]!r} vs {label}={rv!r}"
+                            )
+                    else:
+                        merged["run_ids"][rk] = rv
+                        run_id_origins[rk] = label
+            else:
+                if key in merged:
+                    if merged[key] != other_val:
+                        conflicts.append(
+                            f"{key}: {field_origins[key]}={merged[key]!r} vs {label}={other_val!r}"
+                        )
+                else:
+                    merged[key] = other_val
+                    field_origins[key] = label
+
+    if conflicts:
+        raise ShardPlanError(
+            "conflicting provenance fields across inputs: " + "; ".join(conflicts)
+        )
+
+    merged["run_ids"] = dict(sorted(merged["run_ids"].items()))
+    return validate_provenance(merged)
 
 
 def _extract_minor_tests_weights(
@@ -312,7 +390,7 @@ def _extract_mind_fixed_load_us(
     mind_weights_data: Mapping[str, Any],
     *,
     python_version: str,
-) -> int:
+) -> tuple[int, dict[str, Any] | None]:
     if not isinstance(mind_weights_data, Mapping):
         raise ShardPlanError("mind_weights_data must be a JSON object")
     schema = mind_weights_data.get("schema")
@@ -331,10 +409,14 @@ def _extract_mind_fixed_load_us(
             f"mind weights for Python {python_version} are incomplete "
             f"(weights_complete={block.get('weights_complete')!r}, coverage_status={block.get('coverage_status')!r})"
         )
+    embedded_mind_prov = mind_weights_data.get("provenance")
+    if embedded_mind_prov is not None and not isinstance(embedded_mind_prov, Mapping):
+        raise ShardPlanError("mind_weights_data.provenance must be an object when present")
+    prov_out = dict(embedded_mind_prov) if embedded_mind_prov is not None else None
     if "total_measured_duration_s" in block:
-        return _to_us(block["total_measured_duration_s"], field=f"mind[{python_version}].total_measured_duration_s")
+        return _to_us(block["total_measured_duration_s"], field=f"mind[{python_version}].total_measured_duration_s"), prov_out
     if "mind_fixed_load_s" in block:
-        return _to_us(block["mind_fixed_load_s"], field=f"mind[{python_version}].mind_fixed_load_s")
+        return _to_us(block["mind_fixed_load_s"], field=f"mind[{python_version}].mind_fixed_load_s"), prov_out
     raise ShardPlanError(f"mind weights for Python {python_version} missing total_measured_duration_s")
 
 
@@ -458,26 +540,18 @@ def plan_shards(
         raise ShardPlanError(f"duplicate paths in current_files ({len(dup_current)}): {sorted(set(dup_current))[:5]}")
     norm_current.sort()
 
-    # 2. Extract and strictly validate per-Python-minor weights + provenance + Mind fixed load
+    # 2. Extract and strictly validate per-Python-minor weights + Mind fixed load + reconciled provenance
     measured_us, embedded_prov, embedded_mind_us = _extract_minor_tests_weights(
         weights_data,
         python_version=py,
     )
 
-    if provenance is not None:
-        validated_prov = validate_provenance(provenance)
-    elif embedded_prov is not None:
-        validated_prov = validate_provenance(embedded_prov)
-    else:
-        raise ShardPlanError(
-            "explicit provenance is required (pass provenance or embed provenance in weights input)"
-        )
-
     mind_sources = sum(x is not None for x in (mind_weights_data, mind_fixed_load_s))
     if mind_sources > 1:
         raise ShardPlanError("specify at most one of mind_weights_data or mind_fixed_load_s")
+    embedded_mind_prov: dict[str, Any] | None = None
     if mind_weights_data is not None:
-        mind_fixed_us = _extract_mind_fixed_load_us(mind_weights_data, python_version=py)
+        mind_fixed_us, embedded_mind_prov = _extract_mind_fixed_load_us(mind_weights_data, python_version=py)
         mind_source = "mind_weights_json"
     elif mind_fixed_load_s is not None:
         mind_fixed_us = _to_us(mind_fixed_load_s, field="mind_fixed_load_s")
@@ -490,6 +564,14 @@ def plan_shards(
             f"Mind fixed load on shard 0 is required for Python {py} "
             "(supply mind_weights_data, mind_fixed_load_s, or embedded mind_fixed_load_s)"
         )
+
+    validated_prov = reconcile_provenances(
+        [
+            ("weights_embedded", embedded_prov),
+            ("mind_embedded", embedded_mind_prov),
+            ("external", provenance),
+        ]
+    )
 
     # 3. Validate explicit rename_map (new_path -> old_path) if supplied
     norm_renames: dict[str, str] = {}
@@ -685,7 +767,7 @@ def compare_with_modulo(
     # Rebuild exact resolved weights using the same planner logic so comparison is apples-to-apples
     measured_us, _, embedded_mind_us = _extract_minor_tests_weights(weights_data, python_version=py)
     if mind_weights_data is not None:
-        mind_fixed_us = _extract_mind_fixed_load_us(mind_weights_data, python_version=py)
+        mind_fixed_us, _ = _extract_mind_fixed_load_us(mind_weights_data, python_version=py)
     elif mind_fixed_load_s is not None:
         mind_fixed_us = _to_us(mind_fixed_load_s, field="mind_fixed_load_s")
     elif embedded_mind_us is not None:

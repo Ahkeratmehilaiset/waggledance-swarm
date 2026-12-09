@@ -143,6 +143,72 @@ def test_observer_works_after_upstream_replacement(runtime):
     assert report["attribution"]["dispatch_enabled"] is False
 
 
+def test_contained_gemini_read_runs_in_private_runtime(runtime):
+    """The Gemini job containment defines ctypes Structures; 3.14 lays them out in ctypes._layout."""
+    _, root, release = runtime
+    python = release / "python/python.exe"
+    cwd = root / "gemini-dir"
+    cwd.mkdir()
+    # The private interpreter is the inert agy: the contained child runs ./usage, which
+    # prints the recorded usage fixture. One poll goes through the real collector entry.
+    fixture = (ROOT / "tests/tools/fixtures/wd_agy_capacity/usage_live_20261207.json").read_text(encoding="utf-8")
+    (cwd / "usage").write_text(
+        f"import sys\nassert sys.argv[1:] == ['--json']\nsys.stdout.write({fixture!r})\n", encoding="utf-8")
+    store = root / "gemini-observations.sqlite"
+    code = (
+        "import pathlib, sqlite3, sys, bridge_capacity_collector as collector;"
+        f"print(collector.poll_worker_usage(pathlib.Path({str(store)!r}), 'gemini', sys.executable));"
+        f"print(sqlite3.connect({str(store)!r}).execute('select reason, data is not null from worker_usage').fetchall())"
+    )
+    env = dict(os.environ, PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
+    proc = subprocess.run([str(python), "-E", "-s", "-S", "-B", "-c", code], cwd=cwd, env=env,
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.splitlines() == ["observed", "[(None, 1)]"]
+
+
+@pytest.mark.parametrize("host", HOSTS or [None])
+def test_bootstrap_refuses_structure_layout_missing_from_archive(tmp_path, host):
+    """A 3.14 archive without ctypes/_layout.py fails the self-check instead of installing."""
+    if not host:
+        pytest.skip("Windows PowerShell unavailable")
+    source = windows_python()
+    minor = int(subprocess.check_output(
+        [str(source), "-I", "-S", "-B", "-c", "import sys; print(sys.version_info[1])"], text=True, timeout=30))
+    release = tmp_path / "release"
+    release.mkdir()
+    proc = powershell(host, """
+        $plan = Get-WdCapacityPythonRuntimePlan $env:WD_PYTHON
+        $zipName = @($plan.Generated.Keys | Where-Object { $_ -like '*.zip' })[0]
+        Add-Type -AssemblyName System.IO.Compression
+        $original = New-Object IO.MemoryStream(,[byte[]]$plan.Generated[$zipName])
+        $source = New-Object IO.Compression.ZipArchive($original, [IO.Compression.ZipArchiveMode]::Read)
+        $buffer = New-Object IO.MemoryStream
+        $copy = New-Object IO.Compression.ZipArchive($buffer, [IO.Compression.ZipArchiveMode]::Create, $true)
+        $dropped = 0
+        foreach ($entry in $source.Entries) {
+            if ($entry.FullName -ceq 'ctypes/_layout.py') { $dropped++; continue }
+            $target = $copy.CreateEntry($entry.FullName, [IO.Compression.CompressionLevel]::NoCompression)
+            $in = $entry.Open(); $out = $target.Open()
+            try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() }
+        }
+        $copy.Dispose(); $source.Dispose(); $original.Dispose()
+        "layout_entries=$dropped"
+        $plan.Generated[$zipName] = $buffer.ToArray()
+        $plan.Files[$zipName] = Get-WdPythonHash $plan.Generated[$zipName]
+        try { Install-WdCapacityPythonRuntime -Plan $plan -Release $env:WD_RELEASE; 'installed' }
+        catch { 'refused: ' + $_.Exception.Message }
+    """, WD_PYTHON=source, WD_RELEASE=release)
+    assert proc.returncode == 0, proc.stderr
+    if minor >= 14:
+        assert proc.stdout.splitlines() == [
+            "layout_entries=1", "refused: Private Python failed its isolated stdlib and SQLite self-check"]
+        assert not list(release.iterdir())
+    else:
+        # Before 3.14 _ctypes lays Structures out in C: there is no module to drop.
+        assert proc.stdout.splitlines() == ["layout_entries=0", "installed"]
+
+
 @pytest.mark.parametrize("target", ["python/rogue.pth", "tools/surprise.py", "python/sqlite3.dll", "tools/__pycache__"])
 def test_tamper_fails_before_interpreter_execution(runtime, target):
     host, root, release = runtime

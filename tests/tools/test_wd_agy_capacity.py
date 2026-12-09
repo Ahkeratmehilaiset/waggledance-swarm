@@ -735,6 +735,99 @@ def test_contained_gemini_failed_drain_fails_closed_and_missing_exe_returns_not_
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Win32 Job Object containment is Windows-only")
+def test_contained_gemini_import_failure_is_reported_and_starts_no_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A runtime that cannot import the containment (3.14 without ctypes._layout) runs nothing.
+
+    The reason reaches every caller instead of an escaping exception that left the
+    worker row at collection_pending.
+    """
+    import ctypes
+    import sqlite3
+
+    from tools import bridge_capacity_collector as collector
+
+    ran_marker = tmp_path / "child_ran.txt"
+    (tmp_path / "usage").write_text(
+        f"open({str(ran_marker)!r}, 'w', encoding='utf-8').write('ran')\nprint('{{}}')\n", encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    # The private 3.14 runtime failed at 'from ctypes import wintypes' with ModuleNotFoundError.
+    monkeypatch.delattr(ctypes, "wintypes", raising=False)
+    monkeypatch.setitem(sys.modules, "ctypes.wintypes", None)
+
+    assert read_usage_json(sys.executable, timeout_seconds=5.0, contain_children=True) == (
+        b"", "containment_import_error")
+    res = collect_gemini_usage(agy_executable=sys.executable, timeout_seconds=5.0, clock=lambda: RECEIVED_AT)
+    assert (res["reason"], res["windows"], res["execution_allowed"]) == ("agy_containment_import_error", [], False)
+    store = tmp_path / "observations.sqlite"
+    assert collector.poll_worker_usage(store, "gemini", sys.executable) == "usage_containment_import_error"
+    db = sqlite3.connect(store)
+    try:
+        assert db.execute("SELECT reason, data FROM worker_usage").fetchall() == [
+            ("usage_containment_import_error", None)]
+    finally:
+        db.close()
+    time.sleep(0.15)
+    assert not ran_marker.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 Job Object containment is Windows-only")
+def test_contained_gemini_read_nests_inside_a_parent_job_without_breakaway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inert stand-in for a scheduler job, not the installed task or the native agy.
+
+    The observer itself runs inside a job that allows no breakaway (the containment's
+    own outer job). Its fake agy is created without breakaway, so Windows puts it in
+    that job first; the inner read succeeds only if its own job nests inside.
+    """
+    # A venv python.exe is a launcher that runs the interpreter in a job of its own
+    # (silent breakaway), so the observer and its fake agy use the base interpreter.
+    base_python = Path(sys.base_prefix) / "python.exe"
+    if not base_python.is_file() or "WindowsApps" in base_python.parts:
+        pytest.skip("standard base interpreter unavailable")
+    repo_root = Path(__file__).resolve().parents[2]
+    observer_dir, agy_dir = tmp_path / "observer", tmp_path / "agy"
+    observer_dir.mkdir()
+    agy_dir.mkdir()
+    fixture_text = _fixture_bytes("usage_live_20261207.json").decode("utf-8")
+    (agy_dir / "usage").write_text(
+        f"import sys\nassert sys.argv[1:] == ['--json']\nsys.stdout.write({fixture_text!r})\n", encoding="utf-8",
+    )
+    (observer_dir / "usage").write_text(
+        "import ctypes, json, os, sys\n"
+        "from ctypes import wintypes\n"
+        f"sys.path.insert(0, {str(repo_root)!r})\n"
+        "from tools.wd_agy_capacity import read_usage_json\n"
+        "class Basic(ctypes.Structure):\n"
+        "    _fields_ = [('a', ctypes.c_int64), ('b', ctypes.c_int64), ('LimitFlags', wintypes.DWORD),\n"
+        "                ('c', ctypes.c_size_t), ('d', ctypes.c_size_t), ('e', wintypes.DWORD),\n"
+        "                ('f', ctypes.c_size_t), ('g', wintypes.DWORD), ('h', wintypes.DWORD)]\n"
+        "k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+        "k32.QueryInformationJobObject.argtypes = (\n"
+        "    wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))\n"
+        "k32.QueryInformationJobObject.restype = wintypes.BOOL\n"
+        "info = Basic()\n"
+        "assert k32.QueryInformationJobObject(None, 2, ctypes.byref(info), ctypes.sizeof(info), None)\n"
+        f"os.chdir({str(agy_dir)!r})\n"
+        "raw, err = read_usage_json(sys.executable, timeout_seconds=20.0, contain_children=True)\n"
+        "sys.stdout.write(json.dumps({'parent_flags': info.LimitFlags, 'err': err, 'raw': raw.decode('utf-8')}))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(observer_dir)
+    raw, err = read_usage_json(str(base_python), timeout_seconds=40.0, contain_children=True)
+    assert err is None
+    report = json.loads(raw)
+    # The observer's own job: kill on close, neither breakaway (0x800) nor silent breakaway (0x1000).
+    assert report["parent_flags"] & 0x3800 == 0x2000
+    assert report["err"] is None
+    # Text-mode stdout may rewrite line ends of a CRLF checkout; compare the JSON itself.
+    assert json.loads(report["raw"]) == json.loads(fixture_text)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 Job Object containment is Windows-only")
 def test_contained_gemini_releases_every_handle_after_success_and_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

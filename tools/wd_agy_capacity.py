@@ -1248,7 +1248,10 @@ def read_usage_json(
     is created suspended, assigned to a dedicated Win32 Job Object
     (``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` without breakaway) before resuming,
     and all processes in the job are terminated and confirmed exited before this
-    function returns.
+    function returns. If the interpreter cannot import that containment (for
+    example a private CPython 3.14 runtime without ``ctypes._layout``, which every
+    ctypes Structure needs there), no child is started and the reason is
+    ``containment_import_error``.
     """
     if type(executable) is not str or not executable.strip() or "\x00" in executable:
         raise ValueError("executable must be a non-empty string without NUL bytes")
@@ -1274,6 +1277,11 @@ def read_usage_json(
             proc: Any = contained_proc
         except FileNotFoundError:
             return b"", "not_found"
+        except ImportError:
+            # Only the containment's ctypes, ctypes.wintypes and msvcrt imports (and the
+            # Structure layouts they define) raise this, before any handle or child
+            # exists. The executable never ran.
+            return b"", "containment_import_error"
         except OSError:
             return b"", "exec_error"
     else:

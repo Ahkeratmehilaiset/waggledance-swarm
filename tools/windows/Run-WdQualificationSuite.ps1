@@ -14,8 +14,11 @@
     The normal caller inherits its owner identity from AGENT_BRIDGE_OWNER_TOKEN
     and the helper directory from WD_BRIDGE_BIN. An isolated fixture may pass
     -OwnerToken, -BridgeBin and -RuntimeRoot. The token is not a command argument
-    of the normal caller. The parent keeps it for claim renewal. The pytest child
-    does not: that variable is removed from the child environment before Start.
+    of the normal caller. The parent keeps its environment for claim renewal.
+    Before Start, the child copy drops AGENT_BRIDGE_*, WD_BRIDGE_*,
+    WD_PAIRED_WAKE_*, WD_REBOOT_EXPECTED_MANIFEST_HASH and PSModulePath.
+    The tuple still supplies PYTEST_ADDOPTS and PYTHONPATH, and the child still
+    receives the hook report path.
 
     While that child is alive, renew only the supplied claim id. The file is the
     one Find-BridgeClaimFile returns; the shared helper has no single-claim
@@ -262,8 +265,31 @@ $info.EnvironmentVariables['PYTEST_ADDOPTS'] = [string]$tuple.pytest_addopts
 $info.EnvironmentVariables['PYTHONPATH'] = [string]$tuple.pythonpath
 $info.EnvironmentVariables['PYTHONDONTWRITEBYTECODE'] = '1'
 $info.EnvironmentVariables['WD_D15_HOOK_REPORT'] = $hookReport
-# The parent already hashed the inherited owner for renewal. The child does not need it.
-[void]$info.EnvironmentVariables.Remove('AGENT_BRIDGE_OWNER_TOKEN')
+# The parent already resolved its identity and helper. Drop those inherited
+# names from the child copy only; the assignments above stay.
+$dropNames = New-Object System.Collections.Generic.List[string]
+foreach ($name in @($info.EnvironmentVariables.Keys)) {
+    $childName = [string]$name
+    $drop = $false
+    foreach ($prefix in @('AGENT_BRIDGE_', 'WD_BRIDGE_', 'WD_PAIRED_WAKE_')) {
+        if ($childName.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $drop = $true
+            break
+        }
+    }
+    if (-not $drop) {
+        foreach ($exact in @('WD_REBOOT_EXPECTED_MANIFEST_HASH', 'PSModulePath')) {
+            if ($childName.Equals($exact, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $drop = $true
+                break
+            }
+        }
+    }
+    if ($drop) { [void]$dropNames.Add($childName) }
+}
+foreach ($childName in $dropNames) {
+    [void]$info.EnvironmentVariables.Remove($childName)
+}
 
 $child = New-Object System.Diagnostics.Process
 $child.StartInfo = $info

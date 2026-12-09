@@ -10,6 +10,9 @@ heartbeat changes, with a bounded guard. Short-lived children keep a fixed
 sleep. Pins go through .NET, so a pwsh PSModulePath cannot hide
 Get-FileHash. The owner identity and the helper directory are inherited, not
 command arguments, except where a fixture injects -BridgeBin or -RuntimeRoot.
+The child does not inherit bridge identity, helper paths, paired-wake state,
+the reboot manifest hash, or PSModulePath. Tuple addopts, the Python path,
+and the hook report stay, and the parent still renews.
 """
 from __future__ import annotations
 
@@ -90,6 +93,17 @@ public class FakeChild {
         if (!string.IsNullOrEmpty(presence)) {
             string inherited = Environment.GetEnvironmentVariable("AGENT_BRIDGE_OWNER_TOKEN");
             File.WriteAllText(presence, string.IsNullOrEmpty(inherited) ? "0" : "1");
+        }
+        string envReport = Environment.GetEnvironmentVariable("WD_FAKE_ENV_REPORT");
+        string envKeys = Environment.GetEnvironmentVariable("WD_FAKE_ENV_KEYS");
+        if (!string.IsNullOrEmpty(envReport) && !string.IsNullOrEmpty(envKeys)) {
+            var lines = new System.Collections.Generic.List<string>();
+            foreach (string key in envKeys.Split(',')) {
+                if (key.Length == 0) continue;
+                string value = Environment.GetEnvironmentVariable(key);
+                lines.Add(key + "=" + (string.IsNullOrEmpty(value) ? "0" : "1"));
+            }
+            File.WriteAllLines(envReport, lines);
         }
         int code;
         if (!int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_EXIT"), out code)) code = 0;
@@ -414,6 +428,54 @@ def test_the_child_receives_no_owner_sentinel_while_the_parent_renews(tmp_path: 
     assert renewed["last_heartbeat_utc"] != before
     assert renewed["lease_seconds"] == 2
     assert renewed["owner_token_sha256"] == _token_sha(TOKEN)
+    meta = _load(tmp_path / "run" / "SHORT.json")
+    assert meta["renew_count"] >= 1 and meta["renew_stop"] == "child_exited" and meta["exit_code"] == 0
+
+
+_CHILD_ENV_FORBIDDEN = (
+    "AGENT_BRIDGE_SENTINEL",
+    "AGENT_BRIDGE_OWNER_TOKEN",
+    "WD_BRIDGE_BIN",
+    "WD_BRIDGE_SENTINEL",
+    "WD_PAIRED_WAKE_SENTINEL",
+    "WD_REBOOT_EXPECTED_MANIFEST_HASH",
+    "PSModulePath",
+)
+_CHILD_ENV_KEPT = ("WD_FAKE_KEEP", "PYTEST_ADDOPTS", "PYTHONPATH", "WD_D15_HOOK_REPORT")
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_the_child_drops_inherited_bridge_env_while_the_parent_renews(tmp_path: Path, shell: str, fake_exe: Path) -> None:
+    root = tmp_path / "bridge"
+    claim = _claim(root)
+    before = _load(claim)["last_heartbeat_utc"]
+    report = tmp_path / "run" / "child-env.txt"
+    module_path = os.environ.get("PSModulePath", "")
+    module_path = module_path + ";fixture-modules" if module_path else "fixture-modules"
+    result = _run(shell, tmp_path / "run", root, fake_exe, "FULL", extra_env={
+        "WD_FAKE_WAIT_CLAIM": str(claim),
+        "WD_FAKE_WAIT_NEEDLE": before,
+        "WD_FAKE_WAIT_BOUND_MS": "20000",
+        "WD_FAKE_EXIT": "0",
+        "WD_FAKE_STDOUT": "child-env-strip",
+        "WD_FAKE_ENV_REPORT": str(report),
+        "WD_FAKE_ENV_KEYS": ",".join(_CHILD_ENV_FORBIDDEN + _CHILD_ENV_KEPT),
+        "WD_FAKE_KEEP": "fixture-keep",
+        "AGENT_BRIDGE_SENTINEL": "fixture-agent",
+        "WD_BRIDGE_BIN": "fixture-bin-env",
+        "WD_BRIDGE_SENTINEL": "fixture-bridge",
+        "WD_PAIRED_WAKE_SENTINEL": "fixture-wake",
+        "WD_REBOOT_EXPECTED_MANIFEST_HASH": "fixture-manifest",
+        "PSModulePath": module_path,
+    })
+    assert result.returncode == 0, result.stdout + result.stderr
+    seen = dict(line.split("=", 1) for line in report.read_text(encoding="utf-8").splitlines())
+    assert [seen[name] for name in _CHILD_ENV_FORBIDDEN] == ["0"] * len(_CHILD_ENV_FORBIDDEN)
+    assert [seen[name] for name in _CHILD_ENV_KEPT] == ["1"] * len(_CHILD_ENV_KEPT)
+    hook = tmp_path / "run" / "audit" / "short.jsonl"
+    assert hook.read_text(encoding="utf-8") == '{"kind":"summary","refused":0}\n'
+    renewed = _load(claim)
+    assert renewed["last_heartbeat_utc"] != before
     meta = _load(tmp_path / "run" / "SHORT.json")
     assert meta["renew_count"] >= 1 and meta["renew_stop"] == "child_exited" and meta["exit_code"] == 0
 

@@ -1443,3 +1443,57 @@ def test_windows_epoch_boundary_is_portable_and_keeps_a_normal_window(tmp_path, 
     assert cli_resets["huge"] is None
     assert cli_resets["negative_huge"] is None
     assert cli_resets["past_max"] is None
+
+
+def test_headline_uses_exact_reset_instants_and_keeps_display_rounding():
+    """A sub-tenth future reset stays the headline, and an earlier millisecond wins a rounded tie."""
+    observed = "2026-12-10T10:00:00Z"
+    now = "2026-12-10T10:00:00Z"
+    near = pacing.summarize_lane_view_fill_reset(
+        _fable_reset_view([
+            _fable_reset_window("weekly", 80, 20, "2026-12-10T10:00:00.010Z", "unknown", observed),
+        ], observed),
+        now=now,
+    )["lanes"][0]
+    assert near["fill_status"] == "unknown" and near["used_percent"] is None
+    assert near["soonest_reset_window"] == "weekly"
+    assert near["soonest_reset_at_utc"] == "2026-12-10T10:00:00.010000Z"
+    assert near["soonest_reset_countdown"] == "<1m"
+    near_window = near["windows"][0]
+    assert near_window["seconds_to_reset"] == 0.0
+    assert near_window["reset_countdown"] == "<1m"
+    assert near_window["used_percent"] == 80.0
+
+    elapsed = pacing.summarize_lane_view_fill_reset(
+        _fable_reset_view([
+            _fable_reset_window("weekly", 80, 20, "2026-12-10T09:59:59.990Z", "unknown", observed),
+        ], observed),
+        now=now,
+    )["lanes"][0]
+    assert elapsed["soonest_reset_at_utc"] is None
+    assert elapsed["windows"][0]["reset_countdown"] == "reset_due"
+    assert elapsed["windows"][0]["used_percent"] == 80.0
+
+    pair = pacing.summarize_lane_view_fill_reset(
+        _fable_reset_view([
+            _fable_reset_window("z_first", 80, 20, "2026-12-10T18:00:00.010Z", "unknown", observed),
+            _fable_reset_window("a_second", 10, 90, "2026-12-10T18:00:00.020Z", "unknown", observed),
+        ], observed),
+        now=now,
+    )["lanes"][0]
+    assert pair["fill_status"] == "unknown" and pair["used_percent"] is None
+    assert pair["soonest_reset_window"] == "z_first"
+    assert pair["soonest_reset_at_utc"] == "2026-12-10T18:00:00.010000Z"
+    rounded = {item["name"]: item["seconds_to_reset"] for item in pair["windows"]}
+    assert rounded["z_first"] == rounded["a_second"] == 28800.0
+
+    same = "2026-12-10T18:00:00.010Z"
+    tied = pacing.summarize_lane_view_fill_reset(
+        _fable_reset_view([
+            _fable_reset_window("z_name", 80, 20, same, "unknown", observed),
+            _fable_reset_window("a_name", 10, 90, same, "unknown", observed),
+        ], observed),
+        now=now,
+    )["lanes"][0]
+    assert tied["soonest_reset_window"] == "a_name"
+    assert tied["soonest_reset_at_utc"] == "2026-12-10T18:00:00.010000Z"

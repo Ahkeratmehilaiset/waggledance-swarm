@@ -9,11 +9,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Iterator
+from typing import Any, Iterator
 
 import pytest
 
@@ -56,12 +57,70 @@ def _configured_temp_root() -> Path:
     return Path(tempfile.gettempdir())
 
 
+def _is_reparse_or_link(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_attr)
+
+
+def _is_owned_ordinary_readonly(root: Path, path_str: str) -> os.stat_result | None:
+    """Return lstat result only for an owned, ordinary, non-link read-only entry inside root."""
+    root_abs = os.path.abspath(str(root))
+    target_abs = os.path.abspath(path_str)
+    try:
+        if os.path.commonpath([os.path.normcase(root_abs), os.path.normcase(target_abs)]) != os.path.normcase(root_abs):
+            return None
+    except ValueError:
+        return None
+    # Verify every path component from root down to target via lstat without following links.
+    rel = os.path.relpath(target_abs, root_abs)
+    parts = () if rel == "." else Path(rel).parts
+    cursor = Path(root_abs)
+    try:
+        st = os.lstat(cursor)
+    except OSError:
+        return None
+    if _is_reparse_or_link(st):
+        return None
+    for part in parts:
+        cursor = cursor / part
+        try:
+            st = os.lstat(cursor)
+        except OSError:
+            return None
+        if _is_reparse_or_link(st):
+            return None
+    if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+        return None
+    if sys.platform == "win32":
+        readonly_attr = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1)
+        if not (getattr(st, "st_file_attributes", 0) & readonly_attr):
+            return None
+    elif st.st_mode & stat.S_IWUSR:
+        return None
+    return st
+
+
 def _remove_tree_verified(root: Path, *, timeout_s: float = 10.0) -> None:
     """Remove a uniquely owned test directory with bounded Windows handle retries and verify absence."""
+    def _on_remove_error(func: Any, path_str: str, exc: BaseException) -> None:
+        if not isinstance(exc, PermissionError) or func not in (os.unlink, os.remove, os.rmdir):
+            raise exc
+        st = _is_owned_ordinary_readonly(root, path_str)
+        if st is None:
+            raise exc
+        # On Windows os.chmod(..., S_IWRITE) clears only FILE_ATTRIBUTE_READONLY without modifying ACLs.
+        os.chmod(path_str, stat.S_IMODE(st.st_mode) | stat.S_IWRITE)
+        func(path_str)
+
     deadline = time.monotonic() + timeout_s
     while root.exists():
         try:
-            shutil.rmtree(root)
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(root, onexc=_on_remove_error)
+            else:
+                shutil.rmtree(root, onerror=lambda fn, p, ei: _on_remove_error(fn, p, ei[1]))
         except OSError:
             if time.monotonic() >= deadline:
                 raise
@@ -352,6 +411,87 @@ def test_short_install_root_stays_in_configured_temp_and_cleans_up(
     assert failed_owner is not None and not failed_owner.exists()
     assert list(configured_temp.iterdir()) == []
     assert list((shorter_profile / "Temp").iterdir()) == []
+
+
+def test_remove_tree_verified_handles_owned_readonly_and_guards_links_and_other_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1. Read-only ordinary sentinel file + nested dir inside owned root are removed cleanly without 10 s timeout.
+    owned = tmp_path / "owned_ro"
+    nested = owned / "r" / "sub"
+    nested.mkdir(parents=True)
+    sentinel = nested / "sentinel.txt"
+    sentinel.write_text("ro", encoding="utf-8")
+    os.chmod(sentinel, stat.S_IREAD)
+    t0 = time.monotonic()
+    _remove_tree_verified(owned, timeout_s=5.0)
+    assert time.monotonic() - t0 < 2.0
+    assert not owned.exists()
+
+    # 2. Unrelated PermissionError on a writable ordinary file does NOT call os.chmod, retries, and reports the error.
+    locked = tmp_path / "owned_locked"
+    locked.mkdir()
+    writable = locked / "busy.txt"
+    writable.write_text("busy", encoding="utf-8")
+    chmod_calls: list[str] = []
+    unlink_attempts = 0
+    real_chmod = os.chmod
+    real_unlink = os.unlink
+
+    def spy_chmod(path: object, mode: int, *args: object, **kwargs: object) -> None:
+        chmod_calls.append(os.fspath(path))
+        real_chmod(path, mode, *args, **kwargs)
+
+    def fail_unlink(path: object, *args: object, **kwargs: object) -> None:
+        nonlocal unlink_attempts
+        if Path(os.fspath(path)) == writable:
+            unlink_attempts += 1
+            raise PermissionError(13, "Sharing violation", os.fspath(path))
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", spy_chmod)
+    monkeypatch.setattr(os, "unlink", fail_unlink)
+    with pytest.raises(PermissionError, match="Sharing violation"):
+        _remove_tree_verified(locked, timeout_s=0.15)
+    assert chmod_calls == []
+    assert unlink_attempts >= 2
+    monkeypatch.undo()
+    _remove_tree_verified(locked, timeout_s=2.0)
+    assert not locked.exists()
+
+    # 3. Symlink/reparse-point or out-of-root path is refused by _is_owned_ordinary_readonly (never chmodded).
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x", encoding="utf-8")
+    os.chmod(outside, stat.S_IREAD)
+    guard_root = tmp_path / "guard_root"
+    guard_root.mkdir()
+    try:
+        assert _is_owned_ordinary_readonly(guard_root, str(outside)) is None
+
+        fake_link = guard_root / "link.txt"
+        fake_link.write_text("x", encoding="utf-8")
+        real_lstat = os.lstat
+
+        class _FakeReparseStat:
+            st_mode = stat.S_IFREG | stat.S_IREAD
+            st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1) | getattr(
+                stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400
+            )
+
+        monkeypatch.setattr(os, "lstat", lambda p: _FakeReparseStat() if Path(p) == fake_link else real_lstat(p))
+        assert _is_owned_ordinary_readonly(guard_root, str(fake_link)) is None
+
+        class _FakeSymlinkStat:
+            st_mode = stat.S_IFLNK | stat.S_IREAD
+            st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1)
+
+        monkeypatch.setattr(os, "lstat", lambda p: _FakeSymlinkStat() if Path(p) == fake_link else real_lstat(p))
+        assert _is_owned_ordinary_readonly(guard_root, str(fake_link)) is None
+    finally:
+        monkeypatch.undo()
+        os.chmod(outside, stat.S_IWRITE)
+        outside.unlink(missing_ok=True)
+        _remove_tree_verified(guard_root, timeout_s=2.0)
 
 
 @pytest.mark.parametrize("host", HOSTS or [None])

@@ -243,26 +243,48 @@ $triggers = @(
     (New-ScheduledTaskTrigger -AtLogOn -User $identity),
     (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1))
 )
-$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -StartWhenAvailable
+# Task Scheduler defaults Priority to 7 (BelowNormal), which can delay
+# pre-admission hashing under host load. Use Normal priority (4) while
+# keeping the Limited principal, idle/power defaults, and 2-minute bound.
+$taskPriority = 4
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -StartWhenAvailable -Priority $taskPriority
 $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
+$currentUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+function Get-ObserverTaskOwnerSid($Task) {
+    if ($null -eq $Task -or $null -eq $Task.PSObject.Properties['Principal'] -or $null -eq $Task.Principal) { return $null }
+    try {
+        $owner = [string]$Task.Principal.UserId
+        if ($owner -match '^S-\d-') {
+            return ([Security.Principal.SecurityIdentifier]::new($owner)).Value
+        }
+        return ([Security.Principal.NTAccount]::new($owner)).Translate(
+            [Security.Principal.SecurityIdentifier]).Value
+    } catch { return $null }
+}
+function Get-ObserverTaskPriority($Task) {
+    if ($null -eq $Task -or $null -eq $Task.PSObject.Properties['Settings'] -or $null -eq $Task.Settings) {
+        return [pscustomobject]@{Known=$false; Value=$null}
+    }
+    $prop = $Task.Settings.PSObject.Properties['Priority']
+    if ($null -eq $prop -or $null -eq $prop.Value -or $prop.Value -is [bool]) {
+        return [pscustomobject]@{Known=$false; Value=$null}
+    }
+    $parsed = 0
+    if ([int]::TryParse([string]$prop.Value, [Globalization.NumberStyles]::Integer, [Globalization.CultureInfo]::InvariantCulture, [ref]$parsed)) {
+        return [pscustomobject]@{Known=$true; Value=$parsed}
+    }
+    return [pscustomobject]@{Known=$false; Value=$null}
+}
 $old = Get-ScheduledTask -TaskName 'WD-CapacityObserver' -ErrorAction SilentlyContinue
 $register=$false
+$oldInvocation=$null
 if ($old) {
     # Task Scheduler can return DOMAIN\user, user, or a SID for the same owner.
     # Resolve the actual security identity; never authorize by a display name.
-    $ownerSid = $null
-    try {
-        $owner = [string]$old.Principal.UserId
-        if ($owner -match '^S-\d-') {
-            $ownerSid = ([Security.Principal.SecurityIdentifier]::new($owner)).Value
-        } else {
-            $ownerSid = ([Security.Principal.NTAccount]::new($owner)).Translate(
-                [Security.Principal.SecurityIdentifier]).Value
-        }
-    } catch { $ownerSid = $null }
+    $ownerSid = Get-ObserverTaskOwnerSid $old
     $oldInvocation = if (@($old.Actions).Count -eq 1) { Get-ObserverInvocation $old.Actions[0] } else { $null }
     if ($null -eq $oldInvocation -or
-        $ownerSid -cne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -or
+        $ownerSid -cne $currentUserSid -or
         [string]$old.Principal.RunLevel -cne 'Limited') {
         throw 'Existing task is not this exact Limited observer; refusing replacement'
     }
@@ -271,14 +293,20 @@ if ($old) {
         # quietly turn a silent task back into a once-a-minute console flash.
         throw 'Silent task launcher is missing; refusing to downgrade the observer task'
     }
+    $oldPriorityInfo = Get-ObserverTaskPriority $old
+    $launchShapeDiffers = ($old.Actions[0].Execute -ine $taskExecute)
+    $priorityDiffers = ($oldPriorityInfo.Known -and $oldPriorityInfo.Value -ne $taskPriority)
     if ($oldInvocation -ceq $arguments -and $old.Actions[0].WorkingDirectory -ieq $release -and
-        $old.Actions[0].Execute -ine $taskExecute) {
-        # Same release, only the launch shape differs: no code changes, so this
-        # needs no -Update, but keep the prior registration as a backup.
+        ($launchShapeDiffers -or $priorityDiffers)) {
+        # Same release, only the launch shape or task priority differs: no code
+        # changes, so this needs no -Update, but keep the prior registration as a backup.
         if ([string]$old.State -ceq 'Running') { throw 'Existing observer is still running; retry after its bounded invocation ends' }
-        $backup = Join-Path $root ('task-before-launch-shape-' + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ') + '.xml')
+        $backupPrefix = if ($launchShapeDiffers) { 'task-before-launch-shape-' } else { 'task-before-priority-' }
+        $backup = Join-Path $root ($backupPrefix + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ') + '.xml')
         Export-ScheduledTask -TaskName 'WD-CapacityObserver' | Set-Content -LiteralPath $backup -Encoding UTF8
         $register=$true
+    } elseif ($oldInvocation -ceq $arguments -and $old.Actions[0].WorkingDirectory -ieq $release -and -not $oldPriorityInfo.Known) {
+        Write-Warning 'Existing observer task priority could not be read; priority was not verified.'
     } elseif ($oldInvocation -cne $arguments -or $old.Actions[0].WorkingDirectory -ine $release) {
         if (-not $Update) { throw 'A verified observer update requires -Apply -Update' }
         $current = Get-Content -LiteralPath (Join-Path $root 'current.json') -Raw | ConvertFrom-Json
@@ -312,6 +340,24 @@ if($publishedHash -ine $hashes[$gateway]){
     Publish-ObserverBytes $statusCommand $gatewayBytes
 }
 if($register){
+    if($old){
+        # Narrow the race window before replacement: recheck identity, action, and
+        # state immediately prior to Register-ScheduledTask (not atomic in Task Scheduler).
+        $recheck = Get-ScheduledTask -TaskName 'WD-CapacityObserver' -ErrorAction SilentlyContinue
+        $recheckSid = Get-ObserverTaskOwnerSid $recheck
+        $recheckAction = if ($null -ne $recheck -and @($recheck.Actions).Count -eq 1) { $recheck.Actions[0] } else { $null }
+        $recheckInvocation = if ($null -ne $recheckAction) { Get-ObserverInvocation $recheckAction } else { $null }
+        if ($null -eq $recheck -or
+            $null -eq $recheckAction -or
+            $recheckSid -cne $currentUserSid -or
+            [string]$recheck.Principal.RunLevel -cne 'Limited' -or
+            $recheckAction.Execute -ine $old.Actions[0].Execute -or
+            $recheckInvocation -cne $oldInvocation -or
+            $recheckAction.WorkingDirectory -ine $old.Actions[0].WorkingDirectory -or
+            [string]$recheck.State -ceq 'Running') {
+            throw 'Existing observer changed or started running before replacement; retry after its bounded invocation ends'
+        }
+    }
     Register-ScheduledTask -TaskName 'WD-CapacityObserver' -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Force:([bool]$old) | Out-Null
 }
 $pointerPath=Join-Path $root 'current.json'

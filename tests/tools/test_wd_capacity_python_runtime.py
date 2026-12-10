@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 
 import pytest
@@ -207,6 +208,113 @@ def test_bootstrap_refuses_structure_layout_missing_from_archive(tmp_path, host)
     else:
         # Before 3.14 _ctypes lays Structures out in C: there is no module to drop.
         assert proc.stdout.splitlines() == ["layout_entries=0", "installed"]
+
+
+# Installs a plan whose archive replaces argparse.py, the self-check's first import,
+# with an inert fixture module; prints the install result.
+FIRST_IMPORT_INSTALL = """
+    $plan = Get-WdCapacityPythonRuntimePlan $env:WD_PYTHON
+    $zipName = @($plan.Generated.Keys | Where-Object { $_ -like '*.zip' })[0]
+    Add-Type -AssemblyName System.IO.Compression
+    $original = New-Object IO.MemoryStream(,[byte[]]$plan.Generated[$zipName])
+    $source = New-Object IO.Compression.ZipArchive($original, [IO.Compression.ZipArchiveMode]::Read)
+    $buffer = New-Object IO.MemoryStream
+    $copy = New-Object IO.Compression.ZipArchive($buffer, [IO.Compression.ZipArchiveMode]::Create, $true)
+    $swapped = 0
+    foreach ($entry in $source.Entries) {
+        $target = $copy.CreateEntry($entry.FullName, [IO.Compression.CompressionLevel]::NoCompression)
+        $dst = $target.Open()
+        try {
+            if ($entry.FullName -ceq 'argparse.py') {
+                $bytes = [IO.File]::ReadAllBytes($env:WD_FIRST_IMPORT); $dst.Write($bytes, 0, $bytes.Length); $swapped++
+            } else { $in = $entry.Open(); try { $in.CopyTo($dst) } finally { $in.Dispose() } }
+        } finally { $dst.Dispose() }
+    }
+    $copy.Dispose(); $source.Dispose(); $original.Dispose()
+    if ($swapped -ne 1) { throw 'fixture archive has no argparse.py' }
+    $plan.Generated[$zipName] = $buffer.ToArray()
+    $plan.Files[$zipName] = Get-WdPythonHash $plan.Generated[$zipName]
+    try { Install-WdCapacityPythonRuntime -Plan $plan -Release $env:WD_RELEASE; 'installed' }
+    catch { 'refused: ' + $_.Exception.Message }
+"""
+
+
+def install_with_first_import(host, tmp_path, module_source):
+    release = tmp_path / "release"
+    release.mkdir()
+    module = tmp_path / "first_import.py"
+    module.write_text(module_source, encoding="utf-8")
+    proc = powershell(host, FIRST_IMPORT_INSTALL, WD_PYTHON=windows_python(), WD_RELEASE=release,
+                      WD_FIRST_IMPORT=module)
+    assert proc.returncode == 0, proc.stderr
+    return release, proc.stdout.splitlines()
+
+
+@pytest.mark.parametrize("host", HOSTS or [None])
+def test_failed_bootstrap_removes_its_stage(tmp_path, host):
+    """Normal cleanup: a failing self-check leaves no stage and stays the reported reason."""
+    if not host:
+        pytest.skip("Windows PowerShell unavailable")
+    release, lines = install_with_first_import(host, tmp_path, "raise SystemExit(1)\n")
+    assert lines == ["refused: Private Python failed its isolated stdlib and SQLite self-check"]
+    assert not list(release.iterdir())
+
+
+@pytest.mark.parametrize("host", HOSTS or [None])
+def test_timed_out_bootstrap_has_exited_before_its_stage_is_removed(tmp_path, host):
+    """Past the 15 s limit the killed self-check is confirmed gone before cleanup, so the stage
+    is removed and the timeout stays the reason (its still-mapped image could replace it)."""
+    if not host:
+        pytest.skip("Windows PowerShell unavailable")
+    release, lines = install_with_first_import(host, tmp_path, "import time\ntime.sleep(120)\n")
+    assert lines == ["refused: Private Python self-check timed out"]
+    assert not list(release.iterdir())
+
+
+@pytest.mark.parametrize("host", HOSTS or [None])
+def test_locked_stage_file_keeps_install_failure_and_reports_residue(tmp_path, host):
+    """A staged file still in use after the self-check cannot be deleted (here an inert waiting
+    copy of the staged interpreter keeps python.exe mapped). The install failure stays the
+    reason, every other staged file is removed, and the message names what is left."""
+    if not host:
+        pytest.skip("Windows PowerShell unavailable")
+    flag = tmp_path / "waiter-done.flag"
+    waiter = (
+        "import os, time\n"
+        "end = time.monotonic() + 90\n"
+        f"while not os.path.exists({str(flag)!r}) and time.monotonic() < end:\n"
+        "    time.sleep(0.05)\n"
+    )
+    module_source = (
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-E', '-s', '-S', '-B', '-c', {waiter!r}],\n"
+        "                 creationflags=subprocess.CREATE_NO_WINDOW)\n"
+        "raise SystemExit(1)\n"
+    )
+    try:
+        release, lines = install_with_first_import(host, tmp_path, module_source)
+        (stage,) = release.iterdir()
+        left = sorted(path.name for path in stage.iterdir())
+        prefix = ("refused: Private Python failed its isolated stdlib and SQLite self-check; "
+                  f"stage cleanup failed, residual stage {stage} keeps ")
+        assert len(lines) == 1 and lines[0].startswith(prefix), lines
+        assert sorted(lines[0][len(prefix):].split(" (", 1)[0].split(", ")) == left
+        assert "python.exe" in left
+    finally:
+        flag.write_text("done", encoding="ascii")
+    # Once the waiter has ended, the residue is ordinary files again.
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            for path in stage.iterdir():
+                path.unlink()
+            stage.rmdir()
+            break
+        except PermissionError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.2)
+    assert not list(release.iterdir())
 
 
 @pytest.mark.parametrize("target", ["python/rogue.pth", "tools/surprise.py", "python/sqlite3.dll", "tools/__pycache__"])

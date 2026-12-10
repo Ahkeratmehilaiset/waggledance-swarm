@@ -1,0 +1,366 @@
+# SPDX-License-Identifier: BUSL-1.1
+"""Focused regression tests for WD-CapacityObserver scheduled-task priority."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+INSTALLER = ROOT / "ops/windows/reboot/Install-WdCapacityObserver.ps1"
+RUNTIME_HELPER = ROOT / "ops/windows/reboot/WdCapacityPythonRuntime.ps1"
+HOSTS = [h for h in ("powershell", "pwsh") if sys.platform == "win32" and shutil.which(h)]
+
+
+def _standard_python() -> str | None:
+    """Return a standard CPython layout for the installer, as test_wd_capacity_observer.py does.
+
+    A venv's Scripts/python.exe is a redirector without pythonXY.dll or the standard
+    library beside it, so a venv run uses its base interpreter. A Store-backed base is
+    replaced by the per-user python.org install of the same version, or None (skip).
+    """
+    candidate = str(Path(sys.base_prefix) / "python.exe") if sys.prefix != sys.base_prefix else sys.executable
+    if sys.platform == "win32" and "windowsapps" in [part.lower() for part in Path(candidate).parts]:
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        if not local_appdata:
+            return None
+        version = f"{sys.version_info.major}{sys.version_info.minor}"
+        base = Path(local_appdata) / "Programs" / "Python" / f"Python{version}"
+        runtime_files = ("python.exe", f"python{version}.dll", "Lib/sqlite3/dbapi2.py")
+        if all((base / name).is_file() for name in runtime_files):
+            return str(base / "python.exe")
+        return None
+    return candidate
+
+
+INSTALLER_PYTHON = _standard_python()
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _stage_fixture_repo(tmp_path: Path) -> tuple[Path, Path, str]:
+    repo = tmp_path / "repo"
+    source = repo / "ops/windows/reboot"
+    source.mkdir(parents=True)
+    installer = source / "Install-WdCapacityObserver.ps1"
+    shutil.copyfile(INSTALLER, installer)
+    shutil.copyfile(RUNTIME_HELPER, source / "WdCapacityPythonRuntime.ps1")
+    for relative in (
+        "tools/bridge_capacity_collector.py",
+        "tools/bridge_capacity_advisor.py",
+        "tools/bridge_capacity_attribution.py",
+        "tools/bridge_model_qualification.py",
+        "tools/bridge_capacity_recovery.py",
+        "ops/windows/reboot/Invoke-WdCapacityObserver.ps1",
+        "ops/windows/reboot/Get-WdCapacityStatus.ps1",
+        "ops/windows/reboot/Get-WdInstalledCapacity.ps1",
+        "tools/wd_capacity_lane_view.py",
+        "tools/wd_capacity_pool_map.py",
+        "tools/wd_capacity_pacing.py",
+        "tools/lane_profile_catalog.py",
+        "tools/wd_agy_capacity.py",
+        "tools/wd_grok_capacity.py",
+        "tools/wd_grok_billing_log.py",
+        "ops/windows/reboot/wd-fleet.json",
+        "ops/windows/reboot/wd-worker-lanes.json",
+        "ops/windows/reboot/wd-capacity-pools.json",
+    ):
+        target = repo / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# fixture\n", encoding="utf-8")
+    launcher = tmp_path / "wd_silent_launch.exe"
+    launcher.write_bytes(b"fixture launcher")
+    return installer, launcher, _sha256(launcher)
+
+
+PRIORITY_HARNESS = r"""
+param($Installer, $Python, $Root, $Launcher, $LauncherSha, $Case)
+$ErrorActionPreference = 'Stop'
+# Preload ScheduledTasks so its CDXML functions do not shadow our mocks later
+# when Install-WdCapacityObserver.ps1 invokes the real New-ScheduledTaskSettingsSet.
+Import-Module ScheduledTasks -ErrorAction Stop
+$global:wd_test_attempt = 0
+$global:wd_test_starts = 0
+$global:wd_test_exports = 0
+$global:wd_test_task = $null
+$global:wd_test_head = '1111111111111111111111111111111111111111'
+$global:wd_last_settings = $null
+$global:wd_transition_to_running_on_export = $false
+
+function git { $global:LASTEXITCODE = 0; if ($args -contains 'rev-parse') { $global:wd_test_head } }
+function New-ScheduledTaskAction { param($Execute, $Argument, $WorkingDirectory) [pscustomobject]@{Execute=$Execute; Arguments=$Argument; WorkingDirectory=$WorkingDirectory} }
+function New-ScheduledTaskTrigger { param([switch]$AtLogOn, $User, [switch]$Once, $At, $RepetitionInterval) [pscustomobject]@{} }
+# Keep real ScheduledTasks\New-ScheduledTaskSettingsSet so Priority, ExecutionTimeLimit,
+# MultipleInstances, and idle/power defaults are validated against the real Windows cmdlet.
+function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) [pscustomobject]@{UserId=$UserId; LogonType=$LogonType; RunLevel=$RunLevel} }
+function Get-ScheduledTask { param($TaskName, $ErrorAction) $global:wd_test_task }
+function Export-ScheduledTask {
+    param($TaskName)
+    $global:wd_test_exports++
+    if ($global:wd_transition_to_running_on_export -and $null -ne $global:wd_test_task) {
+        $global:wd_test_task.State = 'Running'
+    }
+    '<Task><Settings><Priority>7</Priority></Settings></Task>'
+}
+function Register-ScheduledTask { param($TaskName, $Action, $Trigger, $Settings, $Principal, [switch]$Force)
+    $global:wd_test_attempt++
+    $global:wd_last_settings = $Settings
+    $global:wd_test_task = [pscustomobject]@{Actions=@($Action); Principal=$Principal; Settings=$Settings; State='Ready'}
+}
+function Start-ScheduledTask { param($TaskName) $global:wd_test_starts++ }
+
+function Run-Install([string]$LauncherPath = $Launcher, [switch]$Update) {
+    $warns = $null
+    & $Installer -PythonExecutable $Python -CodexExecutable $Python -InstallRoot $Root -Apply -Update:$Update -SilentLauncher $LauncherPath -SilentLauncherSha256 $LauncherSha -WarningVariable warns 3>$null | Out-Null
+    return (@($warns | ForEach-Object { [string]$_ }) -join '|')
+}
+
+switch ($Case) {
+    'fresh' {
+        $w = Run-Install
+        $s = $global:wd_last_settings
+        [ordered]@{
+            attempts = $global:wd_test_attempt
+            exports = $global:wd_test_exports
+            starts = $global:wd_test_starts
+            priority = [int]$s.Priority
+            multiple_instances = [string]$s.MultipleInstances
+            execution_time_limit = [string]$s.ExecutionTimeLimit
+            start_when_available = [bool]$s.StartWhenAvailable
+            disallow_on_batteries = [bool]$s.DisallowStartIfOnBatteries
+            stop_on_batteries = [bool]$s.StopIfGoingOnBatteries
+            run_level = [string]$global:wd_test_task.Principal.RunLevel
+            warnings = $w
+        } | ConvertTo-Json -Compress
+    }
+    'same_release_priority_upgrade' {
+        Run-Install | Out-Null
+        $priorPointer = Get-Content -LiteralPath (Join-Path $Root 'current.json') -Raw
+        $legacySettings = ScheduledTasks\New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -StartWhenAvailable
+        $legacyPriority = [int]$legacySettings.Priority
+        $global:wd_test_task.Settings = $legacySettings
+
+        $global:wd_test_task.State = 'Running'
+        $runningRefused = ''
+        try { Run-Install | Out-Null } catch { $runningRefused = $_.Exception.Message }
+        $attemptsWhileRunning = $global:wd_test_attempt
+        $exportsWhileRunning = $global:wd_test_exports
+
+        $global:wd_test_task.State = 'Ready'
+        $wUpgrade = Run-Install
+        $afterUpgradePriority = [int]$global:wd_test_task.Settings.Priority
+        $attemptsAfterUpgrade = $global:wd_test_attempt
+        $exportsAfterUpgrade = $global:wd_test_exports
+        $pointerAfterUpgrade = Get-Content -LiteralPath (Join-Path $Root 'current.json') -Raw
+
+        $wRerun = Run-Install
+        [ordered]@{
+            legacy_default_priority = $legacyPriority
+            running_refused = $runningRefused
+            attempts_while_running = $attemptsWhileRunning
+            exports_while_running = $exportsWhileRunning
+            after_upgrade_priority = $afterUpgradePriority
+            attempts_after_upgrade = $attemptsAfterUpgrade
+            exports_after_upgrade = $exportsAfterUpgrade
+            attempts_after_rerun = $global:wd_test_attempt
+            exports_after_rerun = $global:wd_test_exports
+            pointer_preserved = ($priorPointer.Trim() -ceq $pointerAfterUpgrade.Trim())
+            upgrade_warnings = $wUpgrade
+            rerun_warnings = $wRerun
+        } | ConvertTo-Json -Compress
+    }
+    'priority_edge_values' {
+        # Start at Priority 4 (idempotent: no warning, no re-register).
+        Run-Install | Out-Null
+        $wFour = Run-Install
+        $attemptsAfterFour = $global:wd_test_attempt
+
+        # Absent Settings property (legacy mock shape): explicit warning, no spurious migration.
+        $global:wd_test_task = [pscustomobject]@{
+            Actions = $global:wd_test_task.Actions
+            Principal = $global:wd_test_task.Principal
+            State = 'Ready'
+        }
+        $wAbsent = Run-Install
+        $attemptsAfterAbsent = $global:wd_test_attempt
+        $exportsAfterAbsent = $global:wd_test_exports
+
+        # Present Settings with Priority = $null: must NOT cast to 0 or migrate; explicit warning.
+        $global:wd_test_task = [pscustomobject]@{
+            Actions = $global:wd_test_task.Actions
+            Principal = $global:wd_test_task.Principal
+            Settings = [pscustomobject]@{ Priority = $null }
+            State = 'Ready'
+        }
+        $wNull = Run-Install
+        $attemptsAfterNull = $global:wd_test_attempt
+        $exportsAfterNull = $global:wd_test_exports
+
+        # Legitimate numeric Priority = 0: distinct from $null, MUST migrate to 4 with backup.
+        $global:wd_test_task = [pscustomobject]@{
+            Actions = $global:wd_test_task.Actions
+            Principal = $global:wd_test_task.Principal
+            Settings = [pscustomobject]@{ Priority = 0 }
+            State = 'Ready'
+        }
+        $wZero = Run-Install
+        [ordered]@{
+            warnings_four = $wFour
+            attempts_after_four = $attemptsAfterFour
+            warnings_absent = $wAbsent
+            attempts_after_absent = $attemptsAfterAbsent
+            exports_after_absent = $exportsAfterAbsent
+            warnings_null = $wNull
+            attempts_after_null = $attemptsAfterNull
+            exports_after_null = $exportsAfterNull
+            warnings_zero = $wZero
+            attempts_after_zero = $global:wd_test_attempt
+            exports_after_zero = $global:wd_test_exports
+            priority_after_zero = [int]$global:wd_test_task.Settings.Priority
+        } | ConvertTo-Json -Compress
+    }
+    'transition_to_running_before_replace' {
+        Run-Install | Out-Null
+        $global:wd_test_task.Settings = ScheduledTasks\New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -StartWhenAvailable
+        $global:wd_test_task.State = 'Ready'
+        $global:wd_transition_to_running_on_export = $true
+        $refused = ''
+        try { Run-Install | Out-Null } catch { $refused = $_.Exception.Message }
+        [ordered]@{
+            refused = $refused
+            attempts = $global:wd_test_attempt
+            exports = $global:wd_test_exports
+            final_state = [string]$global:wd_test_task.State
+            final_priority = [int]$global:wd_test_task.Settings.Priority
+        } | ConvertTo-Json -Compress
+    }
+    'new_release_update_priority' {
+        Run-Install | Out-Null
+        $global:wd_test_task.Settings = ScheduledTasks\New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -StartWhenAvailable
+        $global:wd_test_head = '2222222222222222222222222222222222222222'
+        Run-Install -Update | Out-Null
+        [ordered]@{
+            attempts = $global:wd_test_attempt
+            exports = $global:wd_test_exports
+            priority = [int]$global:wd_test_task.Settings.Priority
+            execution_time_limit = [string]$global:wd_test_task.Settings.ExecutionTimeLimit
+        } | ConvertTo-Json -Compress
+    }
+}
+"""
+
+
+@pytest.mark.parametrize("host", HOSTS or [None])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "fresh",
+        "same_release_priority_upgrade",
+        "priority_edge_values",
+        "transition_to_running_before_replace",
+        "new_release_update_priority",
+    ],
+)
+def test_installer_sets_and_updates_normal_task_priority(tmp_path: Path, host: str | None, case: str) -> None:
+    if not host:
+        pytest.skip("Windows PowerShell required")
+    if INSTALLER_PYTHON is None:
+        pytest.skip("standard CPython unavailable for the Store-backed installer fixture")
+    installer, launcher, pinned = _stage_fixture_repo(tmp_path)
+    harness = tmp_path / "priority_harness.ps1"
+    harness.write_text(PRIORITY_HARNESS, encoding="utf-8")
+    root = tmp_path / "installed"
+    proc = subprocess.run(
+        [
+            host,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(harness),
+            "-Installer",
+            str(installer),
+            "-Python",
+            INSTALLER_PYTHON,
+            "-Root",
+            str(root),
+            "-Launcher",
+            str(launcher),
+            "-LauncherSha",
+            pinned,
+            "-Case",
+            case,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert proc.returncode == 0, proc.stderr
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    data = json.loads(lines[-1])
+    if case == "fresh":
+        assert data["attempts"] == 1
+        assert data["exports"] == 0
+        assert data["starts"] == 1
+        assert data["priority"] == 4
+        assert data["multiple_instances"] == "IgnoreNew"
+        assert data["execution_time_limit"] == "PT2M"
+        assert data["start_when_available"] is True
+        assert data["disallow_on_batteries"] is True
+        assert data["stop_on_batteries"] is True
+        assert data["run_level"] == "Limited"
+        assert data["warnings"] == ""
+    elif case == "same_release_priority_upgrade":
+        assert data["legacy_default_priority"] == 7
+        assert data["running_refused"] == "Existing observer is still running; retry after its bounded invocation ends"
+        assert data["attempts_while_running"] == 1
+        assert data["exports_while_running"] == 0
+        assert data["after_upgrade_priority"] == 4
+        assert data["attempts_after_upgrade"] == 2
+        assert data["exports_after_upgrade"] == 1
+        assert data["attempts_after_rerun"] == 2
+        assert data["exports_after_rerun"] == 1
+        assert data["pointer_preserved"] is True
+        assert data["upgrade_warnings"] == ""
+        assert data["rerun_warnings"] == ""
+        assert any(p.name.startswith("task-before-priority-") for p in root.iterdir())
+    elif case == "priority_edge_values":
+        expected_warn = "Existing observer task priority could not be read; priority was not verified."
+        assert data["warnings_four"] == ""
+        assert data["attempts_after_four"] == 1
+        assert data["warnings_absent"] == expected_warn
+        assert data["attempts_after_absent"] == 1
+        assert data["exports_after_absent"] == 0
+        assert data["warnings_null"] == expected_warn
+        assert data["attempts_after_null"] == 1
+        assert data["exports_after_null"] == 0
+        assert data["warnings_zero"] == ""
+        assert data["attempts_after_zero"] == 2
+        assert data["exports_after_zero"] == 1
+        assert data["priority_after_zero"] == 4
+        assert any(p.name.startswith("task-before-priority-") for p in root.iterdir())
+    elif case == "transition_to_running_before_replace":
+        assert (
+            data["refused"]
+            == "Existing observer changed or started running before replacement; retry after its bounded invocation ends"
+        )
+        assert data["attempts"] == 1
+        assert data["exports"] == 1
+        assert data["final_state"] == "Running"
+        assert data["final_priority"] == 7
+    elif case == "new_release_update_priority":
+        assert data["attempts"] == 2
+        assert data["exports"] == 1
+        assert data["priority"] == 4
+        assert data["execution_time_limit"] == "PT2M"
+        assert any(p.name.startswith("task-before-update-") for p in root.iterdir())

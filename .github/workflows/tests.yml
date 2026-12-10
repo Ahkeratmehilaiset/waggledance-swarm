@@ -72,7 +72,7 @@ jobs:
             "sandbox/mind/test_mind_chain_driver.py",
         ]
         PLANNER_REL_PATH = "tools/ci_shard_plan.py"
-        WEIGHTS_REL_PATH = "tools/ci_shard_weights.json"
+        WEIGHTS_REL_PATH = ".github/ci/ci_shard_weights.data"
 
         shard_index = int(sys.argv[1])
         shard_count = int(sys.argv[2])
@@ -360,7 +360,7 @@ jobs:
             "sandbox/mind/test_mind_chain_driver.py",
         ]
         PLANNER_REL_PATH = "tools/ci_shard_plan.py"
-        WEIGHTS_REL_PATH = "tools/ci_shard_weights.json"
+        WEIGHTS_REL_PATH = ".github/ci/ci_shard_weights.data"
 
         artifacts_root = pathlib.Path(sys.argv[1])
         prefix = sys.argv[2]
@@ -759,7 +759,7 @@ jobs:
             "sandbox/mind/test_mind_chain_driver.py",
         ]
         PLANNER_REL_PATH = "tools/ci_shard_plan.py"
-        WEIGHTS_REL_PATH = "tools/ci_shard_weights.json"
+        WEIGHTS_REL_PATH = ".github/ci/ci_shard_weights.data"
 
         artifacts_root = pathlib.Path(sys.argv[1])
         prefix = sys.argv[2]

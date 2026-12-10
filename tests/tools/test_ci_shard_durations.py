@@ -174,7 +174,9 @@ def _build_inert_multi_file_suite(workspace: Path) -> None:
             for py in ("3.11", "3.12", "3.13")
         },
     }
-    (tools_dir / "ci_shard_weights.json").write_text(json.dumps(weights_payload, indent=2), encoding="utf-8")
+    ci_data_dir = workspace / ".github" / "ci"
+    ci_data_dir.mkdir(parents=True, exist_ok=True)
+    (ci_data_dir / "ci_shard_weights.data").write_text(json.dumps(weights_payload, indent=2), encoding="utf-8")
 
 
 @pytest.mark.parametrize("wf_path,shard_job,shard_step,agg_job,prefix,py_ver", SHARD_TARGETS)

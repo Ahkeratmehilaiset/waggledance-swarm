@@ -82,7 +82,7 @@ def _assert_runs(workflow, job, name, expected_options):
     assert tuple(mind_const) == MIND_TESTS, "exact ten finite Mind test files must be pinned"
     assert "@pytest.hookimpl(trylast=True)" in py_source
     assert "planner.plan_shards(" in py_source
-    assert 'WEIGHTS_REL_PATH = "tools/ci_shard_weights.json"' in py_source
+    assert 'WEIGHTS_REL_PATH = ".github/ci/ci_shard_weights.data"' in py_source
     opt_literal = ", ".join(f'"{o}"' for o in expected_options)
     assert f'[sys.executable, "-m", "pytest", "tests/", {opt_literal}]' in py_source, "sharded full-suite run must use sys.executable -m pytest"
     assert f'[sys.executable, "-m", "pytest", *MIND_TESTS, {opt_literal}]' in py_source, "console entrypoint loses repo imports"

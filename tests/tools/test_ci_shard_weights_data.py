@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Invariants of the checked-in Linux shard weight table (tools/ci_shard_weights.json).
+"""Invariants of the checked-in Linux shard weight table (.github/ci/ci_shard_weights.data).
 
 The table is data for the shard planner. These tests check only the file itself:
 its provenance names one main commit and its runs, every Python minor carries a
@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-WEIGHTS = Path(__file__).resolve().parents[2] / "tools" / "ci_shard_weights.json"
+WEIGHTS = Path(__file__).resolve().parents[2] / ".github" / "ci" / "ci_shard_weights.data"
 MINORS = ("3.11", "3.12", "3.13")
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 ZERO_COUNTS = (

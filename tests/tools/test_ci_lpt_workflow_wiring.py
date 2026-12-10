@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_DIR = ROOT / ".github" / "workflows"
 CI_WORKFLOW = WORKFLOW_DIR / "ci.yml"
 TESTS_WORKFLOW = WORKFLOW_DIR / "tests.yml"
-CHECKED_IN_WEIGHTS = ROOT / "tools" / "ci_shard_weights.json"
+CHECKED_IN_WEIGHTS = ROOT / ".github" / "ci" / "ci_shard_weights.data"
 
 MIND_TESTS = (
     "sandbox/mind/test_mind_capture_producer_reader.py",
@@ -143,7 +143,9 @@ def _stage_workspace(
     if include_planner:
         shutil.copy(ROOT / "tools" / "ci_shard_plan.py", tools_dir / "ci_shard_plan.py")
     if weights_payload is not None:
-        (tools_dir / "ci_shard_weights.json").write_text(
+        weights_dir = workspace / ".github" / "ci"
+        weights_dir.mkdir(parents=True, exist_ok=True)
+        (weights_dir / "ci_shard_weights.data").write_text(
             json.dumps(weights_payload, indent=2),
             encoding="utf-8",
         )
@@ -276,7 +278,7 @@ def test_lpt_wiring_balances_skewed_files_assigns_new_files_and_ignores_removed(
     assert len(weight_shas) == 1
     for idx, meta in enumerate(metas):
         assert meta["shard_selection_mode"] == "lpt"
-        assert meta["weights_path"] == "tools/ci_shard_weights.json"
+        assert meta["weights_path"] == ".github/ci/ci_shard_weights.data"
         assert meta["plan_summary"]["estimated_files_count"] == 1
         assert meta["plan_summary"]["added_unknown_files_count"] == 1
         assert meta["plan_summary"]["ignored_removed_files_count"] == 1
@@ -361,7 +363,7 @@ def test_shard_runner_fails_closed_without_modulo_fallback(tmp_path: Path, failu
         _stage_workspace(tmp_path, files, payload, include_planner=False)
     elif failure_case == "corrupt_weights_json":
         _stage_workspace(tmp_path, files, payload)
-        (tmp_path / "tools" / "ci_shard_weights.json").write_text("{not valid json", encoding="utf-8")
+        (tmp_path / ".github" / "ci" / "ci_shard_weights.data").write_text("{not valid json", encoding="utf-8")
     elif failure_case == "missing_requested_minor":
         del payload["by_python_version"]["3.13"]
         _stage_workspace(tmp_path, files, payload)
@@ -442,7 +444,7 @@ def test_aggregator_fails_closed_on_lpt_integrity_tampering(
         (s0 / "shard-files.json").write_text(json.dumps(m1_files), encoding="utf-8")
         (s1 / "shard-files.json").write_text(json.dumps(m0_files), encoding="utf-8")
     elif tamper_case == "missing_weights_on_aggregator":
-        (tmp_path / "tools" / "ci_shard_weights.json").unlink()
+        (tmp_path / ".github" / "ci" / "ci_shard_weights.data").unlink()
     else:
         raise AssertionError(tamper_case)
 
@@ -452,8 +454,8 @@ def test_aggregator_fails_closed_on_lpt_integrity_tampering(
 
 
 def test_checked_in_weights_plan_real_repo_tests_disjoint_and_non_empty_for_all_minors() -> None:
-    """Validate real checked-in tools/ci_shard_weights.json against current repo tests/ for 3.11, 3.12, and 3.13."""
-    assert CHECKED_IN_WEIGHTS.is_file(), "checked-in tools/ci_shard_weights.json is required for live CI Slice 2"
+    """Validate real checked-in .github/ci/ci_shard_weights.data against current repo tests/ for 3.11, 3.12, and 3.13."""
+    assert CHECKED_IN_WEIGHTS.is_file(), "checked-in .github/ci/ci_shard_weights.data is required for live CI Slice 2"
     weights_data = json.loads(CHECKED_IN_WEIGHTS.read_text(encoding="utf-8"))
     repo_test_files = sorted(
         p.relative_to(ROOT).as_posix()

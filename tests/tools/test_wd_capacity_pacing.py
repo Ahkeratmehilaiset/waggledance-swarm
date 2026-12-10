@@ -5,13 +5,17 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
 import tools.wd_capacity_pacing as pacing
 from tools.lane_profile_catalog import load_catalog
+from tools.wd_capacity_lane_view import native_windows
 from tools.wd_capacity_pacing import main, pace, pace_windows, read_samples, recommend
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -829,7 +833,9 @@ def test_table_shows_current_profile_and_absolute_next_reset():
     expired = cells(NOW + timedelta(seconds=1))
     assert (expired["MODEL"], expired["EFFORT"]) == ("?", "?")
     assert expired["NEXT_RESET_UTC"] == current["NEXT_RESET_UTC"]
-    assert cells(NOW + timedelta(seconds=301))["NEXT_RESET_UTC"] == "?"
+    stale = cells(NOW + timedelta(seconds=301))
+    assert stale["STATUS"] == "stale" and stale["USED"] == "?"
+    assert stale["NEXT_RESET_UTC"] == "2026-09-27T15:30:00Z"
 
 
 def test_cli_lane_view_mode_json_table_and_refusal(tmp_path, capsys):
@@ -1097,3 +1103,397 @@ def test_unknown_freshness_old_and_expired_readings_are_labeled():
     assert ("seven_day last seen 78.0% used at 2026-09-23T10:59:00Z (4d 1h ago), window reset since, "
             "current unknown") in lane["summary_line"]
     assert "provider sample time unknown" not in lane["summary_line"]
+
+
+def test_claude_fixed_resets_stay_distinct_across_successive_reads():
+    """A supplied weekly instant survives a later read, including a float epoch.
+
+    All-model and Fable windows stay separate. A window with no provider
+    timestamp stays unknown; the reader does not invent one from the clock.
+    """
+    observed = datetime(2026, 12, 9, 7, 30, tzinfo=timezone.utc)
+    five_hour_reset = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+    weekly_reset = datetime(2026, 12, 15, 0, 0, tzinfo=timezone.utc)
+    weekly_epoch = int(weekly_reset.timestamp())
+    stamp = _iso(observed)
+    row = {
+        "quota_observed_at": stamp,
+        "quota_freshness": "fresh",
+        "quota_windows": [
+            {"limit_id": "claude", "name": "five_hour", "used_percent": 12,
+             "window_duration_minutes": 300, "resets_at": int(five_hour_reset.timestamp())},
+            {"limit_id": "all-models", "name": "seven_day", "used_percent": 41,
+             "window_duration_minutes": 10080, "resets_at": weekly_epoch},
+            {"limit_id": "fable", "name": "seven_day", "used_percent": 9,
+             "window_duration_minutes": 10080, "resets_at": float(weekly_epoch)},
+            {"limit_id": "claude", "name": "seven_day_missing", "used_percent": 3,
+             "window_duration_minutes": 10080},
+        ],
+    }
+    projected = {(w["limit_id"], w["name"]): w for w in native_windows(row, "claude:statusline", observed)}
+    weekly_text = weekly_reset.isoformat()
+    assert projected[("all-models", "seven_day")]["resets_at_utc"] == weekly_text
+    assert projected[("fable", "seven_day")]["resets_at_utc"] == weekly_text
+    assert projected[("claude", "seven_day_missing")]["resets_at_utc"] is None
+    assert projected[("claude", "seven_day_missing")]["freshness"] == "unknown"
+
+    dropped = native_windows({
+        "quota_observed_at": stamp,
+        "quota_freshness": "fresh",
+        "quota_windows": [
+            {"limit_id": "claude", "name": "bad_bool", "used_percent": 1,
+             "window_duration_minutes": 10080, "resets_at": True},
+            {"limit_id": "claude", "name": "bad_nan", "used_percent": 1,
+             "window_duration_minutes": 10080, "resets_at": float("nan")},
+        ],
+    }, "claude:statusline", observed)
+    assert [w["resets_at_utc"] for w in dropped] == [None, None]
+
+    view = {
+        "schema": "wd.capacity-lane-view.v1",
+        "observed_at": stamp,
+        "execution_allowed": False,
+        "lanes": [{
+            "lane": "fable-5", "provider": "claude", "session_ref": None,
+            "pool_ref": "pool-claude", "mapping_source": "operator_declared",
+        }],
+        "pools": [{
+            "pool_ref": "pool-claude", "provider": "claude", "lanes": ["fable-5"],
+            "external_use": False, "mapping_source": "operator_declared",
+            "windows": list(native_windows(row, "claude:statusline", observed)),
+        }],
+    }
+    expected = [
+        {"limit_id": "claude", "name": "five_hour", "resets_at_utc": "2026-12-09T12:00:00Z"},
+        {"limit_id": "all-models", "name": "seven_day", "resets_at_utc": "2026-12-15T00:00:00Z"},
+        {"limit_id": "fable", "name": "seven_day", "resets_at_utc": "2026-12-15T00:00:00Z"},
+        {"limit_id": "claude", "name": "seven_day_missing", "resets_at_utc": None},
+    ]
+    facts = [
+        "claude/five_hour resets 2026-12-09T12:00:00Z",
+        "all-models/seven_day resets 2026-12-15T00:00:00Z",
+        "fable/seven_day resets 2026-12-15T00:00:00Z",
+        "claude/seven_day_missing reset unknown",
+    ]
+
+    def reader(at):
+        summary = pacing.summarize_lane_view_fill_reset(view, now=at)
+        lane = summary["lanes"][0]
+        table = pacing.format_fill_reset_table(summary)
+        lines = table.splitlines()
+        row_text = next(line for line in lines if line.startswith("fable-5 |"))
+        cells = dict(zip(lines[1].split(" | "), row_text.split(" | "), strict=True))
+        return lane, cells
+
+    first_lane, first_cells = reader(observed)
+    second_lane, second_cells = reader(observed + timedelta(minutes=10))
+    assert first_lane["provider_resets"] == expected
+    assert second_lane["provider_resets"] == expected
+    assert first_cells["NEXT_RESET_UTC"] == "2026-12-09T12:00:00Z"
+    assert second_cells["NEXT_RESET_UTC"] == "2026-12-09T12:00:00Z"
+    assert second_cells["STATUS"] == "stale" and second_cells["USED"] == "?"
+    for fact in facts:
+        assert fact in first_lane["summary_line"]
+        assert fact in second_lane["summary_line"]
+        assert fact in first_cells["NOTE"]
+        assert fact in second_cells["NOTE"]
+    assert "2026-12-09T07:40:00Z" not in second_cells["NOTE"]
+    assert second_lane["provider_resets"][3]["resets_at_utc"] is None
+
+
+def _fable_reset_window(name, used, remaining, reset, freshness, received):
+    """One sanitized window from the Fable Claude reset fixture chain."""
+    return {
+        "limit_id": "claude", "name": name, "duration_minutes": None,
+        "used_percent": used, "remaining_percent": remaining,
+        "resets_at_utc": reset, "freshness": freshness, "state": "unknown",
+        "reason": "quota_age_unverified_or_stale", "received_at": received,
+        "provider_observed_at": None, "source": "claude:statusline",
+    }
+
+
+def _fable_reset_view(windows, observed_at):
+    return {
+        "schema": "wd.capacity-lane-view.v1",
+        "observed_at": observed_at,
+        "execution_allowed": False,
+        "lanes": [{
+            "lane": "fable-5", "provider": "claude", "session_ref": None,
+            "pool_ref": "p", "mapping_source": "operator_declared",
+        }],
+        "pools": [{
+            "pool_ref": "p", "provider": "claude", "lanes": ["fable-5"],
+            "external_use": False, "mapping_source": "operator_declared",
+            "windows": windows,
+        }],
+    }
+
+
+def test_fable_headline_uses_future_provider_instant_without_restoring_fill():
+    """Headline follows the Fable chain: future instant, then the other window after expiry."""
+    receipt = "2026-12-09T07:00:00+00:00"
+    later = "2026-12-09T07:02:00+00:00"
+    newest = "2026-12-09T07:30:00+00:00"
+    weekly = "2026-12-09T18:00:00+00:00"
+    fable = "2026-12-11T06:00:00+00:00"
+
+    def pair(used, freshness, received, weekly_reset=weekly):
+        return [
+            _fable_reset_window("seven_day", used, 100 - used, weekly_reset, freshness, received),
+            _fable_reset_window("seven_day_fable", 100, 0, fable, freshness, received),
+        ]
+
+    cases = [
+        ("read1_fresh_receipt", "2026-12-09T07:00:30+00:00", pair(79, "unknown", receipt),
+         "2026-12-09T18:00:00Z", "seven_day", "10h 59m", "unknown"),
+        ("read2_after_second_receipt", "2026-12-09T07:02:30+00:00", pair(79, "unknown", later),
+         "2026-12-09T18:00:00Z", "seven_day", "10h 57m", "unknown"),
+        ("read3_receipt_older_than_5min", "2026-12-09T07:22:00+00:00", pair(79, "stale", later),
+         "2026-12-09T18:00:00Z", "seven_day", "10h 38m", "stale"),
+        ("read4_after_newer_sample", "2026-12-09T07:30:30+00:00", pair(80, "unknown", newest),
+         "2026-12-09T18:00:00Z", "seven_day", "10h 29m", "unknown"),
+    ]
+    for name, now, windows, instant, window_name, countdown, status in cases:
+        summary = pacing.summarize_lane_view_fill_reset(_fable_reset_view(windows, now), now=now)
+        lane = summary["lanes"][0]
+        assert lane["soonest_reset_at_utc"] == instant, name
+        assert lane["soonest_reset_window"] == window_name, name
+        assert lane["soonest_reset_countdown"] == countdown, name
+        assert lane["fill_status"] == status, name
+        assert lane["used_percent"] is None and lane["remaining_percent"] is None, name
+        table = pacing.format_fill_reset_table(summary)
+        row = next(line for line in table.splitlines() if line.startswith("fable-5 |"))
+        cells = dict(zip(table.splitlines()[1].split(" | "), row.split(" | "), strict=True))
+        assert cells["NEXT_RESET_UTC"] == instant, name
+        assert cells["USED"] == "?", name
+        assert [w["name"] for w in lane["windows"]] == ["seven_day", "seven_day_fable"], name
+
+    expired = pacing.summarize_lane_view_fill_reset(
+        _fable_reset_view(pair(80, "stale", newest), "2026-12-09T18:10:00+00:00"),
+        now="2026-12-09T18:10:00+00:00",
+    )["lanes"][0]
+    weekly_window = next(w for w in expired["windows"] if w["name"] == "seven_day")
+    assert weekly_window["reset_countdown"] == "reset_due"
+    assert weekly_window["used_percent"] == 80.0
+    assert expired["used_percent"] is None
+    assert expired["fill_status"] == "stale"
+    assert expired["soonest_reset_window"] == "seven_day_fable"
+    assert expired["soonest_reset_at_utc"] == "2026-12-11T06:00:00Z"
+    assert expired["soonest_reset_countdown"] != "reset_due"
+    expired_table = pacing.format_fill_reset_table(
+        pacing.summarize_lane_view_fill_reset(
+            _fable_reset_view(pair(80, "stale", newest), "2026-12-09T18:10:00+00:00"),
+            now="2026-12-09T18:10:00+00:00",
+        )
+    )
+    assert "2026-12-11T06:00:00Z" in expired_table
+    assert "window reset since" in expired_table
+
+    missing_windows = [
+        _fable_reset_window("seven_day", 79, 21, None, "unknown", receipt),
+        _fable_reset_window("seven_day_fable", 100, 0, fable, "unknown", receipt),
+    ]
+    missing = pacing.summarize_lane_view_fill_reset(
+        _fable_reset_view(missing_windows, "2026-12-09T07:00:30+00:00"),
+        now="2026-12-09T07:00:30+00:00",
+    )["lanes"][0]
+    assert missing["soonest_reset_at_utc"] == "2026-12-11T06:00:00Z"
+    assert missing["soonest_reset_window"] == "seven_day_fable"
+    assert next(w for w in missing["windows"] if w["name"] == "seven_day")["resets_at_utc"] is None
+    assert "claude/seven_day reset unknown" in missing["summary_line"]
+    assert missing["used_percent"] is None
+
+    huge = native_windows({
+        "quota_observed_at": "2026-12-09T07:00:00Z",
+        "quota_freshness": "fresh",
+        "quota_windows": [
+            {"limit_id": "all", "name": "seven_day", "used_percent": 79,
+             "resets_at": 10**400},
+            {"limit_id": "all", "name": "seven_day_negative", "used_percent": 79,
+             "resets_at": -(10**400)},
+        ],
+    }, "claude:statusline", datetime(2026, 12, 9, 7, 0, tzinfo=timezone.utc))
+    assert [w["resets_at_utc"] for w in huge] == [None, None]
+
+
+def test_windows_epoch_boundary_is_portable_and_keeps_a_normal_window(tmp_path, capsys):
+    """The year-9999 epoch stays a reset on Windows, and a second window still returns.
+
+    datetime.fromtimestamp raises OSError errno 22 at 253402300799 for both
+    the int and the float. Out-of-range values stay unknown and do not hide
+    a normal reset. Epoch zero stays inactive in the pacer.
+    """
+    now = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+    boundary = 253402300799
+    normal_at = now + timedelta(hours=8)
+    normal_epoch = int(normal_at.timestamp())
+    normal_text = normal_at.isoformat().replace("+00:00", "Z")
+    row = {
+        "quota_observed_at": "2026-12-10T10:00:00+00:00",
+        "quota_freshness": "provider_timestamp_unknown",
+        "quota_windows": [
+            {"limit_id": "claude", "name": "weekly", "used_percent": 10,
+             "resets_at": float(boundary)},
+            {"limit_id": "claude", "name": "weekly_int", "used_percent": 11,
+             "resets_at": boundary},
+            {"limit_id": "claude", "name": "five_hour", "used_percent": 12,
+             "resets_at": normal_epoch},
+            {"limit_id": "claude", "name": "huge", "used_percent": 13,
+             "resets_at": 10**400},
+            {"limit_id": "claude", "name": "negative_huge", "used_percent": 14,
+             "resets_at": -(10**400)},
+            {"limit_id": "claude", "name": "past_max", "used_percent": 15,
+             "resets_at": boundary + 1},
+        ],
+    }
+    by_name = {item["name"]: item for item in native_windows(row, "claude:statusline", now)}
+    assert set(by_name) == {
+        "weekly", "weekly_int", "five_hour", "huge", "negative_huge", "past_max",
+    }
+    assert by_name["weekly"]["resets_at_utc"] == "9999-12-31T23:59:59+00:00"
+    assert by_name["weekly_int"]["resets_at_utc"] == "9999-12-31T23:59:59+00:00"
+    assert by_name["five_hour"]["resets_at_utc"] == normal_at.isoformat()
+    for name in ("huge", "negative_huge", "past_max"):
+        assert by_name[name]["resets_at_utc"] is None, name
+    assert pacing._epoch_to_utc_iso(boundary) == "9999-12-31T23:59:59Z"
+    assert pacing._epoch_to_utc_iso(float(boundary)) == "9999-12-31T23:59:59Z"
+    assert pacing._epoch_to_utc_iso(normal_epoch) == normal_text
+    assert pacing._epoch_to_utc_iso(10**400) is None
+    assert pacing._epoch_to_utc_iso(-(10**400)) is None
+    assert pacing._epoch_to_utc_iso(0) is None
+    assert pacing._epoch_to_utc_iso(boundary + 1) is None
+
+    view = {
+        "schema": "wd.capacity-lane-view.v1",
+        "observed_at": "2026-12-10T10:00:00+00:00",
+        "execution_allowed": False,
+        "lanes": [{
+            "lane": "fable-5", "provider": "claude", "session_ref": None,
+            "pool_ref": "pool-claude", "mapping_source": "operator_declared",
+        }],
+        "pools": [{
+            "pool_ref": "pool-claude", "provider": "claude", "lanes": ["fable-5"],
+            "external_use": False, "mapping_source": "operator_declared",
+            "windows": list(native_windows(row, "claude:statusline", now)),
+        }],
+    }
+    path = tmp_path / "lane_view.json"
+    path.write_text(json.dumps(view), encoding="utf-8")
+    assert main(["--lane-view", str(path), "--now", "2026-12-10T10:00:00+00:00", "--format", "json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    lane = next(item for item in payload["lanes"] if item["lane"] == "fable-5")
+    assert lane["soonest_reset_at_utc"] == normal_text
+    resets = {item["name"]: item["resets_at_utc"] for item in lane["windows"]}
+    assert resets["five_hour"] == normal_text
+    assert resets["weekly"] == "9999-12-31T23:59:59Z"
+    assert resets["weekly_int"] == "9999-12-31T23:59:59Z"
+    assert resets["huge"] is None
+    assert main(["--lane-view", str(path), "--now", "2026-12-10T10:00:00+00:00", "--format", "table"]) == 0
+    table = capsys.readouterr().out
+    row_text = next(line for line in table.splitlines() if line.startswith("fable-5 |"))
+    assert normal_text in row_text
+    assert "9999-12-31T23:59:59Z" in row_text
+    assert "claude/huge reset unknown" in row_text
+    assert "claude/past_max reset unknown" in row_text
+
+    pool = ROOT / "ops" / "windows" / "reboot" / "wd-capacity-pools.json"
+    digest = hashlib.sha256(pool.read_bytes()).hexdigest()
+    observed = "2026-12-10T10:00:00Z"
+    status = {
+        "status": {
+            "schema": "wd.capacity-status.v1",
+            "observed_at": observed,
+            "execution_allowed": False,
+            "observations": [],
+        },
+        "summaries": [{
+            "agent": "codex-lead-1",
+            "provider": "codex",
+            "native_thread_id": "codex-lead-1-session",
+            "identity_state": "observed_process_ancestry",
+            "quota_observed_at": observed,
+            "quota_freshness": "fresh",
+            "profile_observed_at": observed,
+            "observed_model": "observed-model",
+            "observed_effort": "high",
+            "quota_windows": row["quota_windows"],
+        }],
+    }
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("AGENT_BRIDGE_") and not key.startswith("WD_")
+    }
+    env["PYTHONPATH"] = str(ROOT)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "wd_capacity_lane_view.py"), digest],
+        input=json.dumps(status).encode("utf-8"),
+        capture_output=True,
+        env=env,
+        cwd=ROOT,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    projected = json.loads(proc.stdout)
+    windows = next(item["windows"] for item in projected["pools"] if item["provider"] == "codex")
+    cli_resets = {item["name"]: item["resets_at_utc"] for item in windows}
+    assert cli_resets["weekly"] == "9999-12-31T23:59:59+00:00"
+    assert cli_resets["weekly_int"] == "9999-12-31T23:59:59+00:00"
+    assert cli_resets["five_hour"] == normal_at.isoformat()
+    assert cli_resets["huge"] is None
+    assert cli_resets["negative_huge"] is None
+    assert cli_resets["past_max"] is None
+
+
+def test_headline_uses_exact_reset_instants_and_keeps_display_rounding():
+    """A sub-tenth future reset stays the headline, and an earlier millisecond wins a rounded tie."""
+    observed = "2026-12-10T10:00:00Z"
+    now = "2026-12-10T10:00:00Z"
+    near = pacing.summarize_lane_view_fill_reset(
+        _fable_reset_view([
+            _fable_reset_window("weekly", 80, 20, "2026-12-10T10:00:00.010Z", "unknown", observed),
+        ], observed),
+        now=now,
+    )["lanes"][0]
+    assert near["fill_status"] == "unknown" and near["used_percent"] is None
+    assert near["soonest_reset_window"] == "weekly"
+    assert near["soonest_reset_at_utc"] == "2026-12-10T10:00:00.010000Z"
+    assert near["soonest_reset_countdown"] == "<1m"
+    near_window = near["windows"][0]
+    assert near_window["seconds_to_reset"] == 0.0
+    assert near_window["reset_countdown"] == "<1m"
+    assert near_window["used_percent"] == 80.0
+
+    elapsed = pacing.summarize_lane_view_fill_reset(
+        _fable_reset_view([
+            _fable_reset_window("weekly", 80, 20, "2026-12-10T09:59:59.990Z", "unknown", observed),
+        ], observed),
+        now=now,
+    )["lanes"][0]
+    assert elapsed["soonest_reset_at_utc"] is None
+    assert elapsed["windows"][0]["reset_countdown"] == "reset_due"
+    assert elapsed["windows"][0]["used_percent"] == 80.0
+
+    pair = pacing.summarize_lane_view_fill_reset(
+        _fable_reset_view([
+            _fable_reset_window("z_first", 80, 20, "2026-12-10T18:00:00.010Z", "unknown", observed),
+            _fable_reset_window("a_second", 10, 90, "2026-12-10T18:00:00.020Z", "unknown", observed),
+        ], observed),
+        now=now,
+    )["lanes"][0]
+    assert pair["fill_status"] == "unknown" and pair["used_percent"] is None
+    assert pair["soonest_reset_window"] == "z_first"
+    assert pair["soonest_reset_at_utc"] == "2026-12-10T18:00:00.010000Z"
+    rounded = {item["name"]: item["seconds_to_reset"] for item in pair["windows"]}
+    assert rounded["z_first"] == rounded["a_second"] == 28800.0
+
+    same = "2026-12-10T18:00:00.010Z"
+    tied = pacing.summarize_lane_view_fill_reset(
+        _fable_reset_view([
+            _fable_reset_window("z_name", 80, 20, same, "unknown", observed),
+            _fable_reset_window("a_name", 10, 90, same, "unknown", observed),
+        ], observed),
+        now=now,
+    )["lanes"][0]
+    assert tied["soonest_reset_window"] == "a_name"
+    assert tied["soonest_reset_at_utc"] == "2026-12-10T18:00:00.010000Z"

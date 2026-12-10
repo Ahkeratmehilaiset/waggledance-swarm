@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -10,6 +11,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
+from typing import Iterator
 
 import pytest
 
@@ -45,6 +49,62 @@ INSTALLER_PYTHON = _standard_python()
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _short_temp_candidates() -> list[Path]:
+    """Return existing non-symlink user temp directories ordered shortest-first (no admin/global settings)."""
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    raw_candidates: list[str] = [tempfile.gettempdir()]
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        raw_candidates.append(str(Path(local_appdata) / "Temp"))
+    for raw in raw_candidates:
+        try:
+            resolved = Path(raw).resolve()
+        except OSError:
+            continue
+        key = str(resolved).lower()
+        if key in seen or not resolved.is_dir() or resolved.is_symlink():
+            continue
+        seen.add(key)
+        candidates.append(resolved)
+    candidates.sort(key=lambda p: len(str(p)))
+    return candidates
+
+
+def _remove_tree_verified(root: Path, *, timeout_s: float = 10.0) -> None:
+    """Remove a uniquely owned test directory with bounded Windows handle retries and verify absence."""
+    deadline = time.monotonic() + timeout_s
+    while root.exists():
+        try:
+            shutil.rmtree(root)
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+    assert not root.exists(), f"temporary install root was not removed: {root}"
+
+
+@contextmanager
+def _short_install_root() -> Iterator[Path]:
+    """Create a short, uniquely owned install root isolated from pytest --basetemp length."""
+    root: Path | None = None
+    last_error: OSError | None = None
+    for base in _short_temp_candidates():
+        try:
+            root = Path(tempfile.mkdtemp(prefix="wdp-", dir=str(base)))
+            break
+        except OSError as exc:
+            last_error = exc
+    if root is None:
+        if last_error is not None:
+            raise last_error
+        root = Path(tempfile.mkdtemp(prefix="wdp-"))
+    try:
+        yield root
+    finally:
+        _remove_tree_verified(root)
 
 
 def _stage_fixture_repo(tmp_path: Path) -> tuple[Path, Path, str]:
@@ -259,6 +319,25 @@ switch ($Case) {
 """
 
 
+def test_short_install_root_is_unique_and_cleans_up_on_error() -> None:
+    created: list[Path] = []
+    with _short_install_root() as first, _short_install_root() as second:
+        assert first != second
+        assert first.is_dir() and second.is_dir()
+        (first / "marker.txt").write_text("x", encoding="utf-8")
+        created.extend([first, second])
+    assert all(not p.exists() for p in created)
+
+    failed_root: Path | None = None
+    with pytest.raises(RuntimeError, match="boom"):
+        with _short_install_root() as root:
+            failed_root = root
+            (root / "nested").mkdir()
+            (root / "nested" / "file.txt").write_text("y", encoding="utf-8")
+            raise RuntimeError("boom")
+    assert failed_root is not None and not failed_root.exists()
+
+
 @pytest.mark.parametrize("host", HOSTS or [None])
 @pytest.mark.parametrize(
     "case",
@@ -278,89 +357,90 @@ def test_installer_sets_and_updates_normal_task_priority(tmp_path: Path, host: s
     installer, launcher, pinned = _stage_fixture_repo(tmp_path)
     harness = tmp_path / "priority_harness.ps1"
     harness.write_text(PRIORITY_HARNESS, encoding="utf-8")
-    root = tmp_path / "installed"
-    proc = subprocess.run(
-        [
-            host,
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(harness),
-            "-Installer",
-            str(installer),
-            "-Python",
-            INSTALLER_PYTHON,
-            "-Root",
-            str(root),
-            "-Launcher",
-            str(launcher),
-            "-LauncherSha",
-            pinned,
-            "-Case",
-            case,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=90,
-    )
-    assert proc.returncode == 0, proc.stderr
-    lines = [line for line in proc.stdout.splitlines() if line.strip()]
-    data = json.loads(lines[-1])
-    if case == "fresh":
-        assert data["attempts"] == 1
-        assert data["exports"] == 0
-        assert data["starts"] == 1
-        assert data["priority"] == 4
-        assert data["multiple_instances"] == "IgnoreNew"
-        assert data["execution_time_limit"] == "PT2M"
-        assert data["start_when_available"] is True
-        assert data["disallow_on_batteries"] is True
-        assert data["stop_on_batteries"] is True
-        assert data["run_level"] == "Limited"
-        assert data["warnings"] == ""
-    elif case == "same_release_priority_upgrade":
-        assert data["legacy_default_priority"] == 7
-        assert data["running_refused"] == "Existing observer is still running; retry after its bounded invocation ends"
-        assert data["attempts_while_running"] == 1
-        assert data["exports_while_running"] == 0
-        assert data["after_upgrade_priority"] == 4
-        assert data["attempts_after_upgrade"] == 2
-        assert data["exports_after_upgrade"] == 1
-        assert data["attempts_after_rerun"] == 2
-        assert data["exports_after_rerun"] == 1
-        assert data["pointer_preserved"] is True
-        assert data["upgrade_warnings"] == ""
-        assert data["rerun_warnings"] == ""
-        assert any(p.name.startswith("task-before-priority-") for p in root.iterdir())
-    elif case == "priority_edge_values":
-        expected_warn = "Existing observer task priority could not be read; priority was not verified."
-        assert data["warnings_four"] == ""
-        assert data["attempts_after_four"] == 1
-        assert data["warnings_absent"] == expected_warn
-        assert data["attempts_after_absent"] == 1
-        assert data["exports_after_absent"] == 0
-        assert data["warnings_null"] == expected_warn
-        assert data["attempts_after_null"] == 1
-        assert data["exports_after_null"] == 0
-        assert data["warnings_zero"] == ""
-        assert data["attempts_after_zero"] == 2
-        assert data["exports_after_zero"] == 1
-        assert data["priority_after_zero"] == 4
-        assert any(p.name.startswith("task-before-priority-") for p in root.iterdir())
-    elif case == "transition_to_running_before_replace":
-        assert (
-            data["refused"]
-            == "Existing observer changed or started running before replacement; retry after its bounded invocation ends"
+    with _short_install_root() as root:
+        proc = subprocess.run(
+            [
+                host,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(harness),
+                "-Installer",
+                str(installer),
+                "-Python",
+                INSTALLER_PYTHON,
+                "-Root",
+                str(root),
+                "-Launcher",
+                str(launcher),
+                "-LauncherSha",
+                pinned,
+                "-Case",
+                case,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=90,
         )
-        assert data["attempts"] == 1
-        assert data["exports"] == 1
-        assert data["final_state"] == "Running"
-        assert data["final_priority"] == 7
-    elif case == "new_release_update_priority":
-        assert data["attempts"] == 2
-        assert data["exports"] == 1
-        assert data["priority"] == 4
-        assert data["execution_time_limit"] == "PT2M"
-        assert any(p.name.startswith("task-before-update-") for p in root.iterdir())
+        assert proc.returncode == 0, proc.stderr
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        data = json.loads(lines[-1])
+        if case == "fresh":
+            assert data["attempts"] == 1
+            assert data["exports"] == 0
+            assert data["starts"] == 1
+            assert data["priority"] == 4
+            assert data["multiple_instances"] == "IgnoreNew"
+            assert data["execution_time_limit"] == "PT2M"
+            assert data["start_when_available"] is True
+            assert data["disallow_on_batteries"] is True
+            assert data["stop_on_batteries"] is True
+            assert data["run_level"] == "Limited"
+            assert data["warnings"] == ""
+        elif case == "same_release_priority_upgrade":
+            assert data["legacy_default_priority"] == 7
+            assert data["running_refused"] == "Existing observer is still running; retry after its bounded invocation ends"
+            assert data["attempts_while_running"] == 1
+            assert data["exports_while_running"] == 0
+            assert data["after_upgrade_priority"] == 4
+            assert data["attempts_after_upgrade"] == 2
+            assert data["exports_after_upgrade"] == 1
+            assert data["attempts_after_rerun"] == 2
+            assert data["exports_after_rerun"] == 1
+            assert data["pointer_preserved"] is True
+            assert data["upgrade_warnings"] == ""
+            assert data["rerun_warnings"] == ""
+            assert any(p.name.startswith("task-before-priority-") for p in root.iterdir())
+        elif case == "priority_edge_values":
+            expected_warn = "Existing observer task priority could not be read; priority was not verified."
+            assert data["warnings_four"] == ""
+            assert data["attempts_after_four"] == 1
+            assert data["warnings_absent"] == expected_warn
+            assert data["attempts_after_absent"] == 1
+            assert data["exports_after_absent"] == 0
+            assert data["warnings_null"] == expected_warn
+            assert data["attempts_after_null"] == 1
+            assert data["exports_after_null"] == 0
+            assert data["warnings_zero"] == ""
+            assert data["attempts_after_zero"] == 2
+            assert data["exports_after_zero"] == 1
+            assert data["priority_after_zero"] == 4
+            assert any(p.name.startswith("task-before-priority-") for p in root.iterdir())
+        elif case == "transition_to_running_before_replace":
+            assert (
+                data["refused"]
+                == "Existing observer changed or started running before replacement; retry after its bounded invocation ends"
+            )
+            assert data["attempts"] == 1
+            assert data["exports"] == 1
+            assert data["final_state"] == "Running"
+            assert data["final_priority"] == 7
+        elif case == "new_release_update_priority":
+            assert data["attempts"] == 2
+            assert data["exports"] == 1
+            assert data["priority"] == 4
+            assert data["execution_time_limit"] == "PT2M"
+            assert any(p.name.startswith("task-before-update-") for p in root.iterdir())
+    assert not root.exists()

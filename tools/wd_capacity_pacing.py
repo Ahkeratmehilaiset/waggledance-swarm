@@ -176,7 +176,11 @@ def _epoch_to_utc_iso(epoch: Any) -> str | None:
         return None
     if not (0 < epoch <= _MAX_VALID_EPOCH):
         return None
-    return _format_utc(datetime.fromtimestamp(float(epoch), timezone.utc))
+    try:
+        moment = _EPOCH_ZERO_UTC + timedelta(seconds=epoch)
+    except OverflowError:
+        return None
+    return _format_utc(moment)
 
 
 def format_reset_countdown(seconds_to_reset: float | None, *, inactive: bool = False) -> str:
@@ -1011,6 +1015,27 @@ def _extract_profile_brief(profile_obj: Any) -> dict[str, Any]:
     }
 
 
+def _provider_reset_records(windows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Provider reset instants already on the windows. Never invent one."""
+    records = []
+    for window in windows:
+        instant = window.get("resets_at_utc")
+        records.append({
+            "limit_id": window["limit_id"],
+            "name": window["name"],
+            "resets_at_utc": instant if type(instant) is str and instant else None,
+        })
+    return records
+
+
+def _format_provider_reset(record: dict[str, Any]) -> str:
+    label = f"{record['limit_id']}/{record['name']}"
+    instant = record.get("resets_at_utc")
+    if type(instant) is str and instant:
+        return f"{label} resets {instant}"
+    return f"{label} reset unknown"
+
+
 def _format_lane_summary_line(entry: dict[str, Any]) -> str:
     lane = entry["lane"]
     status = entry["fill_status"]
@@ -1038,6 +1063,7 @@ def _format_lane_summary_line(entry: dict[str, Any]) -> str:
     if not parts:
         parts.append(entry.get("reason") or "no_active_window")
     parts.extend(_format_stale_evidence(item) for item in entry.get("stale_evidence", []))
+    parts.extend(_format_provider_reset(item) for item in entry.get("provider_resets") or [])
     return f"{lane} [{status}] " + " | ".join(parts)
 
 
@@ -1228,9 +1254,19 @@ def summarize_lane_view_fill_reset(
             else None
         )
         resettable_windows = [w for w in measured_windows if w["seconds_to_reset"] is not None]
+        # The next reset is the soonest exact future instant, including when
+        # fill is unknown or stale. Rounded seconds are only for display, so a
+        # sub-tenth future instant is not elapsed and a rounded tie keeps the
+        # earlier instant. Identical instants still break by name, then limit_id.
+        # An elapsed instant is not a future reset and does not restore the last fill.
+        future_resets = []
+        for window in windows:
+            reset_at = _utc(window.get("resets_at_utc")) if window.get("resets_at_utc") else None
+            if reset_at is not None and reset_at > now_dt:
+                future_resets.append((reset_at, window))
         soonest = (
-            min(resettable_windows, key=lambda w: (w["seconds_to_reset"], w["name"]))
-            if resettable_windows
+            min(future_resets, key=lambda item: (item[0], item[1]["name"], item[1]["limit_id"]))[1]
+            if future_resets
             else None
         )
         longest = (
@@ -1312,6 +1348,7 @@ def summarize_lane_view_fill_reset(
             "reason": lane_reason,
             "stale_evidence": stale_evidence,
             "windows": windows,
+            "provider_resets": _provider_reset_records(windows),
         }
         entry["summary_line"] = _format_lane_summary_line(entry)
         lane_summaries.append(entry)
@@ -1354,6 +1391,7 @@ def format_fill_reset_table(summary: dict[str, Any]) -> str:
             lane["reason"] or lane["limiting_window"],
             *lane.get("unmeasured_windows", []),
             *(_format_stale_evidence(item) for item in lane.get("stale_evidence", [])),
+            *(_format_provider_reset(item) for item in lane.get("provider_resets") or []),
         ]
         note = ", ".join(filter(None, notes)) or "-"
         current_profile = lane.get("effective_profile_freshness") == "fresh"

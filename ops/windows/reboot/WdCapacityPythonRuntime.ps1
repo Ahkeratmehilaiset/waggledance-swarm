@@ -189,22 +189,36 @@ function Test-WdPythonBootstrap([string]$Directory) {
     $start.EnvironmentVariables['SystemRoot'] = [IO.Path]::GetDirectoryName($system)
     $start.EnvironmentVariables['PATH'] = $system
     $start.Arguments = '-E -s -S -B -c "import argparse,asyncio,ctypes,dataclasses,hashlib,json,msvcrt,pathlib,sqlite3,ssl,subprocess,tomllib,uuid; from ctypes import wintypes; import sys; assert sys.flags.isolated and sys.flags.no_site and len(sys.path)==2; assert pathlib.Path.cwd().as_uri().startswith(''file:///''); assert sqlite3.connect('':memory:'').execute(''select 1'').fetchone()==(1,); assert ctypes.sizeof(wintypes.RECT)==16 and ctypes.sizeof(type(''S'',(ctypes.Structure,),{''_fields_'':[(''a'',wintypes.DWORD),(''b'',wintypes.HANDLE)]}))==2*ctypes.sizeof(wintypes.HANDLE)"'
-    $process = [Diagnostics.Process]::Start($start)
+    $failure = 'Private Python failed its isolated stdlib and SQLite self-check in a ' + $Directory.Length +
+        '-character runtime directory; Windows may refuse to load its DLLs from a path this long, so use a shorter install root'
+    try { $process = [Diagnostics.Process]::Start($start) } catch { throw ($failure + ' (' + $_.Exception.Message + ')') }
     try {
         if (-not $process.WaitForExit(15000)) { $process.Kill(); throw 'Private Python self-check timed out' }
-        if ($process.ExitCode -ne 0) { throw 'Private Python failed its isolated stdlib and SQLite self-check' }
+        if ($process.ExitCode -ne 0) { throw $failure }
     } finally { $process.Dispose() }
 }
 
+function Get-WdPythonStageName([string]$Release, [string]$PublishedRelease) {
+    # The self-check proves the runtime at the path length it is used from: the stage
+    # directory gets exactly the length of the published python directory (never
+    # deeper), or the shortest random name when the published path is shorter.
+    $length = (Join-Path $PublishedRelease 'python').Length - $Release.Length - 2
+    $random = ''
+    while ($random.Length -lt [Math]::Max($length, 12)) { $random += [guid]::NewGuid().ToString('N') }
+    return '.' + $random.Substring(0, [Math]::Max($length, 12))
+}
+
 function Install-WdCapacityPythonRuntime {
-    param([Parameter(Mandatory)]$Plan, [Parameter(Mandatory)][string]$Release)
+    param([Parameter(Mandatory)]$Plan, [Parameter(Mandatory)][string]$Release, [string]$PublishedRelease = $Release)
     Assert-WdPythonOrdinaryPath $Release
+    if ($PublishedRelease -notmatch '^[A-Za-z]:[\\/]' -or $PublishedRelease.Substring(2).Contains(':')) { throw 'Local Python path required' }
     $destination = Join-Path $Release 'python'
     if ([IO.Directory]::Exists($destination)) {
         Assert-WdPythonDirectory $destination $Plan.Files
         return
     }
-    $stage = Join-Path $Release ('.python-stage-' + [guid]::NewGuid().ToString('N'))
+    $stage = Join-Path $Release (Get-WdPythonStageName $Release $PublishedRelease)
+    if ([IO.Directory]::Exists($stage)) { throw 'Private Python stage directory already exists' }
     [void][IO.Directory]::CreateDirectory($stage)
     try {
         foreach ($name in $Plan.Sources.Keys) {

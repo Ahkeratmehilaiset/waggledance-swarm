@@ -201,12 +201,41 @@ def test_bootstrap_refuses_structure_layout_missing_from_archive(tmp_path, host)
     """, WD_PYTHON=source, WD_RELEASE=release)
     assert proc.returncode == 0, proc.stderr
     if minor >= 14:
-        assert proc.stdout.splitlines() == [
-            "layout_entries=1", "refused: Private Python failed its isolated stdlib and SQLite self-check"]
+        lines = proc.stdout.splitlines()
+        assert lines[0] == "layout_entries=1" and len(lines) == 2
+        assert lines[1].startswith("refused: Private Python failed its isolated stdlib and SQLite self-check in a ")
         assert not list(release.iterdir())
     else:
         # Before 3.14 _ctypes lays Structures out in C: there is no module to drop.
         assert proc.stdout.splitlines() == ["layout_entries=0", "installed"]
+
+
+@pytest.mark.parametrize("host", HOSTS or [None])
+def test_stage_directory_has_the_published_python_path_length(tmp_path, host):
+    """The self-check runs at the published path length: never deeper, never shorter when avoidable."""
+    if not host:
+        pytest.skip("Windows PowerShell unavailable")
+    release = tmp_path / ".release-0123456789abcdef0123456789abcdef"
+    proc = powershell(host, """
+        $release = $env:WD_RELEASE
+        foreach ($extra in 0, 1, 40, 150) {
+            $published = Join-Path (Split-Path $release -Parent) ('r' * (($release | Split-Path -Leaf).Length + $extra))
+            $first = Join-Path $release (Get-WdPythonStageName $release $published)
+            $second = Join-Path $release (Get-WdPythonStageName $release $published)
+            "$extra $($first.Length -eq (Join-Path $published 'python').Length) $($first -cne $second)"
+        }
+        $short = Join-Path $release (Get-WdPythonStageName $release $release)
+        "default $($short.Length - $release.Length)"
+    """, WD_RELEASE=release)
+    assert proc.returncode == 0, proc.stderr
+    # A published release at most 12 characters longer than the stage parent leaves
+    # the shortest random name (13 characters after the separator).
+    assert proc.stdout.splitlines() == ["0 False True", "1 False True", "40 True True", "150 True True", "default 14"]
+
+
+def test_installer_stages_python_at_the_published_release_length():
+    text = (ROOT / "ops/windows/reboot/Install-WdCapacityObserver.ps1").read_text(encoding="utf-8")
+    assert "Install-WdCapacityPythonRuntime -Plan $runtimePlan -Release $staging -PublishedRelease $release" in text
 
 
 @pytest.mark.parametrize("target", ["python/rogue.pth", "tools/surprise.py", "python/sqlite3.dll", "tools/__pycache__"])

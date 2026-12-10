@@ -175,6 +175,52 @@ def _build_synthetic_suite(workspace: Path) -> None:
             encoding="utf-8",
         )
 
+    tools_dir = workspace / "tools"
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy(ROOT / "tools" / "ci_shard_plan.py", tools_dir / "ci_shard_plan.py")
+    synth_files = {
+        "tests/test_0_basic.py": 4.0,
+        "tests/test_1_skip_marker.py": 1.0,
+        "tests/test_2_runtime_skip.py": 2.5,
+        "tests/test_3_xfail.py": 1.5,
+        "tests/test_4_subtests.py": 3.5,
+        "tests/test_5_more.py": 2.0,
+        "tests/test_6_more.py": 3.0,
+        "tests/test_7_more.py": 1.2,
+    }
+    weights_payload = {
+        "schema": "wd.ci-shard-weights.v1",
+        "provenance": {
+            "measurement_scope": "main_commit",
+            "source_commit": "392b5b05ee060dd8466612b80ef409436dbc5291",
+            "checked_out_sha": "392b5b05ee060dd8466612b80ef409436dbc5291",
+            "run_ids": {"ci": 48471736936, "tests": 48471736916},
+            "label": "synthetic-contract-fixture",
+        },
+        "by_python_version": {
+            py: {
+                "python_minor": py,
+                "scope": "tests",
+                "weights_complete": True,
+                "coverage_status": "usable_weights",
+                "incomplete_reasons": [],
+                "incomplete_execution_files_count": 0,
+                "partial_missing_duration_files_count": 0,
+                "missing_duration_files_count": 0,
+                "unexecuted_files_count": 0,
+                "missing_duration_reports": 0,
+                "invalid_duration_reports": 0,
+                "truncated_or_malformed_report_lines": 0,
+                "mind_fixed_load_s": 0.25,
+                "files": dict(synth_files),
+            }
+            for py in ("3.11", "3.12", "3.13")
+        },
+    }
+    ci_data_dir = workspace / ".github" / "ci"
+    ci_data_dir.mkdir(parents=True, exist_ok=True)
+    (ci_data_dir / "ci_shard_weights.data").write_text(json.dumps(weights_payload, indent=2), encoding="utf-8")
+
 
 def _run_all_shards(
     workspace: Path,

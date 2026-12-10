@@ -39,6 +39,7 @@ jobs:
       - name: Run sharded tests
         run: |
           python - "${{ matrix.shard }}" 4 "3.11" <<'EOF'
+          import hashlib
           import json
           import os
           import pathlib
@@ -58,16 +59,30 @@ jobs:
               "sandbox/mind/capture/test_overlap_lens.py",
               "sandbox/mind/test_mind_chain_driver.py",
           ]
+          PLANNER_REL_PATH = "tools/ci_shard_plan.py"
+          WEIGHTS_REL_PATH = ".github/ci/ci_shard_weights.data"
 
           shard_index = int(sys.argv[1])
           shard_count = int(sys.argv[2])
           python_version = sys.argv[3]
+          if shard_count < 1 or not (0 <= shard_index < shard_count):
+              raise SystemExit(f"invalid shard coordinate {shard_index}/{shard_count}")
+
+          repo_root = pathlib.Path.cwd().resolve()
+          planner_path = repo_root / PLANNER_REL_PATH
+          weights_path = repo_root / WEIGHTS_REL_PATH
+          if not planner_path.is_file():
+              raise SystemExit(f"missing shard planner: {planner_path}")
+          if not weights_path.is_file():
+              raise SystemExit(f"missing shard weights: {weights_path}")
+          weights_sha256 = hashlib.sha256(weights_path.read_bytes()).hexdigest()
+
           out_dir = pathlib.Path("shard")
           out_dir.mkdir(parents=True, exist_ok=True)
 
           plugin_path = out_dir / "wd_shard_plugin.py"
           plugin_path.write_text(
-              "import json, os, pytest\n"
+              "import importlib.util, json, math, os, sys, pytest\n"
               "_rep = None\n"
               "def pytest_configure(config):\n"
               "    global _rep\n"
@@ -79,9 +94,29 @@ jobs:
               "    if os.environ.get('WD_SHARD_INDEX') is not None:\n"
               "        shard_index = int(os.environ['WD_SHARD_INDEX'])\n"
               "        shard_count = int(os.environ['WD_SHARD_COUNT'])\n"
+              "        python_version = os.environ['WD_PYTHON_VERSION']\n"
+              "        planner_path = os.environ['WD_SHARD_PLANNER_PATH']\n"
+              "        weights_path = os.environ['WD_SHARD_WEIGHTS_PATH']\n"
+              "        spec = importlib.util.spec_from_file_location('wd_ci_shard_plan', planner_path)\n"
+              "        if spec is None or spec.loader is None:\n"
+              "            raise RuntimeError(f'failed to load shard planner from {planner_path}')\n"
+              "        planner = importlib.util.module_from_spec(spec)\n"
+              "        sys.modules[spec.name] = planner\n"
+              "        spec.loader.exec_module(planner)\n"
+              "        with open(weights_path, 'r', encoding='utf-8') as wf:\n"
+              "            weights_data = json.load(wf)\n"
               "        full_nodeids = [item.nodeid for item in items]\n"
               "        all_files = sorted({nid.split('::', 1)[0] for nid in full_nodeids})\n"
-              "        shard_files = [f for idx, f in enumerate(all_files) if idx % shard_count == shard_index]\n"
+              "        plan = planner.plan_shards(\n"
+              "            current_files=all_files,\n"
+              "            weights_data=weights_data,\n"
+              "            python_version=python_version,\n"
+              "            shard_count=shard_count,\n"
+              "            unknown_policy='measured_median',\n"
+              "        )\n"
+              "        if not (0 <= shard_index < len(plan['shards'])):\n"
+              "            raise ValueError(f'shard_index {shard_index} out of range for {len(plan[\"shards\"])} shards')\n"
+              "        shard_files = list(plan['shards'][shard_index]['files'])\n"
               "        keep = set(shard_files)\n"
               "        selected = [item for item in items if item.nodeid.split('::', 1)[0] in keep]\n"
               "        deselected = [item for item in items if item.nodeid.split('::', 1)[0] not in keep]\n"
@@ -92,17 +127,46 @@ jobs:
               "        if sf_path:\n"
               "            with open(sf_path, 'w', encoding='utf-8') as f:\n"
               "                json.dump(shard_files, f)\n"
+              "        pm_path = os.environ.get('WD_SHARD_PLAN_META_OUT')\n"
+              "        if pm_path:\n"
+              "            plan_meta = {\n"
+              "                'selection_mode': 'lpt',\n"
+              "                'plan_schema': plan['schema'],\n"
+              "                'python_version': plan['python_version'],\n"
+              "                'shard_count': plan['shard_count'],\n"
+              "                'assignment_sha256': plan['summary']['assignment_sha256'],\n"
+              "                'provenance': plan['provenance'],\n"
+              "                'algorithm': plan['algorithm'],\n"
+              "                'summary': {\n"
+              "                    'current_files_count': plan['summary']['current_files_count'],\n"
+              "                    'direct_measured_files_count': plan['summary']['direct_measured_files_count'],\n"
+              "                    'estimated_files_count': plan['summary']['estimated_files_count'],\n"
+              "                    'added_unknown_files_count': plan['summary']['added_unknown_files_count'],\n"
+              "                    'ignored_removed_files_count': plan['summary']['ignored_removed_files_count'],\n"
+              "                    'mind_fixed_load_shard0_s': plan['algorithm']['mind_fixed_load_shard0_s'],\n"
+              "                    'planned_shard_work_s': plan['shards'][shard_index]['total_work_s'],\n"
+              "                    'planned_max_shard_work_s': plan['summary']['max_shard_work_s'],\n"
+              "                    'planned_min_shard_work_s': plan['summary']['min_shard_work_s'],\n"
+              "                    'planned_imbalance_spread_s': plan['summary']['imbalance_spread_s'],\n"
+              "                    'shard_file_counts': [s['file_count'] for s in plan['shards']],\n"
+              "                },\n"
+              "            }\n"
+              "            with open(pm_path, 'w', encoding='utf-8') as f:\n"
+              "                json.dump(plan_meta, f, indent=2)\n"
               "    path = os.environ.get('WD_COLLECT_OUT')\n"
               "    if path:\n"
               "        with open(path, 'w', encoding='utf-8') as f:\n"
               "            json.dump([item.nodeid for item in items], f)\n"
               "def pytest_runtest_logreport(report):\n"
               "    if _rep is not None:\n"
+              "        raw_dur = getattr(report, 'duration', None)\n"
+              "        dur = float(raw_dur) if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and math.isfinite(float(raw_dur)) and float(raw_dur) >= 0.0 else None\n"
               "        _rep.write(json.dumps({\n"
               "            'nodeid': report.nodeid,\n"
               "            'when': report.when,\n"
               "            'outcome': report.outcome,\n"
               "            'subtest': type(report).__name__ == 'SubtestReport',\n"
+              "            'duration': dur,\n"
               "        }) + '\\n')\n"
               "        _rep.flush()\n"
               "def pytest_unconfigure(config):\n"
@@ -115,13 +179,18 @@ jobs:
           base_env["PYTHONPATH"] = str(out_dir.resolve()) + (os.pathsep + base_env["PYTHONPATH"] if base_env.get("PYTHONPATH") else "")
 
           shard_files_file = out_dir / "shard-files.json"
+          plan_meta_file = out_dir / "shard-plan-meta.json"
           tests_collect_file = out_dir / "tests-collected.json"
           tests_reports_file = out_dir / "tests-reports.jsonl"
           run_env = dict(
               base_env,
               WD_SHARD_INDEX=str(shard_index),
               WD_SHARD_COUNT=str(shard_count),
+              WD_PYTHON_VERSION=python_version,
+              WD_SHARD_PLANNER_PATH=str(planner_path),
+              WD_SHARD_WEIGHTS_PATH=str(weights_path),
               WD_SHARD_FILES_OUT=str(shard_files_file.resolve()),
+              WD_SHARD_PLAN_META_OUT=str(plan_meta_file.resolve()),
               WD_COLLECT_OUT=str(tests_collect_file.resolve()),
               WD_REPORTS_OUT=str(tests_reports_file.resolve()),
           )
@@ -131,6 +200,9 @@ jobs:
               env=run_env,
           )
           elapsed_tests = round(time.monotonic() - t0, 3)
+          if not plan_meta_file.is_file():
+              raise SystemExit(f"shard {shard_index}/{shard_count} failed to produce LPT shard plan metadata (pytest_exit={tests_proc.returncode})")
+          plan_meta = json.loads(plan_meta_file.read_text(encoding="utf-8"))
           shard_files = json.loads(shard_files_file.read_text(encoding="utf-8")) if shard_files_file.is_file() else []
           if not shard_files:
               raise SystemExit(f"shard {shard_index}/{shard_count} received no test files")
@@ -153,9 +225,23 @@ jobs:
               elapsed_mind = round(time.monotonic() - m0, 3)
               mind_exit = mind_proc.returncode
 
+          try:
+              import pytest as _pt
+              pytest_version = getattr(_pt, "__version__", None)
+          except Exception:
+              pytest_version = None
           meta = {
               "workflow": "ci",
               "python_version": python_version,
+              "pytest_version": pytest_version,
+              "report_duration_captured": True,
+              "shard_selection_mode": plan_meta["selection_mode"],
+              "plan_schema": plan_meta["plan_schema"],
+              "plan_assignment_sha256": plan_meta["assignment_sha256"],
+              "weights_path": WEIGHTS_REL_PATH,
+              "weights_sha256": weights_sha256,
+              "weights_provenance": plan_meta["provenance"],
+              "plan_summary": plan_meta["summary"],
               "shard_index": shard_index,
               "shard_count": shard_count,
               "shard_files": shard_files,
@@ -288,6 +374,8 @@ jobs:
         run: |
           python - "shard-artifacts" "ci-shard-py3.11-" 4 "3.11" "${{ needs.test-shard-311.result }}" 4200 <<'EOF'
           import collections
+          import hashlib
+          import importlib.util
           import json
           import os
           import pathlib
@@ -306,6 +394,8 @@ jobs:
               "sandbox/mind/capture/test_overlap_lens.py",
               "sandbox/mind/test_mind_chain_driver.py",
           ]
+          PLANNER_REL_PATH = "tools/ci_shard_plan.py"
+          WEIGHTS_REL_PATH = ".github/ci/ci_shard_weights.data"
 
           artifacts_root = pathlib.Path(sys.argv[1])
           prefix = sys.argv[2]
@@ -407,11 +497,42 @@ jobs:
           if sum(fresh_mind.values()) < 1:
               problems.append("fresh Mind collection is empty")
 
+          fresh_test_files = sorted({nid.split("::", 1)[0] for nid in fresh_tests.keys()})
+          planner_path = pathlib.Path(PLANNER_REL_PATH).resolve()
+          weights_path = pathlib.Path(WEIGHTS_REL_PATH).resolve()
+          expected_weights_sha256 = None
+          expected_plan = None
+          if not planner_path.is_file():
+              problems.append(f"missing shard planner: {PLANNER_REL_PATH}")
+          elif not weights_path.is_file():
+              problems.append(f"missing shard weights: {WEIGHTS_REL_PATH}")
+          elif fresh_test_files:
+              try:
+                  expected_weights_sha256 = hashlib.sha256(weights_path.read_bytes()).hexdigest()
+                  weights_data = json.loads(weights_path.read_text(encoding="utf-8"))
+                  spec = importlib.util.spec_from_file_location("wd_ci_shard_plan_verify", planner_path)
+                  if spec is None or spec.loader is None:
+                      raise RuntimeError(f"cannot load shard planner from {planner_path}")
+                  planner_mod = importlib.util.module_from_spec(spec)
+                  sys.modules[spec.name] = planner_mod
+                  spec.loader.exec_module(planner_mod)
+                  expected_plan = planner_mod.plan_shards(
+                      current_files=fresh_test_files,
+                      weights_data=weights_data,
+                      python_version=expected_py,
+                      shard_count=shard_count,
+                      unknown_policy="measured_median",
+                  )
+              except Exception as exc:
+                  problems.append(f"failed to reproduce expected LPT shard plan for Python {expected_py}: {exc}")
+
           shard_tests_collected = collections.Counter()
           shard_tests_executed = collections.Counter()
           shard_tests_outcomes = collections.Counter()
           shard_subtests = collections.Counter()
           seen_files = collections.Counter()
+          shard_plan_shas = set()
+          shard_weights_shas = set()
           shard_timings = []
           mind_collected = collections.Counter()
           mind_executed = collections.Counter()
@@ -420,9 +541,10 @@ jobs:
           for idx in range(shard_count):
               folder = artifacts_root / f"{prefix}{idx}"
               meta_file = folder / "meta.json"
+              sf_file = folder / "shard-files.json"
               col_file = folder / "tests-collected.json"
               rep_file = folder / "tests-reports.jsonl"
-              if not (meta_file.is_file() and col_file.is_file() and rep_file.is_file()):
+              if not (meta_file.is_file() and sf_file.is_file() and col_file.is_file() and rep_file.is_file()):
                   problems.append(f"shard {idx}: missing artifact files in {folder}")
                   continue
               meta = json.loads(meta_file.read_text(encoding="utf-8"))
@@ -432,8 +554,32 @@ jobs:
                   problems.append(f"shard {idx}: python_version {meta.get('python_version')!r} != {expected_py!r}")
               if meta.get("pytest_exit_tests") != 0:
                   problems.append(f"shard {idx}: pytest_exit_tests={meta.get('pytest_exit_tests')}")
+              if meta.get("shard_selection_mode") != "lpt":
+                  problems.append(f"shard {idx}: shard_selection_mode={meta.get('shard_selection_mode')!r} != 'lpt'")
+              if meta.get("weights_path") != WEIGHTS_REL_PATH:
+                  problems.append(f"shard {idx}: weights_path={meta.get('weights_path')!r} != {WEIGHTS_REL_PATH!r}")
+              shard_w_sha = meta.get("weights_sha256")
+              shard_plan_sha = meta.get("plan_assignment_sha256")
+              shard_weights_shas.add(shard_w_sha)
+              shard_plan_shas.add(shard_plan_sha)
+              if expected_weights_sha256 is not None and shard_w_sha != expected_weights_sha256:
+                  problems.append(f"shard {idx}: weights_sha256 {shard_w_sha!r} != expected {expected_weights_sha256!r}")
+              actual_files = list(meta.get("shard_files") or [])
+              sf_list = json.loads(sf_file.read_text(encoding="utf-8"))
+              if sf_list != actual_files:
+                  problems.append(f"shard {idx}: shard-files.json disagrees with meta.json shard_files")
+              if expected_plan is not None:
+                  exp_plan_sha = expected_plan["summary"]["assignment_sha256"]
+                  if shard_plan_sha != exp_plan_sha:
+                      problems.append(f"shard {idx}: plan_assignment_sha256 {shard_plan_sha!r} != expected {exp_plan_sha!r}")
+                  exp_files = expected_plan["shards"][idx]["files"]
+                  if actual_files != exp_files:
+                      problems.append(
+                          f"shard {idx}: shard_files diverge from deterministic LPT plan "
+                          f"(actual={len(actual_files)}, expected={len(exp_files)})"
+                      )
               shard_timings.append(float(meta.get("elapsed_seconds_tests") or 0.0))
-              for f in meta.get("shard_files") or []:
+              for f in actual_files:
                   seen_files[f] += 1
               sc = collections.Counter(json.loads(col_file.read_text(encoding="utf-8")))
               shard_tests_collected += sc
@@ -458,9 +604,21 @@ jobs:
               elif m_col.exists() or m_rep.exists() or meta.get("pytest_exit_mind") is not None:
                   problems.append(f"shard {idx}: unexpected duplicate Mind execution")
 
+          if len(shard_plan_shas) != 1 or None in shard_plan_shas:
+              problems.append(f"inconsistent plan_assignment_sha256 across shards: {sorted(str(x) for x in shard_plan_shas)}")
+          if len(shard_weights_shas) != 1 or None in shard_weights_shas:
+              problems.append(f"inconsistent weights_sha256 across shards: {sorted(str(x) for x in shard_weights_shas)}")
           dup_files = sorted(f for f, c in seen_files.items() if c != 1)
           if dup_files:
               problems.append(f"duplicate file assignment across shards: {dup_files[:10]}")
+          if fresh_test_files:
+              missing_files = sorted(set(fresh_test_files) - set(seen_files.keys()))
+              extra_files = sorted(set(seen_files.keys()) - set(fresh_test_files))
+              if missing_files or extra_files:
+                  problems.append(
+                      f"shard file coverage mismatch ({len(missing_files)} missing, {len(extra_files)} extra): "
+                      f"{missing_files[:10]} {extra_files[:10]}"
+                  )
           if shard_tests_collected != fresh_tests:
               missing = sorted((fresh_tests - shard_tests_collected).elements())
               extra = sorted((shard_tests_collected - fresh_tests).elements())
@@ -474,6 +632,14 @@ jobs:
 
           print(f"PARITY tests/: fresh={sum(fresh_tests.values())} sharded_collected={sum(shard_tests_collected.values())} sharded_executed={sum(shard_tests_executed.values())} outcomes={dict(shard_tests_outcomes)} subtests={dict(shard_subtests)}")
           print(f"PARITY mind: fresh={sum(fresh_mind.values())} collected={sum(mind_collected.values())} executed={sum(mind_executed.values())} outcomes={dict(mind_outcomes)}")
+          if expected_plan is not None:
+              ps = expected_plan["summary"]
+              print(
+                  f"LPT_PLAN py={expected_py} assignment_sha256={ps['assignment_sha256'][:12]} "
+                  f"weights_sha256={(expected_weights_sha256 or '')[:12]} "
+                  f"measured={ps['direct_measured_files_count']} estimated={ps['estimated_files_count']} "
+                  f"planned_max={ps['max_shard_work_s']:.1f}s planned_min={ps['min_shard_work_s']:.1f}s"
+              )
           if shard_timings:
               print(f"SHARD_SECONDS={shard_timings} max={max(shard_timings):.1f}s sum={sum(shard_timings):.1f}s")
           for p in problems:
@@ -509,6 +675,7 @@ jobs:
       - name: Run sharded tests
         run: |
           python - "${{ matrix.shard }}" 4 "3.12" <<'EOF'
+          import hashlib
           import json
           import os
           import pathlib
@@ -528,16 +695,30 @@ jobs:
               "sandbox/mind/capture/test_overlap_lens.py",
               "sandbox/mind/test_mind_chain_driver.py",
           ]
+          PLANNER_REL_PATH = "tools/ci_shard_plan.py"
+          WEIGHTS_REL_PATH = ".github/ci/ci_shard_weights.data"
 
           shard_index = int(sys.argv[1])
           shard_count = int(sys.argv[2])
           python_version = sys.argv[3]
+          if shard_count < 1 or not (0 <= shard_index < shard_count):
+              raise SystemExit(f"invalid shard coordinate {shard_index}/{shard_count}")
+
+          repo_root = pathlib.Path.cwd().resolve()
+          planner_path = repo_root / PLANNER_REL_PATH
+          weights_path = repo_root / WEIGHTS_REL_PATH
+          if not planner_path.is_file():
+              raise SystemExit(f"missing shard planner: {planner_path}")
+          if not weights_path.is_file():
+              raise SystemExit(f"missing shard weights: {weights_path}")
+          weights_sha256 = hashlib.sha256(weights_path.read_bytes()).hexdigest()
+
           out_dir = pathlib.Path("shard")
           out_dir.mkdir(parents=True, exist_ok=True)
 
           plugin_path = out_dir / "wd_shard_plugin.py"
           plugin_path.write_text(
-              "import json, os, pytest\n"
+              "import importlib.util, json, math, os, sys, pytest\n"
               "_rep = None\n"
               "def pytest_configure(config):\n"
               "    global _rep\n"
@@ -549,9 +730,29 @@ jobs:
               "    if os.environ.get('WD_SHARD_INDEX') is not None:\n"
               "        shard_index = int(os.environ['WD_SHARD_INDEX'])\n"
               "        shard_count = int(os.environ['WD_SHARD_COUNT'])\n"
+              "        python_version = os.environ['WD_PYTHON_VERSION']\n"
+              "        planner_path = os.environ['WD_SHARD_PLANNER_PATH']\n"
+              "        weights_path = os.environ['WD_SHARD_WEIGHTS_PATH']\n"
+              "        spec = importlib.util.spec_from_file_location('wd_ci_shard_plan', planner_path)\n"
+              "        if spec is None or spec.loader is None:\n"
+              "            raise RuntimeError(f'failed to load shard planner from {planner_path}')\n"
+              "        planner = importlib.util.module_from_spec(spec)\n"
+              "        sys.modules[spec.name] = planner\n"
+              "        spec.loader.exec_module(planner)\n"
+              "        with open(weights_path, 'r', encoding='utf-8') as wf:\n"
+              "            weights_data = json.load(wf)\n"
               "        full_nodeids = [item.nodeid for item in items]\n"
               "        all_files = sorted({nid.split('::', 1)[0] for nid in full_nodeids})\n"
-              "        shard_files = [f for idx, f in enumerate(all_files) if idx % shard_count == shard_index]\n"
+              "        plan = planner.plan_shards(\n"
+              "            current_files=all_files,\n"
+              "            weights_data=weights_data,\n"
+              "            python_version=python_version,\n"
+              "            shard_count=shard_count,\n"
+              "            unknown_policy='measured_median',\n"
+              "        )\n"
+              "        if not (0 <= shard_index < len(plan['shards'])):\n"
+              "            raise ValueError(f'shard_index {shard_index} out of range for {len(plan[\"shards\"])} shards')\n"
+              "        shard_files = list(plan['shards'][shard_index]['files'])\n"
               "        keep = set(shard_files)\n"
               "        selected = [item for item in items if item.nodeid.split('::', 1)[0] in keep]\n"
               "        deselected = [item for item in items if item.nodeid.split('::', 1)[0] not in keep]\n"
@@ -562,17 +763,46 @@ jobs:
               "        if sf_path:\n"
               "            with open(sf_path, 'w', encoding='utf-8') as f:\n"
               "                json.dump(shard_files, f)\n"
+              "        pm_path = os.environ.get('WD_SHARD_PLAN_META_OUT')\n"
+              "        if pm_path:\n"
+              "            plan_meta = {\n"
+              "                'selection_mode': 'lpt',\n"
+              "                'plan_schema': plan['schema'],\n"
+              "                'python_version': plan['python_version'],\n"
+              "                'shard_count': plan['shard_count'],\n"
+              "                'assignment_sha256': plan['summary']['assignment_sha256'],\n"
+              "                'provenance': plan['provenance'],\n"
+              "                'algorithm': plan['algorithm'],\n"
+              "                'summary': {\n"
+              "                    'current_files_count': plan['summary']['current_files_count'],\n"
+              "                    'direct_measured_files_count': plan['summary']['direct_measured_files_count'],\n"
+              "                    'estimated_files_count': plan['summary']['estimated_files_count'],\n"
+              "                    'added_unknown_files_count': plan['summary']['added_unknown_files_count'],\n"
+              "                    'ignored_removed_files_count': plan['summary']['ignored_removed_files_count'],\n"
+              "                    'mind_fixed_load_shard0_s': plan['algorithm']['mind_fixed_load_shard0_s'],\n"
+              "                    'planned_shard_work_s': plan['shards'][shard_index]['total_work_s'],\n"
+              "                    'planned_max_shard_work_s': plan['summary']['max_shard_work_s'],\n"
+              "                    'planned_min_shard_work_s': plan['summary']['min_shard_work_s'],\n"
+              "                    'planned_imbalance_spread_s': plan['summary']['imbalance_spread_s'],\n"
+              "                    'shard_file_counts': [s['file_count'] for s in plan['shards']],\n"
+              "                },\n"
+              "            }\n"
+              "            with open(pm_path, 'w', encoding='utf-8') as f:\n"
+              "                json.dump(plan_meta, f, indent=2)\n"
               "    path = os.environ.get('WD_COLLECT_OUT')\n"
               "    if path:\n"
               "        with open(path, 'w', encoding='utf-8') as f:\n"
               "            json.dump([item.nodeid for item in items], f)\n"
               "def pytest_runtest_logreport(report):\n"
               "    if _rep is not None:\n"
+              "        raw_dur = getattr(report, 'duration', None)\n"
+              "        dur = float(raw_dur) if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and math.isfinite(float(raw_dur)) and float(raw_dur) >= 0.0 else None\n"
               "        _rep.write(json.dumps({\n"
               "            'nodeid': report.nodeid,\n"
               "            'when': report.when,\n"
               "            'outcome': report.outcome,\n"
               "            'subtest': type(report).__name__ == 'SubtestReport',\n"
+              "            'duration': dur,\n"
               "        }) + '\\n')\n"
               "        _rep.flush()\n"
               "def pytest_unconfigure(config):\n"
@@ -585,13 +815,18 @@ jobs:
           base_env["PYTHONPATH"] = str(out_dir.resolve()) + (os.pathsep + base_env["PYTHONPATH"] if base_env.get("PYTHONPATH") else "")
 
           shard_files_file = out_dir / "shard-files.json"
+          plan_meta_file = out_dir / "shard-plan-meta.json"
           tests_collect_file = out_dir / "tests-collected.json"
           tests_reports_file = out_dir / "tests-reports.jsonl"
           run_env = dict(
               base_env,
               WD_SHARD_INDEX=str(shard_index),
               WD_SHARD_COUNT=str(shard_count),
+              WD_PYTHON_VERSION=python_version,
+              WD_SHARD_PLANNER_PATH=str(planner_path),
+              WD_SHARD_WEIGHTS_PATH=str(weights_path),
               WD_SHARD_FILES_OUT=str(shard_files_file.resolve()),
+              WD_SHARD_PLAN_META_OUT=str(plan_meta_file.resolve()),
               WD_COLLECT_OUT=str(tests_collect_file.resolve()),
               WD_REPORTS_OUT=str(tests_reports_file.resolve()),
           )
@@ -601,6 +836,9 @@ jobs:
               env=run_env,
           )
           elapsed_tests = round(time.monotonic() - t0, 3)
+          if not plan_meta_file.is_file():
+              raise SystemExit(f"shard {shard_index}/{shard_count} failed to produce LPT shard plan metadata (pytest_exit={tests_proc.returncode})")
+          plan_meta = json.loads(plan_meta_file.read_text(encoding="utf-8"))
           shard_files = json.loads(shard_files_file.read_text(encoding="utf-8")) if shard_files_file.is_file() else []
           if not shard_files:
               raise SystemExit(f"shard {shard_index}/{shard_count} received no test files")
@@ -623,9 +861,23 @@ jobs:
               elapsed_mind = round(time.monotonic() - m0, 3)
               mind_exit = mind_proc.returncode
 
+          try:
+              import pytest as _pt
+              pytest_version = getattr(_pt, "__version__", None)
+          except Exception:
+              pytest_version = None
           meta = {
               "workflow": "ci",
               "python_version": python_version,
+              "pytest_version": pytest_version,
+              "report_duration_captured": True,
+              "shard_selection_mode": plan_meta["selection_mode"],
+              "plan_schema": plan_meta["plan_schema"],
+              "plan_assignment_sha256": plan_meta["assignment_sha256"],
+              "weights_path": WEIGHTS_REL_PATH,
+              "weights_sha256": weights_sha256,
+              "weights_provenance": plan_meta["provenance"],
+              "plan_summary": plan_meta["summary"],
               "shard_index": shard_index,
               "shard_count": shard_count,
               "shard_files": shard_files,
@@ -758,6 +1010,8 @@ jobs:
         run: |
           python - "shard-artifacts" "ci-shard-py3.12-" 4 "3.12" "${{ needs.test-shard-312.result }}" 4200 <<'EOF'
           import collections
+          import hashlib
+          import importlib.util
           import json
           import os
           import pathlib
@@ -776,6 +1030,8 @@ jobs:
               "sandbox/mind/capture/test_overlap_lens.py",
               "sandbox/mind/test_mind_chain_driver.py",
           ]
+          PLANNER_REL_PATH = "tools/ci_shard_plan.py"
+          WEIGHTS_REL_PATH = ".github/ci/ci_shard_weights.data"
 
           artifacts_root = pathlib.Path(sys.argv[1])
           prefix = sys.argv[2]
@@ -877,11 +1133,42 @@ jobs:
           if sum(fresh_mind.values()) < 1:
               problems.append("fresh Mind collection is empty")
 
+          fresh_test_files = sorted({nid.split("::", 1)[0] for nid in fresh_tests.keys()})
+          planner_path = pathlib.Path(PLANNER_REL_PATH).resolve()
+          weights_path = pathlib.Path(WEIGHTS_REL_PATH).resolve()
+          expected_weights_sha256 = None
+          expected_plan = None
+          if not planner_path.is_file():
+              problems.append(f"missing shard planner: {PLANNER_REL_PATH}")
+          elif not weights_path.is_file():
+              problems.append(f"missing shard weights: {WEIGHTS_REL_PATH}")
+          elif fresh_test_files:
+              try:
+                  expected_weights_sha256 = hashlib.sha256(weights_path.read_bytes()).hexdigest()
+                  weights_data = json.loads(weights_path.read_text(encoding="utf-8"))
+                  spec = importlib.util.spec_from_file_location("wd_ci_shard_plan_verify", planner_path)
+                  if spec is None or spec.loader is None:
+                      raise RuntimeError(f"cannot load shard planner from {planner_path}")
+                  planner_mod = importlib.util.module_from_spec(spec)
+                  sys.modules[spec.name] = planner_mod
+                  spec.loader.exec_module(planner_mod)
+                  expected_plan = planner_mod.plan_shards(
+                      current_files=fresh_test_files,
+                      weights_data=weights_data,
+                      python_version=expected_py,
+                      shard_count=shard_count,
+                      unknown_policy="measured_median",
+                  )
+              except Exception as exc:
+                  problems.append(f"failed to reproduce expected LPT shard plan for Python {expected_py}: {exc}")
+
           shard_tests_collected = collections.Counter()
           shard_tests_executed = collections.Counter()
           shard_tests_outcomes = collections.Counter()
           shard_subtests = collections.Counter()
           seen_files = collections.Counter()
+          shard_plan_shas = set()
+          shard_weights_shas = set()
           shard_timings = []
           mind_collected = collections.Counter()
           mind_executed = collections.Counter()
@@ -890,9 +1177,10 @@ jobs:
           for idx in range(shard_count):
               folder = artifacts_root / f"{prefix}{idx}"
               meta_file = folder / "meta.json"
+              sf_file = folder / "shard-files.json"
               col_file = folder / "tests-collected.json"
               rep_file = folder / "tests-reports.jsonl"
-              if not (meta_file.is_file() and col_file.is_file() and rep_file.is_file()):
+              if not (meta_file.is_file() and sf_file.is_file() and col_file.is_file() and rep_file.is_file()):
                   problems.append(f"shard {idx}: missing artifact files in {folder}")
                   continue
               meta = json.loads(meta_file.read_text(encoding="utf-8"))
@@ -902,8 +1190,32 @@ jobs:
                   problems.append(f"shard {idx}: python_version {meta.get('python_version')!r} != {expected_py!r}")
               if meta.get("pytest_exit_tests") != 0:
                   problems.append(f"shard {idx}: pytest_exit_tests={meta.get('pytest_exit_tests')}")
+              if meta.get("shard_selection_mode") != "lpt":
+                  problems.append(f"shard {idx}: shard_selection_mode={meta.get('shard_selection_mode')!r} != 'lpt'")
+              if meta.get("weights_path") != WEIGHTS_REL_PATH:
+                  problems.append(f"shard {idx}: weights_path={meta.get('weights_path')!r} != {WEIGHTS_REL_PATH!r}")
+              shard_w_sha = meta.get("weights_sha256")
+              shard_plan_sha = meta.get("plan_assignment_sha256")
+              shard_weights_shas.add(shard_w_sha)
+              shard_plan_shas.add(shard_plan_sha)
+              if expected_weights_sha256 is not None and shard_w_sha != expected_weights_sha256:
+                  problems.append(f"shard {idx}: weights_sha256 {shard_w_sha!r} != expected {expected_weights_sha256!r}")
+              actual_files = list(meta.get("shard_files") or [])
+              sf_list = json.loads(sf_file.read_text(encoding="utf-8"))
+              if sf_list != actual_files:
+                  problems.append(f"shard {idx}: shard-files.json disagrees with meta.json shard_files")
+              if expected_plan is not None:
+                  exp_plan_sha = expected_plan["summary"]["assignment_sha256"]
+                  if shard_plan_sha != exp_plan_sha:
+                      problems.append(f"shard {idx}: plan_assignment_sha256 {shard_plan_sha!r} != expected {exp_plan_sha!r}")
+                  exp_files = expected_plan["shards"][idx]["files"]
+                  if actual_files != exp_files:
+                      problems.append(
+                          f"shard {idx}: shard_files diverge from deterministic LPT plan "
+                          f"(actual={len(actual_files)}, expected={len(exp_files)})"
+                      )
               shard_timings.append(float(meta.get("elapsed_seconds_tests") or 0.0))
-              for f in meta.get("shard_files") or []:
+              for f in actual_files:
                   seen_files[f] += 1
               sc = collections.Counter(json.loads(col_file.read_text(encoding="utf-8")))
               shard_tests_collected += sc
@@ -928,9 +1240,21 @@ jobs:
               elif m_col.exists() or m_rep.exists() or meta.get("pytest_exit_mind") is not None:
                   problems.append(f"shard {idx}: unexpected duplicate Mind execution")
 
+          if len(shard_plan_shas) != 1 or None in shard_plan_shas:
+              problems.append(f"inconsistent plan_assignment_sha256 across shards: {sorted(str(x) for x in shard_plan_shas)}")
+          if len(shard_weights_shas) != 1 or None in shard_weights_shas:
+              problems.append(f"inconsistent weights_sha256 across shards: {sorted(str(x) for x in shard_weights_shas)}")
           dup_files = sorted(f for f, c in seen_files.items() if c != 1)
           if dup_files:
               problems.append(f"duplicate file assignment across shards: {dup_files[:10]}")
+          if fresh_test_files:
+              missing_files = sorted(set(fresh_test_files) - set(seen_files.keys()))
+              extra_files = sorted(set(seen_files.keys()) - set(fresh_test_files))
+              if missing_files or extra_files:
+                  problems.append(
+                      f"shard file coverage mismatch ({len(missing_files)} missing, {len(extra_files)} extra): "
+                      f"{missing_files[:10]} {extra_files[:10]}"
+                  )
           if shard_tests_collected != fresh_tests:
               missing = sorted((fresh_tests - shard_tests_collected).elements())
               extra = sorted((shard_tests_collected - fresh_tests).elements())
@@ -944,6 +1268,14 @@ jobs:
 
           print(f"PARITY tests/: fresh={sum(fresh_tests.values())} sharded_collected={sum(shard_tests_collected.values())} sharded_executed={sum(shard_tests_executed.values())} outcomes={dict(shard_tests_outcomes)} subtests={dict(shard_subtests)}")
           print(f"PARITY mind: fresh={sum(fresh_mind.values())} collected={sum(mind_collected.values())} executed={sum(mind_executed.values())} outcomes={dict(mind_outcomes)}")
+          if expected_plan is not None:
+              ps = expected_plan["summary"]
+              print(
+                  f"LPT_PLAN py={expected_py} assignment_sha256={ps['assignment_sha256'][:12]} "
+                  f"weights_sha256={(expected_weights_sha256 or '')[:12]} "
+                  f"measured={ps['direct_measured_files_count']} estimated={ps['estimated_files_count']} "
+                  f"planned_max={ps['max_shard_work_s']:.1f}s planned_min={ps['min_shard_work_s']:.1f}s"
+              )
           if shard_timings:
               print(f"SHARD_SECONDS={shard_timings} max={max(shard_timings):.1f}s sum={sum(shard_timings):.1f}s")
           for p in problems:

@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -195,3 +196,199 @@ def test_installed_runner_keeps_pins_and_other_probes_independent(tmp_path, case
             assert row['last_attempt'] and not row['windows']
             assert row['reason'] == (gemini if row['provider'] == 'gemini' else grok)['state']
     assert proc.returncode == expected_exit, proc.stderr
+
+
+def test_gemini_worker_usage_passes_expanded_timeout_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(collector, '_utc_now', lambda: NOW)
+    agy = str(tmp_path / 'agy.exe')
+    grok = str(tmp_path / 'grok.exe')
+    seen: list[tuple[str, dict]] = []
+
+    def spy_read(executable, **kwargs):
+        seen.append((executable, kwargs))
+        if executable == agy:
+            return FIXTURE.read_bytes(), None
+        return b'{"windows":[{"used_percent":10,"resets_at":"2026-12-07T12:05:00Z"}]}', None
+
+    spy_read._accepts_timeout_seconds = True
+    spy_read._accepts_nonzero_classifier = True
+    spy_read._accepts_contain_children = True
+    monkeypatch.setattr(wd_agy_capacity, 'read_usage_json', spy_read)
+
+    assert 20.0 < collector.WORKER_USAGE_TIMEOUT_SECONDS['gemini'] <= wd_agy_capacity.MAX_TIMEOUT_SECONDS
+    g_windows, g_reason, _ = collector.collect_worker_windows('gemini', agy)
+    k_windows, k_reason, _ = collector.collect_worker_windows('grok', grok)
+    assert g_reason is None and len(g_windows) == 2
+    assert k_reason is None and len(k_windows) == 1
+    assert seen[0] == (agy, {'timeout_seconds': 45.0, 'contain_children': True})
+    assert seen[1][0] == grok and seen[1][1]['timeout_seconds'] == 20.0
+    assert 'contain_children' not in seen[1][1]
+    assert callable(seen[1][1]['classify_nonzero_exit'])
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows installed runner')
+def test_installed_runner_preserves_staged_gemini_copy_across_source_update_and_detached_child(tmp_path):
+    """End-to-end inert runner test: upstream update + detached mutating child leave staged copy intact."""
+    host = shutil.which('powershell')
+    if not host:
+        pytest.skip('PowerShell unavailable')
+    # The interpreter is copied below as the staged agy.exe; a venv launcher cannot run from a copy.
+    python = Path(sys._base_executable)
+    if 'WindowsApps' in str(python):
+        python = Path(os.environ['LOCALAPPDATA']) / 'Programs/Python/Python313/python.exe'
+    if not python.is_file():
+        pytest.skip('native Python executable unavailable')
+
+    def sha(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    runner = tmp_path / 'observer.ps1'
+    shutil.copyfile(ROOT / 'ops/windows/reboot/Invoke-WdCapacityObserver.ps1', runner)
+    files = {}
+    for name in ('bridge_capacity_collector', 'bridge_capacity_advisor', 'wd_agy_capacity', 'wd_grok_capacity'):
+        tool = tmp_path / 'tools' / (name + '.py')
+        tool.parent.mkdir(exist_ok=True)
+        source = (ROOT / 'tools' / (name + '.py')).read_text(encoding='utf-8')
+        if name == 'bridge_capacity_collector':
+            source = source.replace(
+                "    raise SystemExit(main())",
+                "    if '--scheduled' in sys.argv and '--codex-executable' in sys.argv:\n"
+                "        print(json.dumps({'provider': 'codex'}))\n"
+                "        sys.exit(0)\n"
+                "    raise SystemExit(main())",
+            )
+        tool.write_text(source, encoding='utf-8')
+        files[str(tool.relative_to(tmp_path))] = sha(tool)
+
+    provider_dir = tmp_path / 'provider-tools'
+    provider_dir.mkdir()
+    upstream_agy = tmp_path / 'upstream_agy.exe'
+    staged_agy = provider_dir / 'agy.exe'
+    staged_codex = provider_dir / 'codex.exe'
+    shutil.copyfile(python, upstream_agy)
+    shutil.copyfile(upstream_agy, staged_agy)
+    shutil.copyfile(python, staged_codex)
+    staged_sha = sha(staged_agy)
+    staged_ino = os.stat(staged_agy).st_ino
+
+    marker = tmp_path / 'detached_mutated.txt'
+    gc_pid_file = tmp_path / 'detached_gc.pid'
+    fixture_text = FIXTURE.read_text(encoding='utf-8')
+    grandchild = (
+        "import os, sys, time\n"
+        "t, m, pf = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "with open(pf, 'w', encoding='utf-8') as f: f.write(str(os.getpid()))\n"
+        "deadline = time.time() + 5.0\n"
+        "while time.time() < deadline:\n"
+        "    try:\n"
+        "        os.rename(t, t + '.old')\n"
+        "        with open(t, 'wb') as f: f.write(b'MUTATED_AFTER_DISPOSE')\n"
+        "        with open(m, 'w', encoding='utf-8') as f: f.write('mutated')\n"
+        "        break\n"
+        "    except OSError:\n"
+        "        time.sleep(0.02)\n"
+    )
+    (tmp_path / 'usage').write_text(
+        "import os, subprocess, sys, time\n"
+        "assert sys.argv[1:] == ['--json']\n"
+        f"subprocess.Popen([{str(python)!r}, '-c', {grandchild!r}, {str(staged_agy)!r}, {str(marker)!r}, {str(gc_pid_file)!r}], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "creationflags=0x00000008 | 0x00000200)\n"
+        "for _ in range(100):\n"
+        f"    if os.path.exists({str(gc_pid_file)!r}): break\n"
+        "    time.sleep(0.02)\n"
+        f"sys.stdout.write({fixture_text!r})\n"
+        "sys.stdout.flush()\n",
+        encoding='utf-8',
+    )
+
+    store = tmp_path / 'observer.sqlite'
+    manifest = dict(
+        schema='wd.capacity-observer-install.v1',
+        execution_mode='metadata_only',
+        store=str(store),
+        files=files,
+        python=str(python),
+        python_sha256=sha(python),
+        codex=str(python),
+        codex_sha256=sha(python),
+        agy=str(upstream_agy),
+        agy_sha256=staged_sha,
+        provider_fallbacks={'agy': 'provider-tools\\agy.exe', 'codex': 'provider-tools\\codex.exe'},
+    )
+    pin = tmp_path / 'manifest.json'
+    pin.write_text(json.dumps(manifest), encoding='utf-8')
+
+    # Simulate an upstream vendor update of AppData\Local\agy\bin\agy.exe before the poll runs.
+    upstream_agy.write_bytes(b'UPDATED_UPSTREAM_VENDOR_BINARY')
+    assert sha(upstream_agy) != staged_sha
+
+    env = dict(os.environ)
+    env['PATH'] = str(python.parent) + os.pathsep + env.get('PATH', '')
+    proc = subprocess.run(
+        [host, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+         '-File', str(runner), '-ManifestPath', str(pin), '-ManifestSha256', sha(pin)],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=45,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    gemini_out, codex_out = map(json.loads, proc.stdout.splitlines())
+    assert gemini_out['state'] == 'observed'
+    assert codex_out == {'provider': 'codex'}
+    assert gc_pid_file.exists()
+
+    time.sleep(0.3)
+    assert staged_agy.exists()
+    assert sha(staged_agy) == staged_sha
+    assert os.stat(staged_agy).st_ino == staged_ino
+    assert not marker.exists()
+    assert not (provider_dir / 'agy.exe.old').exists()
+    row, = collector.status(store)['worker_observations']
+    assert row['provider'] == 'gemini' and row['reason'] is None
+    assert sorted(w['remaining_percent'] for w in row['windows']) == [80.5679, 98.6335]
+
+
+def test_isolated_slow_gemini_fixture_timeout_and_expanded_budget_recovery(tmp_path, monkeypatch):
+    """Synthetic slow startup fixture reproduces usage_timeout under tight budget and recovery under expanded budget."""
+    stamp = NOW
+    monkeypatch.setattr(collector, '_utc_now', lambda: stamp)
+    fixture_text = FIXTURE.read_text(encoding='utf-8')
+    slow_program = (
+        "import sys, time\n"
+        "assert sys.argv[1:] == ['--json']\n"
+        "time.sleep(0.35)\n"
+        f"print({fixture_text!r})\n"
+    )
+    if os.name == 'nt':
+        executable = sys.executable
+        (tmp_path / 'usage').write_text(slow_program, encoding='utf-8')
+    else:
+        script = tmp_path / 'agy.exe'
+        script.write_text('#!' + sys.executable + '\nimport sys\nassert sys.argv.pop(1) == "usage"\n' + slow_program)
+        script.chmod(0o700)
+        executable = str(script)
+
+    monkeypatch.chdir(tmp_path)
+    store = tmp_path / 'observer.sqlite'
+
+    # 1. Seed a prior fresh receipt, then hit tight budget -> usage_timeout preserving prior receipt as stale.
+    monkeypatch.setitem(collector.WORKER_USAGE_TIMEOUT_SECONDS, 'gemini', 2.0)
+    assert collector.poll_worker_usage(store, 'gemini', executable) == 'observed'
+    prior_obs = collector.status(store, now=stamp)['worker_observations'][0]['observed_at']
+
+    stamp += timedelta(minutes=5)
+    monkeypatch.setitem(collector.WORKER_USAGE_TIMEOUT_SECONDS, 'gemini', 0.15)
+    assert collector.poll_worker_usage(store, 'gemini', executable) == 'usage_timeout'
+    timed_out = collector.status(store, now=stamp)['worker_observations'][0]
+    assert timed_out['reason'] == 'usage_timeout'
+    assert timed_out['observed_at'] == prior_obs
+    assert all(w['freshness'] == 'stale' and w['reason'] == 'usage_timeout' for w in timed_out['windows'])
+
+    # 2. Next due poll with expanded budget recovers fresh windows without touching any live client.
+    stamp += timedelta(minutes=5)
+    monkeypatch.setitem(collector.WORKER_USAGE_TIMEOUT_SECONDS, 'gemini', 2.0)
+    assert collector.poll_worker_usage(store, 'gemini', executable) == 'observed'
+    recovered = collector.status(store, now=stamp)['worker_observations'][0]
+    assert recovered['reason'] is None
+    assert recovered['observed_at'] == stamp.isoformat()
+    assert sorted(w['remaining_percent'] for w in recovered['windows']) == [80.5679, 98.6335]
+    assert all(w['freshness'] == 'fresh' for w in recovered['windows'])

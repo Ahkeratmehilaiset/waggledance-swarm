@@ -97,6 +97,9 @@ function Get-WdCapacityPythonRuntimePlan {
         # Path.as_uri() uses urllib.request when building the SQLite read URI.
         $modules['urllib'] += ' request error response'
         $modules['http'] = '__init__ client'
+        # 3.14 lays out every ctypes Structure in ctypes._layout. ctypes.wintypes and
+        # the Gemini job containment define Structures, so they fail without it.
+        $modules['ctypes'] += ' _layout'
     }
     $lib = Join-Path $root 'Lib'
     Assert-WdPythonOrdinaryPath $lib
@@ -174,6 +177,8 @@ function Assert-WdCapacityPythonRuntime {
 function Test-WdPythonBootstrap([string]$Directory) {
     # Validate optional/version-specific stdlib layout and DLL dependencies while
     # the runtime is still unpublished. The release's tools are verified separately.
+    # ctypes.wintypes and one Structure cover the imports of the Gemini job
+    # containment (3.14 imports ctypes._layout for the first Structure).
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = Join-Path $Directory 'python.exe'
     $start.WorkingDirectory = $Directory
@@ -183,7 +188,7 @@ function Test-WdPythonBootstrap([string]$Directory) {
     $system = [Environment]::SystemDirectory
     $start.EnvironmentVariables['SystemRoot'] = [IO.Path]::GetDirectoryName($system)
     $start.EnvironmentVariables['PATH'] = $system
-    $start.Arguments = '-E -s -S -B -c "import argparse,asyncio,ctypes,dataclasses,hashlib,json,pathlib,sqlite3,ssl,subprocess,tomllib,uuid; import sys; assert sys.flags.isolated and sys.flags.no_site and len(sys.path)==2; assert pathlib.Path.cwd().as_uri().startswith(''file:///''); assert sqlite3.connect('':memory:'').execute(''select 1'').fetchone()==(1,)"'
+    $start.Arguments = '-E -s -S -B -c "import argparse,asyncio,ctypes,dataclasses,hashlib,json,msvcrt,pathlib,sqlite3,ssl,subprocess,tomllib,uuid; from ctypes import wintypes; import sys; assert sys.flags.isolated and sys.flags.no_site and len(sys.path)==2; assert pathlib.Path.cwd().as_uri().startswith(''file:///''); assert sqlite3.connect('':memory:'').execute(''select 1'').fetchone()==(1,); assert ctypes.sizeof(wintypes.RECT)==16 and ctypes.sizeof(type(''S'',(ctypes.Structure,),{''_fields_'':[(''a'',wintypes.DWORD),(''b'',wintypes.HANDLE)]}))==2*ctypes.sizeof(wintypes.HANDLE)"'
     $process = [Diagnostics.Process]::Start($start)
     try {
         if (-not $process.WaitForExit(15000)) { $process.Kill(); throw 'Private Python self-check timed out' }

@@ -19,14 +19,24 @@ RUNTIME_HELPER = ROOT / "ops/windows/reboot/WdCapacityPythonRuntime.ps1"
 HOSTS = [h for h in ("powershell", "pwsh") if sys.platform == "win32" and shutil.which(h)]
 
 
-def _standard_python() -> str:
-    candidate = sys.executable
-    if "WindowsApps" not in candidate and Path(candidate).is_file():
-        return candidate
-    for minor in ("313", "312", "311"):
-        local = Path(os.environ.get("LOCALAPPDATA", "")) / f"Programs/Python/Python{minor}/python.exe"
-        if local.is_file():
-            return str(local)
+def _standard_python() -> str | None:
+    """Return a standard CPython layout for the installer, as test_wd_capacity_observer.py does.
+
+    A venv's Scripts/python.exe is a redirector without pythonXY.dll or the standard
+    library beside it, so a venv run uses its base interpreter. A Store-backed base is
+    replaced by the per-user python.org install of the same version, or None (skip).
+    """
+    candidate = str(Path(sys.base_prefix) / "python.exe") if sys.prefix != sys.base_prefix else sys.executable
+    if sys.platform == "win32" and "windowsapps" in [part.lower() for part in Path(candidate).parts]:
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        if not local_appdata:
+            return None
+        version = f"{sys.version_info.major}{sys.version_info.minor}"
+        base = Path(local_appdata) / "Programs" / "Python" / f"Python{version}"
+        runtime_files = ("python.exe", f"python{version}.dll", "Lib/sqlite3/dbapi2.py")
+        if all((base / name).is_file() for name in runtime_files):
+            return str(base / "python.exe")
+        return None
     return candidate
 
 
@@ -263,6 +273,8 @@ switch ($Case) {
 def test_installer_sets_and_updates_normal_task_priority(tmp_path: Path, host: str | None, case: str) -> None:
     if not host:
         pytest.skip("Windows PowerShell required")
+    if INSTALLER_PYTHON is None:
+        pytest.skip("standard CPython unavailable for the Store-backed installer fixture")
     installer, launcher, pinned = _stage_fixture_repo(tmp_path)
     harness = tmp_path / "priority_harness.ps1"
     harness.write_text(PRIORITY_HARNESS, encoding="utf-8")

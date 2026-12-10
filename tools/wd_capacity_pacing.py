@@ -176,7 +176,11 @@ def _epoch_to_utc_iso(epoch: Any) -> str | None:
         return None
     if not (0 < epoch <= _MAX_VALID_EPOCH):
         return None
-    return _format_utc(datetime.fromtimestamp(float(epoch), timezone.utc))
+    try:
+        moment = _EPOCH_ZERO_UTC + timedelta(seconds=epoch)
+    except OverflowError:
+        return None
+    return _format_utc(moment)
 
 
 def format_reset_countdown(seconds_to_reset: float | None, *, inactive: bool = False) -> str:

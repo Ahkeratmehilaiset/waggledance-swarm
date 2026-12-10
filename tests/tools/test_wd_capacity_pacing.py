@@ -5,8 +5,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -1311,3 +1314,132 @@ def test_fable_headline_uses_future_provider_instant_without_restoring_fill():
         ],
     }, "claude:statusline", datetime(2026, 12, 9, 7, 0, tzinfo=timezone.utc))
     assert [w["resets_at_utc"] for w in huge] == [None, None]
+
+
+def test_windows_epoch_boundary_is_portable_and_keeps_a_normal_window(tmp_path, capsys):
+    """The year-9999 epoch stays a reset on Windows, and a second window still returns.
+
+    datetime.fromtimestamp raises OSError errno 22 at 253402300799 for both
+    the int and the float. Out-of-range values stay unknown and do not hide
+    a normal reset. Epoch zero stays inactive in the pacer.
+    """
+    now = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+    boundary = 253402300799
+    normal_at = now + timedelta(hours=8)
+    normal_epoch = int(normal_at.timestamp())
+    normal_text = normal_at.isoformat().replace("+00:00", "Z")
+    row = {
+        "quota_observed_at": "2026-12-10T10:00:00+00:00",
+        "quota_freshness": "provider_timestamp_unknown",
+        "quota_windows": [
+            {"limit_id": "claude", "name": "weekly", "used_percent": 10,
+             "resets_at": float(boundary)},
+            {"limit_id": "claude", "name": "weekly_int", "used_percent": 11,
+             "resets_at": boundary},
+            {"limit_id": "claude", "name": "five_hour", "used_percent": 12,
+             "resets_at": normal_epoch},
+            {"limit_id": "claude", "name": "huge", "used_percent": 13,
+             "resets_at": 10**400},
+            {"limit_id": "claude", "name": "negative_huge", "used_percent": 14,
+             "resets_at": -(10**400)},
+            {"limit_id": "claude", "name": "past_max", "used_percent": 15,
+             "resets_at": boundary + 1},
+        ],
+    }
+    by_name = {item["name"]: item for item in native_windows(row, "claude:statusline", now)}
+    assert set(by_name) == {
+        "weekly", "weekly_int", "five_hour", "huge", "negative_huge", "past_max",
+    }
+    assert by_name["weekly"]["resets_at_utc"] == "9999-12-31T23:59:59+00:00"
+    assert by_name["weekly_int"]["resets_at_utc"] == "9999-12-31T23:59:59+00:00"
+    assert by_name["five_hour"]["resets_at_utc"] == normal_at.isoformat()
+    for name in ("huge", "negative_huge", "past_max"):
+        assert by_name[name]["resets_at_utc"] is None, name
+    assert pacing._epoch_to_utc_iso(boundary) == "9999-12-31T23:59:59Z"
+    assert pacing._epoch_to_utc_iso(float(boundary)) == "9999-12-31T23:59:59Z"
+    assert pacing._epoch_to_utc_iso(normal_epoch) == normal_text
+    assert pacing._epoch_to_utc_iso(10**400) is None
+    assert pacing._epoch_to_utc_iso(-(10**400)) is None
+    assert pacing._epoch_to_utc_iso(0) is None
+    assert pacing._epoch_to_utc_iso(boundary + 1) is None
+
+    view = {
+        "schema": "wd.capacity-lane-view.v1",
+        "observed_at": "2026-12-10T10:00:00+00:00",
+        "execution_allowed": False,
+        "lanes": [{
+            "lane": "fable-5", "provider": "claude", "session_ref": None,
+            "pool_ref": "pool-claude", "mapping_source": "operator_declared",
+        }],
+        "pools": [{
+            "pool_ref": "pool-claude", "provider": "claude", "lanes": ["fable-5"],
+            "external_use": False, "mapping_source": "operator_declared",
+            "windows": list(native_windows(row, "claude:statusline", now)),
+        }],
+    }
+    path = tmp_path / "lane_view.json"
+    path.write_text(json.dumps(view), encoding="utf-8")
+    assert main(["--lane-view", str(path), "--now", "2026-12-10T10:00:00+00:00", "--format", "json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    lane = next(item for item in payload["lanes"] if item["lane"] == "fable-5")
+    assert lane["soonest_reset_at_utc"] == normal_text
+    resets = {item["name"]: item["resets_at_utc"] for item in lane["windows"]}
+    assert resets["five_hour"] == normal_text
+    assert resets["weekly"] == "9999-12-31T23:59:59Z"
+    assert resets["weekly_int"] == "9999-12-31T23:59:59Z"
+    assert resets["huge"] is None
+    assert main(["--lane-view", str(path), "--now", "2026-12-10T10:00:00+00:00", "--format", "table"]) == 0
+    table = capsys.readouterr().out
+    row_text = next(line for line in table.splitlines() if line.startswith("fable-5 |"))
+    assert normal_text in row_text
+    assert "9999-12-31T23:59:59Z" in row_text
+    assert "claude/huge reset unknown" in row_text
+    assert "claude/past_max reset unknown" in row_text
+
+    pool = ROOT / "ops" / "windows" / "reboot" / "wd-capacity-pools.json"
+    digest = hashlib.sha256(pool.read_bytes()).hexdigest()
+    observed = "2026-12-10T10:00:00Z"
+    status = {
+        "status": {
+            "schema": "wd.capacity-status.v1",
+            "observed_at": observed,
+            "execution_allowed": False,
+            "observations": [],
+        },
+        "summaries": [{
+            "agent": "codex-lead-1",
+            "provider": "codex",
+            "native_thread_id": "codex-lead-1-session",
+            "identity_state": "observed_process_ancestry",
+            "quota_observed_at": observed,
+            "quota_freshness": "fresh",
+            "profile_observed_at": observed,
+            "observed_model": "observed-model",
+            "observed_effort": "high",
+            "quota_windows": row["quota_windows"],
+        }],
+    }
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("AGENT_BRIDGE_") and not key.startswith("WD_")
+    }
+    env["PYTHONPATH"] = str(ROOT)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "wd_capacity_lane_view.py"), digest],
+        input=json.dumps(status).encode("utf-8"),
+        capture_output=True,
+        env=env,
+        cwd=ROOT,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    projected = json.loads(proc.stdout)
+    windows = next(item["windows"] for item in projected["pools"] if item["provider"] == "codex")
+    cli_resets = {item["name"]: item["resets_at_utc"] for item in windows}
+    assert cli_resets["weekly"] == "9999-12-31T23:59:59+00:00"
+    assert cli_resets["weekly_int"] == "9999-12-31T23:59:59+00:00"
+    assert cli_resets["five_hour"] == normal_at.isoformat()
+    assert cli_resets["huge"] is None
+    assert cli_resets["negative_huge"] is None
+    assert cli_resets["past_max"] is None

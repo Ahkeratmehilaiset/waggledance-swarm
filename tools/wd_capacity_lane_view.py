@@ -3,7 +3,7 @@
 import json
 import math
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 if __package__:
@@ -21,6 +21,10 @@ _GROK_TEMP_UNAVAILABLE_REASONS = frozenset({
     "usage_exec_error",
     "collection_pending",
 })
+# 9999-12-31 23:59:59 UTC. datetime.fromtimestamp raises OSError (errno 22)
+# on Windows at this boundary, so a ranged epoch is added to the UTC epoch.
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_MAX_PORTABLE_EPOCH = 253402300799
 
 
 def _classify_grok_stderr(exit_code, stderr_text):
@@ -136,12 +140,15 @@ def native_windows(row, source, now):
         # Integers are ranged before any float conversion. math.isfinite on a
         # huge int raises OverflowError, and that value is not a timestamp.
         epoch = None
-        if type(reset) is int and 0 <= reset <= 253402300799:
+        if type(reset) is int and 0 <= reset <= _MAX_PORTABLE_EPOCH:
             epoch = reset
-        elif type(reset) is float and math.isfinite(reset) and 0 <= reset <= 253402300799:
+        elif type(reset) is float and math.isfinite(reset) and 0 <= reset <= _MAX_PORTABLE_EPOCH:
             epoch = reset
         if epoch is not None:
-            end = datetime.fromtimestamp(epoch, timezone.utc)
+            try:
+                end = _UTC_EPOCH + timedelta(seconds=epoch)
+            except OverflowError:
+                end = None
         quality = "stale" if end and end <= now else age
         if quality == "fresh" and (end is None or used is None):
             quality = "unknown"

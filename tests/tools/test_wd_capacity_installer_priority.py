@@ -416,50 +416,57 @@ def test_short_install_root_stays_in_configured_temp_and_cleans_up(
 def test_remove_tree_verified_handles_owned_readonly_and_guards_links_and_other_errors(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # 1. Read-only ordinary sentinel file + nested dir inside owned root are removed cleanly without 10 s timeout.
+    # 1. Read-only ordinary sentinel inside owned root is cleared on the first pass (timeout_s=0.0, no wall-time check).
     owned = tmp_path / "owned_ro"
     nested = owned / "r" / "sub"
     nested.mkdir(parents=True)
     sentinel = nested / "sentinel.txt"
     sentinel.write_text("ro", encoding="utf-8")
     os.chmod(sentinel, stat.S_IREAD)
-    t0 = time.monotonic()
-    _remove_tree_verified(owned, timeout_s=5.0)
-    assert time.monotonic() - t0 < 2.0
+    _remove_tree_verified(owned, timeout_s=0.0)
     assert not owned.exists()
 
-    # 2. Unrelated PermissionError on a writable ordinary file does NOT call os.chmod, retries, and reports the error.
+    # 2. Unrelated PermissionError on a writable ordinary file: inject via documented shutil.rmtree
+    # error callback (cross-platform; immune to CPython POSIX dir_fd basename unlink internals).
     locked = tmp_path / "owned_locked"
     locked.mkdir()
     writable = locked / "busy.txt"
     writable.write_text("busy", encoding="utf-8")
     chmod_calls: list[str] = []
-    unlink_attempts = 0
+    rmtree_calls = 0
+    sleep_calls: list[float] = []
     real_chmod = os.chmod
-    real_unlink = os.unlink
 
     def spy_chmod(path: object, mode: int, *args: object, **kwargs: object) -> None:
         chmod_calls.append(os.fspath(path))
         real_chmod(path, mode, *args, **kwargs)
 
-    def fail_unlink(path: object, *args: object, **kwargs: object) -> None:
-        nonlocal unlink_attempts
-        if Path(os.fspath(path)) == writable:
-            unlink_attempts += 1
-            raise PermissionError(13, "Sharing violation", os.fspath(path))
-        real_unlink(path, *args, **kwargs)
+    def fake_rmtree(path: object, *args: object, onexc: Any = None, onerror: Any = None, **kwargs: object) -> None:
+        nonlocal rmtree_calls
+        rmtree_calls += 1
+        err = PermissionError(13, "Sharing violation", str(writable))
+        if onexc is not None:
+            onexc(os.unlink, str(writable), err)
+        elif onerror is not None:
+            onerror(os.unlink, str(writable), (PermissionError, err, None))
+        else:
+            raise err
 
+    clock = iter([0.0, 0.05, 0.20])
     monkeypatch.setattr(os, "chmod", spy_chmod)
-    monkeypatch.setattr(os, "unlink", fail_unlink)
+    monkeypatch.setattr(shutil, "rmtree", fake_rmtree)
+    monkeypatch.setattr(time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(time, "sleep", lambda seconds: sleep_calls.append(seconds))
     with pytest.raises(PermissionError, match="Sharing violation"):
-        _remove_tree_verified(locked, timeout_s=0.15)
+        _remove_tree_verified(locked, timeout_s=0.1)
     assert chmod_calls == []
-    assert unlink_attempts >= 2
+    assert rmtree_calls == 2
+    assert len(sleep_calls) == 1
     monkeypatch.undo()
-    _remove_tree_verified(locked, timeout_s=2.0)
+    _remove_tree_verified(locked, timeout_s=0.0)
     assert not locked.exists()
 
-    # 3. Symlink/reparse-point or out-of-root path is refused by _is_owned_ordinary_readonly (never chmodded).
+    # 3. Simulated POSIX read-only vs writable mode check + link/reparse/out-of-root guards (never chmodded).
     outside = tmp_path / "outside.txt"
     outside.write_text("x", encoding="utf-8")
     os.chmod(outside, stat.S_IREAD)
@@ -468,8 +475,8 @@ def test_remove_tree_verified_handles_owned_readonly_and_guards_links_and_other_
     try:
         assert _is_owned_ordinary_readonly(guard_root, str(outside)) is None
 
-        fake_link = guard_root / "link.txt"
-        fake_link.write_text("x", encoding="utf-8")
+        fake_entry = guard_root / "entry.txt"
+        fake_entry.write_text("x", encoding="utf-8")
         real_lstat = os.lstat
 
         class _FakeReparseStat:
@@ -478,20 +485,35 @@ def test_remove_tree_verified_handles_owned_readonly_and_guards_links_and_other_
                 stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400
             )
 
-        monkeypatch.setattr(os, "lstat", lambda p: _FakeReparseStat() if Path(p) == fake_link else real_lstat(p))
-        assert _is_owned_ordinary_readonly(guard_root, str(fake_link)) is None
+        monkeypatch.setattr(os, "lstat", lambda p: _FakeReparseStat() if Path(p) == fake_entry else real_lstat(p))
+        assert _is_owned_ordinary_readonly(guard_root, str(fake_entry)) is None
 
         class _FakeSymlinkStat:
             st_mode = stat.S_IFLNK | stat.S_IREAD
             st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1)
 
-        monkeypatch.setattr(os, "lstat", lambda p: _FakeSymlinkStat() if Path(p) == fake_link else real_lstat(p))
-        assert _is_owned_ordinary_readonly(guard_root, str(fake_link)) is None
+        monkeypatch.setattr(os, "lstat", lambda p: _FakeSymlinkStat() if Path(p) == fake_entry else real_lstat(p))
+        assert _is_owned_ordinary_readonly(guard_root, str(fake_entry)) is None
+
+        # Simulate POSIX platform check: read-only regular file accepted, writable regular file rejected.
+        monkeypatch.setattr(sys, "platform", "linux")
+
+        class _FakePosixReadOnly:
+            st_mode = stat.S_IFREG | stat.S_IREAD
+
+        class _FakePosixWritable:
+            st_mode = stat.S_IFREG | stat.S_IREAD | stat.S_IWUSR
+
+        monkeypatch.setattr(os, "lstat", lambda p: _FakePosixReadOnly() if Path(p) == fake_entry else real_lstat(p))
+        assert _is_owned_ordinary_readonly(guard_root, str(fake_entry)) is not None
+
+        monkeypatch.setattr(os, "lstat", lambda p: _FakePosixWritable() if Path(p) == fake_entry else real_lstat(p))
+        assert _is_owned_ordinary_readonly(guard_root, str(fake_entry)) is None
     finally:
         monkeypatch.undo()
         os.chmod(outside, stat.S_IWRITE)
         outside.unlink(missing_ok=True)
-        _remove_tree_verified(guard_root, timeout_s=2.0)
+        _remove_tree_verified(guard_root, timeout_s=0.0)
 
 
 @pytest.mark.parametrize("host", HOSTS or [None])

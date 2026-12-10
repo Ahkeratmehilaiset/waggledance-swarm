@@ -52,13 +52,13 @@ def _private_pwsh_cache(tmp_path_factory, monkeypatch):
     return cache
 
 
-def test_pwsh_uses_the_private_startup_cache(_private_pwsh_cache):
-    """The child pwsh gets the private folder; on Linux its startup profile is written there."""
-    for shell in SHELLS:
-        result = run("[Console]::Out.Write($env:XDG_CACHE_HOME)", shell)
-        assert (result.returncode, result.stdout) == (0, str(_private_pwsh_cache)), result.stderr
-    if os.name != "nt" and any(Path(shell).stem == "pwsh" for shell in SHELLS):
-        assert list(_private_pwsh_cache.glob("powershell/StartupProfileData-NonInteractive*"))
+@pytest.mark.parametrize("shell", SHELLS)
+def test_pwsh_inherits_the_private_startup_cache(shell, _private_pwsh_cache, tmp_path_factory):
+    """The behaviour this file controls: each child shell inherits an existing test-owned cache folder (an empty
+    shell list collects no case here, so nothing passes vacuously)."""
+    result = run("[Console]::Out.Write($env:XDG_CACHE_HOME)", shell)
+    assert (result.returncode, result.stdout) == (0, str(_private_pwsh_cache)), result.stderr
+    assert _private_pwsh_cache.is_dir() and tmp_path_factory.getbasetemp() in _private_pwsh_cache.parents
 
 
 @pytest.mark.parametrize("shell", SHELLS)

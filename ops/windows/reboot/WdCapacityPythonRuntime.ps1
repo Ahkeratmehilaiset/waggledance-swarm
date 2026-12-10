@@ -189,12 +189,28 @@ function Test-WdPythonBootstrap([string]$Directory) {
     $start.EnvironmentVariables['SystemRoot'] = [IO.Path]::GetDirectoryName($system)
     $start.EnvironmentVariables['PATH'] = $system
     $start.Arguments = '-E -s -S -B -c "import argparse,asyncio,ctypes,dataclasses,hashlib,json,msvcrt,pathlib,sqlite3,ssl,subprocess,tomllib,uuid; from ctypes import wintypes; import sys; assert sys.flags.isolated and sys.flags.no_site and len(sys.path)==2; assert pathlib.Path.cwd().as_uri().startswith(''file:///''); assert sqlite3.connect('':memory:'').execute(''select 1'').fetchone()==(1,); assert ctypes.sizeof(wintypes.RECT)==16 and ctypes.sizeof(type(''S'',(ctypes.Structure,),{''_fields_'':[(''a'',wintypes.DWORD),(''b'',wintypes.HANDLE)]}))==2*ctypes.sizeof(wintypes.HANDLE)"'
-    $failure = 'Private Python failed its isolated stdlib and SQLite self-check in a ' + $Directory.Length +
-        '-character runtime directory; Windows may refuse to load its DLLs from a path this long, so use a shorter install root'
-    try { $process = [Diagnostics.Process]::Start($start) } catch { throw ($failure + ' (' + $_.Exception.Message + ')') }
+    $start.RedirectStandardError = $true
+    $failure = 'Private Python failed its isolated stdlib and SQLite self-check'
+    # Only causes Windows reports for an over-long path get the length hint: process start
+    # errors 206 (file name too long) and 267 (invalid directory), exit 0xC0000106
+    # (name too long) and a DLL load refused because the file name is too long.
+    $tooLong = '; the ' + $Directory.Length + '-character runtime directory is too long for this Windows host, use a shorter install root'
+    try { $process = [Diagnostics.Process]::Start($start) } catch {
+        $inner = $_.Exception.InnerException
+        $code = if ($inner -is [ComponentModel.Win32Exception]) { $inner.NativeErrorCode } else { 0 }
+        throw ($failure + ' (process start failed: ' + $_.Exception.Message + ')' + $(if ($code -in 206, 267) { $tooLong } else { '' }))
+    }
     try {
+        $errors = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit(15000)) { $process.Kill(); throw 'Private Python self-check timed out' }
-        if ($process.ExitCode -ne 0) { throw $failure }
+        if ($process.ExitCode -ne 0) {
+            $text = if ($errors.Wait(5000)) { $errors.Result } else { '' }
+            $last = @($text -split "`r?`n" | Where-Object { $_ -match 'Error' } | Select-Object -Last 1) -join ''
+            if ($last.Length -gt 300) { $last = $last.Substring(0, 300) }
+            $reason = ' (exit 0x' + $process.ExitCode.ToString('X8') + $(if ($last) { ': ' + $last.Trim() } else { '' }) + ')'
+            $long = $process.ExitCode -eq -1073741562 -or $text -match 'filename or extension is too long'
+            throw ($failure + $reason + $(if ($long) { $tooLong } else { '' }))
+        }
     } finally { $process.Dispose() }
 }
 
@@ -220,7 +236,10 @@ function New-WdPythonStage([string]$Release, [string]$PublishedRelease) {
         } catch [IO.IOException] { continue }
         $stage = Join-Path $Release $name
         if ([IO.Directory]::Exists($stage) -or [IO.File]::Exists($stage)) { $lock.Dispose(); continue }
-        try { [void][IO.Directory]::CreateDirectory($stage) } catch { $lock.Dispose(); throw }
+        try {
+            [void][IO.Directory]::CreateDirectory($stage)
+            if ([IO.Directory]::GetFileSystemEntries($stage).Length) { throw 'Private Python stage directory is not empty' }
+        } catch { $lock.Dispose(); throw }
         return [pscustomobject]@{ Path = $stage; Lock = $lock }
     }
     throw 'Could not reserve a private Python stage directory'

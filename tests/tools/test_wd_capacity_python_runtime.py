@@ -203,7 +203,9 @@ def test_bootstrap_refuses_structure_layout_missing_from_archive(tmp_path, host)
     if minor >= 14:
         lines = proc.stdout.splitlines()
         assert lines[0] == "layout_entries=1" and len(lines) == 2
-        assert lines[1].startswith("refused: Private Python failed its isolated stdlib and SQLite self-check in a ")
+        # The original reason comes first; a missing module is not reported as a path-length problem.
+        assert lines[1].startswith("refused: Private Python failed its isolated stdlib and SQLite self-check (exit 0x00000001: ")
+        assert "too long" not in lines[1]
         assert not list(release.iterdir())
     else:
         # Before 3.14 _ctypes lays Structures out in C: there is no module to drop.

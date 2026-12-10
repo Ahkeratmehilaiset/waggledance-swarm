@@ -51,26 +51,9 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _short_temp_candidates() -> list[Path]:
-    """Return existing non-symlink user temp directories ordered shortest-first (no admin/global settings)."""
-    candidates: list[Path] = []
-    seen: set[str] = set()
-    raw_candidates: list[str] = [tempfile.gettempdir()]
-    local_appdata = os.environ.get("LOCALAPPDATA")
-    if local_appdata:
-        raw_candidates.append(str(Path(local_appdata) / "Temp"))
-    for raw in raw_candidates:
-        try:
-            resolved = Path(raw).resolve()
-        except OSError:
-            continue
-        key = str(resolved).lower()
-        if key in seen or not resolved.is_dir() or resolved.is_symlink():
-            continue
-        seen.add(key)
-        candidates.append(resolved)
-    candidates.sort(key=lambda p: len(str(p)))
-    return candidates
+def _configured_temp_root() -> Path:
+    """Return the runner-configured temp root without probing or falling back outside it."""
+    return Path(tempfile.gettempdir())
 
 
 def _remove_tree_verified(root: Path, *, timeout_s: float = 10.0) -> None:
@@ -88,23 +71,20 @@ def _remove_tree_verified(root: Path, *, timeout_s: float = 10.0) -> None:
 
 @contextmanager
 def _short_install_root() -> Iterator[Path]:
-    """Create a short, uniquely owned install root isolated from pytest --basetemp length."""
-    root: Path | None = None
-    last_error: OSError | None = None
-    for base in _short_temp_candidates():
-        try:
-            root = Path(tempfile.mkdtemp(prefix="wdp-", dir=str(base)))
-            break
-        except OSError as exc:
-            last_error = exc
-    if root is None:
-        if last_error is not None:
-            raise last_error
-        root = Path(tempfile.mkdtemp(prefix="wdp-"))
+    """Create a minimal-depth uniquely owned install root strictly inside configured temp.
+
+    Install-WdCapacityObserver.ps1 also writes helper scripts (such as
+    Get-WdCapacityStatus.ps1) into Split-Path $InstallRoot -Parent, so yield a
+    1-char child directory ('r') inside the uniquely owned temp directory and
+    remove the owning parent on exit to prevent any residue in configured temp.
+    """
+    base = _configured_temp_root()
+    owner = Path(tempfile.mkdtemp(prefix="w", dir=str(base)))
+    root = owner / "r"
     try:
         yield root
     finally:
-        _remove_tree_verified(root)
+        _remove_tree_verified(owner)
 
 
 def _stage_fixture_repo(tmp_path: Path) -> tuple[Path, Path, str]:
@@ -319,23 +299,59 @@ switch ($Case) {
 """
 
 
-def test_short_install_root_is_unique_and_cleans_up_on_error() -> None:
+def test_short_install_root_stays_in_configured_temp_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    configured_temp = tmp_path / "configured_isolated_temp_root"
+    configured_temp.mkdir()
+    shorter_profile = tmp_path / "p"
+    (shorter_profile / "Temp").mkdir(parents=True)
+    monkeypatch.setenv("TEMP", str(configured_temp))
+    monkeypatch.setenv("TMP", str(configured_temp))
+    monkeypatch.setenv("TMPDIR", str(configured_temp))
+    monkeypatch.setenv("LOCALAPPDATA", str(shorter_profile))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+
+    mkdir_calls: list[str] = []
+    real_mkdir = os.mkdir
+
+    def spy_mkdir(path: object, *args: object, **kwargs: object) -> None:
+        mkdir_calls.append(os.fspath(path))
+        real_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", spy_mkdir)
+
     created: list[Path] = []
     with _short_install_root() as first, _short_install_root() as second:
         assert first != second
-        assert first.is_dir() and second.is_dir()
+        assert first.parent != second.parent
+        assert first.parent.parent == configured_temp
+        assert second.parent.parent == configured_temp
+        assert first.parent.is_dir() and second.parent.is_dir()
+        assert len(first.parent.name) <= 10 and first.name == "r"
+        assert list((shorter_profile / "Temp").iterdir()) == []
+        first.mkdir()
         (first / "marker.txt").write_text("x", encoding="utf-8")
-        created.extend([first, second])
+        # Simulate Install-WdCapacityObserver.ps1 writing a helper into Split-Path $InstallRoot -Parent.
+        (first.parent / "Get-WdCapacityStatus.ps1").write_text("# helper\n", encoding="utf-8")
+        created.extend([first.parent, second.parent])
     assert all(not p.exists() for p in created)
+    assert list(configured_temp.iterdir()) == []
+    assert list((shorter_profile / "Temp").iterdir()) == []
+    assert not any(str(shorter_profile).lower() in c.lower() for c in mkdir_calls), mkdir_calls
 
-    failed_root: Path | None = None
+    failed_owner: Path | None = None
     with pytest.raises(RuntimeError, match="boom"):
         with _short_install_root() as root:
-            failed_root = root
-            (root / "nested").mkdir()
+            failed_owner = root.parent
+            assert failed_owner.parent == configured_temp
+            (root / "nested").mkdir(parents=True)
             (root / "nested" / "file.txt").write_text("y", encoding="utf-8")
+            (failed_owner / "Get-WdCapacityStatus.ps1").write_text("# helper\n", encoding="utf-8")
             raise RuntimeError("boom")
-    assert failed_root is not None and not failed_root.exists()
+    assert failed_owner is not None and not failed_owner.exists()
+    assert list(configured_temp.iterdir()) == []
+    assert list((shorter_profile / "Temp").iterdir()) == []
 
 
 @pytest.mark.parametrize("host", HOSTS or [None])
@@ -443,4 +459,4 @@ def test_installer_sets_and_updates_normal_task_priority(tmp_path: Path, host: s
             assert data["priority"] == 4
             assert data["execution_time_limit"] == "PT2M"
             assert any(p.name.startswith("task-before-update-") for p in root.iterdir())
-    assert not root.exists()
+    assert not root.parent.exists()

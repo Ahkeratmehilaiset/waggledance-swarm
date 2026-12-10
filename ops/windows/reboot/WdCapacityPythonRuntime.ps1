@@ -198,14 +198,32 @@ function Test-WdPythonBootstrap([string]$Directory) {
     } finally { $process.Dispose() }
 }
 
-function Get-WdPythonStageName([string]$Release, [string]$PublishedRelease) {
-    # The self-check proves the runtime at the path length it is used from: the stage
-    # directory gets exactly the length of the published python directory (never
-    # deeper), or the shortest random name when the published path is shorter.
-    $length = (Join-Path $PublishedRelease 'python').Length - $Release.Length - 2
+function Get-WdPythonStageCandidate([int]$Length) {
     $random = ''
-    while ($random.Length -lt [Math]::Max($length, 12)) { $random += [guid]::NewGuid().ToString('N') }
-    return '.' + $random.Substring(0, [Math]::Max($length, 12))
+    while ($random.Length -lt $Length) { $random += [guid]::NewGuid().ToString('N') }
+    return '.' + $random.Substring(0, $Length)
+}
+
+function New-WdPythonStage([string]$Release, [string]$PublishedRelease) {
+    # The self-check proves the runtime at the path length it is used from: the stage
+    # directory gets exactly the length of the published python directory (at least
+    # the six characters of "python"), so it is never deeper than needed. A short
+    # random name is owned exclusively through a sibling lock file created with
+    # CreateNew and deleted on close; an existing directory of that name is never reused.
+    $length = [Math]::Max((Join-Path $PublishedRelease 'python').Length - $Release.Length - 2, 5)
+    for ($attempt = 0; $attempt -lt 32; $attempt++) {
+        $name = Get-WdPythonStageCandidate $length
+        $lock = $null
+        try {
+            $lock = [IO.FileStream]::new((Join-Path $Release ($name + '.lock')), [IO.FileMode]::CreateNew,
+                [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+        } catch [IO.IOException] { continue }
+        $stage = Join-Path $Release $name
+        if ([IO.Directory]::Exists($stage) -or [IO.File]::Exists($stage)) { $lock.Dispose(); continue }
+        try { [void][IO.Directory]::CreateDirectory($stage) } catch { $lock.Dispose(); throw }
+        return [pscustomobject]@{ Path = $stage; Lock = $lock }
+    }
+    throw 'Could not reserve a private Python stage directory'
 }
 
 function Install-WdCapacityPythonRuntime {
@@ -217,9 +235,8 @@ function Install-WdCapacityPythonRuntime {
         Assert-WdPythonDirectory $destination $Plan.Files
         return
     }
-    $stage = Join-Path $Release (Get-WdPythonStageName $Release $PublishedRelease)
-    if ([IO.Directory]::Exists($stage)) { throw 'Private Python stage directory already exists' }
-    [void][IO.Directory]::CreateDirectory($stage)
+    $reserved = New-WdPythonStage $Release $PublishedRelease
+    $stage = $reserved.Path
     try {
         foreach ($name in $Plan.Sources.Keys) {
             Assert-WdPythonOrdinaryPath $Plan.Sources[$name]
@@ -236,10 +253,12 @@ function Install-WdCapacityPythonRuntime {
         Assert-WdPythonDirectory $stage $Plan.Files
         [IO.Directory]::Move($stage, $destination)
     } finally {
-        if ([IO.Directory]::Exists($stage)) {
-            Assert-WdPythonOrdinaryPath $stage
-            foreach ($name in $Plan.Files.Keys) { [IO.File]::Delete((Join-Path $stage $name)) }
-            [IO.Directory]::Delete($stage)
-        }
+        try {
+            if ([IO.Directory]::Exists($stage)) {
+                Assert-WdPythonOrdinaryPath $stage
+                foreach ($name in $Plan.Files.Keys) { [IO.File]::Delete((Join-Path $stage $name)) }
+                [IO.Directory]::Delete($stage)
+            }
+        } finally { $reserved.Lock.Dispose() }
     }
 }

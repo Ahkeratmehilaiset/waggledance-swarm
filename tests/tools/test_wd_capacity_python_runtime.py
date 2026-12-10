@@ -212,25 +212,53 @@ def test_bootstrap_refuses_structure_layout_missing_from_archive(tmp_path, host)
 
 @pytest.mark.parametrize("host", HOSTS or [None])
 def test_stage_directory_has_the_published_python_path_length(tmp_path, host):
-    """The self-check runs at the published path length: never deeper, never shorter when avoidable."""
+    """The self-check runs at the published path length, and a direct call stages no deeper than python."""
     if not host:
         pytest.skip("Windows PowerShell unavailable")
     release = tmp_path / ".release-0123456789abcdef0123456789abcdef"
+    release.mkdir()
     proc = powershell(host, """
         $release = $env:WD_RELEASE
         foreach ($extra in 0, 1, 40, 150) {
             $published = Join-Path (Split-Path $release -Parent) ('r' * (($release | Split-Path -Leaf).Length + $extra))
-            $first = Join-Path $release (Get-WdPythonStageName $release $published)
-            $second = Join-Path $release (Get-WdPythonStageName $release $published)
-            "$extra $($first.Length -eq (Join-Path $published 'python').Length) $($first -cne $second)"
+            $first = New-WdPythonStage $release $published
+            $second = New-WdPythonStage $release $published
+            $locked = (Test-Path -LiteralPath ($first.Path + '.lock')) -and (Test-Path -LiteralPath ($second.Path + '.lock'))
+            "$extra $($first.Path.Length -eq (Join-Path $published 'python').Length) $($first.Path -cne $second.Path) $locked"
+            foreach ($stage in $first, $second) { $stage.Lock.Dispose(); [IO.Directory]::Delete($stage.Path) }
         }
-        $short = Join-Path $release (Get-WdPythonStageName $release $release)
-        "default $($short.Length - $release.Length)"
+        $short = New-WdPythonStage $release $release
+        "default $($short.Path.Length - $release.Length)"
+        $short.Lock.Dispose(); [IO.Directory]::Delete($short.Path)
+        "left $(@(Get-ChildItem -LiteralPath $release -Force).Count)"
     """, WD_RELEASE=release)
     assert proc.returncode == 0, proc.stderr
-    # A published release at most 12 characters longer than the stage parent leaves
-    # the shortest random name (13 characters after the separator).
-    assert proc.stdout.splitlines() == ["0 False True", "1 False True", "40 True True", "150 True True", "default 14"]
+    assert proc.stdout.splitlines() == [
+        "0 True True True", "1 True True True", "40 True True True", "150 True True True", "default 7", "left 0"]
+
+
+@pytest.mark.parametrize("host", HOSTS or [None])
+def test_stage_reservation_never_reuses_an_existing_or_locked_name(tmp_path, host):
+    if not host:
+        pytest.skip("Windows PowerShell unavailable")
+    release = tmp_path / "release"
+    (release / ".taken").mkdir(parents=True)
+    proc = powershell(host, """
+        $global:names = [Collections.Generic.Queue[string]]::new()
+        function Get-WdPythonStageCandidate([int]$Length) { $global:names.Dequeue() }
+        foreach ($name in '.taken', '.free1', '.free1', '.free2') { $global:names.Enqueue($name) }
+        $first = New-WdPythonStage $env:WD_RELEASE $env:WD_RELEASE
+        $second = New-WdPythonStage $env:WD_RELEASE $env:WD_RELEASE
+        (Split-Path $first.Path -Leaf) + ' ' + (Split-Path $second.Path -Leaf)
+        $first.Lock.Dispose(); $second.Lock.Dispose()
+        (@(Get-ChildItem -LiteralPath $env:WD_RELEASE -Force -Filter '*.lock').Count)
+        foreach ($i in 1..32) { $global:names.Enqueue('.taken') }
+        try { [void](New-WdPythonStage $env:WD_RELEASE $env:WD_RELEASE); 'reserved' } catch { 'refused: ' + $_.Exception.Message }
+    """, WD_RELEASE=release)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.splitlines() == [".free1 .free2", "0", "refused: Could not reserve a private Python stage directory"]
+    assert sorted(p.name for p in release.iterdir()) == [".free1", ".free2", ".taken"]
+    assert not list((release / ".taken").iterdir())
 
 
 def test_installer_stages_python_at_the_published_release_length():

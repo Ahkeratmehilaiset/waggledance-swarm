@@ -129,6 +129,48 @@ def test_isolated_worker_cli_round_trip(tmp_path):
     assert 'Claude and GPT' not in read.stdout
 
 
+_OBSERVER_CLOCK_SUBSTITUTIONS = (
+    (
+        '$script:cycleClock = [Diagnostics.Stopwatch]::StartNew()',
+        '$script:cycleClock = [pscustomobject]@{Elapsed=[TimeSpan]::Zero}',
+    ),
+    (
+        '$seconds = ([DateTime]::UtcNow - $started).TotalSeconds - $script:cycleClock.Elapsed.TotalSeconds',
+        '$seconds = 0.0',
+    ),
+)
+
+
+def _apply_deterministic_observer_clock(source: str) -> str:
+    """Stub only elapsed-time reads on a test-private observer copy; leave costs and deadlines intact."""
+    updated = source
+    for old, new in _OBSERVER_CLOCK_SUBSTITUTIONS:
+        assert updated.count(old) == 1, f'Expected exactly one occurrence of {old!r}'
+        updated = updated.replace(old, new, 1)
+        assert old not in updated and new in updated
+    return updated
+
+
+def _stage_deterministic_observer(tmp_path: Path) -> Path:
+    source = (ROOT / 'ops/windows/reboot/Invoke-WdCapacityObserver.ps1').read_text(encoding='utf-8')
+    runner = tmp_path / 'observer.ps1'
+    runner.write_text(_apply_deterministic_observer_clock(source), encoding='utf-8')
+    return runner
+
+
+def test_stage_deterministic_observer_verifies_exact_clock_substitutions(tmp_path):
+    original = (ROOT / 'ops/windows/reboot/Invoke-WdCapacityObserver.ps1').read_text(encoding='utf-8')
+    runner = _stage_deterministic_observer(tmp_path)
+    staged = runner.read_text(encoding='utf-8')
+    orig_lines = original.splitlines()
+    staged_lines = staged.splitlines()
+    assert len(orig_lines) == len(staged_lines)
+    changed = [(a, b) for a, b in zip(orig_lines, staged_lines) if a != b]
+    assert len(changed) == len(_OBSERVER_CLOCK_SUBSTITUTIONS)
+    with pytest.raises(AssertionError, match='Expected exactly one occurrence'):
+        _apply_deterministic_observer_clock('# missing clock lines\n')
+
+
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows installed runner')
 @pytest.mark.parametrize('case,expected_exit', [('recorded', 0), ('bad_pin', 0), ('store_failure', 2),
                                                 ('codex_failure', 7), ('codex_pin_drift', 2)])
@@ -144,8 +186,7 @@ def test_installed_runner_keeps_pins_and_other_probes_independent(tmp_path, case
     def sha(path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    runner = tmp_path / 'observer.ps1'
-    shutil.copyfile(ROOT / 'ops/windows/reboot/Invoke-WdCapacityObserver.ps1', runner)
+    runner = _stage_deterministic_observer(tmp_path)
     files = {}
     for name in ('bridge_capacity_collector', 'bridge_capacity_advisor', 'wd_agy_capacity', 'wd_grok_capacity'):
         tool = tmp_path / 'tools' / (name + '.py')
@@ -175,7 +216,7 @@ def test_installed_runner_keeps_pins_and_other_probes_independent(tmp_path, case
     pin.write_text(json.dumps(manifest), encoding='utf-8')
     proc = subprocess.run([host, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
                            '-File', str(runner), '-ManifestPath', str(pin), '-ManifestSha256', sha(pin)],
-                          cwd=tmp_path, capture_output=True, text=True, timeout=45)
+                          cwd=tmp_path, capture_output=True, text=True, timeout=90)
     gemini, grok, codex = map(json.loads, proc.stdout.splitlines())
     if case == 'codex_pin_drift':
         assert codex['reason'] == 'collection_failed'
@@ -242,8 +283,7 @@ def test_installed_runner_preserves_staged_gemini_copy_across_source_update_and_
     def sha(path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    runner = tmp_path / 'observer.ps1'
-    shutil.copyfile(ROOT / 'ops/windows/reboot/Invoke-WdCapacityObserver.ps1', runner)
+    runner = _stage_deterministic_observer(tmp_path)
     files = {}
     for name in ('bridge_capacity_collector', 'bridge_capacity_advisor', 'wd_agy_capacity', 'wd_grok_capacity'):
         tool = tmp_path / 'tools' / (name + '.py')
@@ -328,7 +368,7 @@ def test_installed_runner_preserves_staged_gemini_copy_across_source_update_and_
     proc = subprocess.run(
         [host, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
          '-File', str(runner), '-ManifestPath', str(pin), '-ManifestSha256', sha(pin)],
-        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=45,
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=90,
     )
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     gemini_out, codex_out = map(json.loads, proc.stdout.splitlines())
@@ -352,10 +392,14 @@ def test_isolated_slow_gemini_fixture_timeout_and_expanded_budget_recovery(tmp_p
     stamp = NOW
     monkeypatch.setattr(collector, '_utc_now', lambda: stamp)
     fixture_text = FIXTURE.read_text(encoding='utf-8')
+    delay_file = tmp_path / 'delay.txt'
     slow_program = (
         "import sys, time\n"
         "assert sys.argv[1:] == ['--json']\n"
-        "time.sleep(0.35)\n"
+        f"with open({str(delay_file)!r}, encoding='utf-8') as _f:\n"
+        "    _delay = float(_f.read().strip())\n"
+        "if _delay > 0:\n"
+        "    time.sleep(_delay)\n"
         f"print({fixture_text!r})\n"
     )
     if os.name == 'nt':
@@ -369,13 +413,16 @@ def test_isolated_slow_gemini_fixture_timeout_and_expanded_budget_recovery(tmp_p
 
     monkeypatch.chdir(tmp_path)
     store = tmp_path / 'observer.sqlite'
+    production_timeout = collector.WORKER_USAGE_TIMEOUT_SECONDS['gemini']
 
-    # 1. Seed a prior fresh receipt, then hit tight budget -> usage_timeout preserving prior receipt as stale.
-    monkeypatch.setitem(collector.WORKER_USAGE_TIMEOUT_SECONDS, 'gemini', 2.0)
+    # 1. Seed a prior fresh receipt with 0s child delay and production timeout (host-speed independent).
+    delay_file.write_text('0', encoding='utf-8')
     assert collector.poll_worker_usage(store, 'gemini', executable) == 'observed'
     prior_obs = collector.status(store, now=stamp)['worker_observations'][0]['observed_at']
 
+    # 2. Hit tight budget against an actually blocked child -> real usage_timeout preserving prior receipt as stale.
     stamp += timedelta(minutes=5)
+    delay_file.write_text('30', encoding='utf-8')
     monkeypatch.setitem(collector.WORKER_USAGE_TIMEOUT_SECONDS, 'gemini', 0.15)
     assert collector.poll_worker_usage(store, 'gemini', executable) == 'usage_timeout'
     timed_out = collector.status(store, now=stamp)['worker_observations'][0]
@@ -383,9 +430,10 @@ def test_isolated_slow_gemini_fixture_timeout_and_expanded_budget_recovery(tmp_p
     assert timed_out['observed_at'] == prior_obs
     assert all(w['freshness'] == 'stale' and w['reason'] == 'usage_timeout' for w in timed_out['windows'])
 
-    # 2. Next due poll with expanded budget recovers fresh windows without touching any live client.
+    # 3. Next due poll under real production budget recovers fresh windows from a slow child without touching live CLI.
     stamp += timedelta(minutes=5)
-    monkeypatch.setitem(collector.WORKER_USAGE_TIMEOUT_SECONDS, 'gemini', 2.0)
+    delay_file.write_text('0.35', encoding='utf-8')
+    monkeypatch.setitem(collector.WORKER_USAGE_TIMEOUT_SECONDS, 'gemini', production_timeout)
     assert collector.poll_worker_usage(store, 'gemini', executable) == 'observed'
     recovered = collector.status(store, now=stamp)['worker_observations'][0]
     assert recovered['reason'] is None

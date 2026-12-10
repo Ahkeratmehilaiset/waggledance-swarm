@@ -132,6 +132,52 @@ def _build_inert_multi_file_suite(workspace: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(f"def test_{target.stem}():\n    assert True\n", encoding="utf-8")
 
+    tools_dir = workspace / "tools"
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy(ROOT / "tools" / "ci_shard_plan.py", tools_dir / "ci_shard_plan.py")
+    inert_files = {
+        "tests/test_0_fixture_timing.py": 3.0,
+        "tests/test_1_skip_xfail.py": 1.0,
+        "tests/test_2_subtests.py": 2.5,
+        "tests/test_3_plain.py": 1.5,
+        "tests/test_4_plain.py": 2.0,
+        "tests/test_5_plain.py": 1.2,
+        "tests/test_6_plain.py": 2.2,
+        "tests/test_7_plain.py": 1.8,
+    }
+    weights_payload = {
+        "schema": "wd.ci-shard-weights.v1",
+        "provenance": {
+            "measurement_scope": "main_commit",
+            "source_commit": "392b5b05ee060dd8466612b80ef409436dbc5291",
+            "checked_out_sha": "392b5b05ee060dd8466612b80ef409436dbc5291",
+            "run_ids": {"ci": 48471736936, "tests": 48471736916},
+            "label": "inert-duration-fixture",
+        },
+        "by_python_version": {
+            py: {
+                "python_minor": py,
+                "scope": "tests",
+                "weights_complete": True,
+                "coverage_status": "usable_weights",
+                "incomplete_reasons": [],
+                "incomplete_execution_files_count": 0,
+                "partial_missing_duration_files_count": 0,
+                "missing_duration_files_count": 0,
+                "unexecuted_files_count": 0,
+                "missing_duration_reports": 0,
+                "invalid_duration_reports": 0,
+                "truncated_or_malformed_report_lines": 0,
+                "mind_fixed_load_s": 0.15,
+                "files": dict(inert_files),
+            }
+            for py in ("3.11", "3.12", "3.13")
+        },
+    }
+    ci_data_dir = workspace / ".github" / "ci"
+    ci_data_dir.mkdir(parents=True, exist_ok=True)
+    (ci_data_dir / "ci_shard_weights.data").write_text(json.dumps(weights_payload, indent=2), encoding="utf-8")
+
 
 @pytest.mark.parametrize("wf_path,shard_job,shard_step,agg_job,prefix,py_ver", SHARD_TARGETS)
 def test_workflow_shards_emit_durations_preserve_aggregators_and_exclude_subtest_double_count(

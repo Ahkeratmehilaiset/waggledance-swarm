@@ -67,7 +67,7 @@ jobs:
 
           plugin_path = out_dir / "wd_shard_plugin.py"
           plugin_path.write_text(
-              "import json, os, pytest\n"
+              "import json, math, os, pytest\n"
               "_rep = None\n"
               "def pytest_configure(config):\n"
               "    global _rep\n"
@@ -98,11 +98,14 @@ jobs:
               "            json.dump([item.nodeid for item in items], f)\n"
               "def pytest_runtest_logreport(report):\n"
               "    if _rep is not None:\n"
+              "        raw_dur = getattr(report, 'duration', None)\n"
+              "        dur = float(raw_dur) if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and math.isfinite(float(raw_dur)) and float(raw_dur) >= 0.0 else None\n"
               "        _rep.write(json.dumps({\n"
               "            'nodeid': report.nodeid,\n"
               "            'when': report.when,\n"
               "            'outcome': report.outcome,\n"
               "            'subtest': type(report).__name__ == 'SubtestReport',\n"
+              "            'duration': dur,\n"
               "        }) + '\\n')\n"
               "        _rep.flush()\n"
               "def pytest_unconfigure(config):\n"
@@ -153,9 +156,16 @@ jobs:
               elapsed_mind = round(time.monotonic() - m0, 3)
               mind_exit = mind_proc.returncode
 
+          try:
+              import pytest as _pt
+              pytest_version = getattr(_pt, "__version__", None)
+          except Exception:
+              pytest_version = None
           meta = {
               "workflow": "ci",
               "python_version": python_version,
+              "pytest_version": pytest_version,
+              "report_duration_captured": True,
               "shard_index": shard_index,
               "shard_count": shard_count,
               "shard_files": shard_files,
@@ -537,7 +547,7 @@ jobs:
 
           plugin_path = out_dir / "wd_shard_plugin.py"
           plugin_path.write_text(
-              "import json, os, pytest\n"
+              "import json, math, os, pytest\n"
               "_rep = None\n"
               "def pytest_configure(config):\n"
               "    global _rep\n"
@@ -568,11 +578,14 @@ jobs:
               "            json.dump([item.nodeid for item in items], f)\n"
               "def pytest_runtest_logreport(report):\n"
               "    if _rep is not None:\n"
+              "        raw_dur = getattr(report, 'duration', None)\n"
+              "        dur = float(raw_dur) if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and math.isfinite(float(raw_dur)) and float(raw_dur) >= 0.0 else None\n"
               "        _rep.write(json.dumps({\n"
               "            'nodeid': report.nodeid,\n"
               "            'when': report.when,\n"
               "            'outcome': report.outcome,\n"
               "            'subtest': type(report).__name__ == 'SubtestReport',\n"
+              "            'duration': dur,\n"
               "        }) + '\\n')\n"
               "        _rep.flush()\n"
               "def pytest_unconfigure(config):\n"
@@ -623,9 +636,16 @@ jobs:
               elapsed_mind = round(time.monotonic() - m0, 3)
               mind_exit = mind_proc.returncode
 
+          try:
+              import pytest as _pt
+              pytest_version = getattr(_pt, "__version__", None)
+          except Exception:
+              pytest_version = None
           meta = {
               "workflow": "ci",
               "python_version": python_version,
+              "pytest_version": pytest_version,
+              "report_duration_captured": True,
               "shard_index": shard_index,
               "shard_count": shard_count,
               "shard_files": shard_files,

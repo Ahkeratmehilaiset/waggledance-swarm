@@ -191,7 +191,7 @@ if (Test-Path -LiteralPath $release) {
         Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $target
         if((Get-ObserverHash $target) -ine $hashes[$file]){throw 'Staged observer source changed'}
     }
-    Install-WdCapacityPythonRuntime -Plan $runtimePlan -Release $staging
+    Install-WdCapacityPythonRuntime -Plan $runtimePlan -Release $staging -PublishedRelease $release
     Assert-WdCapacityPythonRuntime -Release $staging -Files $runtimePlan.Files -ObserverFiles $hashes
     [void][IO.Directory]::CreateDirectory((Join-Path $staging 'provider-tools'))
     foreach($kind in $manifest.provider_fallbacks.Keys){

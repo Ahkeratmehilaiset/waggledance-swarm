@@ -6,7 +6,11 @@
 .DESCRIPTION
     Same tuple contract as the 2026-11-15 audit runner: verify the interpreter,
     hook and material bytes, start pytest with redirected output, drain both
-    pipes, then keep the historical exit rules.
+    pipes without user-space log buffering (including partial lines under
+    python -u), enforce separate finite idle and per-test timeouts with
+    owned-only Win32 Job Object process-tree cleanup, support two-tier
+    FOCUSED/FULL selection through tools/select_affected_tests.py, then keep
+    the historical exit rules.
 
     File pins are SHA-256 through .NET. They do not call Get-FileHash, so
     powershell.exe can still pin the tuple when it inherited pwsh's PSModulePath.
@@ -29,8 +33,9 @@
     child_exited. A recycled pid, or a process that disappeared without an exit,
     is child_gone and is not renewed. An unexpected error from the renewal call
     stops renewal and records the exception type only. The same child is then
-    drained and waited out, and its pytest exit is unchanged. Any other error
-    still aborts through the existing cleanup.
+    still watched under the finite idle/per-test timeouts, drained and waited
+    out, and its pytest exit is unchanged. Any other error still aborts through
+    the existing cleanup.
 #>
 [CmdletBinding()]
 param(
@@ -44,7 +49,14 @@ param(
     [string] $OwnerToken = '',
     [string] $RuntimeRoot = '',
     [string] $BridgeBin = '',
-    [ValidateRange(1, 60)] [int] $RenewIntervalSeconds = 30
+    [ValidateRange(1, 60)] [int] $RenewIntervalSeconds = 30,
+    [ValidateRange(1, 86400)] [int] $IdleTimeoutSeconds = 180,
+    [ValidateRange(1, 86400)] [int] $PerTestTimeoutSeconds = 300,
+    [string[]] $ChangedFiles = @(),
+    [string] $ChangedFromGit = '',
+    [switch] $ExplicitBatch,
+    [ValidateRange(1, 5)] [int] $MaxFocusedChangedFiles = 5,
+    [string] $SelectorPython = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -64,6 +76,1221 @@ function Get-WdSha256Hex {
     } finally {
         if ($null -ne $stream) { $stream.Dispose() }
         $sha.Dispose()
+    }
+}
+
+function Ensure-WdQualNativeHelper {
+    if ('WdQualProcessRunner' -as [type]) { return }
+    $source = @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public sealed class WdQualPipePump : IDisposable {
+    private readonly IntPtr _pipeReadHandle;
+    private readonly FileStream _logStream;
+    private readonly bool _trackTestProgress;
+    private readonly Thread _thread;
+    private readonly object _stateLock = new object();
+
+    private long _lastOutputTicks;
+    private long _lastTestProgressTicks;
+    private long _totalBytes;
+    private int _disposed;
+    private string _pumpError = "";
+
+    private int _linePos;
+    private bool _lineIsProgress = true;
+    private bool _lineHadProgress;
+    private bool _inPercentSuffix;
+    private bool _pendingLetter;
+    private long _pendingLetterTicks;
+    private readonly StringBuilder _lineTail = new StringBuilder(128);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ReadFile(
+        IntPtr hFile,
+        byte[] lpBuffer,
+        int nNumberOfBytesToRead,
+        out int lpNumberOfBytesRead,
+        IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public WdQualPipePump(IntPtr pipeReadHandle, string logPath, bool trackTestProgress, long startTicks) {
+        _pipeReadHandle = pipeReadHandle;
+        _trackTestProgress = trackTestProgress;
+        _lastOutputTicks = startTicks;
+        _lastTestProgressTicks = startTicks;
+        _logStream = new FileStream(logPath, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite, 1, false);
+        _thread = new Thread(PumpLoop);
+        _thread.IsBackground = true;
+        _thread.Start();
+    }
+
+    public long LastOutputTicks {
+        get { return Interlocked.Read(ref _lastOutputTicks); }
+    }
+
+    public long LastTestProgressTicks {
+        get { return Interlocked.Read(ref _lastTestProgressTicks); }
+    }
+
+    public long TotalBytes {
+        get { return Interlocked.Read(ref _totalBytes); }
+    }
+
+    public string PumpError {
+        get { lock (_stateLock) { return _pumpError; } }
+    }
+
+    public bool Join(int timeoutMs) {
+        return _thread.Join(timeoutMs);
+    }
+
+    private static bool IsProgressLetter(byte b) {
+        return b == (byte)'F' || b == (byte)'E' || b == (byte)'s' || b == (byte)'x' || b == (byte)'X';
+    }
+
+    private static bool IsVerboseOutcomeLine(string line) {
+        if (string.IsNullOrEmpty(line)) return false;
+        string trimmed = line.TrimEnd();
+        if (trimmed.IndexOf("::", StringComparison.Ordinal) < 0) return false;
+        string[] suffixes = new string[] { " PASSED", " FAILED", " ERROR", " SKIPPED", " XFAIL", " XPASS" };
+        for (int i = 0; i < suffixes.Length; i++) {
+            int idx = trimmed.IndexOf(suffixes[i], StringComparison.Ordinal);
+            if (idx > 0) {
+                int after = idx + suffixes[i].Length;
+                if (after == trimmed.Length || trimmed[after] == ' ' || trimmed[after] == '[') {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void ObserveStdoutChunk(byte[] buf, int count, long nowTicks) {
+        for (int i = 0; i < count; i++) {
+            byte b = buf[i];
+            if (b == (byte)'\r' || b == (byte)'\n') {
+                if (_pendingLetter) {
+                    Interlocked.Exchange(ref _lastTestProgressTicks, _pendingLetterTicks);
+                    _pendingLetter = false;
+                } else if (_lineTail.Length > 0 && IsVerboseOutcomeLine(_lineTail.ToString())) {
+                    Interlocked.Exchange(ref _lastTestProgressTicks, nowTicks);
+                }
+                _linePos = 0;
+                _lineIsProgress = true;
+                _lineHadProgress = false;
+                _inPercentSuffix = false;
+                _lineTail.Length = 0;
+                continue;
+            }
+
+            if (_lineTail.Length < 512) {
+                _lineTail.Append((char)(b < 128 ? b : (byte)'?'));
+            }
+
+            if (_lineIsProgress) {
+                if (!_inPercentSuffix) {
+                    if (b == (byte)'.') {
+                        if (_pendingLetter) {
+                            _pendingLetter = false;
+                        }
+                        _lineHadProgress = true;
+                        Interlocked.Exchange(ref _lastTestProgressTicks, nowTicks);
+                    } else if (IsProgressLetter(b)) {
+                        if (_lineHadProgress || count == 1) {
+                            _pendingLetter = false;
+                            _lineHadProgress = true;
+                            Interlocked.Exchange(ref _lastTestProgressTicks, nowTicks);
+                        } else {
+                            _pendingLetter = true;
+                            _pendingLetterTicks = nowTicks;
+                            _lineHadProgress = true;
+                        }
+                    } else if (b == (byte)' ' && _lineHadProgress) {
+                        if (_pendingLetter) {
+                            Interlocked.Exchange(ref _lastTestProgressTicks, _pendingLetterTicks);
+                            _pendingLetter = false;
+                        }
+                        _inPercentSuffix = true;
+                    } else {
+                        _pendingLetter = false;
+                        _lineIsProgress = false;
+                    }
+                } else {
+                    bool okPct = (b == (byte)' ' || b == (byte)'[' || b == (byte)']' || b == (byte)'%' || (b >= (byte)'0' && b <= (byte)'9'));
+                    if (!okPct) {
+                        _lineIsProgress = false;
+                    }
+                }
+            }
+            _linePos++;
+        }
+    }
+
+    private void PumpLoop() {
+        byte[] buf = new byte[1024];
+        try {
+            while (true) {
+                int read = 0;
+                bool ok = ReadFile(_pipeReadHandle, buf, buf.Length, out read, IntPtr.Zero);
+                if (!ok) {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == 109 || err == 6) {
+                        break;
+                    }
+                    lock (_stateLock) {
+                        _pumpError = "ReadFile failed with Win32 error " + err.ToString();
+                    }
+                    break;
+                }
+                if (read <= 0) {
+                    break;
+                }
+                long nowTicks = Stopwatch.GetTimestamp();
+                _logStream.Write(buf, 0, read);
+                _logStream.Flush();
+                Interlocked.Add(ref _totalBytes, read);
+                Interlocked.Exchange(ref _lastOutputTicks, nowTicks);
+                if (_trackTestProgress) {
+                    ObserveStdoutChunk(buf, read, nowTicks);
+                }
+            }
+        } catch (Exception ex) {
+            lock (_stateLock) {
+                _pumpError = ex.GetType().FullName + ": " + ex.Message;
+            }
+        } finally {
+            try { _logStream.Flush(); } catch { }
+        }
+    }
+
+    public void Dispose() {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { CloseHandle(_pipeReadHandle); } catch { }
+        try { _thread.Join(2000); } catch { }
+        try { _logStream.Dispose(); } catch { }
+    }
+}
+
+public sealed class WdQualProcessRunner : IDisposable {
+    private const uint GENERIC_READ = 0x80000000;
+    private const uint FILE_SHARE_READ = 0x00000001;
+    private const uint FILE_SHARE_WRITE = 0x00000002;
+    private const uint OPEN_EXISTING = 3;
+    private const uint HANDLE_FLAG_INHERIT = 0x00000001;
+    private const uint STARTF_USESTDHANDLES = 0x00000100;
+    private const uint CREATE_SUSPENDED = 0x00000004;
+    private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+    private const uint CREATE_NO_WINDOW = 0x08000000;
+    private const uint WAIT_OBJECT_0 = 0x00000000;
+    private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+    private const int JobObjectBasicAccountingInformation = 1;
+    private const int JobObjectAssociateCompletionPortInformation = 7;
+    private const int JobObjectExtendedLimitInformation = 9;
+    private const uint JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO = 4;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SECURITY_ATTRIBUTES {
+        public int nLength;
+        public IntPtr lpSecurityDescriptor;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool bInheritHandle;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFO {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public uint dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+        public IntPtr CompletionKey;
+        public IntPtr CompletionPort;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION {
+        public long TotalUserTime;
+        public long TotalKernelTime;
+        public long ThisPeriodTotalUserTime;
+        public long ThisPeriodTotalKernelTime;
+        public uint TotalPageFaultCount;
+        public uint TotalProcesses;
+        public uint ActiveProcesses;
+        public uint TotalTerminatedProcesses;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        ref SECURITY_ATTRIBUTES lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CreatePipe(
+        out IntPtr hReadPipe,
+        out IntPtr hWritePipe,
+        ref SECURITY_ATTRIBUTES lpPipeAttributes,
+        uint nSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(
+        IntPtr hJob,
+        int JobObjectInfoClass,
+        IntPtr lpJobObjectInfo,
+        uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool QueryInformationJobObject(
+        IntPtr hJob,
+        int JobObjectInfoClass,
+        IntPtr lpJobObjectInfo,
+        uint cbJobObjectInfoLength,
+        out uint lpReturnLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateIoCompletionPort(
+        IntPtr FileHandle,
+        IntPtr ExistingCompletionPort,
+        UIntPtr CompletionKey,
+        uint NumberOfConcurrentThreads);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetQueuedCompletionStatus(
+        IntPtr CompletionPort,
+        out uint lpNumberOfBytesTransferred,
+        out UIntPtr lpCompletionKey,
+        out IntPtr lpOverlapped,
+        uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool CreateProcessW(
+        string lpApplicationName,
+        StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFO lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint ResumeThread(IntPtr hThread);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(
+        IntPtr hProcess,
+        out long lpCreationTime,
+        out long lpExitTime,
+        out long lpKernelTime,
+        out long lpUserTime);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    private IntPtr _hProcess = IntPtr.Zero;
+    private IntPtr _hJob = IntPtr.Zero;
+    private IntPtr _hIocp = IntPtr.Zero;
+    private WdQualPipePump _stdoutPump;
+    private WdQualPipePump _stderrPump;
+    private int _pid;
+    private DateTime _startTimeUtc;
+    private long _startTicks;
+    private bool _hasExited;
+    private int _exitCode;
+    private bool _treeTerminated;
+    private int _disposed;
+
+    public int Id { get { return _pid; } }
+    public DateTime StartTimeUtc { get { return _startTimeUtc; } }
+    public long StartTicks { get { return _startTicks; } }
+    public long StdoutBytes { get { return _stdoutPump != null ? _stdoutPump.TotalBytes : 0; } }
+    public long StderrBytes { get { return _stderrPump != null ? _stderrPump.TotalBytes : 0; } }
+    public string StdoutPumpError { get { return _stdoutPump != null ? _stdoutPump.PumpError : ""; } }
+    public string StderrPumpError { get { return _stderrPump != null ? _stderrPump.PumpError : ""; } }
+
+    public double IdleElapsedSeconds {
+        get {
+            long lastOut = _startTicks;
+            if (_stdoutPump != null && _stdoutPump.LastOutputTicks > lastOut) lastOut = _stdoutPump.LastOutputTicks;
+            if (_stderrPump != null && _stderrPump.LastOutputTicks > lastOut) lastOut = _stderrPump.LastOutputTicks;
+            long delta = Stopwatch.GetTimestamp() - lastOut;
+            if (delta < 0) delta = 0;
+            return (double)delta / (double)Stopwatch.Frequency;
+        }
+    }
+
+    public double PerTestElapsedSeconds {
+        get {
+            long lastProg = _stdoutPump != null ? _stdoutPump.LastTestProgressTicks : _startTicks;
+            long delta = Stopwatch.GetTimestamp() - lastProg;
+            if (delta < 0) delta = 0;
+            return (double)delta / (double)Stopwatch.Frequency;
+        }
+    }
+
+    public bool HasExited {
+        get {
+            if (_hasExited) return true;
+            if (_hProcess == IntPtr.Zero) return true;
+            if (WaitForSingleObject(_hProcess, 0) == WAIT_OBJECT_0) {
+                CaptureExitCode();
+                return true;
+            }
+            return false;
+        }
+    }
+
+    public int ExitCode {
+        get {
+            if (!_hasExited && _hProcess != IntPtr.Zero && WaitForSingleObject(_hProcess, 0) == WAIT_OBJECT_0) {
+                CaptureExitCode();
+            }
+            return _exitCode;
+        }
+    }
+
+    private void CaptureExitCode() {
+        uint code;
+        if (_hProcess != IntPtr.Zero && GetExitCodeProcess(_hProcess, out code)) {
+            _exitCode = unchecked((int)code);
+            _hasExited = true;
+        }
+    }
+
+    public bool WaitForExit(int timeoutMs) {
+        if (_hasExited) return true;
+        if (_hProcess == IntPtr.Zero) return true;
+        uint waitMs = timeoutMs < 0 ? 0xFFFFFFFFu : (uint)timeoutMs;
+        if (WaitForSingleObject(_hProcess, waitMs) == WAIT_OBJECT_0) {
+            CaptureExitCode();
+            return true;
+        }
+        return false;
+    }
+
+    private static string BuildEnvBlock(IDictionary<string, string> env) {
+        List<string> keys = new List<string>(env.Keys);
+        keys.Sort(StringComparer.OrdinalIgnoreCase);
+        StringBuilder sb = new StringBuilder(4096);
+        for (int i = 0; i < keys.Count; i++) {
+            string k = keys[i];
+            if (string.IsNullOrEmpty(k)) continue;
+            string v = env[k];
+            if (v == null) v = "";
+            sb.Append(k);
+            sb.Append('=');
+            sb.Append(v);
+            sb.Append('\0');
+        }
+        sb.Append('\0');
+        return sb.ToString();
+    }
+
+    public static WdQualProcessRunner StartContained(
+        string fileName,
+        string arguments,
+        string workingDirectory,
+        IDictionary<string, string> environment,
+        string stdoutPath,
+        string stderrPath) {
+        WdQualProcessRunner runner = new WdQualProcessRunner();
+        IntPtr hNul = IntPtr.Zero;
+        IntPtr hOutRead = IntPtr.Zero;
+        IntPtr hOutWrite = IntPtr.Zero;
+        IntPtr hErrRead = IntPtr.Zero;
+        IntPtr hErrWrite = IntPtr.Zero;
+        IntPtr hThread = IntPtr.Zero;
+        IntPtr envBlockPtr = IntPtr.Zero;
+
+        try {
+            SECURITY_ATTRIBUTES saInherit = new SECURITY_ATTRIBUTES();
+            saInherit.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+            saInherit.lpSecurityDescriptor = IntPtr.Zero;
+            saInherit.bInheritHandle = true;
+
+            hNul = CreateFileW("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, ref saInherit, OPEN_EXISTING, 0, IntPtr.Zero);
+            if (hNul == IntPtr.Zero || hNul == INVALID_HANDLE_VALUE) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateFileW(NUL) failed");
+            }
+            if (!CreatePipe(out hOutRead, out hOutWrite, ref saInherit, 0)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe(stdout) failed");
+            }
+            if (!SetHandleInformation(hOutRead, HANDLE_FLAG_INHERIT, 0)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "SetHandleInformation(stdout read) failed");
+            }
+            if (!CreatePipe(out hErrRead, out hErrWrite, ref saInherit, 0)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe(stderr) failed");
+            }
+            if (!SetHandleInformation(hErrRead, HANDLE_FLAG_INHERIT, 0)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "SetHandleInformation(stderr read) failed");
+            }
+
+            runner._hJob = CreateJobObjectW(IntPtr.Zero, null);
+            if (runner._hJob == IntPtr.Zero) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateJobObjectW failed");
+            }
+
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            int limitSize = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            IntPtr limitPtr = Marshal.AllocHGlobal(limitSize);
+            try {
+                Marshal.StructureToPtr(limit, limitPtr, false);
+                if (!SetInformationJobObject(runner._hJob, JobObjectExtendedLimitInformation, limitPtr, (uint)limitSize)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed");
+                }
+            } finally {
+                Marshal.FreeHGlobal(limitPtr);
+            }
+
+            runner._hIocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, IntPtr.Zero, UIntPtr.Zero, 1);
+            if (runner._hIocp == IntPtr.Zero) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateIoCompletionPort failed");
+            }
+            JOBOBJECT_ASSOCIATE_COMPLETION_PORT assoc = new JOBOBJECT_ASSOCIATE_COMPLETION_PORT();
+            assoc.CompletionKey = runner._hJob;
+            assoc.CompletionPort = runner._hIocp;
+            int assocSize = Marshal.SizeOf(typeof(JOBOBJECT_ASSOCIATE_COMPLETION_PORT));
+            IntPtr assocPtr = Marshal.AllocHGlobal(assocSize);
+            try {
+                Marshal.StructureToPtr(assoc, assocPtr, false);
+                if (!SetInformationJobObject(runner._hJob, JobObjectAssociateCompletionPortInformation, assocPtr, (uint)assocSize)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "SetInformationJobObject(IOCP) failed");
+                }
+            } finally {
+                Marshal.FreeHGlobal(assocPtr);
+            }
+
+            string envBlock = BuildEnvBlock(environment);
+            envBlockPtr = Marshal.StringToHGlobalUni(envBlock);
+
+            STARTUPINFO si = new STARTUPINFO();
+            si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = hNul;
+            si.hStdOutput = hOutWrite;
+            si.hStdError = hErrWrite;
+
+            StringBuilder cmdLine = new StringBuilder();
+            cmdLine.Append('"');
+            cmdLine.Append(fileName);
+            cmdLine.Append('"');
+            if (!string.IsNullOrEmpty(arguments)) {
+                cmdLine.Append(' ');
+                cmdLine.Append(arguments);
+            }
+
+            PROCESS_INFORMATION pi;
+            uint flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+            if (!CreateProcessW(fileName, cmdLine, IntPtr.Zero, IntPtr.Zero, true, flags, envBlockPtr, workingDirectory, ref si, out pi)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcessW failed");
+            }
+            runner._hProcess = pi.hProcess;
+            hThread = pi.hThread;
+            runner._pid = pi.dwProcessId;
+
+            if (!AssignProcessToJobObject(runner._hJob, runner._hProcess)) {
+                int assignErr = Marshal.GetLastWin32Error();
+                try { TerminateProcess(runner._hProcess, 1); } catch { }
+                throw new Win32Exception(assignErr, "AssignProcessToJobObject failed");
+            }
+
+            CloseHandle(hNul); hNul = IntPtr.Zero;
+            CloseHandle(hOutWrite); hOutWrite = IntPtr.Zero;
+            CloseHandle(hErrWrite); hErrWrite = IntPtr.Zero;
+
+            long creation, exitT, kernelT, userT;
+            if (!GetProcessTimes(runner._hProcess, out creation, out exitT, out kernelT, out userT)) {
+                runner._startTimeUtc = DateTime.UtcNow;
+            } else {
+                runner._startTimeUtc = DateTime.FromFileTimeUtc(creation);
+            }
+            runner._startTicks = Stopwatch.GetTimestamp();
+
+            runner._stdoutPump = new WdQualPipePump(hOutRead, stdoutPath, true, runner._startTicks);
+            hOutRead = IntPtr.Zero;
+            runner._stderrPump = new WdQualPipePump(hErrRead, stderrPath, false, runner._startTicks);
+            hErrRead = IntPtr.Zero;
+
+            uint resumeRes = ResumeThread(hThread);
+            if (resumeRes == 0xFFFFFFFFu) {
+                int resumeErr = Marshal.GetLastWin32Error();
+                try { TerminateJobObject(runner._hJob, 1); } catch { }
+                throw new Win32Exception(resumeErr, "ResumeThread failed");
+            }
+            CloseHandle(hThread); hThread = IntPtr.Zero;
+            return runner;
+        } catch {
+            if (hThread != IntPtr.Zero) { try { CloseHandle(hThread); } catch { } }
+            if (hNul != IntPtr.Zero && hNul != INVALID_HANDLE_VALUE) { try { CloseHandle(hNul); } catch { } }
+            if (hOutWrite != IntPtr.Zero) { try { CloseHandle(hOutWrite); } catch { } }
+            if (hErrWrite != IntPtr.Zero) { try { CloseHandle(hErrWrite); } catch { } }
+            if (hOutRead != IntPtr.Zero) { try { CloseHandle(hOutRead); } catch { } }
+            if (hErrRead != IntPtr.Zero) { try { CloseHandle(hErrRead); } catch { } }
+            runner.Dispose();
+            throw;
+        } finally {
+            if (envBlockPtr != IntPtr.Zero) { Marshal.FreeHGlobal(envBlockPtr); }
+        }
+    }
+
+    public long GetJobCpuTimeMs() {
+        if (_hJob == IntPtr.Zero) return 0;
+        int size = Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
+        IntPtr ptr = Marshal.AllocHGlobal(size);
+        try {
+            uint retLen;
+            if (!QueryInformationJobObject(_hJob, JobObjectBasicAccountingInformation, ptr, (uint)size, out retLen)) {
+                return 0;
+            }
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info = (JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)Marshal.PtrToStructure(ptr, typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
+            long total100Ns = info.TotalUserTime + info.TotalKernelTime;
+            if (total100Ns < 0) return 0;
+            return total100Ns / 10000L;
+        } finally {
+            Marshal.FreeHGlobal(ptr);
+        }
+    }
+
+    public uint GetActiveJobProcesses() {
+        if (_hJob == IntPtr.Zero) return 0;
+        int size = Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
+        IntPtr ptr = Marshal.AllocHGlobal(size);
+        try {
+            uint retLen;
+            if (!QueryInformationJobObject(_hJob, JobObjectBasicAccountingInformation, ptr, (uint)size, out retLen)) {
+                return 0;
+            }
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info = (JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)Marshal.PtrToStructure(ptr, typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION));
+            return info.ActiveProcesses;
+        } finally {
+            Marshal.FreeHGlobal(ptr);
+        }
+    }
+
+    public bool TerminateOwnedTree(uint exitCode, int drainTimeoutMs) {
+        if (_hJob == IntPtr.Zero) return true;
+        _treeTerminated = true;
+        TerminateJobObject(_hJob, exitCode);
+        Stopwatch sw = Stopwatch.StartNew();
+        bool drained = false;
+        while (sw.ElapsedMilliseconds < drainTimeoutMs) {
+            if (GetActiveJobProcesses() == 0) {
+                drained = true;
+                break;
+            }
+            int remaining = drainTimeoutMs - (int)sw.ElapsedMilliseconds;
+            if (remaining <= 0) break;
+            int slice = remaining > 250 ? 250 : remaining;
+            uint msgId;
+            UIntPtr key;
+            IntPtr overlapped;
+            if (GetQueuedCompletionStatus(_hIocp, out msgId, out key, out overlapped, (uint)slice)) {
+                if (msgId == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO) {
+                    drained = true;
+                    break;
+                }
+            }
+        }
+        if (!drained && GetActiveJobProcesses() == 0) {
+            drained = true;
+        }
+        if (_hProcess != IntPtr.Zero) {
+            WaitForSingleObject(_hProcess, 2000);
+            CaptureExitCode();
+        }
+        DrainPumps(2000);
+        return drained;
+    }
+
+    public bool DrainAndCleanupAfterExit(int pumpWaitMs, int treeDrainMs) {
+        bool outDone = _stdoutPump == null || _stdoutPump.Join(pumpWaitMs);
+        bool errDone = _stderrPump == null || _stderrPump.Join(pumpWaitMs);
+        uint active = GetActiveJobProcesses();
+        if (!outDone || !errDone || active > 0) {
+            uint code = _hasExited ? unchecked((uint)_exitCode) : 1u;
+            return TerminateOwnedTree(code, treeDrainMs);
+        }
+        return true;
+    }
+
+    private void DrainPumps(int timeoutMs) {
+        if (_stdoutPump != null) { _stdoutPump.Join(timeoutMs); }
+        if (_stderrPump != null) { _stderrPump.Join(timeoutMs); }
+    }
+
+    public void Dispose() {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (_hJob != IntPtr.Zero && !_treeTerminated && GetActiveJobProcesses() > 0) {
+            try { TerminateJobObject(_hJob, 1); } catch { }
+        }
+        if (_stdoutPump != null) { try { _stdoutPump.Dispose(); } catch { } _stdoutPump = null; }
+        if (_stderrPump != null) { try { _stderrPump.Dispose(); } catch { } _stderrPump = null; }
+        if (_hIocp != IntPtr.Zero) { try { CloseHandle(_hIocp); } catch { } _hIocp = IntPtr.Zero; }
+        if (_hJob != IntPtr.Zero) { try { CloseHandle(_hJob); } catch { } _hJob = IntPtr.Zero; }
+        if (_hProcess != IntPtr.Zero) { try { CloseHandle(_hProcess); } catch { } _hProcess = IntPtr.Zero; }
+    }
+}
+'@
+    Add-Type -TypeDefinition $source -Language CSharp -ErrorAction Stop
+}
+
+function Normalize-WdRepoRelativePath {
+    param([string] $PathValue)
+    if ($null -eq $PathValue) { return '' }
+    $p = ($PathValue -replace '\\', '/').Trim()
+    while ($p.StartsWith('./', [StringComparison]::Ordinal)) {
+        $p = $p.Substring(2)
+    }
+    return $p
+}
+
+function Resolve-WdSelectorPython {
+    param(
+        [string] $Requested,
+        [string] $TuplePython
+    )
+    if ($Requested) {
+        if (Test-Path -LiteralPath $Requested -PathType Leaf) { return $Requested }
+        return ''
+    }
+    if ($TuplePython) {
+        $leaf = [IO.Path]::GetFileName($TuplePython).ToLowerInvariant()
+        if ($leaf -match '^python(\d+(\.\d+)?)?\.exe$' -or $leaf -eq 'py.exe') {
+            if (Test-Path -LiteralPath $TuplePython -PathType Leaf) { return $TuplePython }
+        }
+    }
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { return [string]$cmd.Source }
+    return ''
+}
+
+function Resolve-WdQualificationTier {
+    param(
+        [Parameter(Mandatory)] [string] $RequestedPhase,
+        [Parameter(Mandatory)] [string] $RepoRoot,
+        [Parameter(Mandatory)] [string[]] $TupleTestPaths,
+        [string[]] $ChangedFilesList,
+        [string] $ChangedFromGitBase,
+        [bool] $IsExplicitBatch,
+        [int] $MaxFocusedCount,
+        [string] $SelectorPythonPath,
+        [string] $TuplePythonPath
+    )
+
+    $normalizedChanged = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in @($ChangedFilesList)) {
+        foreach ($piece in ([string]$item -split ',')) {
+            $norm = Normalize-WdRepoRelativePath $piece
+            if ($norm -and $seen.Add($norm)) { [void]$normalizedChanged.Add($norm) }
+        }
+    }
+    $hasChangedFiles = $normalizedChanged.Count -gt 0
+    $hasGitBase = -not [string]::IsNullOrWhiteSpace($ChangedFromGitBase)
+
+    if ($hasChangedFiles -and $hasGitBase) {
+        throw 'Specify either -ChangedFiles or -ChangedFromGit, not both'
+    }
+    if ($RequestedPhase -ceq 'RED' -and ($hasChangedFiles -or $hasGitBase -or $IsExplicitBatch)) {
+        throw 'Tier selection options are not valid for RED phase'
+    }
+
+    if ($RequestedPhase -ceq 'RED') {
+        return [ordered]@{
+            requested_phase            = 'RED'
+            effective_phase            = 'RED'
+            mode                       = 'red'
+            changed_files              = @()
+            changed_file_count         = 0
+            max_focused_changed_files  = $MaxFocusedCount
+            explicit_batch             = $false
+            selector_invoked           = $false
+            selector_full_suite        = $false
+            selector_reason            = ''
+            escalation_reason          = ''
+            effective_test_paths       = @($TupleTestPaths)
+        }
+    }
+
+    if ($RequestedPhase -ceq 'FULL') {
+        if (-not $IsExplicitBatch -and ((@($TupleTestPaths) -join ',') -cne 'tests')) {
+            throw 'Full suite must target all tests'
+        }
+        return [ordered]@{
+            requested_phase            = 'FULL'
+            effective_phase            = 'FULL'
+            mode                       = if ($IsExplicitBatch) { 'explicit_batch_full' } else { 'explicit_full' }
+            changed_files              = @($normalizedChanged)
+            changed_file_count         = $normalizedChanged.Count
+            max_focused_changed_files  = $MaxFocusedCount
+            explicit_batch             = $IsExplicitBatch
+            selector_invoked           = $false
+            selector_full_suite        = $true
+            selector_reason            = ''
+            escalation_reason          = if ($IsExplicitBatch) { 'explicit_batch' } else { 'explicit_full_phase' }
+            effective_test_paths       = @('tests')
+        }
+    }
+
+    # RequestedPhase -ceq 'FOCUSED'
+    if ($IsExplicitBatch) {
+        return [ordered]@{
+            requested_phase            = 'FOCUSED'
+            effective_phase            = 'FULL'
+            mode                       = 'escalated_full'
+            changed_files              = @($normalizedChanged)
+            changed_file_count         = $normalizedChanged.Count
+            max_focused_changed_files  = $MaxFocusedCount
+            explicit_batch             = $true
+            selector_invoked           = $false
+            selector_full_suite        = $true
+            selector_reason            = ''
+            escalation_reason          = 'explicit_batch'
+            effective_test_paths       = @('tests')
+        }
+    }
+
+    if (-not $hasChangedFiles -and -not $hasGitBase) {
+        return [ordered]@{
+            requested_phase            = 'FOCUSED'
+            effective_phase            = 'FOCUSED'
+            mode                       = 'focused_explicit_paths'
+            changed_files              = @()
+            changed_file_count         = 0
+            max_focused_changed_files  = $MaxFocusedCount
+            explicit_batch             = $false
+            selector_invoked           = $false
+            selector_full_suite        = $false
+            selector_reason            = ''
+            escalation_reason          = ''
+            effective_test_paths       = @($TupleTestPaths)
+        }
+    }
+
+    if ($hasGitBase) {
+        if ($ChangedFromGitBase.StartsWith('-', [StringComparison]::Ordinal) -or
+            $ChangedFromGitBase -notmatch '^[A-Za-z0-9._/@^~-]+$') {
+            throw 'Invalid -ChangedFromGit ref'
+        }
+        $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+        if (-not $gitCmd) {
+            return [ordered]@{
+                requested_phase            = 'FOCUSED'
+                effective_phase            = 'FULL'
+                mode                       = 'escalated_full'
+                changed_files              = @()
+                changed_file_count         = 0
+                max_focused_changed_files  = $MaxFocusedCount
+                explicit_batch             = $false
+                selector_invoked           = $false
+                selector_full_suite        = $true
+                selector_reason            = ''
+                escalation_reason          = 'git_unavailable'
+                effective_test_paths       = @('tests')
+            }
+        }
+        $gitPsi = New-Object System.Diagnostics.ProcessStartInfo
+        $gitPsi.FileName = [string]$gitCmd.Source
+        $gitPsi.Arguments = '-C "' + $RepoRoot + '" diff --name-only "' + $ChangedFromGitBase + '...HEAD"'
+        $gitPsi.UseShellExecute = $false
+        $gitPsi.CreateNoWindow = $true
+        $gitPsi.RedirectStandardOutput = $true
+        $gitPsi.RedirectStandardError = $true
+        $gitProc = [System.Diagnostics.Process]::Start($gitPsi)
+        $gitOutTask = $gitProc.StandardOutput.ReadToEndAsync()
+        $gitErrTask = $gitProc.StandardError.ReadToEndAsync()
+        $gitExited = $gitProc.WaitForExit(30000)
+        if (-not $gitExited) {
+            try { $gitProc.Kill() } catch {}
+            $gitProc.Dispose()
+            return [ordered]@{
+                requested_phase            = 'FOCUSED'
+                effective_phase            = 'FULL'
+                mode                       = 'escalated_full'
+                changed_files              = @()
+                changed_file_count         = 0
+                max_focused_changed_files  = $MaxFocusedCount
+                explicit_batch             = $false
+                selector_invoked           = $false
+                selector_full_suite        = $true
+                selector_reason            = ''
+                escalation_reason          = 'git_diff_timeout'
+                effective_test_paths       = @('tests')
+            }
+        }
+        $gitOut = $gitOutTask.GetAwaiter().GetResult()
+        $null = $gitErrTask.GetAwaiter().GetResult()
+        $gitExit = $gitProc.ExitCode
+        $gitProc.Dispose()
+        if ($gitExit -ne 0) {
+            return [ordered]@{
+                requested_phase            = 'FOCUSED'
+                effective_phase            = 'FULL'
+                mode                       = 'escalated_full'
+                changed_files              = @()
+                changed_file_count         = 0
+                max_focused_changed_files  = $MaxFocusedCount
+                explicit_batch             = $false
+                selector_invoked           = $false
+                selector_full_suite        = $true
+                selector_reason            = ''
+                escalation_reason          = "git_diff_failed (exit $gitExit)"
+                effective_test_paths       = @('tests')
+            }
+        }
+        foreach ($line in @($gitOut -split "\r?\n")) {
+            $norm = Normalize-WdRepoRelativePath $line
+            if ($norm -and $seen.Add($norm)) { [void]$normalizedChanged.Add($norm) }
+        }
+    }
+
+    if ($normalizedChanged.Count -eq 0) {
+        return [ordered]@{
+            requested_phase            = 'FOCUSED'
+            effective_phase            = 'FULL'
+            mode                       = 'escalated_full'
+            changed_files              = @()
+            changed_file_count         = 0
+            max_focused_changed_files  = $MaxFocusedCount
+            explicit_batch             = $false
+            selector_invoked           = $false
+            selector_full_suite        = $true
+            selector_reason            = ''
+            escalation_reason          = 'no_changed_files'
+            effective_test_paths       = @('tests')
+        }
+    }
+
+    if ($normalizedChanged.Count -gt $MaxFocusedCount) {
+        return [ordered]@{
+            requested_phase            = 'FOCUSED'
+            effective_phase            = 'FULL'
+            mode                       = 'escalated_full'
+            changed_files              = @($normalizedChanged)
+            changed_file_count         = $normalizedChanged.Count
+            max_focused_changed_files  = $MaxFocusedCount
+            explicit_batch             = $false
+            selector_invoked           = $false
+            selector_full_suite        = $true
+            selector_reason            = ''
+            escalation_reason          = "changed_file_count_exceeded ($($normalizedChanged.Count) > $MaxFocusedCount)"
+            effective_test_paths       = @('tests')
+        }
+    }
+
+    $selectorScript = Join-Path $RepoRoot 'tools\select_affected_tests.py'
+    if (-not (Test-Path -LiteralPath $selectorScript -PathType Leaf)) {
+        return [ordered]@{
+            requested_phase            = 'FOCUSED'
+            effective_phase            = 'FULL'
+            mode                       = 'escalated_full'
+            changed_files              = @($normalizedChanged)
+            changed_file_count         = $normalizedChanged.Count
+            max_focused_changed_files  = $MaxFocusedCount
+            explicit_batch             = $false
+            selector_invoked           = $false
+            selector_full_suite        = $true
+            selector_reason            = ''
+            escalation_reason          = 'selector_script_missing'
+            effective_test_paths       = @('tests')
+        }
+    }
+
+    $resolvedSelPy = Resolve-WdSelectorPython -Requested $SelectorPythonPath -TuplePython $TuplePythonPath
+    if (-not $resolvedSelPy) {
+        return [ordered]@{
+            requested_phase            = 'FOCUSED'
+            effective_phase            = 'FULL'
+            mode                       = 'escalated_full'
+            changed_files              = @($normalizedChanged)
+            changed_file_count         = $normalizedChanged.Count
+            max_focused_changed_files  = $MaxFocusedCount
+            explicit_batch             = $false
+            selector_invoked           = $false
+            selector_full_suite        = $true
+            selector_reason            = ''
+            escalation_reason          = 'selector_python_missing'
+            effective_test_paths       = @('tests')
+        }
+    }
+
+    foreach ($cf in $normalizedChanged) {
+        if ($cf.StartsWith('-', [StringComparison]::Ordinal)) {
+            return [ordered]@{
+                requested_phase            = 'FOCUSED'
+                effective_phase            = 'FULL'
+                mode                       = 'escalated_full'
+                changed_files              = @($normalizedChanged)
+                changed_file_count         = $normalizedChanged.Count
+                max_focused_changed_files  = $MaxFocusedCount
+                explicit_batch             = $false
+                selector_invoked           = $false
+                selector_full_suite        = $true
+                selector_reason            = ''
+                escalation_reason          = "unsafe_changed_file_path: $cf"
+                effective_test_paths       = @('tests')
+            }
+        }
+    }
+
+    $quotedChanged = @($normalizedChanged | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
+    $selPsi = New-Object System.Diagnostics.ProcessStartInfo
+    $selPsi.FileName = $resolvedSelPy
+    $selPsi.Arguments = '-B "' + $selectorScript + '" --repo-root "' + $RepoRoot + '" --json --files ' + $quotedChanged
+    $selPsi.WorkingDirectory = $RepoRoot
+    $selPsi.UseShellExecute = $false
+    $selPsi.CreateNoWindow = $true
+    $selPsi.RedirectStandardOutput = $true
+    $selPsi.RedirectStandardError = $true
+    $selProc = [System.Diagnostics.Process]::Start($selPsi)
+    $selOutTask = $selProc.StandardOutput.ReadToEndAsync()
+    $selErrTask = $selProc.StandardError.ReadToEndAsync()
+    $selExited = $selProc.WaitForExit(30000)
+    if (-not $selExited) {
+        try { $selProc.Kill() } catch {}
+        $selProc.Dispose()
+        return [ordered]@{
+            requested_phase            = 'FOCUSED'
+            effective_phase            = 'FULL'
+            mode                       = 'escalated_full'
+            changed_files              = @($normalizedChanged)
+            changed_file_count         = $normalizedChanged.Count
+            max_focused_changed_files  = $MaxFocusedCount
+            explicit_batch             = $false
+            selector_invoked           = $true
+            selector_full_suite        = $true
+            selector_reason            = ''
+            escalation_reason          = 'selector_timeout'
+            effective_test_paths       = @('tests')
+        }
+    }
+    $selOut = $selOutTask.GetAwaiter().GetResult()
+    $null = $selErrTask.GetAwaiter().GetResult()
+    $selExit = $selProc.ExitCode
+    $selProc.Dispose()
+    if ($selExit -ne 0) {
+        return [ordered]@{
+            requested_phase            = 'FOCUSED'
+            effective_phase            = 'FULL'
+            mode                       = 'escalated_full'
+            changed_files              = @($normalizedChanged)
+            changed_file_count         = $normalizedChanged.Count
+            max_focused_changed_files  = $MaxFocusedCount
+            explicit_batch             = $false
+            selector_invoked           = $true
+            selector_full_suite        = $true
+            selector_reason            = ''
+            escalation_reason          = "selector_exit_nonzero ($selExit)"
+            effective_test_paths       = @('tests')
+        }
+    }
+
+    $selObj = $null
+    try {
+        $selObj = $selOut | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return [ordered]@{
+            requested_phase            = 'FOCUSED'
+            effective_phase            = 'FULL'
+            mode                       = 'escalated_full'
+            changed_files              = @($normalizedChanged)
+            changed_file_count         = $normalizedChanged.Count
+            max_focused_changed_files  = $MaxFocusedCount
+            explicit_batch             = $false
+            selector_invoked           = $true
+            selector_full_suite        = $true
+            selector_reason            = ''
+            escalation_reason          = 'selector_invalid_json'
+            effective_test_paths       = @('tests')
+        }
+    }
+
+    $hasFullFlag = $null -ne $selObj -and ($null -ne $selObj.PSObject.Properties['full_suite'])
+    $hasTestsList = $null -ne $selObj -and ($null -ne $selObj.PSObject.Properties['tests'])
+    if (-not $hasFullFlag -or -not $hasTestsList) {
+        return [ordered]@{
+            requested_phase            = 'FOCUSED'
+            effective_phase            = 'FULL'
+            mode                       = 'escalated_full'
+            changed_files              = @($normalizedChanged)
+            changed_file_count         = $normalizedChanged.Count
+            max_focused_changed_files  = $MaxFocusedCount
+            explicit_batch             = $false
+            selector_invoked           = $true
+            selector_full_suite        = $true
+            selector_reason            = ''
+            escalation_reason          = 'selector_missing_fields'
+            effective_test_paths       = @('tests')
+        }
+    }
+
+    $selReason = if ($null -ne $selObj.PSObject.Properties['reason']) { [string]$selObj.reason } else { '' }
+    $selectedTests = @($selObj.tests | ForEach-Object { Normalize-WdRepoRelativePath ([string]$_) } | Where-Object { $_ })
+    if ([bool]$selObj.full_suite -or $selectedTests.Count -eq 0) {
+        return [ordered]@{
+            requested_phase            = 'FOCUSED'
+            effective_phase            = 'FULL'
+            mode                       = 'escalated_full'
+            changed_files              = @($normalizedChanged)
+            changed_file_count         = $normalizedChanged.Count
+            max_focused_changed_files  = $MaxFocusedCount
+            explicit_batch             = $false
+            selector_invoked           = $true
+            selector_full_suite        = $true
+            selector_reason            = $selReason
+            escalation_reason          = if ($selReason) { "selector_full_suite: $selReason" } else { 'selector_full_suite' }
+            effective_test_paths       = @('tests')
+        }
+    }
+
+    $repoFull = [IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    foreach ($t in $selectedTests) {
+        if ([IO.Path]::IsPathRooted($t) -or $t.Split('/') -contains '..') {
+            return [ordered]@{
+                requested_phase            = 'FOCUSED'
+                effective_phase            = 'FULL'
+                mode                       = 'escalated_full'
+                changed_files              = @($normalizedChanged)
+                changed_file_count         = $normalizedChanged.Count
+                max_focused_changed_files  = $MaxFocusedCount
+                explicit_batch             = $false
+                selector_invoked           = $true
+                selector_full_suite        = $true
+                selector_reason            = $selReason
+                escalation_reason          = "invalid_selected_test_path: $t"
+                effective_test_paths       = @('tests')
+            }
+        }
+        $candidateFull = [IO.Path]::GetFullPath((Join-Path $RepoRoot $t))
+        if (-not $candidateFull.StartsWith($repoFull, [StringComparison]::OrdinalIgnoreCase) -or
+            -not (Test-Path -LiteralPath $candidateFull -PathType Leaf)) {
+            return [ordered]@{
+                requested_phase            = 'FOCUSED'
+                effective_phase            = 'FULL'
+                mode                       = 'escalated_full'
+                changed_files              = @($normalizedChanged)
+                changed_file_count         = $normalizedChanged.Count
+                max_focused_changed_files  = $MaxFocusedCount
+                explicit_batch             = $false
+                selector_invoked           = $true
+                selector_full_suite        = $true
+                selector_reason            = $selReason
+                escalation_reason          = "missing_selected_test_path: $t"
+                effective_test_paths       = @('tests')
+            }
+        }
+    }
+
+    return [ordered]@{
+        requested_phase            = 'FOCUSED'
+        effective_phase            = 'FOCUSED'
+        mode                       = 'focused'
+        changed_files              = @($normalizedChanged)
+        changed_file_count         = $normalizedChanged.Count
+        max_focused_changed_files  = $MaxFocusedCount
+        explicit_batch             = $false
+        selector_invoked           = $true
+        selector_full_suite        = $false
+        selector_reason            = $selReason
+        escalation_reason          = ''
+        effective_test_paths       = @($selectedTests)
     }
 }
 
@@ -113,9 +1340,20 @@ foreach ($file in $files) {
         throw 'Material bytes changed before test'
     }
 }
-if ($Phase -ceq 'FULL' -and ((@($tuple.test_paths) -join ',') -cne 'tests')) {
-    throw 'Full suite must target all tests'
-}
+
+$tier = Resolve-WdQualificationTier `
+    -RequestedPhase $Phase `
+    -RepoRoot $repo `
+    -TupleTestPaths @($tuple.test_paths | ForEach-Object { [string]$_ }) `
+    -ChangedFilesList $ChangedFiles `
+    -ChangedFromGitBase $ChangedFromGit `
+    -IsExplicitBatch ([bool]$ExplicitBatch) `
+    -MaxFocusedCount $MaxFocusedChangedFiles `
+    -SelectorPythonPath $SelectorPython `
+    -TuplePythonPath ([string]$tuple.python)
+
+$effectivePhase = [string]$tier.effective_phase
+$effectiveTestPaths = @($tier.effective_test_paths | ForEach-Object { [string]$_ })
 
 if (-not $RuntimeRoot) { $RuntimeRoot = [string]$env:AGENT_BRIDGE_RUNTIME_ROOT }
 if (-not $RuntimeRoot) { throw 'RuntimeRoot is required' }
@@ -133,10 +1371,12 @@ $identity = [pscustomobject]@{
     owner_token_sha256 = (Get-BridgeSha256Hex -Value $OwnerToken)
 }
 
+Ensure-WdQualNativeHelper
+
 function Get-WdChildState {
     <# alive, child_exited (this process ended), or child_gone (recycled or lost). #>
     param(
-        [Parameter(Mandatory)] [System.Diagnostics.Process] $Child,
+        [Parameter(Mandatory)] [WdQualProcessRunner] $Child,
         [Parameter(Mandatory)] [datetime] $StartUtc
     )
     $exited = $false
@@ -166,7 +1406,7 @@ function Update-WdOneClaimLease {
         [Parameter(Mandatory)] [string] $Root,
         [Parameter(Mandatory)] [string] $TaskId,
         [Parameter(Mandatory)] $Identity,
-        [Parameter(Mandatory)] [System.Diagnostics.Process] $Child,
+        [Parameter(Mandatory)] [WdQualProcessRunner] $Child,
         [Parameter(Mandatory)] [datetime] $StartUtc
     )
     $claimsDir = Get-BridgeClaimsDir -Root $Root
@@ -251,25 +1491,16 @@ function Update-WdOneClaimLease {
     }
 }
 
-$info = New-Object System.Diagnostics.ProcessStartInfo
-$info.FileName = [string]$tuple.python
-$quotedTests = @(@($tuple.test_paths) | ForEach-Object { '"' + (Join-Path $repo ([string]$_)) + '"' }) -join ' '
-$info.Arguments = '-B -u -m pytest -q -p no:cacheprovider ' + $quotedTests +
+$quotedTests = @($effectiveTestPaths | ForEach-Object { '"' + (Join-Path $repo ([string]$_)) + '"' }) -join ' '
+$childFileName = [string]$tuple.python
+$childArgs = '-B -u -m pytest -q -p no:cacheprovider ' + $quotedTests +
     ' --rootdir "' + $repo + '" --basetemp "' + [string]$tuple.basetemp + '"'
-$info.WorkingDirectory = $repo
-$info.UseShellExecute = $false
-$info.CreateNoWindow = $true
-$info.RedirectStandardOutput = $true
-$info.RedirectStandardError = $true
-$info.EnvironmentVariables['PYTEST_ADDOPTS'] = [string]$tuple.pytest_addopts
-$info.EnvironmentVariables['PYTHONPATH'] = [string]$tuple.pythonpath
-$info.EnvironmentVariables['PYTHONDONTWRITEBYTECODE'] = '1'
-$info.EnvironmentVariables['WD_D15_HOOK_REPORT'] = $hookReport
-# The parent already resolved its identity and helper. Drop those inherited
-# names from the child copy only; the assignments above stay.
-$dropNames = New-Object System.Collections.Generic.List[string]
-foreach ($name in @($info.EnvironmentVariables.Keys)) {
-    $childName = [string]$name
+
+# Build child environment copy: drop inherited bridge/reboot/PSModulePath variables;
+# keep tuple PYTEST_ADDOPTS, PYTHONPATH, PYTHONDONTWRITEBYTECODE and WD_D15_HOOK_REPORT.
+$childEnv = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($entry in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) {
+    $childName = [string]$entry.Key
     $drop = $false
     foreach ($prefix in @('AGENT_BRIDGE_', 'WD_BRIDGE_', 'WD_PAIRED_WAKE_')) {
         if ($childName.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -285,108 +1516,168 @@ foreach ($name in @($info.EnvironmentVariables.Keys)) {
             }
         }
     }
-    if ($drop) { [void]$dropNames.Add($childName) }
+    if (-not $drop) {
+        $childEnv[$childName] = [string]$entry.Value
+    }
 }
-foreach ($childName in $dropNames) {
-    [void]$info.EnvironmentVariables.Remove($childName)
-}
+$childEnv['PYTEST_ADDOPTS'] = [string]$tuple.pytest_addopts
+$childEnv['PYTHONPATH'] = [string]$tuple.pythonpath
+$childEnv['PYTHONDONTWRITEBYTECODE'] = '1'
+$childEnv['WD_D15_HOOK_REPORT'] = $hookReport
 
-$child = New-Object System.Diagnostics.Process
-$child.StartInfo = $info
 $start = [datetime]::UtcNow.ToString('o')
-if (-not $child.Start()) { throw 'Pytest failed to start' }
-$childStart = $null
-for ($attempt = 0; $attempt -lt 20 -and $null -eq $childStart; $attempt++) {
-    try { $childStart = $child.StartTime.ToUniversalTime() } catch { Start-Sleep -Milliseconds 50 }
-}
-if ($null -eq $childStart) { throw 'Pytest child start time was not readable' }
+$child = [WdQualProcessRunner]::StartContained(
+    $childFileName,
+    $childArgs,
+    $repo,
+    $childEnv,
+    $stdoutPath,
+    $stderrPath)
+$childStart = $child.StartTimeUtc
 
-$outFile = $null
-$errFile = $null
 $renewCount = 0
 $renewStop = $null
 $renewError = ''
 $lastRenewUtc = ''
+$timedOut = $false
+$timeoutReason = ''
+$idleDiagnostic = ''
+$jobCpuTotalMs = [long]0
+$jobCpuDeltaSinceLastOutputMs = [long]0
+$activeJobProcessesBeforeCleanup = [uint32]0
+$treeCleanupCompleted = $false
+$stdoutBytes = [long]0
+$stderrBytes = [long]0
+$code = 1
+
 try {
-    $outFile = New-Object IO.FileStream($stdoutPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-    $errFile = New-Object IO.FileStream($stderrPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-    $stdoutTask = $child.StandardOutput.BaseStream.CopyToAsync($outFile)
-    $stderrTask = $child.StandardError.BaseStream.CopyToAsync($errFile)
     $running = [ordered]@{
-        schema                  = 'wd.owned-local-test-run.v1'
-        phase                   = $Phase
-        run_label               = $RunLabel
-        started_utc             = $start
-        runner_pid              = $PID
-        child_pid               = $child.Id
-        child_process_start_utc = $childStart.ToString('o')
-        runner_sha256           = (Get-WdSha256Hex -LiteralPath $PSCommandPath)
-        tuple_sha256            = (Get-WdSha256Hex -LiteralPath $tuplePath)
-        command                 = @($info.FileName, $info.Arguments)
-        cwd                     = $repo
-        tuple                   = $TupleFile
-        material_files          = $files
-        stdout                  = $stdoutPath
-        stderr                  = $stderrPath
-        hook_report             = $hookReport
-        status                  = 'RUNNING_NOT_COMPLETION'
-        claim_task_id           = $ClaimTaskId
-        owner_session_id        = $OwnerSessionId
+        schema                   = 'wd.owned-local-test-run.v1'
+        phase                    = $effectivePhase
+        requested_phase          = $Phase
+        tier_decision            = $tier
+        run_label                = $RunLabel
+        started_utc              = $start
+        runner_pid               = $PID
+        child_pid                = $child.Id
+        child_process_start_utc  = $childStart.ToString('o')
+        runner_sha256            = (Get-WdSha256Hex -LiteralPath $PSCommandPath)
+        tuple_sha256             = (Get-WdSha256Hex -LiteralPath $tuplePath)
+        command                  = @($childFileName, $childArgs)
+        cwd                      = $repo
+        tuple                    = $TupleFile
+        test_paths               = @($effectiveTestPaths)
+        material_files           = $files
+        stdout                   = $stdoutPath
+        stderr                   = $stderrPath
+        hook_report              = $hookReport
+        idle_timeout_seconds     = $IdleTimeoutSeconds
+        per_test_timeout_seconds = $PerTestTimeoutSeconds
+        status                   = 'RUNNING_NOT_COMPLETION'
+        claim_task_id            = $ClaimTaskId
+        owner_session_id         = $OwnerSessionId
     }
     [IO.File]::WriteAllText($runningPath, ($running | ConvertTo-Json -Depth 15), (New-Object Text.UTF8Encoding($false)))
 
     $stopReasons = @('lost_ownership', 'missing', 'no_lease', 'child_gone', 'child_exited')
+    $renewActive = $true
     $nextRenew = [datetime]::UtcNow
+    $seenOutputBytes = [long]0
+    $cpuWindowBaseMs = [long]0
+    $cpuWindowSettled = $false
     while ($true) {
         $state = Get-WdChildState -Child $child -StartUtc $childStart
         if ($state -ne 'alive') {
-            $renewStop = $state
+            if (-not $renewStop) { $renewStop = $state }
             break
         }
-        if ([datetime]::UtcNow -ge $nextRenew) {
+        $curOutputBytes = $child.StdoutBytes + $child.StderrBytes
+        if ($curOutputBytes -ne $seenOutputBytes) {
+            $seenOutputBytes = $curOutputBytes
+            $cpuWindowBaseMs = $child.GetJobCpuTimeMs()
+            $cpuWindowSettled = $true
+        } elseif (-not $cpuWindowSettled -and $child.IdleElapsedSeconds -ge 0.3) {
+            # Exclude initial process startup CPU so a hung child sleeping from t=0 reads ~0ms CPU delta.
+            $cpuWindowBaseMs = $child.GetJobCpuTimeMs()
+            $cpuWindowSettled = $true
+        }
+        if ($child.IdleElapsedSeconds -ge $IdleTimeoutSeconds) {
+            $timedOut = $true
+            $timeoutReason = 'idle_timeout'
+            $jobCpuTotalMs = $child.GetJobCpuTimeMs()
+            $jobCpuDeltaSinceLastOutputMs = [Math]::Max([long]0, $jobCpuTotalMs - $cpuWindowBaseMs)
+            $idleDiagnostic = if ($jobCpuDeltaSinceLastOutputMs -ge 100) { 'quiet_cpu_bound' } else { 'blocked_or_hung' }
+            $activeJobProcessesBeforeCleanup = $child.GetActiveJobProcesses()
+            if (-not $renewStop) { $renewStop = 'idle_timeout' }
+            $treeCleanupCompleted = $child.TerminateOwnedTree(124, 5000)
+            break
+        }
+        if ($child.PerTestElapsedSeconds -ge $PerTestTimeoutSeconds) {
+            $timedOut = $true
+            $timeoutReason = 'per_test_timeout'
+            $jobCpuTotalMs = $child.GetJobCpuTimeMs()
+            $jobCpuDeltaSinceLastOutputMs = [Math]::Max([long]0, $jobCpuTotalMs - $cpuWindowBaseMs)
+            $idleDiagnostic = if ($jobCpuDeltaSinceLastOutputMs -ge 100) { 'cpu_active_no_test_progress' } else { 'blocked_or_hung_no_test_progress' }
+            $activeJobProcessesBeforeCleanup = $child.GetActiveJobProcesses()
+            if (-not $renewStop) { $renewStop = 'per_test_timeout' }
+            $treeCleanupCompleted = $child.TerminateOwnedTree(124, 5000)
+            break
+        }
+        if ($renewActive -and [datetime]::UtcNow -ge $nextRenew) {
             try {
                 $outcome = Update-WdOneClaimLease -Root $RuntimeRoot -TaskId $ClaimTaskId -Identity $identity `
                     -Child $child -StartUtc $childStart
             } catch {
                 $renewStop = 'renew_error'
                 $renewError = [string]$_.Exception.GetType().FullName
-                break
+                $renewActive = $false
+                $outcome = ''
             }
             if ($outcome -eq 'renewed') {
                 $renewCount++
                 $lastRenewUtc = (Get-Date).ToUniversalTime().ToString('o')
-            } elseif ($stopReasons -contains $outcome) {
+            } elseif ($outcome -and ($stopReasons -contains $outcome)) {
                 $renewStop = $outcome
-                break
+                $renewActive = $false
+                if ($outcome -eq 'child_exited' -or $outcome -eq 'child_gone') {
+                    break
+                }
             }
             $nextRenew = [datetime]::UtcNow.AddSeconds($RenewIntervalSeconds)
         }
         try {
-            [void]$child.WaitForExit(250)
+            if ($child.WaitForExit(100)) {
+                if (-not $renewStop) { $renewStop = 'child_exited' }
+                break
+            }
         } catch {
             $failed = Get-WdChildState -Child $child -StartUtc $childStart
-            $renewStop = if ($failed -eq 'alive') { 'child_gone' } else { $failed }
+            if (-not $renewStop) { $renewStop = if ($failed -eq 'alive') { 'child_gone' } else { $failed } }
             break
         }
     }
     if (-not $renewStop) { $renewStop = 'child_exited' }
-    $stillRunning = $true
-    try { $stillRunning = -not $child.HasExited } catch { $stillRunning = $false }
-    if ($stillRunning) { [void]$child.WaitForExit() }
-    [void]$stdoutTask.GetAwaiter().GetResult()
-    [void]$stderrTask.GetAwaiter().GetResult()
-} finally {
-    if ($null -ne $outFile) { $outFile.Dispose() }
-    if ($null -ne $errFile) { $errFile.Dispose() }
-    if (-not $child.HasExited) {
-        try { $child.Kill() } catch {}
+    if (-not $timedOut) {
+        if (-not $child.HasExited) {
+            [void]$child.WaitForExit(5000)
+        }
+        $jobCpuTotalMs = $child.GetJobCpuTimeMs()
+        $jobCpuDeltaSinceLastOutputMs = [Math]::Max([long]0, $jobCpuTotalMs - $cpuWindowBaseMs)
+        $activeJobProcessesBeforeCleanup = $child.GetActiveJobProcesses()
+        $treeCleanupCompleted = $child.DrainAndCleanupAfterExit(2000, 5000)
     }
+    $stdoutBytes = $child.StdoutBytes
+    $stderrBytes = $child.StderrBytes
+    $code = $child.ExitCode
+    if ($timedOut -and $code -eq 0) {
+        $code = 124
+    }
+} finally {
+    if ($null -ne $child) { $child.Dispose() }
 }
 
-$stdout = [IO.File]::ReadAllText($stdoutPath)
-$stderr = [IO.File]::ReadAllText($stderrPath)
-$code = $child.ExitCode
-$child.Dispose()
+$stdout = if (Test-Path -LiteralPath $stdoutPath -PathType Leaf) { [IO.File]::ReadAllText($stdoutPath) } else { '' }
+$stderr = if (Test-Path -LiteralPath $stderrPath -PathType Leaf) { [IO.File]::ReadAllText($stderrPath) } else { '' }
 $end = [datetime]::UtcNow.ToString('o')
 $utf8 = New-Object Text.UTF8Encoding($false)
 $summary = @()
@@ -395,51 +1686,77 @@ if (Test-Path -LiteralPath $hookReport -PathType Leaf) {
         Where-Object { $_.kind -ceq 'summary' })
 }
 $metadata = [ordered]@{
-    phase              = $Phase
-    started_utc        = $start
-    ended_utc          = $end
-    exit_code          = $code
-    command            = @($info.FileName, $info.Arguments)
-    cwd                = $repo
-    head               = [string]$tuple.head
-    test_paths         = @($tuple.test_paths)
-    tuple              = $TupleFile
-    pytest_addopts     = [string]$tuple.pytest_addopts
-    pythonpath         = [string]$tuple.pythonpath
-    hook_path          = [string]$tuple.hook_path
-    hook_sha256        = [string]$tuple.hook_sha256
-    hook_report        = $hookReport
-    hook_summary       = $summary
-    material_files     = $files
-    stdout             = $stdoutPath
-    stderr             = $stderrPath
-    claim_task_id      = $ClaimTaskId
-    owner_session_id   = $OwnerSessionId
-    renew_count        = $renewCount
-    renew_stop         = $renewStop
-    renew_error        = $renewError
-    last_renew_utc     = $lastRenewUtc
+    phase                    = $effectivePhase
+    requested_phase          = $Phase
+    tier_decision            = $tier
+    started_utc              = $start
+    ended_utc                = $end
+    exit_code                = $code
+    timed_out                           = $timedOut
+    timeout_reason                      = $timeoutReason
+    idle_diagnostic                     = $idleDiagnostic
+    idle_timeout_seconds                = $IdleTimeoutSeconds
+    per_test_timeout_seconds            = $PerTestTimeoutSeconds
+    job_cpu_total_ms                    = $jobCpuTotalMs
+    job_cpu_delta_since_last_output_ms  = $jobCpuDeltaSinceLastOutputMs
+    active_job_processes_before_cleanup = $activeJobProcessesBeforeCleanup
+    stdout_bytes                        = $stdoutBytes
+    stderr_bytes                        = $stderrBytes
+    tree_cleanup_completed              = $treeCleanupCompleted
+    command                  = @($childFileName, $childArgs)
+    cwd                      = $repo
+    head                     = [string]$tuple.head
+    test_paths               = @($effectiveTestPaths)
+    tuple                    = $TupleFile
+    pytest_addopts           = [string]$tuple.pytest_addopts
+    pythonpath               = [string]$tuple.pythonpath
+    hook_path                = [string]$tuple.hook_path
+    hook_sha256              = [string]$tuple.hook_sha256
+    hook_report              = $hookReport
+    hook_summary             = $summary
+    material_files           = $files
+    stdout                   = $stdoutPath
+    stderr                   = $stderrPath
+    claim_task_id            = $ClaimTaskId
+    owner_session_id         = $OwnerSessionId
+    renew_count              = $renewCount
+    renew_stop               = $renewStop
+    renew_error              = $renewError
+    last_renew_utc           = $lastRenewUtc
 }
 [IO.File]::WriteAllText($metaPath, ($metadata | ConvertTo-Json -Depth 15), $utf8)
 ($stdout -split "\r?\n" | Select-Object -Last 18) -join [Environment]::NewLine
 $stderr
 [ordered]@{
-    phase            = $Phase
-    exit_code        = $code
-    started_utc      = $start
-    ended_utc        = $end
-    hook_summary     = $summary
-    meta             = $metaPath
-    renew_count      = $renewCount
-    renew_stop       = $renewStop
-    renew_error      = $renewError
-    claim_task_id    = $ClaimTaskId
-    owner_session_id = $OwnerSessionId
+    phase                    = $effectivePhase
+    requested_phase          = $Phase
+    tier_mode                = [string]$tier.mode
+    escalation_reason        = [string]$tier.escalation_reason
+    exit_code                           = $code
+    timed_out                           = $timedOut
+    timeout_reason                      = $timeoutReason
+    idle_diagnostic                     = $idleDiagnostic
+    job_cpu_total_ms                    = $jobCpuTotalMs
+    job_cpu_delta_since_last_output_ms  = $jobCpuDeltaSinceLastOutputMs
+    active_job_processes_before_cleanup = $activeJobProcessesBeforeCleanup
+    tree_cleanup_completed              = $treeCleanupCompleted
+    started_utc              = $start
+    ended_utc                = $end
+    hook_summary             = $summary
+    meta                     = $metaPath
+    renew_count              = $renewCount
+    renew_stop               = $renewStop
+    renew_error              = $renewError
+    claim_task_id            = $ClaimTaskId
+    owner_session_id         = $OwnerSessionId
 } | ConvertTo-Json -Depth 8 -Compress
+if ($timedOut) {
+    throw "Qualification run timed out ($timeoutReason)"
+}
 if ($summary.Count -ne 1 -or $summary[0].refused -ne 0) {
     throw 'Hook refusal or missing summary: not SUT evidence'
 }
-if ($Phase -ceq 'RED') {
+if ($effectivePhase -ceq 'RED') {
     if ($code -ne 1 -or $stdout -notmatch '\d+ failed') { throw 'Expected RED missing' }
 } elseif ($code -ne 0) {
     throw 'Tests failed; not GREEN'

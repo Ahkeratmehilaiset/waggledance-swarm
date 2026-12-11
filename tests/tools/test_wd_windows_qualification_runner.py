@@ -51,7 +51,18 @@ public class FakeChild {
         if (q2 < 0) return "";
         return json.Substring(q1 + 1, q2 - q1 - 1);
     }
-    public static int Main() {
+    public static int Main(string[] args) {
+        string argsReport = Environment.GetEnvironmentVariable("WD_FAKE_ARGS_REPORT");
+        if (!string.IsNullOrEmpty(argsReport)) {
+            File.WriteAllText(argsReport, string.Join(" ", args));
+        }
+        if (Environment.GetEnvironmentVariable("WD_FAKE_IS_GRANDCHILD") == "1") {
+            int gSleep;
+            if (!int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_SLEEP_MS"), out gSleep) || gSleep <= 0)
+                gSleep = 60000;
+            Thread.Sleep(gSleep);
+            return 0;
+        }
         int boundMs;
         if (!int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_WAIT_BOUND_MS"), out boundMs) || boundMs <= 0)
             boundMs = 20000;
@@ -60,6 +71,63 @@ public class FakeChild {
         if (!string.IsNullOrEmpty(running)) {
             while ((DateTime.UtcNow - start).TotalMilliseconds < boundMs && !File.Exists(running))
                 Thread.Sleep(20);
+        }
+        string grandchildPath = Environment.GetEnvironmentVariable("WD_FAKE_SPAWN_GRANDCHILD_PID_PATH");
+        if (!string.IsNullOrEmpty(grandchildPath)) {
+            var psi = new System.Diagnostics.ProcessStartInfo();
+            psi.FileName = System.Reflection.Assembly.GetExecutingAssembly().Location;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.EnvironmentVariables["WD_FAKE_IS_GRANDCHILD"] = "1";
+            psi.EnvironmentVariables["WD_FAKE_SLEEP_MS"] = "60000";
+            var gc = System.Diagnostics.Process.Start(psi);
+            File.WriteAllText(grandchildPath, gc.Id.ToString());
+        }
+        string partial = Environment.GetEnvironmentVariable("WD_FAKE_PARTIAL_STDOUT");
+        if (!string.IsNullOrEmpty(partial)) {
+            Console.Write(partial);
+            Console.Out.Flush();
+            string emitted = Environment.GetEnvironmentVariable("WD_FAKE_EMITTED_PATH");
+            if (!string.IsNullOrEmpty(emitted)) File.WriteAllText(emitted, "1");
+        }
+        int progressCount;
+        int progressIntervalMs;
+        if (int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_PROGRESS_COUNT"), out progressCount) && progressCount > 0) {
+            if (!int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_PROGRESS_INTERVAL_MS"), out progressIntervalMs) || progressIntervalMs < 0)
+                progressIntervalMs = 500;
+            for (int p = 0; p < progressCount; p++) {
+                if (p > 0 && progressIntervalMs > 0) Thread.Sleep(progressIntervalMs);
+                Console.Write(".");
+                Console.Out.Flush();
+            }
+            Console.WriteLine();
+            Console.Out.Flush();
+        }
+        int chattyMs;
+        if (int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_CHATTY_MS"), out chattyMs) && chattyMs > 0) {
+            string chattyText = Environment.GetEnvironmentVariable("WD_FAKE_CHATTY_TEXT");
+            if (string.IsNullOrEmpty(chattyText)) chattyText = "still working";
+            bool toErr = Environment.GetEnvironmentVariable("WD_FAKE_CHATTY_STDERR") == "1";
+            DateTime chatEnd = DateTime.UtcNow.AddMilliseconds(chattyMs);
+            while (DateTime.UtcNow < chatEnd) {
+                if (toErr) {
+                    Console.Error.WriteLine(chattyText);
+                    Console.Error.Flush();
+                } else {
+                    Console.WriteLine(chattyText);
+                    Console.Out.Flush();
+                }
+                Thread.Sleep(150);
+            }
+        }
+        int cpuBurnMs;
+        if (int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_CPU_BURN_MS"), out cpuBurnMs) && cpuBurnMs > 0) {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            long acc = 0;
+            while (sw.ElapsedMilliseconds < cpuBurnMs) {
+                for (int i = 0; i < 50000; i++) { acc += (i * 31) ^ 7; }
+            }
+            if (acc == -1) Console.WriteLine(acc);
         }
         string signal = Environment.GetEnvironmentVariable("WD_FAKE_WAIT_SIGNAL");
         if (!string.IsNullOrEmpty(signal)) {
@@ -209,7 +277,7 @@ def _tuple(tmp: Path, exe: Path, *, test_paths: list[str] | None = None, python_
 def _run(shell: str, tmp: Path, root: Path, exe: Path, phase: str, *, token: str | None = TOKEN,
          session: str = SESSION, test_paths: list[str] | None = None, python_sha: str | None = None,
          extra_env: dict | None = None, interval: int = 1, bridge_bin: str | None = str(BIN),
-         inherit_bridge: bool = False) -> subprocess.CompletedProcess[str]:
+         inherit_bridge: bool = False, extra_args: list[str] | None = None) -> subprocess.CompletedProcess[str]:
     tuple_path = _tuple(tmp, exe, test_paths=test_paths, python_sha=python_sha)
     args = [
         "-File", str(RUNNER),
@@ -221,6 +289,8 @@ def _run(shell: str, tmp: Path, root: Path, exe: Path, phase: str, *, token: str
         "-RuntimeRoot", str(root),
         "-RenewIntervalSeconds", str(interval),
     ]
+    if extra_args:
+        args.extend(extra_args)
     pinned = dict(extra_env or {})
     if token:
         pinned["AGENT_BRIDGE_OWNER_TOKEN"] = token
@@ -596,3 +666,354 @@ def test_red_phase_spelling_keeps_the_red_guard(tmp_path: Path, shell: str, fake
     })
     assert missing.returncode != 0 and "Expected RED missing" in missing.stderr
     assert _load(tmp_path / "missing" / "SHORT.json")["phase"] == "RED"
+
+
+def _pid_alive(pid: int) -> bool:
+    check = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Command",
+         f"if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"],
+        capture_output=True, text=True, timeout=15,
+    )
+    return check.returncode == 0
+
+
+def _real_python() -> str:
+    candidates = []
+    where = subprocess.run(["where.exe", "python"], capture_output=True, text=True, timeout=15)
+    if where.returncode == 0:
+        candidates.extend(line.strip() for line in where.stdout.splitlines() if line.strip())
+    py_launcher = subprocess.run(["py", "-0p"], capture_output=True, text=True, timeout=15)
+    if py_launcher.returncode == 0:
+        for line in py_launcher.stdout.splitlines():
+            idx = line.find(":\\")
+            if idx > 0:
+                candidates.append(line[idx - 1:].strip())
+    for cand in candidates:
+        if "WindowsApps" not in cand and Path(cand).is_file():
+            return cand
+    return shutil.which("python") or ""
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_live_partial_line_stdout_is_visible_before_child_exits(tmp_path: Path, shell: str, fake_exe: Path) -> None:
+    root = tmp_path / "bridge"
+    _claim(root, lease=30)
+    run_dir = tmp_path / "run"
+    tuple_path = _tuple(run_dir, fake_exe)
+    emitted = run_dir / "emitted.signal"
+    release = run_dir / "release.signal"
+    env = _env({
+        "AGENT_BRIDGE_OWNER_TOKEN": TOKEN,
+        "WD_FAKE_PARTIAL_STDOUT": "...partial-live",
+        "WD_FAKE_EMITTED_PATH": str(emitted),
+        "WD_FAKE_WAIT_SIGNAL": str(release),
+        "WD_FAKE_WAIT_BOUND_MS": "20000",
+        "WD_FAKE_EXIT": "0",
+    })
+    proc = subprocess.Popen(
+        [shutil.which(shell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", str(RUNNER), "-Phase", "FULL", "-RunLabel", "SHORT",
+         "-TupleFile", str(tuple_path), "-ClaimTaskId", TASK,
+         "-OwnerSessionId", SESSION, "-RuntimeRoot", str(root),
+         "-BridgeBin", str(BIN), "-RenewIntervalSeconds", "5"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        import time
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline and not emitted.exists():
+            assert proc.poll() is None, proc.communicate()[1]
+            time.sleep(0.05)
+        assert emitted.exists()
+        stdout_log = run_dir / "SHORT.stdout.log"
+        live_seen = ""
+        poll_deadline = time.monotonic() + 5.0
+        while time.monotonic() < poll_deadline:
+            if stdout_log.exists():
+                live_seen = stdout_log.read_text(encoding="utf-8")
+                if live_seen == "...partial-live":
+                    break
+            time.sleep(0.05)
+        assert live_seen == "...partial-live", f"expected live partial line before exit, saw {live_seen!r}"
+        assert proc.poll() is None, "child should still be alive when partial line is observed"
+    finally:
+        release.write_text("go", encoding="utf-8")
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0, out + err
+    meta = _load(run_dir / "SHORT.json")
+    assert meta["timed_out"] is False and meta["stdout_bytes"] == len("...partial-live")
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_idle_timeout_distinguishes_blocked_hang_from_quiet_cpu_and_cleans_only_owned_tree(
+    tmp_path: Path, shell: str, fake_exe: Path
+) -> None:
+    root = tmp_path / "bridge"
+    _claim(root, lease=30)
+
+    # Start an unrelated bystander outside the runner's Job Object to prove owned-only cleanup.
+    bystander_env = _env({"WD_FAKE_IS_GRANDCHILD": "1", "WD_FAKE_SLEEP_MS": "60000"})
+    bystander = subprocess.Popen([str(fake_exe)], env=bystander_env)
+    try:
+        # 1. Blocked/hung silent child with a spawned grandchild -> idle_timeout + blocked_or_hung + owned tree dead.
+        gc_pid_file = tmp_path / "hung" / "grandchild.pid"
+        hung = _run(
+            shell, tmp_path / "hung", root, fake_exe, "FULL",
+            extra_args=["-IdleTimeoutSeconds", "2", "-PerTestTimeoutSeconds", "15"],
+            extra_env={
+                "WD_FAKE_PARTIAL_STDOUT": "before-hang",
+                "WD_FAKE_SPAWN_GRANDCHILD_PID_PATH": str(gc_pid_file),
+                "WD_FAKE_SLEEP_MS": "60000",
+                "WD_FAKE_EXIT": "0",
+            },
+        )
+        assert hung.returncode != 0
+        assert "timed out (idle_timeout)" in hung.stderr
+        hung_meta = _load(tmp_path / "hung" / "SHORT.json")
+        assert hung_meta["timed_out"] is True
+        assert hung_meta["timeout_reason"] == "idle_timeout"
+        assert hung_meta["idle_diagnostic"] == "blocked_or_hung"
+        assert hung_meta["exit_code"] != 0
+        assert hung_meta["tree_cleanup_completed"] is True
+        assert hung_meta["active_job_processes_before_cleanup"] >= 2
+        assert (tmp_path / "hung" / "SHORT.stdout.log").read_text(encoding="utf-8") == "before-hang"
+        gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+        assert not _pid_alive(gc_pid), f"owned grandchild {gc_pid} survived idle timeout cleanup"
+        assert bystander.poll() is None and _pid_alive(bystander.pid), "unrelated bystander was harmed"
+
+        # 2. Quiet CPU-bound silent child -> idle_timeout + quiet_cpu_bound diagnostic.
+        cpu = _run(
+            shell, tmp_path / "cpu", root, fake_exe, "FULL",
+            extra_args=["-IdleTimeoutSeconds", "2", "-PerTestTimeoutSeconds", "15"],
+            extra_env={
+                "WD_FAKE_PARTIAL_STDOUT": "before-cpu",
+                "WD_FAKE_CPU_BURN_MS": "15000",
+                "WD_FAKE_EXIT": "0",
+            },
+        )
+        assert cpu.returncode != 0
+        assert "timed out (idle_timeout)" in cpu.stderr
+        cpu_meta = _load(tmp_path / "cpu" / "SHORT.json")
+        assert cpu_meta["timed_out"] is True
+        assert cpu_meta["timeout_reason"] == "idle_timeout"
+        assert cpu_meta["idle_diagnostic"] == "quiet_cpu_bound"
+        assert cpu_meta["job_cpu_delta_since_last_output_ms"] >= 100
+        assert cpu_meta["tree_cleanup_completed"] is True
+        assert (tmp_path / "cpu" / "SHORT.stdout.log").read_text(encoding="utf-8") == "before-cpu"
+        assert bystander.poll() is None and _pid_alive(bystander.pid), "unrelated bystander was harmed"
+    finally:
+        bystander.terminate()
+        try:
+            bystander.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            bystander.kill()
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_per_test_timeout_fires_despite_continuous_output_and_resets_on_real_test_progress(
+    tmp_path: Path, shell: str, fake_exe: Path
+) -> None:
+    root = tmp_path / "bridge"
+    _claim(root, lease=30)
+
+    # 1. Chatty stdout ("still working" starts with 's' -> must NOT falsely reset per-test timer!).
+    gc_pid_file = tmp_path / "chatty" / "grandchild.pid"
+    chatty = _run(
+        shell, tmp_path / "chatty", root, fake_exe, "FULL",
+        extra_args=["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2"],
+        extra_env={
+            "WD_FAKE_SPAWN_GRANDCHILD_PID_PATH": str(gc_pid_file),
+            "WD_FAKE_CHATTY_MS": "15000",
+            "WD_FAKE_CHATTY_TEXT": "still working without completing",
+            "WD_FAKE_EXIT": "0",
+        },
+    )
+    assert chatty.returncode != 0
+    assert "timed out (per_test_timeout)" in chatty.stderr
+    chatty_meta = _load(tmp_path / "chatty" / "SHORT.json")
+    assert chatty_meta["timed_out"] is True
+    assert chatty_meta["timeout_reason"] == "per_test_timeout"
+    assert chatty_meta["exit_code"] != 0
+    assert chatty_meta["tree_cleanup_completed"] is True
+    chatty_log = (tmp_path / "chatty" / "SHORT.stdout.log").read_text(encoding="utf-8")
+    assert "still working without completing" in chatty_log
+    gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+    assert not _pid_alive(gc_pid), f"owned grandchild {gc_pid} survived per-test timeout cleanup"
+
+    # 2. Chatty stderr must ALSO hit per_test_timeout (stderr resets idle, never test progress).
+    chatty_err = _run(
+        shell, tmp_path / "chatty-err", root, fake_exe, "FULL",
+        extra_args=["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2"],
+        extra_env={
+            "WD_FAKE_CHATTY_MS": "15000",
+            "WD_FAKE_CHATTY_TEXT": "stderr heartbeat",
+            "WD_FAKE_CHATTY_STDERR": "1",
+            "WD_FAKE_EXIT": "0",
+        },
+    )
+    assert chatty_err.returncode != 0
+    assert "timed out (per_test_timeout)" in chatty_err.stderr
+    chatty_err_meta = _load(tmp_path / "chatty-err" / "SHORT.json")
+    assert chatty_err_meta["timed_out"] is True and chatty_err_meta["timeout_reason"] == "per_test_timeout"
+    assert "stderr heartbeat" in (tmp_path / "chatty-err" / "SHORT.stderr.log").read_text(encoding="utf-8")
+
+    # 3. Healthy multi-test run emitting '.' every 0.65s for 3.25s (> 2s idle & per-test timeouts) passes GREEN!
+    healthy = _run(
+        shell, tmp_path / "healthy", root, fake_exe, "FULL",
+        extra_args=["-IdleTimeoutSeconds", "2", "-PerTestTimeoutSeconds", "2"],
+        extra_env={
+            "WD_FAKE_PROGRESS_COUNT": "6",
+            "WD_FAKE_PROGRESS_INTERVAL_MS": "650",
+            "WD_FAKE_EXIT": "0",
+        },
+    )
+    assert healthy.returncode == 0, healthy.stdout + healthy.stderr
+    healthy_meta = _load(tmp_path / "healthy" / "SHORT.json")
+    assert healthy_meta["timed_out"] is False and healthy_meta["exit_code"] == 0
+    assert "......" in (tmp_path / "healthy" / "SHORT.stdout.log").read_text(encoding="utf-8")
+
+
+def _build_selector_repo(base: Path) -> Path:
+    repo = base / "repo"
+    (repo / "tools").mkdir(parents=True)
+    (repo / "tests" / "tools").mkdir(parents=True)
+    shutil.copyfile(REPO / "tools" / "select_affected_tests.py", repo / "tools" / "select_affected_tests.py")
+    _write(repo / "tools" / "mod_a.py", "VALUE = 1\n")
+    _write(repo / "tests" / "tools" / "test_mod_a.py", "from tools import mod_a\ndef test_a(): assert mod_a.VALUE == 1\n")
+    for idx in range(1, 7):
+        _write(repo / "tests" / "tools" / f"test_narrow_{idx}.py", f"def test_{idx}(): assert True\n")
+    _write(repo / "tests" / "conftest.py", "# broad impact\n")
+    _write(repo / "pin.txt", "pin\n")
+    _write(repo / "hook.py", "hook\n")
+    return repo
+
+
+def _run_tiered(
+    shell: str, run_dir: Path, repo: Path, root: Path, exe: Path, phase: str,
+    extra_args: list[str], *, selector_py: str, test_paths: list[str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "audit").mkdir()
+    args_report = run_dir / "child-args.txt"
+    tuple_path = run_dir / "TUPLE.json"
+    tuple_path.write_text(json.dumps({
+        "repo": str(repo),
+        "head": "fixture",
+        "python": str(exe),
+        "python_sha256": _sha256(exe.read_bytes()),
+        "material_files": ["pin.txt"],
+        "expected_hashes": {"pin.txt": _sha256((repo / "pin.txt").read_bytes())},
+        "hook_path": str(repo / "hook.py"),
+        "hook_sha256": _sha256((repo / "hook.py").read_bytes()),
+        "hook_audit": str(run_dir / "audit"),
+        "test_paths": test_paths or ["tests"],
+        "basetemp": str(run_dir / "basetemp"),
+        "pythonpath": str(repo),
+        "pytest_addopts": "-p no:cacheprovider",
+    }), encoding="utf-8")
+    args = [
+        "-File", str(RUNNER),
+        "-Phase", phase,
+        "-RunLabel", "SHORT",
+        "-TupleFile", str(tuple_path),
+        "-ClaimTaskId", TASK,
+        "-OwnerSessionId", SESSION,
+        "-RuntimeRoot", str(root),
+        "-BridgeBin", str(BIN),
+        "-RenewIntervalSeconds", "5",
+        "-SelectorPython", selector_py,
+        *extra_args,
+    ]
+    res = _ps(shell, args, _env({
+        "AGENT_BRIDGE_OWNER_TOKEN": TOKEN,
+        "WD_FAKE_ARGS_REPORT": str(args_report),
+        "WD_FAKE_EXIT": "0",
+        "WD_FAKE_STDOUT": "tiered-ok",
+    }), timeout=90)
+    return res, args_report
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_two_tier_selector_narrows_1_to_5_files_and_escalates_broad_count_or_explicit_batch(
+    tmp_path: Path, shell: str, fake_exe: Path
+) -> None:
+    sel_py = _real_python()
+    assert sel_py, "real python executable required for selector test"
+    root = tmp_path / "bridge"
+    _claim(root, lease=30)
+    repo = _build_selector_repo(tmp_path)
+
+    # 1. Narrow 1-file change -> FOCUSED targeting only the selected affected test.
+    narrow, narrow_args = _run_tiered(
+        shell, tmp_path / "narrow", repo, root, fake_exe, "FOCUSED",
+        ["-ChangedFiles", "tools/mod_a.py"], selector_py=sel_py,
+    )
+    assert narrow.returncode == 0, narrow.stdout + narrow.stderr
+    narrow_meta = _load(tmp_path / "narrow" / "SHORT.json")
+    assert narrow_meta["requested_phase"] == "FOCUSED"
+    assert narrow_meta["phase"] == "FOCUSED"
+    assert narrow_meta["test_paths"] == ["tests/tools/test_mod_a.py"]
+    assert narrow_meta["tier_decision"]["mode"] == "focused"
+    assert narrow_meta["tier_decision"]["selector_invoked"] is True
+    assert narrow_meta["tier_decision"]["selector_full_suite"] is False
+    assert "test_mod_a.py" in narrow_args.read_text(encoding="utf-8")
+
+    # 2. Broad-impact file (conftest.py) -> fail-closed escalation to FULL.
+    broad, broad_args = _run_tiered(
+        shell, tmp_path / "broad", repo, root, fake_exe, "FOCUSED",
+        ["-ChangedFiles", "tests/conftest.py"], selector_py=sel_py,
+    )
+    assert broad.returncode == 0, broad.stdout + broad.stderr
+    broad_meta = _load(tmp_path / "broad" / "SHORT.json")
+    assert broad_meta["requested_phase"] == "FOCUSED"
+    assert broad_meta["phase"] == "FULL"
+    assert broad_meta["test_paths"] == ["tests"]
+    assert broad_meta["tier_decision"]["mode"] == "escalated_full"
+    assert "broad-impact" in broad_meta["tier_decision"]["escalation_reason"]
+    assert str(repo / "tests") in broad_args.read_text(encoding="utf-8")
+
+    # 3. >5 changed files (6 narrow test files) -> escalates to FULL without under-running.
+    six_files = [f"tests/tools/test_narrow_{i}.py" for i in range(1, 7)]
+    six_run, _ = _run_tiered(
+        shell, tmp_path / "six-real", repo, root, fake_exe, "FOCUSED",
+        ["-ChangedFiles", ",".join(six_files)], selector_py=sel_py,
+    )
+    assert six_run.returncode == 0, six_run.stdout + six_run.stderr
+    six_meta = _load(tmp_path / "six-real" / "SHORT.json")
+    assert six_meta["phase"] == "FULL"
+    assert six_meta["test_paths"] == ["tests"]
+    assert six_meta["tier_decision"]["mode"] == "escalated_full"
+    assert "changed_file_count_exceeded" in six_meta["tier_decision"]["escalation_reason"]
+
+    # 4. Explicit batch -> escalates even a single narrow file to FULL.
+    batch, _ = _run_tiered(
+        shell, tmp_path / "batch", repo, root, fake_exe, "FOCUSED",
+        ["-ChangedFiles", "tools/mod_a.py", "-ExplicitBatch"], selector_py=sel_py,
+    )
+    assert batch.returncode == 0, batch.stdout + batch.stderr
+    batch_meta = _load(tmp_path / "batch" / "SHORT.json")
+    assert batch_meta["phase"] == "FULL"
+    assert batch_meta["test_paths"] == ["tests"]
+    assert batch_meta["tier_decision"]["explicit_batch"] is True
+    assert batch_meta["tier_decision"]["escalation_reason"] == "explicit_batch"
+
+    # 5. Legacy FOCUSED caller without selector flags preserves tuple test_paths verbatim.
+    legacy, legacy_args = _run_tiered(
+        shell, tmp_path / "legacy", repo, root, fake_exe, "FOCUSED",
+        [], selector_py=sel_py, test_paths=["tests/tools/test_mod_a.py"],
+    )
+    assert legacy.returncode == 0, legacy.stdout + legacy.stderr
+    legacy_meta = _load(tmp_path / "legacy" / "SHORT.json")
+    assert legacy_meta["phase"] == "FOCUSED"
+    assert legacy_meta["test_paths"] == ["tests/tools/test_mod_a.py"]
+    assert legacy_meta["tier_decision"]["mode"] == "focused_explicit_paths"
+    assert legacy_meta["tier_decision"]["selector_invoked"] is False
+    assert "test_mod_a.py" in legacy_args.read_text(encoding="utf-8")
+
+    # 6. Unsafe -ChangedFromGit flag injection fails closed before child starts.
+    bad_ref, _ = _run_tiered(
+        shell, tmp_path / "bad-ref", repo, root, fake_exe, "FOCUSED",
+        ["-ChangedFromGit", "--output=evil"], selector_py=sel_py,
+    )
+    assert bad_ref.returncode != 0 and "Invalid -ChangedFromGit ref" in bad_ref.stderr
+    assert not (tmp_path / "bad-ref" / "SHORT.running.json").exists()

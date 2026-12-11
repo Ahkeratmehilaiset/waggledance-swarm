@@ -195,3 +195,136 @@ def test_retrieve_counts_distinct_hits_across_local_and_neighbor_cells() -> None
     assert trace.answered_by_layer == "llm"
     assert trace.local_candidates == 0
     assert trace.neighbor_candidates == 0
+
+
+class _RecordingStore:
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+
+    async def query(self, *, text: str, n_results: int, collection: str):
+        self.queries.append(text)
+        return []
+
+
+class _OverlapRegistry:
+    def __init__(self, cells: dict[str, list]) -> None:
+        self.cells = cells
+        self.searched: list[tuple[str, int]] = []
+
+    def get_existing(self, name: str):
+        cell = name[len("cell_") :]
+        rows = list(self.cells.get(cell, []))
+
+        def search(vector, k, cell=cell, rows=rows):
+            self.searched.append((cell, k))
+            if not vector or k <= 0:
+                return []
+            return list(rows[:k])
+
+        return SimpleNamespace(count=len(rows), search=search)
+
+    def get_or_create(self, name: str):
+        raise AssertionError(f"unexpected write-path create for {name}")
+
+    def stats(self) -> dict:
+        return {}
+
+
+def test_neighbor_cell_returns_the_document_behind_a_leading_duplicate() -> None:
+    cells = {
+        "core": [_fixture_hit("A", "Bee", 0.91)],
+        "neighbor": [
+            _fixture_hit("A", "Bee", 0.95),
+            _fixture_hit("B", "Honey", 0.87),
+        ],
+    }
+
+    class Topology:
+        def assign_cell(self, intent: str, query: str):
+            return SimpleNamespace(
+                cell_id="core",
+                neighbors_ring1=["neighbor"],
+                neighbors_ring2=[],
+            )
+
+        def stats(self) -> dict:
+            return {}
+
+    for query in ("Mitä pesästä tiedetään?", "What do we know about the hive?"):
+        registry = _OverlapRegistry(cells)
+        store = _RecordingStore()
+        service = HybridRetrievalService(
+            faiss_registry=registry,
+            topology=Topology(),
+            vector_store=store,
+            embed_fn=lambda _query: [1.0],
+            enabled=True,
+        )
+
+        trace = asyncio.run(service.retrieve(query, k=2))
+
+        assert registry.searched == [("core", 2), ("neighbor", 2)]
+        assert [hit.doc_id for hit in trace.hits] == ["A", "B"]
+        assert [hit.score for hit in trace.hits] == [0.95, 0.87]
+        assert trace.hits[0].source_layer == "neighbor_faiss"
+        assert trace.answered_by_layer == "neighbor_faiss"
+        assert store.queries == []
+        assert trace.global_hit is False
+
+    unknown_registry = _OverlapRegistry(cells)
+    unknown_store = _RecordingStore()
+    unknown = HybridRetrievalService(
+        faiss_registry=unknown_registry,
+        topology=Topology(),
+        vector_store=unknown_store,
+        embed_fn=lambda query: [] if query == "unknown" else [1.0],
+        enabled=True,
+    )
+
+    trace = asyncio.run(unknown.retrieve("unknown", k=2))
+
+    assert trace.hits == []
+    assert trace.llm_fallback is True
+    assert unknown_store.queries == ["unknown"]
+
+
+def test_ring2_also_fetches_k_candidates_from_each_cell() -> None:
+    cells = {
+        "core": [_fixture_hit("A", "Bee", 0.91)],
+        "near": [_fixture_hit("A", "Bee", 0.90)],
+        "far": [
+            _fixture_hit("A", "Bee", 0.89),
+            _fixture_hit("B", "Honey", 0.86),
+        ],
+    }
+
+    class Topology:
+        def assign_cell(self, intent: str, query: str):
+            return SimpleNamespace(
+                cell_id="core",
+                neighbors_ring1=["near"],
+                neighbors_ring2=["far"],
+            )
+
+        def stats(self) -> dict:
+            return {}
+
+    registry = _OverlapRegistry(cells)
+    store = _RecordingStore()
+    service = HybridRetrievalService(
+        faiss_registry=registry,
+        topology=Topology(),
+        vector_store=store,
+        embed_fn=lambda _query: [1.0],
+        enabled=True,
+        ring2_enabled=True,
+    )
+
+    trace = asyncio.run(service.retrieve("What do we know about the hive?", k=2))
+
+    assert registry.searched == [("core", 2), ("near", 2), ("far", 2)]
+    assert [hit.doc_id for hit in trace.hits] == ["A", "B"]
+    assert [hit.score for hit in trace.hits] == [0.91, 0.86]
+    assert trace.route_source == "cell:core+ring2"
+    assert trace.neighbor_hops_used == 2
+    assert store.queries == []

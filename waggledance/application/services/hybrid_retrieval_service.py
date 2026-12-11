@@ -257,18 +257,22 @@ class HybridRetrievalService:
             trace.total_ms = (time.perf_counter() - t0) * 1000
             return trace
 
-        # 2. Ring-1 neighbor cells. Budget is distinct documents, so a
-        # duplicate of a local hit does not consume k or skip the next cell.
+        # 2. Ring-1 neighbor cells. Ask each cell for k candidates. A
+        # shortfall-sized search would keep only a leading duplicate and
+        # hide the next document in that same cell. Distinct ids still
+        # decide when this ring is full, and min(k, 3) high-score ids
+        # still stop the walk.
         t_neighbor = time.perf_counter()
-        remaining = k - self._distinct_count(trace.hits)
         for neighbor_id in assignment.neighbors_ring1:
-            n_hits = self._search_faiss_cell(neighbor_id, query_vec, remaining, "neighbor_faiss")
+            if (
+                self._distinct_count(trace.hits) >= k
+                or self._sufficient(trace.hits, k)
+            ):
+                break
+            n_hits = self._search_faiss_cell(neighbor_id, query_vec, k, "neighbor_faiss")
             if n_hits:
                 trace.hits.extend(n_hits)
                 trace.neighbor_hit = True
-                remaining = k - self._distinct_count(trace.hits)
-                if remaining <= 0:
-                    break
         trace.neighbor_faiss_ms = (time.perf_counter() - t_neighbor) * 1000
         trace.neighbor_candidates = len(trace.hits) - trace.local_candidates
 
@@ -285,15 +289,16 @@ class HybridRetrievalService:
 
         # 3. Ring-2 (optional)
         if self._ring2_enabled and assignment.neighbors_ring2:
-            remaining = k - self._distinct_count(trace.hits)
             for nn_id in assignment.neighbors_ring2:
-                n_hits = self._search_faiss_cell(nn_id, query_vec, remaining, "neighbor_faiss")
+                if (
+                    self._distinct_count(trace.hits) >= k
+                    or self._sufficient(trace.hits, k)
+                ):
+                    break
+                n_hits = self._search_faiss_cell(nn_id, query_vec, k, "neighbor_faiss")
                 if n_hits:
                     trace.hits.extend(n_hits)
                     trace.neighbor_hit = True
-                    remaining = k - self._distinct_count(trace.hits)
-                    if remaining <= 0:
-                        break
             if trace.neighbor_hops_used < 2 and trace.neighbor_hit:
                 trace.neighbor_hops_used = 2
 

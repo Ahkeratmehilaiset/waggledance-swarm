@@ -35,6 +35,30 @@ APPLY = '[2026-09-30T10:00:00Z] [APPLY] host=x; age :: RELAUNCHED watcher:fable-
 VERIFY = '[2026-09-30T10:00:09Z] [dry-run] host=x; age :: HOLD verified WD-BridgeMergeDriver disabled/not-running (hold)'
 
 
+# --- private pwsh startup cache (pytest-xdist race, xdist2 run 48166915722 on c2abac7a) -------------------
+# On Linux every pwsh keeps its JIT startup profile (StartupProfileData-NonInteractive) in ONE file under
+# $XDG_CACHE_HOME/powershell (default ~/.cache/powershell), shared by all pwsh processes of the user. With two
+# workers, pwsh started by another worker could read that file while it was being rewritten and abort at startup
+# ("FileLoadException: The given assembly name was invalid", exit -6): one test of this file failed that way.
+# Each test here gives its own pwsh processes an empty private cache folder, so they neither read nor write the
+# shared file. Windows pwsh takes the folder from the LocalAppData known folder, not from this variable, so there
+# the setting has no effect (no such failure was seen on Windows).
+@pytest.fixture(autouse=True)
+def _private_pwsh_cache(tmp_path_factory, monkeypatch):
+    cache = tmp_path_factory.mktemp("pwsh-cache")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    return cache
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS, ids=lambda p: Path(p).stem)
+def test_pwsh_inherits_the_private_startup_cache(ps, _private_pwsh_cache, tmp_path_factory):
+    """The behaviour this file controls: each child pwsh inherits an existing test-owned cache folder (an empty
+    shell list collects no case here, so nothing passes vacuously)."""
+    out = _run_powershell("[Console]::Out.Write($env:XDG_CACHE_HOME)", executable=ps)
+    assert out.stdout == str(_private_pwsh_cache)
+    assert _private_pwsh_cache.is_dir() and tmp_path_factory.getbasetemp() in _private_pwsh_cache.parents
+
+
 def observation(**changes):
     return '@{' + ';'.join(f'{key}={value}' for key, value in dict(BASE, **changes).items()) + '}'
 

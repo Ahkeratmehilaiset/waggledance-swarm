@@ -702,6 +702,24 @@ def _real_python() -> str:
     return shutil.which("python") or ""
 
 
+def _real_python_with_pytest() -> str:
+    candidates = []
+    first = _real_python()
+    if first:
+        candidates.append(first)
+    for extra in (
+        Path(r"C:\Python\project2-master\.venv\Scripts\python.exe"),
+        Path(r"C:\Python\project2\.venv\Scripts\python.exe"),
+    ):
+        if extra.is_file() and str(extra) not in candidates:
+            candidates.append(str(extra))
+    for cand in candidates:
+        probe = subprocess.run([cand, "-c", "import pytest"], capture_output=True, text=True, timeout=15)
+        if probe.returncode == 0:
+            return cand
+    return ""
+
+
 @pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
 def test_live_partial_line_stdout_is_visible_before_child_exits(tmp_path: Path, shell: str, fake_exe: Path) -> None:
     root = tmp_path / "bridge"
@@ -838,13 +856,34 @@ def test_idle_timeout_distinguishes_blocked_hang_from_quiet_cpu_and_cleans_only_
 
 
 @pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
-def test_per_test_timeout_fires_despite_continuous_output_and_resets_on_real_test_progress(
+def test_stdout_dots_and_words_cannot_defeat_per_test_timeout_without_lifecycle(
     tmp_path: Path, shell: str, fake_exe: Path
 ) -> None:
     root = tmp_path / "bridge"
     _claim(root, lease=30)
 
-    # 1. Chatty stdout ("still working" starts with 's' -> must NOT falsely reset per-test timer!).
+    # 1. Exact Lead 5.8s repro: single child emitting "." every 0.65s under 2s per-test limit
+    #    MUST time out nonzero (stdout patterns never reset per-test timing!).
+    dots = _run(
+        shell, tmp_path / "dots", root, fake_exe, "FULL",
+        extra_args=["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2"],
+        extra_env={
+            "WD_FAKE_PROGRESS_COUNT": "10",
+            "WD_FAKE_PROGRESS_INTERVAL_MS": "650",
+            "WD_FAKE_EXIT": "0",
+        },
+    )
+    assert dots.returncode != 0
+    assert "timed out (per_test_timeout)" in dots.stderr
+    dots_meta = _load(tmp_path / "dots" / "SHORT.json")
+    assert dots_meta["timed_out"] is True
+    assert dots_meta["timeout_reason"] == "per_test_timeout"
+    assert dots_meta["lifecycle_seen"] is False
+    assert dots_meta["exit_code"] != 0
+    assert dots_meta["tree_cleanup_completed"] is True
+    assert "." in (tmp_path / "dots" / "SHORT.stdout.log").read_text(encoding="utf-8")
+
+    # 2. Chatty stdout words + spawned grandchild -> per_test_timeout + owned grandchild dead.
     gc_pid_file = tmp_path / "chatty" / "grandchild.pid"
     chatty = _run(
         shell, tmp_path / "chatty", root, fake_exe, "FULL",
@@ -868,7 +907,7 @@ def test_per_test_timeout_fires_despite_continuous_output_and_resets_on_real_tes
     gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
     assert not _pid_alive(gc_pid), f"owned grandchild {gc_pid} survived per-test timeout cleanup"
 
-    # 2. Chatty stderr must ALSO hit per_test_timeout (stderr resets idle, never test progress).
+    # 3. Chatty stderr -> per_test_timeout (stderr resets idle, never test lifecycle).
     chatty_err = _run(
         shell, tmp_path / "chatty-err", root, fake_exe, "FULL",
         extra_args=["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2"],
@@ -885,35 +924,177 @@ def test_per_test_timeout_fires_despite_continuous_output_and_resets_on_real_tes
     assert chatty_err_meta["timed_out"] is True and chatty_err_meta["timeout_reason"] == "per_test_timeout"
     assert "stderr heartbeat" in (tmp_path / "chatty-err" / "SHORT.stderr.log").read_text(encoding="utf-8")
 
-    # 3. Healthy multi-test run emitting '.' every 0.65s for 3.25s (> 2s idle & per-test timeouts) passes GREEN!
-    healthy = _run(
-        shell, tmp_path / "healthy", root, fake_exe, "FULL",
-        extra_args=["-IdleTimeoutSeconds", "2", "-PerTestTimeoutSeconds", "2"],
-        extra_env={
-            "WD_FAKE_PROGRESS_COUNT": "6",
-            "WD_FAKE_PROGRESS_INTERVAL_MS": "650",
-            "WD_FAKE_EXIT": "0",
-        },
-    )
-    assert healthy.returncode == 0, healthy.stdout + healthy.stderr
-    healthy_meta = _load(tmp_path / "healthy" / "SHORT.json")
-    assert healthy_meta["timed_out"] is False and healthy_meta["exit_code"] == 0
-    assert "......" in (tmp_path / "healthy" / "SHORT.stdout.log").read_text(encoding="utf-8")
 
-    # 4. Verbose (-v) pytest outcome lines also reset per-test timer without false per_test_timeout.
-    healthy_v = _run(
-        shell, tmp_path / "healthy-v", root, fake_exe, "FULL",
-        extra_args=["-IdleTimeoutSeconds", "2", "-PerTestTimeoutSeconds", "2"],
-        extra_env={
-            "WD_FAKE_PROGRESS_COUNT": "6",
-            "WD_FAKE_PROGRESS_INTERVAL_MS": "650",
-            "WD_FAKE_PROGRESS_VERBOSE": "1",
-            "WD_FAKE_EXIT": "0",
-        },
+def _run_real_pytest(
+    shell: str, run_dir: Path, repo: Path, root: Path, py_exe: Path,
+    test_paths: list[str], extra_args: list[str], *, extra_addopts: str = "",
+) -> subprocess.CompletedProcess[str]:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "audit").mkdir()
+    hook_plugin = repo / "hook_plugin_d15.py"
+    if not hook_plugin.exists():
+        _write(hook_plugin, "\n".join([
+            "import os",
+            "def pytest_sessionfinish(session, exitstatus):",
+            "    p = os.environ.get('WD_D15_HOOK_REPORT')",
+            "    if p:",
+            "        open(p, 'w', encoding='utf-8').write('{\"kind\":\"summary\",\"refused\":0}\\n')",
+            "",
+        ]))
+    pin = repo / "pin.txt"
+    if not pin.exists():
+        _write(pin, "pin\n")
+    addopts = "-p no:cacheprovider -p hook_plugin_d15"
+    if extra_addopts:
+        addopts = addopts + " " + extra_addopts
+    tuple_path = run_dir / "TUPLE.json"
+    tuple_path.write_text(json.dumps({
+        "repo": str(repo),
+        "head": "real-pytest-fixture",
+        "python": str(py_exe),
+        "python_sha256": _sha256(py_exe.read_bytes()),
+        "material_files": ["pin.txt"],
+        "expected_hashes": {"pin.txt": _sha256(pin.read_bytes())},
+        "hook_path": str(hook_plugin),
+        "hook_sha256": _sha256(hook_plugin.read_bytes()),
+        "hook_audit": str(run_dir / "audit"),
+        "test_paths": test_paths,
+        "basetemp": str(run_dir / "basetemp"),
+        "pythonpath": str(repo),
+        "pytest_addopts": addopts,
+    }), encoding="utf-8")
+    args = [
+        "-File", str(RUNNER),
+        "-Phase", "FOCUSED",
+        "-RunLabel", "SHORT",
+        "-TupleFile", str(tuple_path),
+        "-ClaimTaskId", TASK,
+        "-OwnerSessionId", SESSION,
+        "-RuntimeRoot", str(root),
+        "-BridgeBin", str(BIN),
+        "-RenewIntervalSeconds", "5",
+        *extra_args,
+    ]
+    return _ps(shell, args, _env({"AGENT_BRIDGE_OWNER_TOKEN": TOKEN}), timeout=90)
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_real_pytest_lifecycle_bounds_stuck_chatty_item_passes_two_items_and_distinguishes_collection(
+    tmp_path: Path, shell: str
+) -> None:
+    py_path = _real_python_with_pytest()
+    assert py_path, "real non-WindowsApps Python with pytest is required"
+    py_exe = Path(py_path)
+    root = tmp_path / "bridge"
+    _claim(root, lease=30)
+
+    repo = tmp_path / "pytest-repo"
+    (repo / "tests").mkdir(parents=True)
+
+    # 1. Single chatty/stuck real pytest item printing "." continuously to raw stdout + spawning grandchild ->
+    #    MUST hit per_test_timeout with exact nodeid and clean up owned grandchild!
+    gc_pid_file = tmp_path / "real-stuck-gc.pid"
+    _write(repo / "tests" / "test_stuck.py", "\n".join([
+        "import subprocess, sys, time",
+        "def test_single_chatty_dots_item(capsys):",
+        f"    gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])",
+        f"    open({str(gc_pid_file)!r}, 'w', encoding='utf-8').write(str(gc.pid))",
+        "    end = time.monotonic() + 15.0",
+        "    with capsys.disabled():",
+        "        while time.monotonic() < end:",
+        "            sys.stdout.write('.')",
+        "            sys.stdout.flush()",
+        "            time.sleep(0.2)",
+        "",
+    ]))
+    stuck = _run_real_pytest(
+        shell, tmp_path / "real-stuck", repo, root, py_exe,
+        ["tests/test_stuck.py"],
+        ["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2", "-CollectionTimeoutSeconds", "15"],
     )
-    assert healthy_v.returncode == 0, healthy_v.stdout + healthy_v.stderr
-    healthy_v_meta = _load(tmp_path / "healthy-v" / "SHORT.json")
-    assert healthy_v_meta["timed_out"] is False and healthy_v_meta["exit_code"] == 0
+    assert stuck.returncode != 0
+    assert "timed out (per_test_timeout)" in stuck.stderr
+    stuck_meta = _load(tmp_path / "real-stuck" / "SHORT.json")
+    assert stuck_meta["timed_out"] is True
+    assert stuck_meta["timeout_reason"] == "per_test_timeout"
+    assert stuck_meta["lifecycle_seen"] is True
+    assert stuck_meta["lifecycle_state"] == "item_running"
+    assert stuck_meta["timed_out_nodeid"] == "tests/test_stuck.py::test_single_chatty_dots_item"
+    assert stuck_meta["tree_cleanup_completed"] is True
+    assert "." in (tmp_path / "real-stuck" / "SHORT.stdout.log").read_text(encoding="utf-8")
+    gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+    assert not _pid_alive(gc_pid), f"real pytest grandchild {gc_pid} survived per_test_timeout"
+
+    # 2. Two separate passing items (2.0s + 2.0s = 4.0s total > 3s per-test limit) -> PASSES GREEN!
+    _write(repo / "tests" / "test_two_items.py", "\n".join([
+        "import time",
+        "def test_item_one():",
+        "    time.sleep(1.8)",
+        "def test_item_two():",
+        "    time.sleep(1.8)",
+        "",
+    ]))
+    two_items = _run_real_pytest(
+        shell, tmp_path / "real-two", repo, root, py_exe,
+        ["tests/test_two_items.py"],
+        ["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "3", "-CollectionTimeoutSeconds", "15"],
+    )
+    assert two_items.returncode == 0, two_items.stdout + two_items.stderr
+    two_meta = _load(tmp_path / "real-two" / "SHORT.json")
+    assert two_meta["timed_out"] is False
+    assert two_meta["exit_code"] == 0
+    assert two_meta["lifecycle_seen"] is True
+    assert two_meta["collected_items"] == 2
+    assert two_meta["completed_items"] == 2
+
+    # 3a. Slow collection (2.6s) + fast test (0.1s) under short PerTestTimeoutSeconds=2 but CollectionTimeoutSeconds=15 ->
+    #     distinguished as collection phase and PASSES GREEN!
+    _write(repo / "tests" / "test_slow_collect.py", "\n".join([
+        "import time",
+        "time.sleep(2.6)",
+        "def test_fast_after_collect():",
+        "    time.sleep(0.1)",
+        "",
+    ]))
+    slow_col = _run_real_pytest(
+        shell, tmp_path / "real-slow-collect", repo, root, py_exe,
+        ["tests/test_slow_collect.py"],
+        ["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2", "-CollectionTimeoutSeconds", "15"],
+    )
+    assert slow_col.returncode == 0, slow_col.stdout + slow_col.stderr
+    slow_col_meta = _load(tmp_path / "real-slow-collect" / "SHORT.json")
+    assert slow_col_meta["timed_out"] is False
+    assert slow_col_meta["lifecycle_seen"] is True
+    assert slow_col_meta["collected_items"] == 1
+    assert slow_col_meta["completed_items"] == 1
+    assert slow_col_meta["collection_duration_seconds"] >= 2.0
+
+    # 3b. Hung collection printing output continuously under CollectionTimeoutSeconds=2 ->
+    #     fires distinct collection_timeout (NOT idle_timeout, NOT per_test_timeout)!
+    _write(repo / "tests" / "test_hung_collect.py", "\n".join([
+        "import sys, time",
+        "for _ in range(50):",
+        "    sys.__stdout__.write('collecting\\n')",
+        "    sys.__stdout__.flush()",
+        "    time.sleep(0.2)",
+        "def test_never_reached():",
+        "    assert True",
+        "",
+    ]))
+    hung_col = _run_real_pytest(
+        shell, tmp_path / "real-hung-collect", repo, root, py_exe,
+        ["tests/test_hung_collect.py"],
+        ["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "15", "-CollectionTimeoutSeconds", "2"],
+        extra_addopts="-s",
+    )
+    assert hung_col.returncode != 0
+    assert "timed out (collection_timeout)" in hung_col.stderr
+    hung_col_meta = _load(tmp_path / "real-hung-collect" / "SHORT.json")
+    assert hung_col_meta["timed_out"] is True
+    assert hung_col_meta["timeout_reason"] == "collection_timeout"
+    assert hung_col_meta["lifecycle_state"] == "collecting"
+    assert hung_col_meta["tree_cleanup_completed"] is True
+    assert "collecting" in (tmp_path / "real-hung-collect" / "SHORT.stdout.log").read_text(encoding="utf-8")
 
 
 def _build_selector_repo(base: Path) -> Path:

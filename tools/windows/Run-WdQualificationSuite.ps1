@@ -71,6 +71,7 @@ param(
     [ValidateRange(1, 60)] [int] $RenewIntervalSeconds = 30,
     [ValidateRange(1, 86400)] [int] $IdleTimeoutSeconds = 180,
     [ValidateRange(1, 86400)] [int] $PerTestTimeoutSeconds = 300,
+    [ValidateRange(1, 86400)] [int] $CollectionTimeoutSeconds = 300,
     [string[]] $ChangedFiles = @(),
     [string] $ChangedFromGit = '',
     [switch] $ExplicitBatch,
@@ -80,6 +81,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+$hasExplicitCollectionTimeout = $PSBoundParameters.ContainsKey('CollectionTimeoutSeconds')
 
 function Get-WdSha256Hex {
     param([Parameter(Mandatory)] [string] $LiteralPath)
@@ -113,23 +115,13 @@ using System.Threading;
 public sealed class WdQualPipePump : IDisposable {
     private readonly IntPtr _pipeReadHandle;
     private readonly FileStream _logStream;
-    private readonly bool _trackTestProgress;
     private readonly Thread _thread;
     private readonly object _stateLock = new object();
 
     private long _lastOutputTicks;
-    private long _lastTestProgressTicks;
     private long _totalBytes;
     private int _disposed;
     private string _pumpError = "";
-
-    private int _linePos;
-    private bool _lineIsProgress = true;
-    private bool _lineHadProgress;
-    private bool _inPercentSuffix;
-    private bool _pendingLetter;
-    private long _pendingLetterTicks;
-    private readonly StringBuilder _lineTail = new StringBuilder(128);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool ReadFile(
@@ -142,11 +134,9 @@ public sealed class WdQualPipePump : IDisposable {
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
 
-    public WdQualPipePump(IntPtr pipeReadHandle, string logPath, bool trackTestProgress, long startTicks) {
+    public WdQualPipePump(IntPtr pipeReadHandle, string logPath, long startTicks) {
         _pipeReadHandle = pipeReadHandle;
-        _trackTestProgress = trackTestProgress;
         _lastOutputTicks = startTicks;
-        _lastTestProgressTicks = startTicks;
         _logStream = new FileStream(logPath, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite, 1, false);
         _thread = new Thread(PumpLoop);
         _thread.IsBackground = true;
@@ -155,10 +145,6 @@ public sealed class WdQualPipePump : IDisposable {
 
     public long LastOutputTicks {
         get { return Interlocked.Read(ref _lastOutputTicks); }
-    }
-
-    public long LastTestProgressTicks {
-        get { return Interlocked.Read(ref _lastTestProgressTicks); }
     }
 
     public long TotalBytes {
@@ -171,88 +157,6 @@ public sealed class WdQualPipePump : IDisposable {
 
     public bool Join(int timeoutMs) {
         return _thread.Join(timeoutMs);
-    }
-
-    private static bool IsProgressLetter(byte b) {
-        return b == (byte)'F' || b == (byte)'E' || b == (byte)'s' || b == (byte)'x' || b == (byte)'X';
-    }
-
-    private static bool IsVerboseOutcomeLine(string line) {
-        if (string.IsNullOrEmpty(line)) return false;
-        string trimmed = line.TrimEnd();
-        if (trimmed.IndexOf("::", StringComparison.Ordinal) < 0) return false;
-        string[] suffixes = new string[] { " PASSED", " FAILED", " ERROR", " SKIPPED", " XFAIL", " XPASS" };
-        for (int i = 0; i < suffixes.Length; i++) {
-            int idx = trimmed.IndexOf(suffixes[i], StringComparison.Ordinal);
-            if (idx > 0) {
-                int after = idx + suffixes[i].Length;
-                if (after == trimmed.Length || trimmed[after] == ' ' || trimmed[after] == '[') {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    private void ObserveStdoutChunk(byte[] buf, int count, long nowTicks) {
-        for (int i = 0; i < count; i++) {
-            byte b = buf[i];
-            if (b == (byte)'\r' || b == (byte)'\n') {
-                if (_pendingLetter) {
-                    Interlocked.Exchange(ref _lastTestProgressTicks, _pendingLetterTicks);
-                    _pendingLetter = false;
-                } else if (_lineTail.Length > 0 && IsVerboseOutcomeLine(_lineTail.ToString())) {
-                    Interlocked.Exchange(ref _lastTestProgressTicks, nowTicks);
-                }
-                _linePos = 0;
-                _lineIsProgress = true;
-                _lineHadProgress = false;
-                _inPercentSuffix = false;
-                _lineTail.Length = 0;
-                continue;
-            }
-
-            if (_lineTail.Length < 512) {
-                _lineTail.Append((char)(b < 128 ? b : (byte)'?'));
-            }
-
-            if (_lineIsProgress) {
-                if (!_inPercentSuffix) {
-                    if (b == (byte)'.') {
-                        if (_pendingLetter) {
-                            _pendingLetter = false;
-                        }
-                        _lineHadProgress = true;
-                        Interlocked.Exchange(ref _lastTestProgressTicks, nowTicks);
-                    } else if (IsProgressLetter(b)) {
-                        if (_lineHadProgress || count == 1) {
-                            _pendingLetter = false;
-                            _lineHadProgress = true;
-                            Interlocked.Exchange(ref _lastTestProgressTicks, nowTicks);
-                        } else {
-                            _pendingLetter = true;
-                            _pendingLetterTicks = nowTicks;
-                            _lineHadProgress = true;
-                        }
-                    } else if (b == (byte)' ' && _lineHadProgress) {
-                        if (_pendingLetter) {
-                            Interlocked.Exchange(ref _lastTestProgressTicks, _pendingLetterTicks);
-                            _pendingLetter = false;
-                        }
-                        _inPercentSuffix = true;
-                    } else {
-                        _pendingLetter = false;
-                        _lineIsProgress = false;
-                    }
-                } else {
-                    bool okPct = (b == (byte)' ' || b == (byte)'[' || b == (byte)']' || b == (byte)'%' || (b >= (byte)'0' && b <= (byte)'9'));
-                    if (!okPct) {
-                        _lineIsProgress = false;
-                    }
-                }
-            }
-            _linePos++;
-        }
     }
 
     private void PumpLoop() {
@@ -279,9 +183,6 @@ public sealed class WdQualPipePump : IDisposable {
                 _logStream.Flush();
                 Interlocked.Add(ref _totalBytes, read);
                 Interlocked.Exchange(ref _lastOutputTicks, nowTicks);
-                if (_trackTestProgress) {
-                    ObserveStdoutChunk(buf, read, nowTicks);
-                }
             }
         } catch (Exception ex) {
             lock (_stateLock) {
@@ -535,15 +436,6 @@ public sealed class WdQualProcessRunner : IDisposable {
         }
     }
 
-    public double PerTestElapsedSeconds {
-        get {
-            long lastProg = _stdoutPump != null ? _stdoutPump.LastTestProgressTicks : _startTicks;
-            long delta = Stopwatch.GetTimestamp() - lastProg;
-            if (delta < 0) delta = 0;
-            return (double)delta / (double)Stopwatch.Frequency;
-        }
-    }
-
     public bool HasExited {
         get {
             if (_hasExited) return true;
@@ -739,9 +631,9 @@ public sealed class WdQualProcessRunner : IDisposable {
             }
             runner._startTicks = Stopwatch.GetTimestamp();
 
-            runner._stdoutPump = new WdQualPipePump(hOutRead, stdoutPath, true, runner._startTicks);
+            runner._stdoutPump = new WdQualPipePump(hOutRead, stdoutPath, runner._startTicks);
             hOutRead = IntPtr.Zero;
-            runner._stderrPump = new WdQualPipePump(hErrRead, stderrPath, false, runner._startTicks);
+            runner._stderrPump = new WdQualPipePump(hErrRead, stderrPath, runner._startTicks);
             hErrRead = IntPtr.Zero;
 
             uint resumeRes = ResumeThread(hThread);
@@ -1459,9 +1351,17 @@ $stdoutPath = Join-Path $artifactDir ($RunLabel + '.stdout.log')
 $stderrPath = Join-Path $artifactDir ($RunLabel + '.stderr.log')
 $runningPath = Join-Path $artifactDir ($RunLabel + '.running.json')
 $hookReport = Join-Path ([string]$tuple.hook_audit) ($RunLabel.ToLowerInvariant() + '.jsonl')
+$lifecyclePath = Join-Path ([string]$tuple.hook_audit) ($RunLabel.ToLowerInvariant() + '.lifecycle.jsonl')
+$progressPluginPath = Join-Path $PSScriptRoot 'wd_qualification_progress.py'
+
+if (-not (Test-Path -LiteralPath $progressPluginPath -PathType Leaf)) {
+    throw "Lifecycle progress plugin not found at $progressPluginPath"
+}
+$progressPluginSha256 = Get-WdSha256Hex -LiteralPath $progressPluginPath
 
 if ((Test-Path -LiteralPath $metaPath) -or
     (Test-Path -LiteralPath $hookReport) -or
+    (Test-Path -LiteralPath $lifecyclePath) -or
     (Test-Path -LiteralPath ([string]$tuple.basetemp))) {
     throw 'Prior invocation requires reconciliation'
 }
@@ -1654,18 +1554,62 @@ function Update-WdOneClaimLease {
     }
 }
 
+function Read-WdLifecycleLines {
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [ref] $Offset,
+        [Parameter(Mandatory)] [ref] $Carry
+    )
+    $lines = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $lines }
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        if ($fs.Length -le [long]$Offset.Value) { return $lines }
+        [void]$fs.Seek([long]$Offset.Value, [System.IO.SeekOrigin]::Begin)
+        $toRead = [int][Math]::Min([long]65536, ($fs.Length - [long]$Offset.Value))
+        $bytes = New-Object byte[] $toRead
+        $read = $fs.Read($bytes, 0, $toRead)
+        if ($read -le 0) { return $lines }
+        $Offset.Value = [long]$Offset.Value + [long]$read
+        $chunk = [string]$Carry.Value + [System.Text.Encoding]::UTF8.GetString($bytes, 0, $read)
+        $parts = $chunk -split "`n"
+        if ($chunk.EndsWith("`n", [StringComparison]::Ordinal)) {
+            $Carry.Value = ''
+            $limit = $parts.Length - 1
+        } else {
+            $Carry.Value = $parts[$parts.Length - 1]
+            $limit = $parts.Length - 1
+        }
+        for ($i = 0; $i -lt $limit; $i++) {
+            $trimmed = $parts[$i].Trim()
+            if ($trimmed) { [void]$lines.Add($trimmed) }
+        }
+    } catch {
+        # Transient read error while writer flushes; next 100ms tick retries.
+    } finally {
+        if ($null -ne $fs) { $fs.Dispose() }
+    }
+    return $lines
+}
+
 $quotedTests = @($effectiveTestPaths | ForEach-Object { '"' + (Join-Path $repo ([string]$_)) + '"' }) -join ' '
 $childFileName = [string]$tuple.python
-$childArgs = '-B -u -m pytest -q -p no:cacheprovider ' + $quotedTests +
+$childArgs = '-B -u -m pytest -q -p no:cacheprovider -p wd_qualification_progress ' + $quotedTests +
     ' --rootdir "' + $repo + '" --basetemp "' + [string]$tuple.basetemp + '"'
 
 # Build child environment copy via the same sanitizer used for git and selector subprocesses;
-# keep tuple PYTEST_ADDOPTS, PYTHONPATH, PYTHONDONTWRITEBYTECODE and WD_D15_HOOK_REPORT.
+# prepend runner-owned tools/windows so a checkout cannot shadow wd_qualification_progress.py.
 $childEnv = New-WdSanitizedChildEnv
 $childEnv['PYTEST_ADDOPTS'] = [string]$tuple.pytest_addopts
-$childEnv['PYTHONPATH'] = [string]$tuple.pythonpath
+$childEnv['PYTHONPATH'] = if ([string]$tuple.pythonpath) {
+    $PSScriptRoot + ';' + [string]$tuple.pythonpath
+} else {
+    $PSScriptRoot
+}
 $childEnv['PYTHONDONTWRITEBYTECODE'] = '1'
 $childEnv['WD_D15_HOOK_REPORT'] = $hookReport
+$childEnv['WD_QUAL_LIFECYCLE_LOG'] = $lifecyclePath
 
 $start = [datetime]::UtcNow.ToString('o')
 $child = [WdQualProcessRunner]::StartContained(
@@ -1696,32 +1640,50 @@ $stderrPumpError = ''
 $exitCodeCaptured = $false
 $code = -1
 
+$lifecycleOffset = [long]0
+$lifecycleCarry = ''
+$lifecycleSeen = $false
+$lifecycleState = 'startup'
+$collectionStartTicks = $child.StartTicks
+$collectionDurationSeconds = [double]0.0
+$collectedItems = 0
+$completedItems = 0
+$activeNodeId = ''
+$lastCompletedNodeId = ''
+$timedOutNodeId = ''
+$phaseStartTicks = $child.StartTicks
+$itemStartTicks = $child.StartTicks
+
 try {
     $running = [ordered]@{
-        schema                   = 'wd.owned-local-test-run.v1'
-        phase                    = $effectivePhase
-        requested_phase          = $Phase
-        tier_decision            = $tier
-        run_label                = $RunLabel
-        started_utc              = $start
-        runner_pid               = $PID
-        child_pid                = $child.Id
-        child_process_start_utc  = $childStart.ToString('o')
-        runner_sha256            = (Get-WdSha256Hex -LiteralPath $PSCommandPath)
-        tuple_sha256             = (Get-WdSha256Hex -LiteralPath $tuplePath)
-        command                  = @($childFileName, $childArgs)
-        cwd                      = $repo
-        tuple                    = $TupleFile
-        test_paths               = @($effectiveTestPaths)
-        material_files           = $files
-        stdout                   = $stdoutPath
-        stderr                   = $stderrPath
-        hook_report              = $hookReport
-        idle_timeout_seconds     = $IdleTimeoutSeconds
-        per_test_timeout_seconds = $PerTestTimeoutSeconds
-        status                   = 'RUNNING_NOT_COMPLETION'
-        claim_task_id            = $ClaimTaskId
-        owner_session_id         = $OwnerSessionId
+        schema                     = 'wd.owned-local-test-run.v1'
+        phase                      = $effectivePhase
+        requested_phase            = $Phase
+        tier_decision              = $tier
+        run_label                  = $RunLabel
+        started_utc                = $start
+        runner_pid                 = $PID
+        child_pid                  = $child.Id
+        child_process_start_utc    = $childStart.ToString('o')
+        runner_sha256              = (Get-WdSha256Hex -LiteralPath $PSCommandPath)
+        progress_plugin_path       = $progressPluginPath
+        progress_plugin_sha256     = $progressPluginSha256
+        lifecycle_log              = $lifecyclePath
+        tuple_sha256               = (Get-WdSha256Hex -LiteralPath $tuplePath)
+        command                    = @($childFileName, $childArgs)
+        cwd                        = $repo
+        tuple                      = $TupleFile
+        test_paths                 = @($effectiveTestPaths)
+        material_files             = $files
+        stdout                     = $stdoutPath
+        stderr                     = $stderrPath
+        hook_report                = $hookReport
+        idle_timeout_seconds       = $IdleTimeoutSeconds
+        per_test_timeout_seconds   = $PerTestTimeoutSeconds
+        collection_timeout_seconds = $CollectionTimeoutSeconds
+        status                     = 'RUNNING_NOT_COMPLETION'
+        claim_task_id              = $ClaimTaskId
+        owner_session_id           = $OwnerSessionId
     }
     [IO.File]::WriteAllText($runningPath, ($running | ConvertTo-Json -Depth 15), (New-Object Text.UTF8Encoding($false)))
 
@@ -1736,12 +1698,64 @@ try {
     $lastCpuProbeTicks = $child.StartTicks
     $lastCpuProbeMs = [long]0
     while ($true) {
+        $nowTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()
+        $newLifecycleLines = Read-WdLifecycleLines -Path $lifecyclePath -Offset ([ref]$lifecycleOffset) -Carry ([ref]$lifecycleCarry)
+        foreach ($lcLine in $newLifecycleLines) {
+            try {
+                $ev = $lcLine | ConvertFrom-Json -ErrorAction Stop
+            } catch {
+                continue
+            }
+            $evName = if ($null -ne $ev.PSObject.Properties['event']) { [string]$ev.event } else { '' }
+            if (-not $evName) { continue }
+            $lifecycleSeen = $true
+            $lastIdleActivityTicks = $nowTicks
+            switch ($evName) {
+                'session_start' {
+                    $lifecycleState = 'collecting'
+                    $collectionStartTicks = $nowTicks
+                    $phaseStartTicks = $nowTicks
+                }
+                'collection_start' {
+                    $lifecycleState = 'collecting'
+                    $collectionStartTicks = $nowTicks
+                    $phaseStartTicks = $nowTicks
+                }
+                'collection_finish' {
+                    $lifecycleState = 'collected'
+                    $collectionDurationSeconds = [Math]::Round([Math]::Max(0.0, ($nowTicks - $collectionStartTicks) / $tickFreq), 3)
+                    if ($null -ne $ev.PSObject.Properties['items']) {
+                        $collectedItems = [int]$ev.items
+                    }
+                    $phaseStartTicks = $nowTicks
+                }
+                'item_start' {
+                    $lifecycleState = 'item_running'
+                    $activeNodeId = if ($null -ne $ev.PSObject.Properties['nodeid']) { [string]$ev.nodeid } else { '' }
+                    $itemStartTicks = $nowTicks
+                    $phaseStartTicks = $nowTicks
+                }
+                'item_finish' {
+                    $lifecycleState = 'between_items'
+                    $completedItems++
+                    $lastCompletedNodeId = if ($null -ne $ev.PSObject.Properties['nodeid']) { [string]$ev.nodeid } else { $activeNodeId }
+                    $activeNodeId = ''
+                    $phaseStartTicks = $nowTicks
+                }
+                'session_finish' {
+                    $lifecycleState = 'teardown'
+                    $activeNodeId = ''
+                    $phaseStartTicks = $nowTicks
+                }
+            }
+        }
+
         $state = Get-WdChildState -Child $child -StartUtc $childStart
         if ($state -ne 'alive') {
             if (-not $renewStop) { $renewStop = $state }
             break
         }
-        $nowTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()
+
         $curOutputBytes = $child.StdoutBytes + $child.StderrBytes
         if ($curOutputBytes -ne $seenOutputBytes) {
             $seenOutputBytes = $curOutputBytes
@@ -1760,7 +1774,7 @@ try {
             $cpuWindowSettled = $true
         } elseif ($cpuWindowSettled -and (($nowTicks - $lastCpuProbeTicks) / $tickFreq) -ge 0.5) {
             # Active CPU work across the owned Job Object is productive, not idle; extend idle clock
-            # while leaving PerTestTimeoutSeconds strictly unmodified to bound infinite CPU spin loops.
+            # while leaving per-item and collection limits strictly unmodified.
             $curCpu = $child.GetJobCpuTimeMs()
             $probeDeltaMs = $curCpu - $lastCpuProbeMs
             $lastCpuProbeMs = $curCpu
@@ -1770,10 +1784,12 @@ try {
                 $quietCpuExtensions++
             }
         }
+
         $effectiveIdleSeconds = [Math]::Max(0.0, ($nowTicks - $lastIdleActivityTicks) / $tickFreq)
         if ($effectiveIdleSeconds -ge $IdleTimeoutSeconds) {
             $timedOut = $true
             $timeoutReason = 'idle_timeout'
+            $timedOutNodeId = $activeNodeId
             $jobCpuTotalMs = $child.GetJobCpuTimeMs()
             $jobCpuDeltaSinceLastOutputMs = [Math]::Max([long]0, $jobCpuTotalMs - $cpuWindowBaseMs)
             $idleDiagnostic = 'blocked_or_hung'
@@ -1782,9 +1798,41 @@ try {
             $treeCleanupCompleted = $child.TerminateOwnedTree(124, 5000)
             break
         }
-        if ($child.PerTestElapsedSeconds -ge $PerTestTimeoutSeconds) {
+
+        $phaseTimedOut = $false
+        $candidateTimeoutReason = ''
+        if ($lifecycleState -ceq 'item_running') {
+            $itemElapsed = [Math]::Max(0.0, ($nowTicks - $itemStartTicks) / $tickFreq)
+            if ($itemElapsed -ge $PerTestTimeoutSeconds) {
+                $phaseTimedOut = $true
+                $candidateTimeoutReason = 'per_test_timeout'
+                $timedOutNodeId = $activeNodeId
+            }
+        } elseif ($lifecycleState -ceq 'collecting') {
+            $collectElapsed = [Math]::Max(0.0, ($nowTicks - $collectionStartTicks) / $tickFreq)
+            if ($collectElapsed -ge $CollectionTimeoutSeconds) {
+                $phaseTimedOut = $true
+                $candidateTimeoutReason = 'collection_timeout'
+            }
+        } elseif ($lifecycleState -ceq 'startup') {
+            $startupBound = if ($hasExplicitCollectionTimeout) { $CollectionTimeoutSeconds } else { $PerTestTimeoutSeconds }
+            $startupElapsed = [Math]::Max(0.0, ($nowTicks - $child.StartTicks) / $tickFreq)
+            if ($startupElapsed -ge $startupBound) {
+                $phaseTimedOut = $true
+                $candidateTimeoutReason = if ($hasExplicitCollectionTimeout) { 'startup_timeout' } else { 'per_test_timeout' }
+            }
+        } else {
+            # collected / between_items / teardown: still bounded finitely by PerTestTimeoutSeconds.
+            $betweenElapsed = [Math]::Max(0.0, ($nowTicks - $phaseStartTicks) / $tickFreq)
+            if ($betweenElapsed -ge $PerTestTimeoutSeconds) {
+                $phaseTimedOut = $true
+                $candidateTimeoutReason = 'per_test_timeout'
+            }
+        }
+
+        if ($phaseTimedOut) {
             $timedOut = $true
-            $timeoutReason = 'per_test_timeout'
+            $timeoutReason = $candidateTimeoutReason
             $jobCpuTotalMs = $child.GetJobCpuTimeMs()
             $jobCpuDeltaSinceLastOutputMs = [Math]::Max([long]0, $jobCpuTotalMs - $cpuWindowBaseMs)
             $idleDiagnostic = if ($quietCpuExtensions -gt 0 -or $jobCpuDeltaSinceLastOutputMs -ge 100) {
@@ -1793,7 +1841,7 @@ try {
                 'blocked_or_hung_no_test_progress'
             }
             $activeJobProcessesBeforeCleanup = $child.GetActiveJobProcesses()
-            if (-not $renewStop) { $renewStop = 'per_test_timeout' }
+            if (-not $renewStop) { $renewStop = $timeoutReason }
             $treeCleanupCompleted = $child.TerminateOwnedTree(124, 5000)
             break
         }
@@ -1840,6 +1888,35 @@ try {
         $activeJobProcessesBeforeCleanup = $child.GetActiveJobProcesses()
         $treeCleanupCompleted = $child.DrainAndCleanupAfterExit(2000, 5000)
     }
+    # Drain any final lifecycle lines written right as the child exited.
+    $finalLcTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()
+    foreach ($lcLine in (Read-WdLifecycleLines -Path $lifecyclePath -Offset ([ref]$lifecycleOffset) -Carry ([ref]$lifecycleCarry))) {
+        try { $ev = $lcLine | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+        $evName = if ($null -ne $ev.PSObject.Properties['event']) { [string]$ev.event } else { '' }
+        if (-not $evName) { continue }
+        $lifecycleSeen = $true
+        switch ($evName) {
+            'collection_finish' {
+                $lifecycleState = 'collected'
+                $collectionDurationSeconds = [Math]::Round([Math]::Max(0.0, ($finalLcTicks - $collectionStartTicks) / $tickFreq), 3)
+                if ($null -ne $ev.PSObject.Properties['items']) { $collectedItems = [int]$ev.items }
+            }
+            'item_start' {
+                $lifecycleState = 'item_running'
+                $activeNodeId = if ($null -ne $ev.PSObject.Properties['nodeid']) { [string]$ev.nodeid } else { '' }
+            }
+            'item_finish' {
+                $lifecycleState = 'between_items'
+                $completedItems++
+                $lastCompletedNodeId = if ($null -ne $ev.PSObject.Properties['nodeid']) { [string]$ev.nodeid } else { $activeNodeId }
+                $activeNodeId = ''
+            }
+            'session_finish' {
+                $lifecycleState = 'teardown'
+                $activeNodeId = ''
+            }
+        }
+    }
     $stdoutBytes = $child.StdoutBytes
     $stderrBytes = $child.StderrBytes
     $stdoutPumpError = [string]$child.StdoutPumpError
@@ -1877,6 +1954,18 @@ $metadata = [ordered]@{
     quiet_cpu_extensions                = $quietCpuExtensions
     idle_timeout_seconds                = $IdleTimeoutSeconds
     per_test_timeout_seconds            = $PerTestTimeoutSeconds
+    collection_timeout_seconds          = $CollectionTimeoutSeconds
+    progress_plugin_path                = $progressPluginPath
+    progress_plugin_sha256              = $progressPluginSha256
+    lifecycle_log                       = $lifecyclePath
+    lifecycle_seen                      = $lifecycleSeen
+    lifecycle_state                     = $lifecycleState
+    collected_items                     = $collectedItems
+    completed_items                     = $completedItems
+    collection_duration_seconds         = $collectionDurationSeconds
+    active_nodeid                       = $activeNodeId
+    last_completed_nodeid               = $lastCompletedNodeId
+    timed_out_nodeid                    = $timedOutNodeId
     job_cpu_total_ms                    = $jobCpuTotalMs
     job_cpu_delta_since_last_output_ms  = $jobCpuDeltaSinceLastOutputMs
     active_job_processes_before_cleanup = $activeJobProcessesBeforeCleanup
@@ -1918,6 +2007,11 @@ $stderr
     exit_code                           = $code
     timed_out                           = $timedOut
     timeout_reason                      = $timeoutReason
+    timed_out_nodeid                    = $timedOutNodeId
+    lifecycle_seen                      = $lifecycleSeen
+    lifecycle_state                     = $lifecycleState
+    collected_items                     = $collectedItems
+    completed_items                     = $completedItems
     idle_diagnostic                     = $idleDiagnostic
     quiet_cpu_extensions                = $quietCpuExtensions
     job_cpu_total_ms                    = $jobCpuTotalMs

@@ -202,8 +202,11 @@ def test_bootstrap_refuses_structure_layout_missing_from_archive(tmp_path, host)
     """, WD_PYTHON=source, WD_RELEASE=release)
     assert proc.returncode == 0, proc.stderr
     if minor >= 14:
-        assert proc.stdout.splitlines() == [
-            "layout_entries=1", "refused: Private Python failed its isolated stdlib and SQLite self-check"]
+        lines = proc.stdout.splitlines()
+        assert lines[0] == "layout_entries=1" and len(lines) == 2
+        # The original reason comes first; a missing module is not reported as a path-length problem.
+        assert lines[1].startswith("refused: Private Python failed its isolated stdlib and SQLite self-check (exit 0x00000001: ")
+        assert "too long" not in lines[1]
         assert not list(release.iterdir())
     else:
         # Before 3.14 _ctypes lays Structures out in C: there is no module to drop.
@@ -256,7 +259,7 @@ def test_failed_bootstrap_removes_its_stage(tmp_path, host):
     if not host:
         pytest.skip("Windows PowerShell unavailable")
     release, lines = install_with_first_import(host, tmp_path, "raise SystemExit(1)\n")
-    assert lines == ["refused: Private Python failed its isolated stdlib and SQLite self-check"]
+    assert lines == ["refused: Private Python failed its isolated stdlib and SQLite self-check (exit 0x00000001)"]
     assert not list(release.iterdir())
 
 
@@ -295,7 +298,7 @@ def test_locked_stage_file_keeps_install_failure_and_reports_residue(tmp_path, h
         release, lines = install_with_first_import(host, tmp_path, module_source)
         (stage,) = release.iterdir()
         left = sorted(path.name for path in stage.iterdir())
-        prefix = ("refused: Private Python failed its isolated stdlib and SQLite self-check; "
+        prefix = ("refused: Private Python failed its isolated stdlib and SQLite self-check (exit 0x00000001); "
                   f"stage cleanup failed, residual stage {stage} keeps ")
         assert len(lines) == 1 and lines[0].startswith(prefix), lines
         assert sorted(lines[0][len(prefix):].split(" (", 1)[0].split(", ")) == left
@@ -315,6 +318,62 @@ def test_locked_stage_file_keeps_install_failure_and_reports_residue(tmp_path, h
                 raise
             time.sleep(0.2)
     assert not list(release.iterdir())
+
+
+@pytest.mark.parametrize("host", HOSTS or [None])
+def test_stage_directory_has_the_published_python_path_length(tmp_path, host):
+    """The self-check runs at the published path length, and a direct call stages no deeper than python."""
+    if not host:
+        pytest.skip("Windows PowerShell unavailable")
+    release = tmp_path / ".release-0123456789abcdef0123456789abcdef"
+    release.mkdir()
+    proc = powershell(host, """
+        $release = $env:WD_RELEASE
+        foreach ($extra in 0, 1, 40, 150) {
+            $published = Join-Path (Split-Path $release -Parent) ('r' * (($release | Split-Path -Leaf).Length + $extra))
+            $first = New-WdPythonStage $release $published
+            $second = New-WdPythonStage $release $published
+            $locked = (Test-Path -LiteralPath ($first.Path + '.lock')) -and (Test-Path -LiteralPath ($second.Path + '.lock'))
+            "$extra $($first.Path.Length -eq (Join-Path $published 'python').Length) $($first.Path -cne $second.Path) $locked"
+            foreach ($stage in $first, $second) { $stage.Lock.Dispose(); [IO.Directory]::Delete($stage.Path) }
+        }
+        $short = New-WdPythonStage $release $release
+        "default $($short.Path.Length - $release.Length)"
+        $short.Lock.Dispose(); [IO.Directory]::Delete($short.Path)
+        "left $(@(Get-ChildItem -LiteralPath $release -Force).Count)"
+    """, WD_RELEASE=release)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.splitlines() == [
+        "0 True True True", "1 True True True", "40 True True True", "150 True True True", "default 7", "left 0"]
+
+
+@pytest.mark.parametrize("host", HOSTS or [None])
+def test_stage_reservation_never_reuses_an_existing_or_locked_name(tmp_path, host):
+    if not host:
+        pytest.skip("Windows PowerShell unavailable")
+    release = tmp_path / "release"
+    (release / ".taken").mkdir(parents=True)
+    proc = powershell(host, """
+        $global:names = [Collections.Generic.Queue[string]]::new()
+        function Get-WdPythonStageCandidate([int]$Length) { $global:names.Dequeue() }
+        foreach ($name in '.taken', '.free1', '.free1', '.free2') { $global:names.Enqueue($name) }
+        $first = New-WdPythonStage $env:WD_RELEASE $env:WD_RELEASE
+        $second = New-WdPythonStage $env:WD_RELEASE $env:WD_RELEASE
+        (Split-Path $first.Path -Leaf) + ' ' + (Split-Path $second.Path -Leaf)
+        $first.Lock.Dispose(); $second.Lock.Dispose()
+        (@(Get-ChildItem -LiteralPath $env:WD_RELEASE -Force -Filter '*.lock').Count)
+        foreach ($i in 1..32) { $global:names.Enqueue('.taken') }
+        try { [void](New-WdPythonStage $env:WD_RELEASE $env:WD_RELEASE); 'reserved' } catch { 'refused: ' + $_.Exception.Message }
+    """, WD_RELEASE=release)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.splitlines() == [".free1 .free2", "0", "refused: Could not reserve a private Python stage directory"]
+    assert sorted(p.name for p in release.iterdir()) == [".free1", ".free2", ".taken"]
+    assert not list((release / ".taken").iterdir())
+
+
+def test_installer_stages_python_at_the_published_release_length():
+    text = (ROOT / "ops/windows/reboot/Install-WdCapacityObserver.ps1").read_text(encoding="utf-8")
+    assert "Install-WdCapacityPythonRuntime -Plan $runtimePlan -Release $staging -PublishedRelease $release" in text
 
 
 @pytest.mark.parametrize("target", ["python/rogue.pth", "tools/surprise.py", "python/sqlite3.dll", "tools/__pycache__"])

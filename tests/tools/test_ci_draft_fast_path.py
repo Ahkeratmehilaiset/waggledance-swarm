@@ -19,6 +19,7 @@ verbatim under bash.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -40,7 +41,11 @@ AGGREGATORS = [
     ("tests.yml", "test-py313", "unified-shard"),
 ]
 DRAFT_JOB = ("ci.yml", "draft-fast-path")
-SELECT_STEP = "Run affected tests or report deferred full suite"
+SELECT_STEP = "Select affected tests"
+CHEAP_STEP = "Cheap checks"
+INSTALL_STEP = "Install dependencies"
+RUN_STEP = "Run selected tests"
+NARROW_ONLY = "${{ steps.select.outputs.mode == 'narrow' }}"
 
 # (label, event_name, pull_request payload or None)
 CONTEXTS = [
@@ -123,6 +128,8 @@ def _evaluate(expression: str, context: dict):
         while i < len(tokens) and tokens[i] in ("==", "!="):
             op = tokens[i]
             right, i = parse_unary(i + 1)
+            if isinstance(left, str) and isinstance(right, str):
+                left, right = left.casefold(), right.casefold()  # GitHub compares strings ignoring case
             left = (left == right) if op == "==" else (left != right)
         return left, i
 
@@ -218,13 +225,11 @@ def test_the_fast_path_gets_no_new_permissions_or_secrets():
     text = yaml.safe_dump(job)
     assert "secrets." not in text and "GITHUB_TOKEN" not in text
     for step in job["steps"]:
-        assert "continue-on-error" not in step and "if" not in step
-
-
-def test_the_fast_path_keeps_light_checks_and_collection():
-    run = _step(_job(*DRAFT_JOB), "Light checks")["run"]
-    assert "python -m pytest tests/ --collect-only -q" in run
-    assert "safe_eval" in run and "core/symbolic_solver.py" in run
+        assert "continue-on-error" not in step and "env" not in step
+        if step.get("name") in (INSTALL_STEP, RUN_STEP):
+            assert step["if"] == NARROW_ONLY
+        else:
+            assert "if" not in step
 
 
 # --- verbatim bash execution -------------------------------------------------
@@ -320,43 +325,132 @@ def _fixture_repo(tmp_path: Path, branch_files: dict, *, merge: bool = True) -> 
     return repo
 
 
-def _run_selection(tmp_path: Path, repo: Path):
+def _write_shim(tmp_path: Path) -> Path:
     shim_dir = tmp_path / "shim"
-    shim_dir.mkdir()
+    shim_dir.mkdir(exist_ok=True)
     shim = shim_dir / "python"
     shim.write_text(f'#!/usr/bin/env bash\nexec "{Path(sys.executable).as_posix()}" "$@"\n', encoding="utf-8", newline="\n")
     shim.chmod(0o755)
-    summary = tmp_path / "summary.md"
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "GITHUB_"))}
+    return shim_dir
+
+
+def _run_step(tmp_path: Path, repo: Path, step_name: str, *, poison_pytest: bool = False):
+    """Run one verbatim draft fast path step under bash with the runner files GitHub provides."""
+    shim_dir = _write_shim(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir(exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "GITHUB_", "RUNNER_"))}
     env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
-    env["GITHUB_STEP_SUMMARY"] = str(summary)
-    env["PYTHONPATH"] = str(repo)
+    env["GITHUB_OUTPUT"] = str(tmp_path / "github-output.txt")
+    env["GITHUB_STEP_SUMMARY"] = str(tmp_path / "summary.md")
+    env["RUNNER_TEMP"] = str(runner_temp)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    script = _step(_job(*DRAFT_JOB), SELECT_STEP)["run"]
+    python_path = [str(repo)]
+    if poison_pytest:
+        # Any import of pytest (collection or a test run) leaves a marker file.
+        poison = tmp_path / "poison"
+        poison.mkdir(exist_ok=True)
+        (poison / "pytest.py").write_text(
+            "import pathlib\n"
+            f"pathlib.Path({str(tmp_path / 'PYTEST_IMPORTED')!r}).write_text('x')\n"
+            "raise SystemExit('pytest must not be imported on this path')\n",
+            encoding="utf-8",
+        )
+        python_path.insert(0, str(poison))
+    env["PYTHONPATH"] = os.pathsep.join(python_path)
+    script = _step(_job(*DRAFT_JOB), step_name)["run"]
     assert "${{" not in script
     if sys.platform == "win32":
         bash_path = "/" + str(shim_dir)[0].lower() + str(shim_dir)[2:].replace("\\", "/")
         script = f'export PATH="{bash_path}:$PATH"\n' + script
-    proc = subprocess.run([_bash(), "-e"], input=script, cwd=repo, env=env, capture_output=True, text=True, timeout=300)
-    return proc, (summary.read_text(encoding="utf-8") if summary.exists() else "")
+    return subprocess.run([_bash(), "-e"], input=script, cwd=repo, env=env, capture_output=True, text=True, timeout=300)
+
+
+def _mode(tmp_path: Path):
+    path = tmp_path / "github-output.txt"
+    if not path.exists():
+        return None
+    modes = [line.split("=", 1)[1] for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("mode=")]
+    assert len(modes) <= 1, modes
+    return modes[0] if modes else None
+
+
+def _gated_steps_run(mode) -> bool:
+    ctx = {"steps": {"select": {"outputs": {"mode": mode} if mode is not None else {}}}}
+    job = _job(*DRAFT_JOB)
+    results = {_evaluate(_step(job, name)["if"], ctx) for name in (INSTALL_STEP, RUN_STEP)}
+    assert len(results) == 1
+    return bool(results.pop())
+
+
+def _simulate_job(tmp_path: Path, repo: Path, *, poison_pytest: bool = False):
+    """Select, cheap checks, then install/run only when GitHub would evaluate the narrow condition true."""
+    select = _run_step(tmp_path, repo, SELECT_STEP, poison_pytest=poison_pytest)
+    out = select.stdout + select.stderr
+    if select.returncode != 0:
+        return select.returncode, out, None
+    cheap = _run_step(tmp_path, repo, CHEAP_STEP, poison_pytest=poison_pytest)
+    out += cheap.stdout + cheap.stderr
+    if cheap.returncode != 0:
+        return cheap.returncode, out, _mode(tmp_path)
+    mode = _mode(tmp_path)
+    if _gated_steps_run(mode):
+        run = _run_step(tmp_path, repo, RUN_STEP)
+        out += run.stdout + run.stderr
+        return run.returncode, out, mode
+    return 0, out, mode
+
+
+def _summary(tmp_path: Path) -> str:
+    path = tmp_path / "summary.md"
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def test_the_fast_path_selects_before_any_install_or_collection():
+    job = _job(*DRAFT_JOB)
+    names = [s.get("name") or s.get("uses") for s in job["steps"]]
+    assert names == ["actions/checkout@v7", "Set up Python 3.13", SELECT_STEP, CHEAP_STEP, INSTALL_STEP, RUN_STEP]
+    assert _step(job, SELECT_STEP)["id"] == "select"
+    text = yaml.safe_dump(job)
+    assert "--collect-only" not in text and "pytest tests/" not in text
+    assert "pytest" not in _step(job, SELECT_STEP)["run"] and "pytest" not in _step(job, CHEAP_STEP)["run"]
+    assert "pip install" not in _step(job, SELECT_STEP)["run"] + _step(job, CHEAP_STEP)["run"]
+    cheap = _step(job, CHEAP_STEP)["run"]
+    assert "safe_eval" in cheap and "core/symbolic_solver.py" in cheap
+
+
+@pytest.mark.parametrize("mode,expected", [("narrow", True), ("deferred", False), ("", False), (None, False)])
+def test_install_and_test_run_happen_only_for_a_narrow_selection(mode, expected):
+    assert _gated_steps_run(mode) is expected
+
+
+def _copy_cheap_check_sources(repo: Path) -> None:
+    for rel in ("core/__init__.py", "core/safe_eval.py", "core/symbolic_solver.py"):
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, target)
 
 
 def test_a_narrow_change_runs_only_the_selected_tests(tmp_path):
     repo = _fixture_repo(tmp_path, {"waggledance/widget.py": "VALUE = 1  # touched\n"})
-    proc, summary = _run_selection(tmp_path, repo)
-    out = proc.stdout + proc.stderr
-    assert proc.returncode == 0, out
+    _copy_cheap_check_sources(repo)
+    code, out, mode = _simulate_job(tmp_path, repo)
+    assert code == 0, out
+    assert mode == "narrow"
     assert "AFFECTED ONLY: 1 test files" in out and "tests/test_widget.py" in out
+    assert "1 passed" in out and "Security OK" in out
     assert "UNRELATED TEST RAN" not in out and "test_unrelated" not in out
     assert "docs/base-moved.md" not in out  # the diff is against the merge base parent only
-    assert "affected tests only" in summary
+    assert json.loads((tmp_path / "runner-temp" / "draft-selection.json").read_text(encoding="utf-8")) == ["tests/test_widget.py"]
+    assert "affected tests only" in _summary(tmp_path)
 
 
 def test_a_failing_selected_test_fails_the_fast_path(tmp_path):
     repo = _fixture_repo(tmp_path, {"waggledance/widget.py": "VALUE = 2\n"})
-    proc, _ = _run_selection(tmp_path, repo)
-    assert proc.returncode != 0, proc.stdout + proc.stderr
-    assert "AFFECTED ONLY: 1 test files" in proc.stdout
+    _copy_cheap_check_sources(repo)
+    code, out, mode = _simulate_job(tmp_path, repo)
+    assert code != 0, out
+    assert mode == "narrow" and "1 failed" in out
 
 
 @pytest.mark.parametrize("branch_files,reason", [
@@ -365,34 +459,72 @@ def test_a_failing_selected_test_fails_the_fast_path(tmp_path):
     ({".github/workflows/ci.yml": "name: x\n"}, "unmapped changed file: .github/workflows/ci.yml"),
     ({"waggledance/orphan.py": "X = 1\n"}, "no affected test found for source: waggledance/orphan.py"),
 ])
-def test_broad_or_unknown_changes_defer_the_full_suite_without_running_it(tmp_path, branch_files, reason):
+def test_broad_or_unknown_changes_defer_without_install_or_collection(tmp_path, branch_files, reason):
     repo = _fixture_repo(tmp_path, branch_files)
-    proc, summary = _run_selection(tmp_path, repo)
-    out = proc.stdout + proc.stderr
-    assert proc.returncode == 0, out
-    assert f"FULL SUITE DEFERRED: {reason}" in out
+    _copy_cheap_check_sources(repo)
+    code, out, mode = _simulate_job(tmp_path, repo, poison_pytest=True)
+    assert code == 0, out
+    assert mode == "deferred"
+    assert f"FULL SUITE DEFERRED: {reason}" in out and "Security OK" in out
+    assert not (tmp_path / "PYTEST_IMPORTED").exists(), "pytest was imported on the deferred path"
+    assert not (tmp_path / "runner-temp" / "draft-selection.json").exists()
     assert "UNRELATED TEST RAN" not in out and "AFFECTED ONLY" not in out
+    summary = _summary(tmp_path)
     assert "full suite deferred" in summary and reason in summary
 
 
 def test_a_non_merge_head_defers_instead_of_guessing_the_diff(tmp_path):
     repo = _fixture_repo(tmp_path, {"waggledance/widget.py": "VALUE = 1  # touched\n"}, merge=False)
-    proc, _ = _run_selection(tmp_path, repo)
-    out = proc.stdout + proc.stderr
-    assert proc.returncode == 0, out
+    _copy_cheap_check_sources(repo)
+    code, out, mode = _simulate_job(tmp_path, repo, poison_pytest=True)
+    assert code == 0, out
+    assert mode == "deferred"
     assert "FULL SUITE DEFERRED: HEAD is not a two-parent pull request merge commit (1 parents)" in out
+    assert not (tmp_path / "PYTEST_IMPORTED").exists()
 
 
-def test_an_invalid_narrow_selection_fails_closed(tmp_path):
+@pytest.mark.parametrize("bad_tests", [
+    ["../outside.py"],
+    ["tests/../tests/test_widget.py"],
+    ["/etc/passwd"],
+    ["tests\\test_widget.py"],
+    ["tests/test_widget.py", "tests/test_widget.py"],
+    ["tests/helpers.py"],
+    ["tests/test_missing.py"],
+    ["tests"],
+    [],
+    "tests/test_widget.py",
+    [7],
+])
+def test_a_malformed_narrow_selection_fails_closed_before_any_collection(tmp_path, bad_tests):
     repo = _fixture_repo(tmp_path, {"waggledance/widget.py": "VALUE = 1  # touched\n"})
+    _copy_cheap_check_sources(repo)
+    (repo / "tests" / "helpers.py").write_text("X = 1\n", encoding="utf-8")
     selector = repo / "tools" / "select_affected_tests.py"
     selector.write_text(
         selector.read_text(encoding="utf-8")
         + "\n\ndef select_affected_tests(changed_files, repo_root='.'):\n"
-          "    return {'full_suite': False, 'tests': ['../outside.py'], 'reason': 'affected-only'}\n",
+          f"    return {{'full_suite': False, 'tests': {bad_tests!r}, 'reason': 'affected-only'}}\n",
         encoding="utf-8",
     )
-    proc, _ = _run_selection(tmp_path, repo)
-    out = proc.stdout + proc.stderr
-    assert proc.returncode != 0, out
-    assert "invalid narrow selection" in out and "UNRELATED TEST RAN" not in out
+    code, out, mode = _simulate_job(tmp_path, repo, poison_pytest=True)
+    assert code != 0, out
+    assert "invalid narrow selection" in out
+    assert mode is None and not _gated_steps_run(mode)
+    assert not (tmp_path / "PYTEST_IMPORTED").exists()
+    assert "UNRELATED TEST RAN" not in out
+
+
+@pytest.mark.parametrize("rel", ["tools/select_affected_tests.py", "core/safe_eval.py"])
+def test_pre_install_steps_import_with_the_standard_library_only(rel):
+    """The select step and the cheap checks run before any pip install (RCO1 pre-review point 1)."""
+    code = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('probe', {rel!r})\n"
+        "module = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(module)\n"
+        "third = sorted(n for n, m in sys.modules.items() if getattr(m, '__file__', None) and 'site-packages' in m.__file__)\n"
+        "assert not third, third\n"
+    )
+    proc = subprocess.run([sys.executable, "-I", "-S", "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stdout + proc.stderr

@@ -5,6 +5,9 @@ on:
     branches: [ master, main ]
   pull_request:
     branches: [ master, main ]
+    # ready_for_review re-runs the full gate when a draft is marked ready
+    # without a new push; drafts defer the full suite (see ci.yml draft-fast-path).
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 concurrency:
@@ -14,6 +17,9 @@ concurrency:
 
 jobs:
   unified-shard:
+    # Draft pull requests skip the full shards; the required aggregators below
+    # then fail red with a deferred-full notice (never a skipped green).
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -292,6 +298,9 @@ jobs:
         RESULT="${{ needs.unified-shard.result }}"
         if [ "$RESULT" != "success" ]; then
           echo "Upstream shard job did not succeed (result=$RESULT)"
+          if [ "$RESULT" = "skipped" ] && [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.draft }}" = "true" ]; then
+            echo "Full suite deferred: draft pull request. This required check stays red until the PR is marked ready for review, which runs the full 4-shard suite."
+          fi
           exit 1
         fi
 
@@ -644,6 +653,9 @@ jobs:
         RESULT="${{ needs.unified-shard.result }}"
         if [ "$RESULT" != "success" ]; then
           echo "Upstream shard job did not succeed (result=$RESULT)"
+          if [ "$RESULT" = "skipped" ] && [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.draft }}" = "true" ]; then
+            echo "Full suite deferred: draft pull request. This required check stays red until the PR is marked ready for review, which runs the full 4-shard suite."
+          fi
           exit 1
         fi
 

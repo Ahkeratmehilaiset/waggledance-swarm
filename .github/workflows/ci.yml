@@ -5,6 +5,9 @@ on:
     branches: [main, master]
   pull_request:
     branches: [main, master]
+    # ready_for_review re-runs the full gate when a draft is marked ready
+    # without a new push; drafts take the draft fast path below.
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 concurrency:
@@ -14,6 +17,9 @@ concurrency:
 
 jobs:
   test-shard-311:
+    # Draft pull requests skip the full shards; the required aggregators below
+    # then fail red with a deferred-full notice (never a skipped green).
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -278,6 +284,9 @@ jobs:
           RESULT="${{ needs.test-shard-311.result }}"
           if [ "$RESULT" != "success" ]; then
             echo "Upstream shard job did not succeed (result=$RESULT)"
+            if [ "$RESULT" = "skipped" ] && [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.draft }}" = "true" ]; then
+              echo "Full suite deferred: draft pull request. This required check stays red until the PR is marked ready for review, which runs the full 4-shard suite."
+            fi
             exit 1
           fi
 
@@ -650,6 +659,9 @@ jobs:
           EOF
 
   test-shard-312:
+    # Draft pull requests skip the full shards; the required aggregators below
+    # then fail red with a deferred-full notice (never a skipped green).
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -914,6 +926,9 @@ jobs:
           RESULT="${{ needs.test-shard-312.result }}"
           if [ "$RESULT" != "success" ]; then
             echo "Upstream shard job did not succeed (result=$RESULT)"
+            if [ "$RESULT" = "skipped" ] && [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.draft }}" = "true" ]; then
+              echo "Full suite deferred: draft pull request. This required check stays red until the PR is marked ready for review, which runs the full 4-shard suite."
+            fi
             exit 1
           fi
 
@@ -1283,6 +1298,141 @@ jobs:
           if problems:
               raise SystemExit(1)
           print("ALL SHARD PARITY AND RESULT CHECKS PASSED")
+          EOF
+
+  draft-fast-path:
+    # Draft pull requests only: run the fail-safe affected-test selector on the
+    # pull request merge diff and the selected test files, plus light checks.
+    # A broad or unknown change never triggers an implicit full run here; it is
+    # reported as deferred, and the full suite runs when the PR is marked ready.
+    # Not a required check; the six required checks stay red on drafts.
+    name: draft fast path
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # the merge commit's base parent is needed for the diff; some selected tests read history
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements-ci.txt
+
+      - name: Light checks
+        run: |
+          RAW=$(grep -n 'eval(' core/symbolic_solver.py | grep -v safe_eval | wc -l)
+          if [ "$RAW" -gt 0 ]; then
+            grep -n 'eval(' core/symbolic_solver.py | grep -v safe_eval
+            echo "Raw eval() found in symbolic_solver.py!"
+            exit 1
+          fi
+          python -c "
+          from core.safe_eval import safe_eval, SafeEvalError
+          assert safe_eval('2+3', {}) == 5
+          try:
+              safe_eval('__import__(\"os\")', {})
+              exit(1)
+          except SafeEvalError:
+              pass
+          print('Security OK')
+          "
+          if ! OUT=$(python -m pytest tests/ --collect-only -q -p no:warnings 2>&1); then
+            printf '%s\n' "$OUT" | tail -40
+            echo "Test collection failed"
+            exit 1
+          fi
+          printf '%s\n' "$OUT" | tail -1
+
+      - name: Run affected tests or report deferred full suite
+        run: |
+          python - <<'EOF'
+          import importlib.util
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import time
+
+          root = pathlib.Path.cwd().resolve()
+
+
+          def git(*args):
+              return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+
+
+          def summary(lines):
+              path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if path:
+                  with open(path, "a", encoding="utf-8") as handle:
+                      handle.write("\n".join(lines) + "\n")
+
+
+          def defer(reason):
+              print(f"FULL SUITE DEFERRED: {reason}")
+              print("Only the light checks ran. The full 4-shard suite runs when this pull request is marked ready for review.")
+              summary([
+                  "## Draft fast path: full suite deferred",
+                  "",
+                  f"Reason: {reason}",
+                  "",
+                  "Only the light checks ran. The full 4-shard suite runs when this pull request is marked ready for review; until then the required test checks stay red.",
+              ])
+              raise SystemExit(0)
+
+
+          parents = git("rev-list", "--parents", "-n", "1", "HEAD")
+          if parents.returncode != 0:
+              raise SystemExit(f"cannot read the parents of HEAD: {parents.stderr.strip()}")
+          shas = parents.stdout.split()
+          if len(shas) != 3:
+              defer(f"HEAD is not a two-parent pull request merge commit ({len(shas) - 1} parents)")
+          diff = git("diff", "--name-only", "--no-renames", "HEAD^1", "HEAD")
+          if diff.returncode != 0:
+              raise SystemExit(f"cannot diff HEAD against its base parent: {diff.stderr.strip()}")
+          changed = [line for line in diff.stdout.splitlines() if line.strip()]
+          print(f"changed files against the base parent: {len(changed)}")
+          for path in changed:
+              print(f"  {path}")
+
+          spec = importlib.util.spec_from_file_location("wd_select_affected_tests", root / "tools" / "select_affected_tests.py")
+          if spec is None or spec.loader is None:
+              raise SystemExit("cannot load tools/select_affected_tests.py")
+          selector = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(selector)
+          result = selector.select_affected_tests(changed, root)
+          if result.get("full_suite") is not False:
+              defer(str(result.get("reason") or "the selector did not return a narrow selection"))
+          tests = result.get("tests")
+          if (
+              not isinstance(tests, list)
+              or not tests
+              or any(not isinstance(t, str) or not t.startswith("tests/") or not (root / t).is_file() for t in tests)
+          ):
+              raise SystemExit(f"the selector returned an invalid narrow selection: {tests!r}")
+
+          print(f"AFFECTED ONLY: {len(tests)} test files")
+          for test in tests:
+              print(f"  {test}")
+          started = time.monotonic()
+          proc = subprocess.run([sys.executable, "-m", "pytest", *tests, "-q", "--tb=short", "-p", "no:warnings"])
+          elapsed = time.monotonic() - started
+          print(f"affected pytest exit={proc.returncode} seconds={elapsed:.1f}")
+          summary([
+              "## Draft fast path: affected tests only",
+              "",
+              f"{len(tests)} test files selected from {len(changed)} changed files; pytest exit {proc.returncode} in {elapsed:.1f} s.",
+              "",
+              "The full 4-shard suite runs when this pull request is marked ready for review.",
+          ])
+          raise SystemExit(proc.returncode)
           EOF
 
   security-scan:

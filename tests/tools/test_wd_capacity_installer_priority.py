@@ -3,13 +3,18 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+import time
+from typing import Any, Iterator
 
 import pytest
 
@@ -45,6 +50,100 @@ INSTALLER_PYTHON = _standard_python()
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _configured_temp_root() -> Path:
+    """Return the runner-configured temp root without probing or falling back outside it."""
+    return Path(tempfile.gettempdir())
+
+
+def _is_reparse_or_link(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_attr)
+
+
+def _is_owned_ordinary_readonly(root: Path, path_str: str) -> os.stat_result | None:
+    """Return lstat result only for an owned, ordinary, non-link read-only entry inside root."""
+    root_abs = os.path.abspath(str(root))
+    target_abs = os.path.abspath(path_str)
+    try:
+        if os.path.commonpath([os.path.normcase(root_abs), os.path.normcase(target_abs)]) != os.path.normcase(root_abs):
+            return None
+    except ValueError:
+        return None
+    # Verify every path component from root down to target via lstat without following links.
+    rel = os.path.relpath(target_abs, root_abs)
+    parts = () if rel == "." else Path(rel).parts
+    cursor = Path(root_abs)
+    try:
+        st = os.lstat(cursor)
+    except OSError:
+        return None
+    if _is_reparse_or_link(st):
+        return None
+    for part in parts:
+        cursor = cursor / part
+        try:
+            st = os.lstat(cursor)
+        except OSError:
+            return None
+        if _is_reparse_or_link(st):
+            return None
+    if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+        return None
+    if sys.platform == "win32":
+        readonly_attr = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1)
+        if not (getattr(st, "st_file_attributes", 0) & readonly_attr):
+            return None
+    elif st.st_mode & stat.S_IWUSR:
+        return None
+    return st
+
+
+def _remove_tree_verified(root: Path, *, timeout_s: float = 10.0) -> None:
+    """Remove a uniquely owned test directory with bounded Windows handle retries and verify absence."""
+    def _on_remove_error(func: Any, path_str: str, exc: BaseException) -> None:
+        if not isinstance(exc, PermissionError) or func not in (os.unlink, os.remove, os.rmdir):
+            raise exc
+        st = _is_owned_ordinary_readonly(root, path_str)
+        if st is None:
+            raise exc
+        # On Windows os.chmod(..., S_IWRITE) clears only FILE_ATTRIBUTE_READONLY without modifying ACLs.
+        os.chmod(path_str, stat.S_IMODE(st.st_mode) | stat.S_IWRITE)
+        func(path_str)
+
+    deadline = time.monotonic() + timeout_s
+    while root.exists():
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(root, onexc=_on_remove_error)
+            else:
+                shutil.rmtree(root, onerror=lambda fn, p, ei: _on_remove_error(fn, p, ei[1]))
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+    assert not root.exists(), f"temporary install root was not removed: {root}"
+
+
+@contextmanager
+def _short_install_root() -> Iterator[Path]:
+    """Create a minimal-depth uniquely owned install root strictly inside configured temp.
+
+    Install-WdCapacityObserver.ps1 also writes helper scripts (such as
+    Get-WdCapacityStatus.ps1) into Split-Path $InstallRoot -Parent, so yield a
+    1-char child directory ('r') inside the uniquely owned temp directory and
+    remove the owning parent on exit to prevent any residue in configured temp.
+    """
+    base = _configured_temp_root()
+    owner = Path(tempfile.mkdtemp(prefix="w", dir=str(base)))
+    root = owner / "r"
+    try:
+        yield root
+    finally:
+        _remove_tree_verified(owner)
 
 
 def _stage_fixture_repo(tmp_path: Path) -> tuple[Path, Path, str]:
@@ -259,6 +358,164 @@ switch ($Case) {
 """
 
 
+def test_short_install_root_stays_in_configured_temp_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    configured_temp = tmp_path / "configured_isolated_temp_root"
+    configured_temp.mkdir()
+    shorter_profile = tmp_path / "p"
+    (shorter_profile / "Temp").mkdir(parents=True)
+    monkeypatch.setenv("TEMP", str(configured_temp))
+    monkeypatch.setenv("TMP", str(configured_temp))
+    monkeypatch.setenv("TMPDIR", str(configured_temp))
+    monkeypatch.setenv("LOCALAPPDATA", str(shorter_profile))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+
+    mkdir_calls: list[str] = []
+    real_mkdir = os.mkdir
+
+    def spy_mkdir(path: object, *args: object, **kwargs: object) -> None:
+        mkdir_calls.append(os.fspath(path))
+        real_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", spy_mkdir)
+
+    created: list[Path] = []
+    with _short_install_root() as first, _short_install_root() as second:
+        assert first != second
+        assert first.parent != second.parent
+        assert first.parent.parent == configured_temp
+        assert second.parent.parent == configured_temp
+        assert first.parent.is_dir() and second.parent.is_dir()
+        assert len(first.parent.name) <= 10 and first.name == "r"
+        assert list((shorter_profile / "Temp").iterdir()) == []
+        first.mkdir()
+        (first / "marker.txt").write_text("x", encoding="utf-8")
+        # Simulate Install-WdCapacityObserver.ps1 writing a helper into Split-Path $InstallRoot -Parent.
+        (first.parent / "Get-WdCapacityStatus.ps1").write_text("# helper\n", encoding="utf-8")
+        created.extend([first.parent, second.parent])
+    assert all(not p.exists() for p in created)
+    assert list(configured_temp.iterdir()) == []
+    assert list((shorter_profile / "Temp").iterdir()) == []
+    assert not any(str(shorter_profile).lower() in c.lower() for c in mkdir_calls), mkdir_calls
+
+    failed_owner: Path | None = None
+    with pytest.raises(RuntimeError, match="boom"):
+        with _short_install_root() as root:
+            failed_owner = root.parent
+            assert failed_owner.parent == configured_temp
+            (root / "nested").mkdir(parents=True)
+            (root / "nested" / "file.txt").write_text("y", encoding="utf-8")
+            (failed_owner / "Get-WdCapacityStatus.ps1").write_text("# helper\n", encoding="utf-8")
+            raise RuntimeError("boom")
+    assert failed_owner is not None and not failed_owner.exists()
+    assert list(configured_temp.iterdir()) == []
+    assert list((shorter_profile / "Temp").iterdir()) == []
+
+
+def test_remove_tree_verified_handles_owned_readonly_and_guards_links_and_other_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1. Read-only ordinary sentinel inside owned root is cleared on the first pass (timeout_s=0.0, no wall-time check).
+    owned = tmp_path / "owned_ro"
+    nested = owned / "r" / "sub"
+    nested.mkdir(parents=True)
+    sentinel = nested / "sentinel.txt"
+    sentinel.write_text("ro", encoding="utf-8")
+    os.chmod(sentinel, stat.S_IREAD)
+    _remove_tree_verified(owned, timeout_s=0.0)
+    assert not owned.exists()
+
+    # 2. Unrelated PermissionError on a writable ordinary file: inject via documented shutil.rmtree
+    # error callback (cross-platform; immune to CPython POSIX dir_fd basename unlink internals).
+    locked = tmp_path / "owned_locked"
+    locked.mkdir()
+    writable = locked / "busy.txt"
+    writable.write_text("busy", encoding="utf-8")
+    chmod_calls: list[str] = []
+    rmtree_calls = 0
+    sleep_calls: list[float] = []
+    real_chmod = os.chmod
+
+    def spy_chmod(path: object, mode: int, *args: object, **kwargs: object) -> None:
+        chmod_calls.append(os.fspath(path))
+        real_chmod(path, mode, *args, **kwargs)
+
+    def fake_rmtree(path: object, *args: object, onexc: Any = None, onerror: Any = None, **kwargs: object) -> None:
+        nonlocal rmtree_calls
+        rmtree_calls += 1
+        err = PermissionError(13, "Sharing violation", str(writable))
+        if onexc is not None:
+            onexc(os.unlink, str(writable), err)
+        elif onerror is not None:
+            onerror(os.unlink, str(writable), (PermissionError, err, None))
+        else:
+            raise err
+
+    clock = iter([0.0, 0.05, 0.20])
+    monkeypatch.setattr(os, "chmod", spy_chmod)
+    monkeypatch.setattr(shutil, "rmtree", fake_rmtree)
+    monkeypatch.setattr(time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(time, "sleep", lambda seconds: sleep_calls.append(seconds))
+    with pytest.raises(PermissionError, match="Sharing violation"):
+        _remove_tree_verified(locked, timeout_s=0.1)
+    assert chmod_calls == []
+    assert rmtree_calls == 2
+    assert len(sleep_calls) == 1
+    monkeypatch.undo()
+    _remove_tree_verified(locked, timeout_s=0.0)
+    assert not locked.exists()
+
+    # 3. Simulated POSIX read-only vs writable mode check + link/reparse/out-of-root guards (never chmodded).
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x", encoding="utf-8")
+    os.chmod(outside, stat.S_IREAD)
+    guard_root = tmp_path / "guard_root"
+    guard_root.mkdir()
+    try:
+        assert _is_owned_ordinary_readonly(guard_root, str(outside)) is None
+
+        fake_entry = guard_root / "entry.txt"
+        fake_entry.write_text("x", encoding="utf-8")
+        real_lstat = os.lstat
+
+        class _FakeReparseStat:
+            st_mode = stat.S_IFREG | stat.S_IREAD
+            st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1) | getattr(
+                stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400
+            )
+
+        monkeypatch.setattr(os, "lstat", lambda p: _FakeReparseStat() if Path(p) == fake_entry else real_lstat(p))
+        assert _is_owned_ordinary_readonly(guard_root, str(fake_entry)) is None
+
+        class _FakeSymlinkStat:
+            st_mode = stat.S_IFLNK | stat.S_IREAD
+            st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1)
+
+        monkeypatch.setattr(os, "lstat", lambda p: _FakeSymlinkStat() if Path(p) == fake_entry else real_lstat(p))
+        assert _is_owned_ordinary_readonly(guard_root, str(fake_entry)) is None
+
+        # Simulate POSIX platform check: read-only regular file accepted, writable regular file rejected.
+        monkeypatch.setattr(sys, "platform", "linux")
+
+        class _FakePosixReadOnly:
+            st_mode = stat.S_IFREG | stat.S_IREAD
+
+        class _FakePosixWritable:
+            st_mode = stat.S_IFREG | stat.S_IREAD | stat.S_IWUSR
+
+        monkeypatch.setattr(os, "lstat", lambda p: _FakePosixReadOnly() if Path(p) == fake_entry else real_lstat(p))
+        assert _is_owned_ordinary_readonly(guard_root, str(fake_entry)) is not None
+
+        monkeypatch.setattr(os, "lstat", lambda p: _FakePosixWritable() if Path(p) == fake_entry else real_lstat(p))
+        assert _is_owned_ordinary_readonly(guard_root, str(fake_entry)) is None
+    finally:
+        monkeypatch.undo()
+        os.chmod(outside, stat.S_IWRITE)
+        outside.unlink(missing_ok=True)
+        _remove_tree_verified(guard_root, timeout_s=0.0)
+
+
 @pytest.mark.parametrize("host", HOSTS or [None])
 @pytest.mark.parametrize(
     "case",
@@ -278,89 +535,90 @@ def test_installer_sets_and_updates_normal_task_priority(tmp_path: Path, host: s
     installer, launcher, pinned = _stage_fixture_repo(tmp_path)
     harness = tmp_path / "priority_harness.ps1"
     harness.write_text(PRIORITY_HARNESS, encoding="utf-8")
-    root = tmp_path / "installed"
-    proc = subprocess.run(
-        [
-            host,
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(harness),
-            "-Installer",
-            str(installer),
-            "-Python",
-            INSTALLER_PYTHON,
-            "-Root",
-            str(root),
-            "-Launcher",
-            str(launcher),
-            "-LauncherSha",
-            pinned,
-            "-Case",
-            case,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=90,
-    )
-    assert proc.returncode == 0, proc.stderr
-    lines = [line for line in proc.stdout.splitlines() if line.strip()]
-    data = json.loads(lines[-1])
-    if case == "fresh":
-        assert data["attempts"] == 1
-        assert data["exports"] == 0
-        assert data["starts"] == 1
-        assert data["priority"] == 4
-        assert data["multiple_instances"] == "IgnoreNew"
-        assert data["execution_time_limit"] == "PT2M"
-        assert data["start_when_available"] is True
-        assert data["disallow_on_batteries"] is True
-        assert data["stop_on_batteries"] is True
-        assert data["run_level"] == "Limited"
-        assert data["warnings"] == ""
-    elif case == "same_release_priority_upgrade":
-        assert data["legacy_default_priority"] == 7
-        assert data["running_refused"] == "Existing observer is still running; retry after its bounded invocation ends"
-        assert data["attempts_while_running"] == 1
-        assert data["exports_while_running"] == 0
-        assert data["after_upgrade_priority"] == 4
-        assert data["attempts_after_upgrade"] == 2
-        assert data["exports_after_upgrade"] == 1
-        assert data["attempts_after_rerun"] == 2
-        assert data["exports_after_rerun"] == 1
-        assert data["pointer_preserved"] is True
-        assert data["upgrade_warnings"] == ""
-        assert data["rerun_warnings"] == ""
-        assert any(p.name.startswith("task-before-priority-") for p in root.iterdir())
-    elif case == "priority_edge_values":
-        expected_warn = "Existing observer task priority could not be read; priority was not verified."
-        assert data["warnings_four"] == ""
-        assert data["attempts_after_four"] == 1
-        assert data["warnings_absent"] == expected_warn
-        assert data["attempts_after_absent"] == 1
-        assert data["exports_after_absent"] == 0
-        assert data["warnings_null"] == expected_warn
-        assert data["attempts_after_null"] == 1
-        assert data["exports_after_null"] == 0
-        assert data["warnings_zero"] == ""
-        assert data["attempts_after_zero"] == 2
-        assert data["exports_after_zero"] == 1
-        assert data["priority_after_zero"] == 4
-        assert any(p.name.startswith("task-before-priority-") for p in root.iterdir())
-    elif case == "transition_to_running_before_replace":
-        assert (
-            data["refused"]
-            == "Existing observer changed or started running before replacement; retry after its bounded invocation ends"
+    with _short_install_root() as root:
+        proc = subprocess.run(
+            [
+                host,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(harness),
+                "-Installer",
+                str(installer),
+                "-Python",
+                INSTALLER_PYTHON,
+                "-Root",
+                str(root),
+                "-Launcher",
+                str(launcher),
+                "-LauncherSha",
+                pinned,
+                "-Case",
+                case,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=90,
         )
-        assert data["attempts"] == 1
-        assert data["exports"] == 1
-        assert data["final_state"] == "Running"
-        assert data["final_priority"] == 7
-    elif case == "new_release_update_priority":
-        assert data["attempts"] == 2
-        assert data["exports"] == 1
-        assert data["priority"] == 4
-        assert data["execution_time_limit"] == "PT2M"
-        assert any(p.name.startswith("task-before-update-") for p in root.iterdir())
+        assert proc.returncode == 0, proc.stderr
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        data = json.loads(lines[-1])
+        if case == "fresh":
+            assert data["attempts"] == 1
+            assert data["exports"] == 0
+            assert data["starts"] == 1
+            assert data["priority"] == 4
+            assert data["multiple_instances"] == "IgnoreNew"
+            assert data["execution_time_limit"] == "PT2M"
+            assert data["start_when_available"] is True
+            assert data["disallow_on_batteries"] is True
+            assert data["stop_on_batteries"] is True
+            assert data["run_level"] == "Limited"
+            assert data["warnings"] == ""
+        elif case == "same_release_priority_upgrade":
+            assert data["legacy_default_priority"] == 7
+            assert data["running_refused"] == "Existing observer is still running; retry after its bounded invocation ends"
+            assert data["attempts_while_running"] == 1
+            assert data["exports_while_running"] == 0
+            assert data["after_upgrade_priority"] == 4
+            assert data["attempts_after_upgrade"] == 2
+            assert data["exports_after_upgrade"] == 1
+            assert data["attempts_after_rerun"] == 2
+            assert data["exports_after_rerun"] == 1
+            assert data["pointer_preserved"] is True
+            assert data["upgrade_warnings"] == ""
+            assert data["rerun_warnings"] == ""
+            assert any(p.name.startswith("task-before-priority-") for p in root.iterdir())
+        elif case == "priority_edge_values":
+            expected_warn = "Existing observer task priority could not be read; priority was not verified."
+            assert data["warnings_four"] == ""
+            assert data["attempts_after_four"] == 1
+            assert data["warnings_absent"] == expected_warn
+            assert data["attempts_after_absent"] == 1
+            assert data["exports_after_absent"] == 0
+            assert data["warnings_null"] == expected_warn
+            assert data["attempts_after_null"] == 1
+            assert data["exports_after_null"] == 0
+            assert data["warnings_zero"] == ""
+            assert data["attempts_after_zero"] == 2
+            assert data["exports_after_zero"] == 1
+            assert data["priority_after_zero"] == 4
+            assert any(p.name.startswith("task-before-priority-") for p in root.iterdir())
+        elif case == "transition_to_running_before_replace":
+            assert (
+                data["refused"]
+                == "Existing observer changed or started running before replacement; retry after its bounded invocation ends"
+            )
+            assert data["attempts"] == 1
+            assert data["exports"] == 1
+            assert data["final_state"] == "Running"
+            assert data["final_priority"] == 7
+        elif case == "new_release_update_priority":
+            assert data["attempts"] == 2
+            assert data["exports"] == 1
+            assert data["priority"] == 4
+            assert data["execution_time_limit"] == "PT2M"
+            assert any(p.name.startswith("task-before-update-") for p in root.iterdir())
+    assert not root.parent.exists()

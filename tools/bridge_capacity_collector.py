@@ -201,12 +201,21 @@ def quota_payload(payload: dict, provider: str) -> dict:
 
 class MetadataClient:
     """Private child with a strict read-method allowlist and whole-call deadline."""
-    def __init__(self, executable: str, timeout: float = 30):
+    EXIT_WAIT_TIMEOUT = 2.0
+    KILL_REAP_TIMEOUT = 2.0
+
+    def __init__(self, executable: str, timeout: float = 30, *,
+                 exit_wait_timeout: float = EXIT_WAIT_TIMEOUT,
+                 kill_reap_timeout: float = KILL_REAP_TIMEOUT):
         self.executable = executable
         self.timeout = timeout
+        self.exit_wait_timeout = exit_wait_timeout
+        self.kill_reap_timeout = kill_reap_timeout
         self.process = None
         self.sequence = 0
         self.bytes_read = 0
+        self.reaped: bool | None = None
+        self.cleanup_error: str | None = None
 
     async def __aenter__(self):
         path = Path(self.executable)
@@ -223,19 +232,73 @@ class MetadataClient:
             self.process.stdin.write(b'{"method":"initialized"}\n')
             await self.process.stdin.drain()
         except BaseException:
-            await self.__aexit__(None, None, None)
+            await self.__aexit__(*sys.exc_info())
             raise
         return self
 
-    async def __aexit__(self, *_):
-        if self.process is not None:
-            if self.process.stdin:
-                self.process.stdin.close()
+    def _finish_reap(self, exc_type, error_code: str, message: str) -> bool:
+        if getattr(self.process, 'returncode', None) is not None:
+            self.reaped = True
+            self.cleanup_error = None
+            return False
+        self.reaped = False
+        self.cleanup_error = error_code
+        if exc_type is None:
+            raise InputError(message)
+        return False
+
+    async def __aexit__(self, exc_type=None, exc=None, tb=None):
+        if self.process is None:
+            return False
+        if self.process.stdin:
             try:
-                await asyncio.wait_for(self.process.wait(), 2)
-            except asyncio.TimeoutError:
-                self.process.kill()  # Only the exact child this client created.
-                await self.process.wait()
+                self.process.stdin.close()
+            except OSError:
+                pass
+        if getattr(self.process, 'returncode', None) is not None:
+            self.reaped = True
+            self.cleanup_error = None
+            return False
+        try:
+            await asyncio.wait_for(self.process.wait(), self.exit_wait_timeout)
+            return self._finish_reap(
+                exc_type, 'child_returncode_missing', 'metadata client child did not exit cleanly'
+            )
+        except (asyncio.TimeoutError, OSError):
+            pass
+        except asyncio.CancelledError:
+            self.reaped = False
+            self.cleanup_error = 'cleanup_cancelled'
+            try:
+                self.process.kill()
+            except OSError:
+                pass
+            raise
+        try:
+            self.process.kill()  # Only the exact child this client created.
+        except ProcessLookupError:
+            pass
+        except OSError:
+            return self._finish_reap(
+                exc_type, 'child_kill_failed', 'metadata client child kill failed'
+            )
+        try:
+            await asyncio.wait_for(self.process.wait(), self.kill_reap_timeout)
+            return self._finish_reap(
+                exc_type, 'child_returncode_missing', 'metadata client child did not exit after kill'
+            )
+        except asyncio.TimeoutError:
+            return self._finish_reap(
+                exc_type, 'child_reap_timeout', 'metadata client child did not exit after kill'
+            )
+        except OSError:
+            return self._finish_reap(
+                exc_type, 'child_wait_failed', 'metadata client child wait failed after kill'
+            )
+        except asyncio.CancelledError:
+            self.reaped = False
+            self.cleanup_error = 'cleanup_cancelled'
+            raise
 
     async def request(self, method: str, params: dict | None = None) -> dict:
         if method not in READ_METHODS:
@@ -669,6 +732,9 @@ def quota_details(row: dict, now: datetime) -> tuple[str, list]:
 
 
 WORKER_SOURCES = {'gemini': 'agy:usage', 'grok': 'grok-usage-probe'}
+# Gemini agy.exe (~285 MB) under Priority 7 scheduled runs took 14.5s warm and >20s cold/contended;
+# 45s stays within wd_agy_capacity.MAX_TIMEOUT_SECONDS (60s) and the 120s PT2M task limit.
+WORKER_USAGE_TIMEOUT_SECONDS = {'gemini': 45.0, 'grok': 20.0}
 _GROK_CLASSIFIED_ERRORS = frozenset({
     'plan_read_failed',
     'scheduled_plan_unsupported',
@@ -687,10 +753,14 @@ def collect_worker_windows(provider: str, executable: str) -> tuple[list, str | 
     path = Path(executable)
     if not path.is_absolute() or path.suffix.lower() != '.exe':
         raise InputError('absolute native worker executable required')
+    kwargs: dict[str, Any] = {}
+    if getattr(read_usage_json, '_accepts_timeout_seconds', False):
+        kwargs['timeout_seconds'] = WORKER_USAGE_TIMEOUT_SECONDS.get(provider, 20.0)
+    if provider == 'gemini' and getattr(read_usage_json, '_accepts_contain_children', False):
+        kwargs['contain_children'] = True
     if provider == 'grok' and getattr(read_usage_json, '_accepts_nonzero_classifier', False):
-        raw, error = read_usage_json(str(path), classify_nonzero_exit=classify_plan_nonzero_exit)
-    else:
-        raw, error = read_usage_json(str(path))
+        kwargs['classify_nonzero_exit'] = classify_plan_nonzero_exit
+    raw, error = read_usage_json(str(path), **kwargs)
     received = _utc_now()
     if error:
         if provider == 'grok':

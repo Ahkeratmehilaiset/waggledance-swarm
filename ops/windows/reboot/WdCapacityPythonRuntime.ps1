@@ -97,6 +97,9 @@ function Get-WdCapacityPythonRuntimePlan {
         # Path.as_uri() uses urllib.request when building the SQLite read URI.
         $modules['urllib'] += ' request error response'
         $modules['http'] = '__init__ client'
+        # 3.14 lays out every ctypes Structure in ctypes._layout. ctypes.wintypes and
+        # the Gemini job containment define Structures, so they fail without it.
+        $modules['ctypes'] += ' _layout'
     }
     $lib = Join-Path $root 'Lib'
     Assert-WdPythonOrdinaryPath $lib
@@ -174,6 +177,8 @@ function Assert-WdCapacityPythonRuntime {
 function Test-WdPythonBootstrap([string]$Directory) {
     # Validate optional/version-specific stdlib layout and DLL dependencies while
     # the runtime is still unpublished. The release's tools are verified separately.
+    # ctypes.wintypes and one Structure cover the imports of the Gemini job
+    # containment (3.14 imports ctypes._layout for the first Structure).
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = Join-Path $Directory 'python.exe'
     $start.WorkingDirectory = $Directory
@@ -183,12 +188,45 @@ function Test-WdPythonBootstrap([string]$Directory) {
     $system = [Environment]::SystemDirectory
     $start.EnvironmentVariables['SystemRoot'] = [IO.Path]::GetDirectoryName($system)
     $start.EnvironmentVariables['PATH'] = $system
-    $start.Arguments = '-E -s -S -B -c "import argparse,asyncio,ctypes,dataclasses,hashlib,json,pathlib,sqlite3,ssl,subprocess,tomllib,uuid; import sys; assert sys.flags.isolated and sys.flags.no_site and len(sys.path)==2; assert pathlib.Path.cwd().as_uri().startswith(''file:///''); assert sqlite3.connect('':memory:'').execute(''select 1'').fetchone()==(1,)"'
+    $start.Arguments = '-E -s -S -B -c "import argparse,asyncio,ctypes,dataclasses,hashlib,json,msvcrt,pathlib,sqlite3,ssl,subprocess,tomllib,uuid; from ctypes import wintypes; import sys; assert sys.flags.isolated and sys.flags.no_site and len(sys.path)==2; assert pathlib.Path.cwd().as_uri().startswith(''file:///''); assert sqlite3.connect('':memory:'').execute(''select 1'').fetchone()==(1,); assert ctypes.sizeof(wintypes.RECT)==16 and ctypes.sizeof(type(''S'',(ctypes.Structure,),{''_fields_'':[(''a'',wintypes.DWORD),(''b'',wintypes.HANDLE)]}))==2*ctypes.sizeof(wintypes.HANDLE)"'
     $process = [Diagnostics.Process]::Start($start)
     try {
-        if (-not $process.WaitForExit(15000)) { $process.Kill(); throw 'Private Python self-check timed out' }
+        if (-not $process.WaitForExit(15000)) {
+            # Kill only requests termination (and throws if the child exited meanwhile).
+            # Confirm, bounded, that the child is gone before the caller removes the stage
+            # it runs from; otherwise its own image lock replaces this failure.
+            try { $process.Kill() } catch { }
+            if (-not $process.WaitForExit(10000)) { throw 'Private Python self-check timed out and had not exited 10 s after Kill' }
+            throw 'Private Python self-check timed out'
+        }
         if ($process.ExitCode -ne 0) { throw 'Private Python failed its isolated stdlib and SQLite self-check' }
     } finally { $process.Dispose() }
+}
+
+function Remove-WdPythonStage([string]$Stage, $Names) {
+    # Delete the files the installer wrote (each one, even after a failure), then the
+    # empty stage. Nothing else is touched. Returns what stays and why; nothing if gone.
+    try { Assert-WdPythonOrdinaryPath $Stage } catch { return "was left untouched ($($_.Exception.Message))" }
+    $kept = @()
+    $reason = $null
+    foreach ($name in $Names) {
+        try { [IO.File]::Delete((Join-Path $Stage $name)) }
+        catch {
+            $kept += $name
+            if ($null -eq $reason) {
+                $problem = $_.Exception
+                if ($null -ne $problem.InnerException) { $problem = $problem.InnerException }
+                $reason = $problem.Message
+            }
+        }
+    }
+    if ($kept.Count -gt 0) { return "keeps $($kept -join ', ') ($reason)" }
+    try { [IO.Directory]::Delete($Stage) }
+    catch {
+        $problem = $_.Exception
+        if ($null -ne $problem.InnerException) { $problem = $problem.InnerException }
+        return "could not be removed ($($problem.Message))"
+    }
 }
 
 function Install-WdCapacityPythonRuntime {
@@ -201,6 +239,7 @@ function Install-WdCapacityPythonRuntime {
     }
     $stage = Join-Path $Release ('.python-stage-' + [guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($stage)
+    $failure = $null
     try {
         foreach ($name in $Plan.Sources.Keys) {
             Assert-WdPythonOrdinaryPath $Plan.Sources[$name]
@@ -216,11 +255,17 @@ function Install-WdCapacityPythonRuntime {
         [IO.File]::WriteAllBytes($pathFile, $Plan.Generated[$pathName])
         Assert-WdPythonDirectory $stage $Plan.Files
         [IO.Directory]::Move($stage, $destination)
+    } catch {
+        $failure = $_
+        throw
     } finally {
         if ([IO.Directory]::Exists($stage)) {
-            Assert-WdPythonOrdinaryPath $stage
-            foreach ($name in $Plan.Files.Keys) { [IO.File]::Delete((Join-Path $stage $name)) }
-            [IO.Directory]::Delete($stage)
+            $residue = Remove-WdPythonStage $stage $Plan.Files.Keys
+            if ($residue) {
+                # A cleanup failure must not replace the install failure: report both.
+                $reason = if ($null -ne $failure) { $failure.Exception.Message } else { 'Private Python install did not finish' }
+                throw "$reason; stage cleanup failed, residual stage $stage $residue"
+            }
         }
     }
 }

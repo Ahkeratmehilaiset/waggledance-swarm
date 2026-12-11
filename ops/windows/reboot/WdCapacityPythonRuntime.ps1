@@ -189,8 +189,19 @@ function Test-WdPythonBootstrap([string]$Directory) {
     $start.EnvironmentVariables['SystemRoot'] = [IO.Path]::GetDirectoryName($system)
     $start.EnvironmentVariables['PATH'] = $system
     $start.Arguments = '-E -s -S -B -c "import argparse,asyncio,ctypes,dataclasses,hashlib,json,msvcrt,pathlib,sqlite3,ssl,subprocess,tomllib,uuid; from ctypes import wintypes; import sys; assert sys.flags.isolated and sys.flags.no_site and len(sys.path)==2; assert pathlib.Path.cwd().as_uri().startswith(''file:///''); assert sqlite3.connect('':memory:'').execute(''select 1'').fetchone()==(1,); assert ctypes.sizeof(wintypes.RECT)==16 and ctypes.sizeof(type(''S'',(ctypes.Structure,),{''_fields_'':[(''a'',wintypes.DWORD),(''b'',wintypes.HANDLE)]}))==2*ctypes.sizeof(wintypes.HANDLE)"'
-    $process = [Diagnostics.Process]::Start($start)
+    $start.RedirectStandardError = $true
+    $failure = 'Private Python failed its isolated stdlib and SQLite self-check'
+    # Only causes Windows reports for an over-long path get the length hint: process start
+    # errors 206 (file name too long) and 267 (invalid directory), exit 0xC0000106
+    # (name too long) and a DLL load refused because the file name is too long.
+    $tooLong = '; the ' + $Directory.Length + '-character runtime directory is too long for this Windows host, use a shorter install root'
+    try { $process = [Diagnostics.Process]::Start($start) } catch {
+        $inner = $_.Exception.InnerException
+        $code = if ($inner -is [ComponentModel.Win32Exception]) { $inner.NativeErrorCode } else { 0 }
+        throw ($failure + ' (process start failed: ' + $_.Exception.Message + ')' + $(if ($code -in 206, 267) { $tooLong } else { '' }))
+    }
     try {
+        $errors = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit(15000)) {
             # Kill only requests termination (and throws if the child exited meanwhile).
             # Confirm, bounded, that the child is gone before the caller removes the stage
@@ -199,7 +210,14 @@ function Test-WdPythonBootstrap([string]$Directory) {
             if (-not $process.WaitForExit(10000)) { throw 'Private Python self-check timed out and had not exited 10 s after Kill' }
             throw 'Private Python self-check timed out'
         }
-        if ($process.ExitCode -ne 0) { throw 'Private Python failed its isolated stdlib and SQLite self-check' }
+        if ($process.ExitCode -ne 0) {
+            $text = if ($errors.Wait(5000)) { $errors.Result } else { '' }
+            $last = @($text -split "`r?`n" | Where-Object { $_ -match 'Error' } | Select-Object -Last 1) -join ''
+            if ($last.Length -gt 300) { $last = $last.Substring(0, 300) }
+            $reason = ' (exit 0x' + $process.ExitCode.ToString('X8') + $(if ($last) { ': ' + $last.Trim() } else { '' }) + ')'
+            $long = $process.ExitCode -eq -1073741562 -or $text -match 'filename or extension is too long'
+            throw ($failure + $reason + $(if ($long) { $tooLong } else { '' }))
+        }
     } finally { $process.Dispose() }
 }
 
@@ -229,16 +247,48 @@ function Remove-WdPythonStage([string]$Stage, $Names) {
     }
 }
 
+function Get-WdPythonStageCandidate([int]$Length) {
+    $random = ''
+    while ($random.Length -lt $Length) { $random += [guid]::NewGuid().ToString('N') }
+    return '.' + $random.Substring(0, $Length)
+}
+
+function New-WdPythonStage([string]$Release, [string]$PublishedRelease) {
+    # The self-check proves the runtime at the path length it is used from: the stage
+    # directory gets exactly the length of the published python directory (at least
+    # the six characters of "python"), so it is never deeper than needed. A short
+    # random name is owned exclusively through a sibling lock file created with
+    # CreateNew and deleted on close; an existing directory of that name is never reused.
+    $length = [Math]::Max((Join-Path $PublishedRelease 'python').Length - $Release.Length - 2, 5)
+    for ($attempt = 0; $attempt -lt 32; $attempt++) {
+        $name = Get-WdPythonStageCandidate $length
+        $lock = $null
+        try {
+            $lock = [IO.FileStream]::new((Join-Path $Release ($name + '.lock')), [IO.FileMode]::CreateNew,
+                [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+        } catch [IO.IOException] { continue }
+        $stage = Join-Path $Release $name
+        if ([IO.Directory]::Exists($stage) -or [IO.File]::Exists($stage)) { $lock.Dispose(); continue }
+        try {
+            [void][IO.Directory]::CreateDirectory($stage)
+            if ([IO.Directory]::GetFileSystemEntries($stage).Length) { throw 'Private Python stage directory is not empty' }
+        } catch { $lock.Dispose(); throw }
+        return [pscustomobject]@{ Path = $stage; Lock = $lock }
+    }
+    throw 'Could not reserve a private Python stage directory'
+}
+
 function Install-WdCapacityPythonRuntime {
-    param([Parameter(Mandatory)]$Plan, [Parameter(Mandatory)][string]$Release)
+    param([Parameter(Mandatory)]$Plan, [Parameter(Mandatory)][string]$Release, [string]$PublishedRelease = $Release)
     Assert-WdPythonOrdinaryPath $Release
+    if ($PublishedRelease -notmatch '^[A-Za-z]:[\\/]' -or $PublishedRelease.Substring(2).Contains(':')) { throw 'Local Python path required' }
     $destination = Join-Path $Release 'python'
     if ([IO.Directory]::Exists($destination)) {
         Assert-WdPythonDirectory $destination $Plan.Files
         return
     }
-    $stage = Join-Path $Release ('.python-stage-' + [guid]::NewGuid().ToString('N'))
-    [void][IO.Directory]::CreateDirectory($stage)
+    $reserved = New-WdPythonStage $Release $PublishedRelease
+    $stage = $reserved.Path
     $failure = $null
     try {
         foreach ($name in $Plan.Sources.Keys) {
@@ -259,13 +309,15 @@ function Install-WdCapacityPythonRuntime {
         $failure = $_
         throw
     } finally {
-        if ([IO.Directory]::Exists($stage)) {
-            $residue = Remove-WdPythonStage $stage $Plan.Files.Keys
-            if ($residue) {
-                # A cleanup failure must not replace the install failure: report both.
-                $reason = if ($null -ne $failure) { $failure.Exception.Message } else { 'Private Python install did not finish' }
-                throw "$reason; stage cleanup failed, residual stage $stage $residue"
+        try {
+            if ([IO.Directory]::Exists($stage)) {
+                $residue = Remove-WdPythonStage $stage $Plan.Files.Keys
+                if ($residue) {
+                    # A cleanup failure must not replace the install failure: report both.
+                    $reason = if ($null -ne $failure) { $failure.Exception.Message } else { 'Private Python install did not finish' }
+                    throw "$reason; stage cleanup failed, residual stage $stage $residue"
+                }
             }
-        }
+        } finally { $reserved.Lock.Dispose() }
     }
 }

@@ -513,3 +513,18 @@ def test_a_malformed_narrow_selection_fails_closed_before_any_collection(tmp_pat
     assert mode is None and not _gated_steps_run(mode)
     assert not (tmp_path / "PYTEST_IMPORTED").exists()
     assert "UNRELATED TEST RAN" not in out
+
+
+@pytest.mark.parametrize("rel", ["tools/select_affected_tests.py", "core/safe_eval.py"])
+def test_pre_install_steps_import_with_the_standard_library_only(rel):
+    """The select step and the cheap checks run before any pip install (RCO1 pre-review point 1)."""
+    code = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('probe', {rel!r})\n"
+        "module = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(module)\n"
+        "third = sorted(n for n, m in sys.modules.items() if getattr(m, '__file__', None) and 'site-packages' in m.__file__)\n"
+        "assert not third, third\n"
+    )
+    proc = subprocess.run([sys.executable, "-I", "-S", "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stdout + proc.stderr

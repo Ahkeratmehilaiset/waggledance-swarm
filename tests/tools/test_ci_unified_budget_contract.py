@@ -299,7 +299,9 @@ def test_the_sharded_pytest_steps_run_full_suite_and_can_fail():
     assert shard_job["strategy"] == {"fail-fast": False, "matrix": {"shard": [0, 1, 2, 3]}}
     shard_step = _step(shard_job, "Run sharded pytest")
     assert "continue-on-error" not in shard_step and "continue-on-error" not in shard_job
-    assert "if" not in shard_step and "if" not in shard_job and "timeout-minutes" not in shard_step
+    assert "if" not in shard_step and "timeout-minutes" not in shard_step
+    # The only allowed job condition skips the full shards for draft pull requests.
+    assert shard_job["if"] == "${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}"
 
     for agg_id in ("unified", "test-py313"):
         agg_job = jobs[agg_id]
@@ -343,7 +345,7 @@ def test_nothing_in_the_workflow_can_skip_or_narrow_the_pytest_run():
     assert set(workflow["concurrency"]) == {"group", "cancel-in-progress"}
 
     shard_job = workflow["jobs"]["unified-shard"]
-    assert set(shard_job) == {"runs-on", "timeout-minutes", "strategy", "steps"}
+    assert set(shard_job) == {"if", "runs-on", "timeout-minutes", "strategy", "steps"}
     assert set(_step(shard_job, "Run sharded pytest")) == {"name", "run"}
 
     unified_job = workflow["jobs"]["unified"]

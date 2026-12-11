@@ -26,6 +26,10 @@ EXPECTED_REQUIRED_CHECKS = {
     "lock-resolver-check",
 }
 EXPECTED_SHARDS = [0, 1, 2, 3]
+# Shard jobs may skip only for draft pull requests (draft fast path); push,
+# workflow_dispatch and every non-draft pull request head run the full shards.
+DRAFT_ONLY_SKIP = "${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}"
+PR_TYPES = ["opened", "synchronize", "reopened", "ready_for_review"]
 
 
 def _workflow(name):
@@ -50,6 +54,7 @@ def _assert_sharded_checks(ci, unified):
         "test-py311",
         "test-shard-312",
         "test-py312",
+        "draft-fast-path",
         "security-scan",
     }, "MUTANT_DUPLICATE_PY313_OR_MISSING_CI_JOB"
     assert set(unified["jobs"]) == {
@@ -71,7 +76,8 @@ def _assert_sharded_checks(ci, unified):
     for workflow, job_id, step_name, py_ver in shard_specs:
         job = workflow["jobs"][job_id]
         assert job["strategy"] == {"fail-fast": False, "matrix": {"shard": EXPECTED_SHARDS}}
-        assert "if" not in job and "continue-on-error" not in job
+        assert job.get("if") == DRAFT_ONLY_SKIP, "MUTANT_SKIP_SHARDS_BEYOND_DRAFTS"
+        assert "continue-on-error" not in job
         steps = [s for s in job["steps"] if s.get("name") == step_name]
         assert len(steps) == 1
         assert "if" not in steps[0] and "continue-on-error" not in steps[0]
@@ -143,6 +149,7 @@ def test_six_required_check_names_and_full_test_commands_are_unchanged():
     "MUTANT_SKIP_AGGREGATOR_ON_CANCEL",
     "MUTANT_DROP_STEP_ALWAYS_GUARD",
     "MUTANT_WRITE_PERMISSION",
+    "MUTANT_SKIP_SHARDS_BEYOND_DRAFTS",
 ])
 def test_sharded_required_check_mutants_are_rejected(mutant):
     ci, unified = (deepcopy(_workflow(name)) for name in WORKFLOWS)
@@ -157,6 +164,8 @@ def test_sharded_required_check_mutants_are_rejected(mutant):
         unified["jobs"]["unified"]["if"] = "${{ !cancelled() }}"
     elif mutant == "MUTANT_DROP_STEP_ALWAYS_GUARD":
         del ci["jobs"]["test-py311"]["steps"][0]["if"]
+    elif mutant == "MUTANT_SKIP_SHARDS_BEYOND_DRAFTS":
+        unified["jobs"]["unified-shard"]["if"] = "${{ github.event_name != 'pull_request' }}"
     else:
         unified["permissions"] = {"contents": "write"}
     with pytest.raises(AssertionError):
@@ -169,8 +178,12 @@ def test_workflow_triggers_are_not_narrowed(name):
     triggers = _workflow(name)[True]  # PyYAML YAML1.1 maps `on` to True.
     assert set(triggers) == {"push", "pull_request", "workflow_dispatch"}
     for event in ("push", "pull_request"):
-        assert set(triggers[event]) == {"branches"}
         assert set(triggers[event]["branches"]) == {"main", "master"}
+    assert set(triggers["push"]) == {"branches"}
+    # ready_for_review must stay so a draft marked ready runs the full gate
+    # without a new push; no paths filter or narrower type list is allowed.
+    assert set(triggers["pull_request"]) == {"branches", "types"}
+    assert triggers["pull_request"]["types"] == PR_TYPES
     assert triggers["workflow_dispatch"] is None
 
 

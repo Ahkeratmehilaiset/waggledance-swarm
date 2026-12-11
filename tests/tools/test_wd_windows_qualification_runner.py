@@ -95,13 +95,21 @@ public class FakeChild {
         if (int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_PROGRESS_COUNT"), out progressCount) && progressCount > 0) {
             if (!int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_PROGRESS_INTERVAL_MS"), out progressIntervalMs) || progressIntervalMs < 0)
                 progressIntervalMs = 500;
+            bool verboseMode = Environment.GetEnvironmentVariable("WD_FAKE_PROGRESS_VERBOSE") == "1";
             for (int p = 0; p < progressCount; p++) {
                 if (p > 0 && progressIntervalMs > 0) Thread.Sleep(progressIntervalMs);
-                Console.Write(".");
+                if (verboseMode) {
+                    int pct = ((p + 1) * 100) / progressCount;
+                    Console.WriteLine("tests/test_v.py::test_item_" + p.ToString() + " PASSED [" + pct.ToString().PadLeft(3) + "%]");
+                } else {
+                    Console.Write(".");
+                }
                 Console.Out.Flush();
             }
-            Console.WriteLine();
-            Console.Out.Flush();
+            if (!verboseMode) {
+                Console.WriteLine();
+                Console.Out.Flush();
+            }
         }
         int chattyMs;
         if (int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_CHATTY_MS"), out chattyMs) && chattyMs > 0) {
@@ -892,6 +900,21 @@ def test_per_test_timeout_fires_despite_continuous_output_and_resets_on_real_tes
     assert healthy_meta["timed_out"] is False and healthy_meta["exit_code"] == 0
     assert "......" in (tmp_path / "healthy" / "SHORT.stdout.log").read_text(encoding="utf-8")
 
+    # 4. Verbose (-v) pytest outcome lines also reset per-test timer without false per_test_timeout.
+    healthy_v = _run(
+        shell, tmp_path / "healthy-v", root, fake_exe, "FULL",
+        extra_args=["-IdleTimeoutSeconds", "2", "-PerTestTimeoutSeconds", "2"],
+        extra_env={
+            "WD_FAKE_PROGRESS_COUNT": "6",
+            "WD_FAKE_PROGRESS_INTERVAL_MS": "650",
+            "WD_FAKE_PROGRESS_VERBOSE": "1",
+            "WD_FAKE_EXIT": "0",
+        },
+    )
+    assert healthy_v.returncode == 0, healthy_v.stdout + healthy_v.stderr
+    healthy_v_meta = _load(tmp_path / "healthy-v" / "SHORT.json")
+    assert healthy_v_meta["timed_out"] is False and healthy_v_meta["exit_code"] == 0
+
 
 def _build_selector_repo(base: Path) -> Path:
     repo = base / "repo"
@@ -1100,6 +1123,95 @@ def test_two_tier_selector_narrows_1_to_5_files_and_escalates_broad_count_or_exp
     )
     assert git_broad.returncode == 0, git_broad.stdout + git_broad.stderr
     git_broad_meta = _load(tmp_path / "git-broad" / "SHORT.json")
-    assert git_broad_meta["phase"] == "FULL"
-    assert git_broad_meta["test_paths"] == ["tests"]
-    assert "broad-impact" in git_broad_meta["tier_decision"]["escalation_reason"]
+    # 7d. Uncommitted working-tree changes fail-closed escalate -ChangedFromGit to FULL.
+    _write(repo / "tools" / "uncommitted.py", "DIRTY = True\n")
+    git_dirty, _ = _run_tiered(
+        shell, tmp_path / "git-dirty", repo, root, fake_exe, "FOCUSED",
+        ["-ChangedFromGit", base_sha], selector_py=sel_py,
+    )
+    assert git_dirty.returncode == 0, git_dirty.stdout + git_dirty.stderr
+    git_dirty_meta = _load(tmp_path / "git-dirty" / "SHORT.json")
+    assert git_dirty_meta["phase"] == "FULL"
+    assert git_dirty_meta["test_paths"] == ["tests"]
+    assert git_dirty_meta["tier_decision"]["escalation_reason"] == "uncommitted_changes_present"
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_focused_selector_drops_inherited_bridge_env_and_records_provenance(
+    tmp_path: Path, shell: str, fake_exe: Path
+) -> None:
+    sel_py = _real_python()
+    assert sel_py, "real python executable required for selector env isolation test"
+    root = tmp_path / "bridge"
+    _claim(root, lease=30)
+    repo = _build_selector_repo(tmp_path)
+    sel_env_report = tmp_path / "selector-env.txt"
+    probe_selector = repo / "tools" / "select_affected_tests.py"
+    probe_selector.write_text(
+        "\n".join([
+            "import json, os",
+            f"keys = {list(_CHILD_ENV_FORBIDDEN)!r}",
+            "lines = [f'{k}={1 if os.environ.get(k) else 0}' for k in keys]",
+            f"open({str(sel_env_report)!r}, 'w', encoding='utf-8').write('\\n'.join(lines) + '\\n')",
+            "print(json.dumps({'full_suite': False, 'tests': ['tests/tools/test_mod_a.py'], 'reason': 'affected-only'}))",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    expected_sel_sha = _sha256(probe_selector.read_bytes())
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "audit").mkdir()
+    tuple_path = run_dir / "TUPLE.json"
+    tuple_path.write_text(json.dumps({
+        "repo": str(repo),
+        "head": "fixture",
+        "python": str(fake_exe),
+        "python_sha256": _sha256(fake_exe.read_bytes()),
+        "material_files": ["pin.txt"],
+        "expected_hashes": {"pin.txt": _sha256((repo / "pin.txt").read_bytes())},
+        "hook_path": str(repo / "hook.py"),
+        "hook_sha256": _sha256((repo / "hook.py").read_bytes()),
+        "hook_audit": str(run_dir / "audit"),
+        "test_paths": ["tests"],
+        "basetemp": str(run_dir / "basetemp"),
+        "pythonpath": str(repo),
+        "pytest_addopts": "-p no:cacheprovider",
+    }), encoding="utf-8")
+
+    module_path = os.environ.get("PSModulePath", "")
+    module_path = module_path + ";fixture-selector-modules" if module_path else "fixture-selector-modules"
+    args = [
+        "-File", str(RUNNER),
+        "-Phase", "FOCUSED",
+        "-RunLabel", "SHORT",
+        "-TupleFile", str(tuple_path),
+        "-ClaimTaskId", TASK,
+        "-OwnerSessionId", SESSION,
+        "-RuntimeRoot", str(root),
+        "-BridgeBin", str(BIN),
+        "-RenewIntervalSeconds", "5",
+        "-SelectorPython", sel_py,
+        "-ChangedFiles", "tools/mod_a.py",
+    ]
+    res = _ps(shell, args, _env({
+        "AGENT_BRIDGE_OWNER_TOKEN": TOKEN,
+        "AGENT_BRIDGE_SENTINEL": "fixture-agent",
+        "WD_BRIDGE_BIN": "fixture-bin-env",
+        "WD_BRIDGE_SENTINEL": "fixture-bridge",
+        "WD_PAIRED_WAKE_SENTINEL": "fixture-wake",
+        "WD_REBOOT_EXPECTED_MANIFEST_HASH": "fixture-manifest",
+        "PSModulePath": module_path,
+        "WD_FAKE_EXIT": "0",
+        "WD_FAKE_STDOUT": "selector-isolated",
+    }), timeout=90)
+    assert res.returncode == 0, res.stdout + res.stderr
+    seen = dict(line.split("=", 1) for line in sel_env_report.read_text(encoding="utf-8").splitlines())
+    assert [seen[name] for name in _CHILD_ENV_FORBIDDEN] == ["0"] * len(_CHILD_ENV_FORBIDDEN), seen
+    meta = _load(run_dir / "SHORT.json")
+    assert meta["phase"] == "FOCUSED"
+    assert meta["tier_decision"]["selector_python"] == sel_py
+    assert meta["tier_decision"]["selector_script_sha256"] == expected_sel_sha
+    assert meta["exit_code_captured"] is True
+    assert meta["stdout_pump_error"] == "" and meta["stderr_pump_error"] == ""

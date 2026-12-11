@@ -511,7 +511,8 @@ public sealed class WdQualProcessRunner : IDisposable {
     private DateTime _startTimeUtc;
     private long _startTicks;
     private bool _hasExited;
-    private int _exitCode;
+    private int _exitCode = -1;
+    private bool _exitCodeCaptured;
     private bool _treeTerminated;
     private int _disposed;
 
@@ -555,19 +556,35 @@ public sealed class WdQualProcessRunner : IDisposable {
         }
     }
 
+    public bool ExitCodeCaptured {
+        get {
+            if (!_hasExited && _hProcess != IntPtr.Zero && WaitForSingleObject(_hProcess, 0) == WAIT_OBJECT_0) {
+                CaptureExitCode();
+            }
+            return _exitCodeCaptured;
+        }
+    }
+
     public int ExitCode {
         get {
             if (!_hasExited && _hProcess != IntPtr.Zero && WaitForSingleObject(_hProcess, 0) == WAIT_OBJECT_0) {
                 CaptureExitCode();
             }
-            return _exitCode;
+            return _exitCodeCaptured ? _exitCode : -1;
         }
     }
 
     private void CaptureExitCode() {
         uint code;
         if (_hProcess != IntPtr.Zero && GetExitCodeProcess(_hProcess, out code)) {
+            if (code == 259u) {
+                // STILL_ACTIVE (259) means exit status is not resolved; never treat as green 0.
+                _exitCode = -1;
+                _exitCodeCaptured = false;
+                return;
+            }
             _exitCode = unchecked((int)code);
+            _exitCodeCaptured = true;
             _hasExited = true;
         }
     }
@@ -850,6 +867,41 @@ public sealed class WdQualProcessRunner : IDisposable {
     Add-Type -TypeDefinition $source -Language CSharp -ErrorAction Stop
 }
 
+function New-WdSanitizedChildEnv {
+    $envMap = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) {
+        $childName = [string]$entry.Key
+        $drop = $false
+        foreach ($prefix in @('AGENT_BRIDGE_', 'WD_BRIDGE_', 'WD_PAIRED_WAKE_')) {
+            if ($childName.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $drop = $true
+                break
+            }
+        }
+        if (-not $drop) {
+            foreach ($exact in @('WD_REBOOT_EXPECTED_MANIFEST_HASH', 'PSModulePath')) {
+                if ($childName.Equals($exact, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $drop = $true
+                    break
+                }
+            }
+        }
+        if (-not $drop) {
+            $envMap[$childName] = [string]$entry.Value
+        }
+    }
+    return $envMap
+}
+
+function Apply-WdSanitizedEnvToPsi {
+    param([Parameter(Mandatory)] [System.Diagnostics.ProcessStartInfo] $Psi)
+    $sanitized = New-WdSanitizedChildEnv
+    $Psi.EnvironmentVariables.Clear()
+    foreach ($kv in $sanitized.GetEnumerator()) {
+        $Psi.EnvironmentVariables[$kv.Key] = $kv.Value
+    }
+}
+
 function Normalize-WdRepoRelativePath {
     param([string] $PathValue)
     if ($null -eq $PathValue) { return '' }
@@ -929,7 +981,7 @@ function Resolve-WdQualificationTier {
     }
 
     if ($RequestedPhase -ceq 'FULL') {
-        if (-not $IsExplicitBatch -and ((@($TupleTestPaths) -join ',') -cne 'tests')) {
+        if ((@($TupleTestPaths) -join ',') -cne 'tests') {
             throw 'Full suite must target all tests'
         }
         return [ordered]@{
@@ -941,6 +993,8 @@ function Resolve-WdQualificationTier {
             max_focused_changed_files  = $MaxFocusedCount
             explicit_batch             = $IsExplicitBatch
             selector_invoked           = $false
+            selector_python            = ''
+            selector_script_sha256     = ''
             selector_full_suite        = $true
             selector_reason            = ''
             escalation_reason          = if ($IsExplicitBatch) { 'explicit_batch' } else { 'explicit_full_phase' }
@@ -1005,6 +1059,62 @@ function Resolve-WdQualificationTier {
                 effective_test_paths       = @('tests')
             }
         }
+        # Check for uncommitted working-tree changes first: git diff base...HEAD ignores them,
+        # so fail-closed escalate to FULL whenever dirty/untracked work exists.
+        $statusPsi = New-Object System.Diagnostics.ProcessStartInfo
+        $statusPsi.FileName = [string]$gitCmd.Source
+        $statusPsi.Arguments = '-C "' + $RepoRoot + '" status --porcelain'
+        $statusPsi.UseShellExecute = $false
+        $statusPsi.CreateNoWindow = $true
+        $statusPsi.RedirectStandardOutput = $true
+        $statusPsi.RedirectStandardError = $true
+        Apply-WdSanitizedEnvToPsi -Psi $statusPsi
+        $statusProc = [System.Diagnostics.Process]::Start($statusPsi)
+        $statusOutTask = $statusProc.StandardOutput.ReadToEndAsync()
+        $statusErrTask = $statusProc.StandardError.ReadToEndAsync()
+        $statusExited = $statusProc.WaitForExit(30000)
+        if (-not $statusExited -or -not $statusOutTask.Wait(5000) -or -not $statusErrTask.Wait(5000)) {
+            try { $statusProc.Kill() } catch {}
+            $statusProc.Dispose()
+            return [ordered]@{
+                requested_phase            = 'FOCUSED'
+                effective_phase            = 'FULL'
+                mode                       = 'escalated_full'
+                changed_files              = @()
+                changed_file_count         = 0
+                max_focused_changed_files  = $MaxFocusedCount
+                explicit_batch             = $false
+                selector_invoked           = $false
+                selector_python            = ''
+                selector_script_sha256     = ''
+                selector_full_suite        = $true
+                selector_reason            = ''
+                escalation_reason          = 'git_status_timeout'
+                effective_test_paths       = @('tests')
+            }
+        }
+        $statusOut = $statusOutTask.Result
+        $statusExit = $statusProc.ExitCode
+        $statusProc.Dispose()
+        if ($statusExit -ne 0 -or -not [string]::IsNullOrWhiteSpace($statusOut)) {
+            return [ordered]@{
+                requested_phase            = 'FOCUSED'
+                effective_phase            = 'FULL'
+                mode                       = 'escalated_full'
+                changed_files              = @()
+                changed_file_count         = 0
+                max_focused_changed_files  = $MaxFocusedCount
+                explicit_batch             = $false
+                selector_invoked           = $false
+                selector_python            = ''
+                selector_script_sha256     = ''
+                selector_full_suite        = $true
+                selector_reason            = ''
+                escalation_reason          = if ($statusExit -ne 0) { "git_status_failed (exit $statusExit)" } else { 'uncommitted_changes_present' }
+                effective_test_paths       = @('tests')
+            }
+        }
+
         $gitPsi = New-Object System.Diagnostics.ProcessStartInfo
         $gitPsi.FileName = [string]$gitCmd.Source
         $gitPsi.Arguments = '-C "' + $RepoRoot + '" diff --name-only "' + $ChangedFromGitBase + '...HEAD"'
@@ -1012,11 +1122,12 @@ function Resolve-WdQualificationTier {
         $gitPsi.CreateNoWindow = $true
         $gitPsi.RedirectStandardOutput = $true
         $gitPsi.RedirectStandardError = $true
+        Apply-WdSanitizedEnvToPsi -Psi $gitPsi
         $gitProc = [System.Diagnostics.Process]::Start($gitPsi)
         $gitOutTask = $gitProc.StandardOutput.ReadToEndAsync()
         $gitErrTask = $gitProc.StandardError.ReadToEndAsync()
         $gitExited = $gitProc.WaitForExit(30000)
-        if (-not $gitExited) {
+        if (-not $gitExited -or -not $gitOutTask.Wait(5000) -or -not $gitErrTask.Wait(5000)) {
             try { $gitProc.Kill() } catch {}
             $gitProc.Dispose()
             return [ordered]@{
@@ -1028,14 +1139,15 @@ function Resolve-WdQualificationTier {
                 max_focused_changed_files  = $MaxFocusedCount
                 explicit_batch             = $false
                 selector_invoked           = $false
+                selector_python            = ''
+                selector_script_sha256     = ''
                 selector_full_suite        = $true
                 selector_reason            = ''
                 escalation_reason          = 'git_diff_timeout'
                 effective_test_paths       = @('tests')
             }
         }
-        $gitOut = $gitOutTask.GetAwaiter().GetResult()
-        $null = $gitErrTask.GetAwaiter().GetResult()
+        $gitOut = $gitOutTask.Result
         $gitExit = $gitProc.ExitCode
         $gitProc.Dispose()
         if ($gitExit -ne 0) {
@@ -1149,6 +1261,7 @@ function Resolve-WdQualificationTier {
         }
     }
 
+    $selectorScriptSha256 = Get-WdSha256Hex -LiteralPath $selectorScript
     $quotedChanged = @($normalizedChanged | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
     $selPsi = New-Object System.Diagnostics.ProcessStartInfo
     $selPsi.FileName = $resolvedSelPy
@@ -1158,11 +1271,12 @@ function Resolve-WdQualificationTier {
     $selPsi.CreateNoWindow = $true
     $selPsi.RedirectStandardOutput = $true
     $selPsi.RedirectStandardError = $true
+    Apply-WdSanitizedEnvToPsi -Psi $selPsi
     $selProc = [System.Diagnostics.Process]::Start($selPsi)
     $selOutTask = $selProc.StandardOutput.ReadToEndAsync()
     $selErrTask = $selProc.StandardError.ReadToEndAsync()
     $selExited = $selProc.WaitForExit(30000)
-    if (-not $selExited) {
+    if (-not $selExited -or -not $selOutTask.Wait(5000) -or -not $selErrTask.Wait(5000)) {
         try { $selProc.Kill() } catch {}
         $selProc.Dispose()
         return [ordered]@{
@@ -1174,14 +1288,15 @@ function Resolve-WdQualificationTier {
             max_focused_changed_files  = $MaxFocusedCount
             explicit_batch             = $false
             selector_invoked           = $true
+            selector_python            = $resolvedSelPy
+            selector_script_sha256     = $selectorScriptSha256
             selector_full_suite        = $true
             selector_reason            = ''
             escalation_reason          = 'selector_timeout'
             effective_test_paths       = @('tests')
         }
     }
-    $selOut = $selOutTask.GetAwaiter().GetResult()
-    $null = $selErrTask.GetAwaiter().GetResult()
+    $selOut = $selOutTask.Result
     $selExit = $selProc.ExitCode
     $selProc.Dispose()
     if ($selExit -ne 0) {
@@ -1194,6 +1309,8 @@ function Resolve-WdQualificationTier {
             max_focused_changed_files  = $MaxFocusedCount
             explicit_batch             = $false
             selector_invoked           = $true
+            selector_python            = $resolvedSelPy
+            selector_script_sha256     = $selectorScriptSha256
             selector_full_suite        = $true
             selector_reason            = ''
             escalation_reason          = "selector_exit_nonzero ($selExit)"
@@ -1214,6 +1331,8 @@ function Resolve-WdQualificationTier {
             max_focused_changed_files  = $MaxFocusedCount
             explicit_batch             = $false
             selector_invoked           = $true
+            selector_python            = $resolvedSelPy
+            selector_script_sha256     = $selectorScriptSha256
             selector_full_suite        = $true
             selector_reason            = ''
             escalation_reason          = 'selector_invalid_json'
@@ -1233,6 +1352,8 @@ function Resolve-WdQualificationTier {
             max_focused_changed_files  = $MaxFocusedCount
             explicit_batch             = $false
             selector_invoked           = $true
+            selector_python            = $resolvedSelPy
+            selector_script_sha256     = $selectorScriptSha256
             selector_full_suite        = $true
             selector_reason            = ''
             escalation_reason          = 'selector_missing_fields'
@@ -1252,6 +1373,8 @@ function Resolve-WdQualificationTier {
             max_focused_changed_files  = $MaxFocusedCount
             explicit_batch             = $false
             selector_invoked           = $true
+            selector_python            = $resolvedSelPy
+            selector_script_sha256     = $selectorScriptSha256
             selector_full_suite        = $true
             selector_reason            = $selReason
             escalation_reason          = if ($selReason) { "selector_full_suite: $selReason" } else { 'selector_full_suite' }
@@ -1271,6 +1394,8 @@ function Resolve-WdQualificationTier {
                 max_focused_changed_files  = $MaxFocusedCount
                 explicit_batch             = $false
                 selector_invoked           = $true
+                selector_python            = $resolvedSelPy
+                selector_script_sha256     = $selectorScriptSha256
                 selector_full_suite        = $true
                 selector_reason            = $selReason
                 escalation_reason          = "invalid_selected_test_path: $t"
@@ -1289,6 +1414,8 @@ function Resolve-WdQualificationTier {
                 max_focused_changed_files  = $MaxFocusedCount
                 explicit_batch             = $false
                 selector_invoked           = $true
+                selector_python            = $resolvedSelPy
+                selector_script_sha256     = $selectorScriptSha256
                 selector_full_suite        = $true
                 selector_reason            = $selReason
                 escalation_reason          = "missing_selected_test_path: $t"
@@ -1306,6 +1433,8 @@ function Resolve-WdQualificationTier {
         max_focused_changed_files  = $MaxFocusedCount
         explicit_batch             = $false
         selector_invoked           = $true
+        selector_python            = $resolvedSelPy
+        selector_script_sha256     = $selectorScriptSha256
         selector_full_suite        = $false
         selector_reason            = $selReason
         escalation_reason          = ''
@@ -1530,30 +1659,9 @@ $childFileName = [string]$tuple.python
 $childArgs = '-B -u -m pytest -q -p no:cacheprovider ' + $quotedTests +
     ' --rootdir "' + $repo + '" --basetemp "' + [string]$tuple.basetemp + '"'
 
-# Build child environment copy: drop inherited bridge/reboot/PSModulePath variables;
+# Build child environment copy via the same sanitizer used for git and selector subprocesses;
 # keep tuple PYTEST_ADDOPTS, PYTHONPATH, PYTHONDONTWRITEBYTECODE and WD_D15_HOOK_REPORT.
-$childEnv = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($entry in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) {
-    $childName = [string]$entry.Key
-    $drop = $false
-    foreach ($prefix in @('AGENT_BRIDGE_', 'WD_BRIDGE_', 'WD_PAIRED_WAKE_')) {
-        if ($childName.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $drop = $true
-            break
-        }
-    }
-    if (-not $drop) {
-        foreach ($exact in @('WD_REBOOT_EXPECTED_MANIFEST_HASH', 'PSModulePath')) {
-            if ($childName.Equals($exact, [System.StringComparison]::OrdinalIgnoreCase)) {
-                $drop = $true
-                break
-            }
-        }
-    }
-    if (-not $drop) {
-        $childEnv[$childName] = [string]$entry.Value
-    }
-}
+$childEnv = New-WdSanitizedChildEnv
 $childEnv['PYTEST_ADDOPTS'] = [string]$tuple.pytest_addopts
 $childEnv['PYTHONPATH'] = [string]$tuple.pythonpath
 $childEnv['PYTHONDONTWRITEBYTECODE'] = '1'
@@ -1583,7 +1691,10 @@ $activeJobProcessesBeforeCleanup = [uint32]0
 $treeCleanupCompleted = $false
 $stdoutBytes = [long]0
 $stderrBytes = [long]0
-$code = 1
+$stdoutPumpError = ''
+$stderrPumpError = ''
+$exitCodeCaptured = $false
+$code = -1
 
 try {
     $running = [ordered]@{
@@ -1731,9 +1842,14 @@ try {
     }
     $stdoutBytes = $child.StdoutBytes
     $stderrBytes = $child.StderrBytes
+    $stdoutPumpError = [string]$child.StdoutPumpError
+    $stderrPumpError = [string]$child.StderrPumpError
+    $exitCodeCaptured = [bool]$child.ExitCodeCaptured
     $code = $child.ExitCode
-    if ($timedOut -and $code -eq 0) {
+    if ($timedOut -and ($code -eq 0 -or -not $exitCodeCaptured)) {
         $code = 124
+    } elseif (-not $exitCodeCaptured -or $code -eq 259) {
+        $code = -1
     }
 } finally {
     if ($null -ne $child) { $child.Dispose() }
@@ -1766,6 +1882,9 @@ $metadata = [ordered]@{
     active_job_processes_before_cleanup = $activeJobProcessesBeforeCleanup
     stdout_bytes                        = $stdoutBytes
     stderr_bytes                        = $stderrBytes
+    stdout_pump_error                   = $stdoutPumpError
+    stderr_pump_error                   = $stderrPumpError
+    exit_code_captured                  = $exitCodeCaptured
     tree_cleanup_completed              = $treeCleanupCompleted
     command                  = @($childFileName, $childArgs)
     cwd                      = $repo
@@ -1817,6 +1936,12 @@ $stderr
 } | ConvertTo-Json -Depth 8 -Compress
 if ($timedOut) {
     throw "Qualification run timed out ($timeoutReason)"
+}
+if ($stdoutPumpError -or $stderrPumpError) {
+    throw "Log pipe pump error: stdout='$stdoutPumpError' stderr='$stderrPumpError'"
+}
+if (-not $exitCodeCaptured) {
+    throw 'Child exit code was not captured (STILL_ACTIVE or unknown); not GREEN'
 }
 if ($summary.Count -ne 1 -or $summary[0].refused -ne 0) {
     throw 'Hook refusal or missing summary: not SUT evidence'

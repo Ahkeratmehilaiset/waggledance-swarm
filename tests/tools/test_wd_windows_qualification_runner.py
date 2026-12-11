@@ -63,6 +63,41 @@ public class FakeChild {
             Thread.Sleep(gSleep);
             return 0;
         }
+        string lcLog = Environment.GetEnvironmentVariable("WD_QUAL_LIFECYCLE_LOG");
+        string lcMode = Environment.GetEnvironmentVariable("WD_FAKE_LIFECYCLE_MODE") ?? "";
+        if (!string.IsNullOrEmpty(lcLog) && lcMode != "skip") {
+            string pluginFile = (args != null && args.Length >= 3) ? args[2] : "";
+            string pluginSha = "";
+            if (!string.IsNullOrEmpty(pluginFile) && File.Exists(pluginFile)) {
+                using (var sha = System.Security.Cryptography.SHA256.Create()) {
+                    byte[] hash = sha.ComputeHash(File.ReadAllBytes(pluginFile));
+                    var sb = new System.Text.StringBuilder(hash.Length * 2);
+                    foreach (byte b in hash) sb.Append(b.ToString("x2"));
+                    pluginSha = sb.ToString();
+                }
+            }
+            int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
+            if (lcMode == "wrong_path") {
+                pluginFile = Path.Combine(Environment.CurrentDirectory, "wd_qualification_progress.py");
+            } else if (lcMode == "wrong_sha") {
+                pluginSha = new string('0', 64);
+            } else if (lcMode == "wrong_pid") {
+                pid = pid + 99999;
+            }
+            string escPath = pluginFile.Replace("\\", "\\\\").Replace("\"", "\\\"");
+            string lcDir = Path.GetDirectoryName(lcLog);
+            if (!string.IsNullOrEmpty(lcDir)) Directory.CreateDirectory(lcDir);
+            var utf8NoBom = new System.Text.UTF8Encoding(false);
+            string cfgLine = "{\"event\":\"configure\",\"seq\":1,\"mono_s\":0.0,\"utc\":\"2026-12-11T00:00:00Z\",\"pid\":" + pid.ToString() + ",\"plugin_file\":\"" + escPath + "\",\"plugin_sha256\":\"" + pluginSha + "\"}\n";
+            if (lcMode == "configure_not_first") {
+                string preLine = "{\"event\":\"session_start\",\"seq\":1,\"mono_s\":0.0,\"utc\":\"2026-12-11T00:00:00Z\"}\n";
+                File.WriteAllText(lcLog, preLine + cfgLine, utf8NoBom);
+            } else if (lcMode == "duplicate_configure") {
+                File.WriteAllText(lcLog, cfgLine + cfgLine, utf8NoBom);
+            } else {
+                File.WriteAllText(lcLog, cfgLine, utf8NoBom);
+            }
+        }
         int boundMs;
         if (!int.TryParse(Environment.GetEnvironmentVariable("WD_FAKE_WAIT_BOUND_MS"), out boundMs) || boundMs <= 0)
             boundMs = 20000;
@@ -868,6 +903,7 @@ def test_stdout_dots_and_words_cannot_defeat_per_test_timeout_without_lifecycle(
         shell, tmp_path / "dots", root, fake_exe, "FULL",
         extra_args=["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2"],
         extra_env={
+            "WD_FAKE_LIFECYCLE_MODE": "skip",
             "WD_FAKE_PROGRESS_COUNT": "10",
             "WD_FAKE_PROGRESS_INTERVAL_MS": "650",
             "WD_FAKE_EXIT": "0",
@@ -889,6 +925,7 @@ def test_stdout_dots_and_words_cannot_defeat_per_test_timeout_without_lifecycle(
         shell, tmp_path / "chatty", root, fake_exe, "FULL",
         extra_args=["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2"],
         extra_env={
+            "WD_FAKE_LIFECYCLE_MODE": "skip",
             "WD_FAKE_SPAWN_GRANDCHILD_PID_PATH": str(gc_pid_file),
             "WD_FAKE_CHATTY_MS": "15000",
             "WD_FAKE_CHATTY_TEXT": "still working without completing",
@@ -912,6 +949,7 @@ def test_stdout_dots_and_words_cannot_defeat_per_test_timeout_without_lifecycle(
         shell, tmp_path / "chatty-err", root, fake_exe, "FULL",
         extra_args=["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2"],
         extra_env={
+            "WD_FAKE_LIFECYCLE_MODE": "skip",
             "WD_FAKE_CHATTY_MS": "15000",
             "WD_FAKE_CHATTY_TEXT": "stderr heartbeat",
             "WD_FAKE_CHATTY_STDERR": "1",
@@ -1396,3 +1434,125 @@ def test_focused_selector_drops_inherited_bridge_env_and_records_provenance(
     assert meta["tier_decision"]["selector_script_sha256"] == expected_sel_sha
     assert meta["exit_code_captured"] is True
     assert meta["stdout_pump_error"] == "" and meta["stderr_pump_error"] == ""
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_real_pytest_loads_reviewed_lifecycle_plugin_despite_repo_root_shadow_and_isolates_nested_pytest(
+    tmp_path: Path, shell: str
+) -> None:
+    py_path = _real_python_with_pytest()
+    assert py_path, "real non-WindowsApps Python with pytest is required"
+    py_exe = Path(py_path)
+    root = tmp_path / "bridge"
+    _claim(root, lease=30)
+
+    repo = tmp_path / "shadow-repo"
+    (repo / "tests").mkdir(parents=True)
+    nested_dir = tmp_path / "nested-pytest"
+    nested_dir.mkdir(parents=True)
+    _write(nested_dir / "test_nested_ok.py", "def test_inner():\n    assert 1 + 1 == 2\n")
+
+    # Benign repo-root module proving normal cwd (sys.path[0]) imports remain intact for SUT tests.
+    _write(repo / "repo_local_helper.py", "EXPECTED_ANSWER = 42\n")
+
+    # Benign shadowing module at repo root + pyproject.toml pythonpath=['.'] that WOULD have
+    # shadowed PYTHONPATH under 'python -m pytest -p wd_qualification_progress'.
+    shadow_marker = tmp_path / "shadow-imported.txt"
+    _write(repo / "pyproject.toml", "[tool.pytest.ini_options]\npythonpath = [\".\"]\n")
+    _write(repo / "wd_qualification_progress.py", "\n".join([
+        f"open({str(shadow_marker)!r}, 'w', encoding='utf-8').write('shadowed')",
+        "def pytest_configure(config):",
+        "    pass",
+        "",
+    ]))
+
+    _write(repo / "tests" / "test_shadow_and_nested.py", "\n".join([
+        "import os, subprocess, sys",
+        "import repo_local_helper",
+        "import wd_qualification_progress as loaded_plugin",
+        "def test_provenance_and_nested_isolation(tmp_path):",
+        "    assert repo_local_helper.EXPECTED_ANSWER == 42",
+        "    assert 'WD_QUAL_LIFECYCLE_LOG' not in os.environ",
+        f"    assert os.path.normcase(os.path.abspath(loaded_plugin.__file__)) != os.path.normcase({str(repo / 'wd_qualification_progress.py')!r})",
+        f"    inner = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', {str(nested_dir / 'test_nested_ok.py')!r}, '--basetemp', str(tmp_path / 'inner_bt')], capture_output=True, text=True, timeout=30)",
+        "    assert inner.returncode == 0, inner.stdout + inner.stderr",
+        "",
+    ]))
+
+    res = _run_real_pytest(
+        shell, tmp_path / "shadow-run", repo, root, py_exe,
+        ["tests/test_shadow_and_nested.py"],
+        ["-IdleTimeoutSeconds", "30", "-PerTestTimeoutSeconds", "30", "-CollectionTimeoutSeconds", "30"],
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert not shadow_marker.exists(), "repo-root wd_qualification_progress.py shadowed the runner plugin"
+
+    reviewed_plugin = (REPO / "tools" / "windows" / "wd_qualification_progress.py").resolve()
+    reviewed_sha = _sha256(reviewed_plugin.read_bytes())
+    meta = _load(tmp_path / "shadow-run" / "SHORT.json")
+    assert meta["plugin_provenance_verified"] is True
+    assert meta["plugin_provenance_error"] == ""
+    assert Path(meta["actual_plugin_path"]).resolve() == reviewed_plugin
+    assert Path(meta["progress_plugin_path"]).resolve() == reviewed_plugin
+    assert meta["actual_plugin_sha256"] == reviewed_sha
+    assert meta["progress_plugin_sha256"] == reviewed_sha
+    assert meta["configure_pid"] > 0
+    assert meta["collected_items"] == 1
+    assert meta["completed_items"] == 1
+
+    lc_path = Path(meta["lifecycle_log"])
+    rows = [json.loads(line) for line in lc_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [row["seq"] for row in rows] == list(range(1, len(rows) + 1))
+    assert [row["event"] for row in rows] == [
+        "configure",
+        "session_start",
+        "collection_start",
+        "collection_finish",
+        "item_start",
+        "item_finish",
+        "session_finish",
+    ]
+    assert rows[0]["pid"] == meta["configure_pid"]
+    assert Path(rows[0]["plugin_file"]).resolve() == reviewed_plugin
+    assert rows[0]["plugin_sha256"] == reviewed_sha
+    assert rows[4]["nodeid"] == "tests/test_shadow_and_nested.py::test_provenance_and_nested_isolation"
+    assert rows[5]["nodeid"] == "tests/test_shadow_and_nested.py::test_provenance_and_nested_isolation"
+    assert rows[6]["exitstatus"] == 0
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_runner_fails_closed_on_unknown_or_mismatched_plugin_provenance(
+    tmp_path: Path, shell: str, fake_exe: Path
+) -> None:
+    root = tmp_path / "bridge"
+    _claim(root, lease=30)
+
+    cases = [
+        ("skip", "missing_configure"),
+        ("wrong_path", "plugin_path_mismatch"),
+        ("wrong_sha", "plugin_sha256_mismatch"),
+        ("wrong_pid", "configure_pid_mismatch"),
+        ("configure_not_first", "configure_not_first"),
+        ("duplicate_configure", "duplicate_configure"),
+    ]
+    for mode, expected_err in cases:
+        run_dir = tmp_path / f"prov-{mode}"
+        # Create a repo-root file so wrong_path points to an existing leaf on disk and still fails closed.
+        if mode == "wrong_path":
+            (run_dir / "repo").mkdir(parents=True, exist_ok=True)
+            _write(run_dir / "repo" / "wd_qualification_progress.py", "# unreviewed repo copy\n")
+        res = _run(
+            shell, run_dir, root, fake_exe, "FULL",
+            extra_env={
+                "WD_FAKE_LIFECYCLE_MODE": mode,
+                "WD_FAKE_STDOUT": f"exit-zero-{mode}",
+                "WD_FAKE_EXIT": "0",
+            },
+        )
+        assert res.returncode != 0, f"mode={mode} unexpectedly succeeded: {res.stdout}\n{res.stderr}"
+        assert f"Lifecycle plugin provenance unverified ({expected_err})" in res.stderr, (mode, res.stderr)
+        meta = _load(run_dir / "SHORT.json")
+        assert meta["exit_code"] == 0
+        assert meta["plugin_provenance_verified"] is False
+        assert meta["plugin_provenance_error"] == expected_err
+

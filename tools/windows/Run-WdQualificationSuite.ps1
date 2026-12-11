@@ -1352,10 +1352,30 @@ $stderrPath = Join-Path $artifactDir ($RunLabel + '.stderr.log')
 $runningPath = Join-Path $artifactDir ($RunLabel + '.running.json')
 $hookReport = Join-Path ([string]$tuple.hook_audit) ($RunLabel.ToLowerInvariant() + '.jsonl')
 $lifecyclePath = Join-Path ([string]$tuple.hook_audit) ($RunLabel.ToLowerInvariant() + '.lifecycle.jsonl')
-$progressPluginPath = Join-Path $PSScriptRoot 'wd_qualification_progress.py'
+function Resolve-WdCanonicalLeafPath {
+    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $CandidatePath)
+    $raw = [string]$CandidatePath
+    if (-not $raw) { return '' }
+    if ($raw.StartsWith('\\?\', [StringComparison]::Ordinal)) {
+        $raw = $raw.Substring(4)
+    }
+    if (-not [IO.Path]::IsPathRooted($raw)) { return '' }
+    if (-not (Test-Path -LiteralPath $raw -PathType Leaf)) { return '' }
+    try {
+        $item = Get-Item -LiteralPath $raw -Force -ErrorAction Stop
+    } catch {
+        return ''
+    }
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        return ''
+    }
+    return [IO.Path]::GetFullPath($item.FullName)
+}
 
-if (-not (Test-Path -LiteralPath $progressPluginPath -PathType Leaf)) {
-    throw "Lifecycle progress plugin not found at $progressPluginPath"
+$rawProgressPluginPath = Join-Path $PSScriptRoot 'wd_qualification_progress.py'
+$progressPluginPath = Resolve-WdCanonicalLeafPath -CandidatePath $rawProgressPluginPath
+if (-not $progressPluginPath) {
+    throw "Lifecycle progress plugin missing or reparse point at $rawProgressPluginPath"
 }
 $progressPluginSha256 = Get-WdSha256Hex -LiteralPath $progressPluginPath
 
@@ -1595,18 +1615,15 @@ function Read-WdLifecycleLines {
 
 $quotedTests = @($effectiveTestPaths | ForEach-Object { '"' + (Join-Path $repo ([string]$_)) + '"' }) -join ' '
 $childFileName = [string]$tuple.python
-$childArgs = '-B -u -m pytest -q -p no:cacheprovider -p wd_qualification_progress ' + $quotedTests +
+# Bootstrap the reviewed runner-owned lifecycle plugin by exact absolute path before pytest
+# starts so cwd ($repo at sys.path[0]) or repo pyproject.toml pythonpath can never shadow it.
+$childArgs = '-B -u "' + $progressPluginPath + '" --wd-bootstrap-pytest -q -p no:cacheprovider -p wd_qualification_progress ' + $quotedTests +
     ' --rootdir "' + $repo + '" --basetemp "' + [string]$tuple.basetemp + '"'
 
-# Build child environment copy via the same sanitizer used for git and selector subprocesses;
-# prepend runner-owned tools/windows so a checkout cannot shadow wd_qualification_progress.py.
+# Build child environment copy via the same sanitizer used for git and selector subprocesses.
 $childEnv = New-WdSanitizedChildEnv
 $childEnv['PYTEST_ADDOPTS'] = [string]$tuple.pytest_addopts
-$childEnv['PYTHONPATH'] = if ([string]$tuple.pythonpath) {
-    $PSScriptRoot + ';' + [string]$tuple.pythonpath
-} else {
-    $PSScriptRoot
-}
+$childEnv['PYTHONPATH'] = [string]$tuple.pythonpath
 $childEnv['PYTHONDONTWRITEBYTECODE'] = '1'
 $childEnv['WD_D15_HOOK_REPORT'] = $hookReport
 $childEnv['WD_QUAL_LIFECYCLE_LOG'] = $lifecyclePath
@@ -1644,6 +1661,12 @@ $lifecycleOffset = [long]0
 $lifecycleCarry = ''
 $lifecycleSeen = $false
 $lifecycleState = 'startup'
+$configureCount = 0
+$configurePid = 0
+$actualPluginPath = ''
+$actualPluginSha256 = ''
+$pluginProvenanceVerified = $false
+$pluginProvenanceError = 'missing_configure'
 $collectionStartTicks = $child.StartTicks
 $collectionDurationSeconds = [double]0.0
 $collectedItems = 0
@@ -1653,6 +1676,113 @@ $lastCompletedNodeId = ''
 $timedOutNodeId = ''
 $phaseStartTicks = $child.StartTicks
 $itemStartTicks = $child.StartTicks
+
+function Invoke-WdLifecycleLine {
+    param(
+        [Parameter(Mandatory)] [string] $JsonLine,
+        [Parameter(Mandatory)] [long] $EventTicks,
+        [Parameter(Mandatory)] [double] $TickFrequency,
+        [Parameter(Mandatory)] [int] $ExpectedChildPid
+    )
+    try {
+        $ev = $JsonLine | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    $evName = if ($null -ne $ev.PSObject.Properties['event']) { [string]$ev.event } else { '' }
+    if (-not $evName) { return $false }
+
+    if ($evName -ceq 'configure') {
+        $script:configureCount++
+        if ($script:configureCount -gt 1) {
+            $script:pluginProvenanceVerified = $false
+            $script:pluginProvenanceError = 'duplicate_configure'
+            $script:lifecycleSeen = $true
+            return $false
+        }
+        if ($script:lifecycleSeen) {
+            $script:pluginProvenanceVerified = $false
+            $script:pluginProvenanceError = 'configure_not_first'
+            return $false
+        }
+        $script:lifecycleSeen = $true
+        $evPid = 0
+        $hasPid = ($null -ne $ev.PSObject.Properties['pid']) -and [int]::TryParse([string]$ev.pid, [ref]$evPid)
+        $rawPluginFile = if ($null -ne $ev.PSObject.Properties['plugin_file']) { [string]$ev.plugin_file } else { '' }
+        $rawPluginSha = if ($null -ne $ev.PSObject.Properties['plugin_sha256']) { [string]$ev.plugin_sha256 } else { '' }
+        $resolvedPluginFile = Resolve-WdCanonicalLeafPath -CandidatePath $rawPluginFile
+        $script:configurePid = $evPid
+        $script:actualPluginPath = if ($resolvedPluginFile) { $resolvedPluginFile } else { $rawPluginFile }
+        $script:actualPluginSha256 = $rawPluginSha
+
+        if (-not $hasPid -or $evPid -ne $ExpectedChildPid) {
+            $script:pluginProvenanceVerified = $false
+            $script:pluginProvenanceError = 'configure_pid_mismatch'
+            return $false
+        }
+        if (-not $resolvedPluginFile -or -not [string]::Equals($resolvedPluginFile, $script:progressPluginPath, [StringComparison]::OrdinalIgnoreCase)) {
+            $script:pluginProvenanceVerified = $false
+            $script:pluginProvenanceError = 'plugin_path_mismatch'
+            return $false
+        }
+        if (-not $rawPluginSha -or $rawPluginSha -cne $script:progressPluginSha256) {
+            $script:pluginProvenanceVerified = $false
+            $script:pluginProvenanceError = 'plugin_sha256_mismatch'
+            return $false
+        }
+        $script:pluginProvenanceVerified = $true
+        $script:pluginProvenanceError = ''
+        return $true
+    }
+
+    $script:lifecycleSeen = $true
+    if (-not $script:pluginProvenanceVerified) {
+        if ($script:configureCount -eq 0 -and $script:pluginProvenanceError -ceq 'missing_configure') {
+            $script:pluginProvenanceError = 'configure_not_first'
+        }
+        return $false
+    }
+
+    switch ($evName) {
+        'session_start' {
+            $script:lifecycleState = 'collecting'
+            $script:collectionStartTicks = $EventTicks
+            $script:phaseStartTicks = $EventTicks
+        }
+        'collection_start' {
+            $script:lifecycleState = 'collecting'
+            $script:collectionStartTicks = $EventTicks
+            $script:phaseStartTicks = $EventTicks
+        }
+        'collection_finish' {
+            $script:lifecycleState = 'collected'
+            $script:collectionDurationSeconds = [Math]::Round([Math]::Max(0.0, ($EventTicks - $script:collectionStartTicks) / $TickFrequency), 3)
+            if ($null -ne $ev.PSObject.Properties['items']) {
+                $script:collectedItems = [int]$ev.items
+            }
+            $script:phaseStartTicks = $EventTicks
+        }
+        'item_start' {
+            $script:lifecycleState = 'item_running'
+            $script:activeNodeId = if ($null -ne $ev.PSObject.Properties['nodeid']) { [string]$ev.nodeid } else { '' }
+            $script:itemStartTicks = $EventTicks
+            $script:phaseStartTicks = $EventTicks
+        }
+        'item_finish' {
+            $script:lifecycleState = 'between_items'
+            $script:completedItems++
+            $script:lastCompletedNodeId = if ($null -ne $ev.PSObject.Properties['nodeid']) { [string]$ev.nodeid } else { $script:activeNodeId }
+            $script:activeNodeId = ''
+            $script:phaseStartTicks = $EventTicks
+        }
+        'session_finish' {
+            $script:lifecycleState = 'teardown'
+            $script:activeNodeId = ''
+            $script:phaseStartTicks = $EventTicks
+        }
+    }
+    return $true
+}
 
 try {
     $running = [ordered]@{
@@ -1701,52 +1831,8 @@ try {
         $nowTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()
         $newLifecycleLines = Read-WdLifecycleLines -Path $lifecyclePath -Offset ([ref]$lifecycleOffset) -Carry ([ref]$lifecycleCarry)
         foreach ($lcLine in $newLifecycleLines) {
-            try {
-                $ev = $lcLine | ConvertFrom-Json -ErrorAction Stop
-            } catch {
-                continue
-            }
-            $evName = if ($null -ne $ev.PSObject.Properties['event']) { [string]$ev.event } else { '' }
-            if (-not $evName) { continue }
-            $lifecycleSeen = $true
-            $lastIdleActivityTicks = $nowTicks
-            switch ($evName) {
-                'session_start' {
-                    $lifecycleState = 'collecting'
-                    $collectionStartTicks = $nowTicks
-                    $phaseStartTicks = $nowTicks
-                }
-                'collection_start' {
-                    $lifecycleState = 'collecting'
-                    $collectionStartTicks = $nowTicks
-                    $phaseStartTicks = $nowTicks
-                }
-                'collection_finish' {
-                    $lifecycleState = 'collected'
-                    $collectionDurationSeconds = [Math]::Round([Math]::Max(0.0, ($nowTicks - $collectionStartTicks) / $tickFreq), 3)
-                    if ($null -ne $ev.PSObject.Properties['items']) {
-                        $collectedItems = [int]$ev.items
-                    }
-                    $phaseStartTicks = $nowTicks
-                }
-                'item_start' {
-                    $lifecycleState = 'item_running'
-                    $activeNodeId = if ($null -ne $ev.PSObject.Properties['nodeid']) { [string]$ev.nodeid } else { '' }
-                    $itemStartTicks = $nowTicks
-                    $phaseStartTicks = $nowTicks
-                }
-                'item_finish' {
-                    $lifecycleState = 'between_items'
-                    $completedItems++
-                    $lastCompletedNodeId = if ($null -ne $ev.PSObject.Properties['nodeid']) { [string]$ev.nodeid } else { $activeNodeId }
-                    $activeNodeId = ''
-                    $phaseStartTicks = $nowTicks
-                }
-                'session_finish' {
-                    $lifecycleState = 'teardown'
-                    $activeNodeId = ''
-                    $phaseStartTicks = $nowTicks
-                }
+            if (Invoke-WdLifecycleLine -JsonLine $lcLine -EventTicks $nowTicks -TickFrequency $tickFreq -ExpectedChildPid $child.Id) {
+                $lastIdleActivityTicks = $nowTicks
             }
         }
 
@@ -1891,30 +1977,14 @@ try {
     # Drain any final lifecycle lines written right as the child exited.
     $finalLcTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()
     foreach ($lcLine in (Read-WdLifecycleLines -Path $lifecyclePath -Offset ([ref]$lifecycleOffset) -Carry ([ref]$lifecycleCarry))) {
-        try { $ev = $lcLine | ConvertFrom-Json -ErrorAction Stop } catch { continue }
-        $evName = if ($null -ne $ev.PSObject.Properties['event']) { [string]$ev.event } else { '' }
-        if (-not $evName) { continue }
-        $lifecycleSeen = $true
-        switch ($evName) {
-            'collection_finish' {
-                $lifecycleState = 'collected'
-                $collectionDurationSeconds = [Math]::Round([Math]::Max(0.0, ($finalLcTicks - $collectionStartTicks) / $tickFreq), 3)
-                if ($null -ne $ev.PSObject.Properties['items']) { $collectedItems = [int]$ev.items }
-            }
-            'item_start' {
-                $lifecycleState = 'item_running'
-                $activeNodeId = if ($null -ne $ev.PSObject.Properties['nodeid']) { [string]$ev.nodeid } else { '' }
-            }
-            'item_finish' {
-                $lifecycleState = 'between_items'
-                $completedItems++
-                $lastCompletedNodeId = if ($null -ne $ev.PSObject.Properties['nodeid']) { [string]$ev.nodeid } else { $activeNodeId }
-                $activeNodeId = ''
-            }
-            'session_finish' {
-                $lifecycleState = 'teardown'
-                $activeNodeId = ''
-            }
+        [void](Invoke-WdLifecycleLine -JsonLine $lcLine -EventTicks $finalLcTicks -TickFrequency $tickFreq -ExpectedChildPid $child.Id)
+    }
+    if ($pluginProvenanceVerified) {
+        $postPluginPath = Resolve-WdCanonicalLeafPath -CandidatePath $progressPluginPath
+        if (-not $postPluginPath -or -not [string]::Equals($postPluginPath, $progressPluginPath, [StringComparison]::OrdinalIgnoreCase) -or
+            (Get-WdSha256Hex -LiteralPath $postPluginPath) -cne $progressPluginSha256) {
+            $pluginProvenanceVerified = $false
+            $pluginProvenanceError = 'plugin_modified_during_run'
         }
     }
     $stdoutBytes = $child.StdoutBytes
@@ -1957,6 +2027,11 @@ $metadata = [ordered]@{
     collection_timeout_seconds          = $CollectionTimeoutSeconds
     progress_plugin_path                = $progressPluginPath
     progress_plugin_sha256              = $progressPluginSha256
+    actual_plugin_path                  = $actualPluginPath
+    actual_plugin_sha256                = $actualPluginSha256
+    configure_pid                       = $configurePid
+    plugin_provenance_verified          = $pluginProvenanceVerified
+    plugin_provenance_error             = $pluginProvenanceError
     lifecycle_log                       = $lifecyclePath
     lifecycle_seen                      = $lifecycleSeen
     lifecycle_state                     = $lifecycleState
@@ -2008,6 +2083,8 @@ $stderr
     timed_out                           = $timedOut
     timeout_reason                      = $timeoutReason
     timed_out_nodeid                    = $timedOutNodeId
+    plugin_provenance_verified          = $pluginProvenanceVerified
+    plugin_provenance_error             = $pluginProvenanceError
     lifecycle_seen                      = $lifecycleSeen
     lifecycle_state                     = $lifecycleState
     collected_items                     = $collectedItems
@@ -2036,6 +2113,9 @@ if ($stdoutPumpError -or $stderrPumpError) {
 }
 if (-not $exitCodeCaptured) {
     throw 'Child exit code was not captured (STILL_ACTIVE or unknown); not GREEN'
+}
+if (-not $pluginProvenanceVerified) {
+    throw "Lifecycle plugin provenance unverified ($pluginProvenanceError): not SUT evidence"
 }
 if ($summary.Count -ne 1 -or $summary[0].refused -ne 0) {
     throw 'Hook refusal or missing summary: not SUT evidence'

@@ -1301,10 +1301,13 @@ jobs:
           EOF
 
   draft-fast-path:
-    # Draft pull requests only: run the fail-safe affected-test selector on the
-    # pull request merge diff and the selected test files, plus light checks.
-    # A broad or unknown change never triggers an implicit full run here; it is
-    # reported as deferred, and the full suite runs when the PR is marked ready.
+    # Draft pull requests only. Selection comes first: the fail-safe
+    # affected-test selector runs on the pull request merge diff with the
+    # standard library before any dependency install or pytest collection.
+    # A broad or unknown change is reported as a deferred full suite and only
+    # the cheap checks run (no install, no collection); the full suite and the
+    # tests/ collection floor run when the PR is marked ready. A narrow
+    # selection installs dependencies and runs only the selected test files.
     # Not a required check; the six required checks stay red on drafts.
     name: draft fast path
     if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
@@ -1321,51 +1324,30 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install dependencies
-        run: |
-          pip install --upgrade pip
-          pip install -r requirements-ci.txt
-
-      - name: Light checks
-        run: |
-          RAW=$(grep -n 'eval(' core/symbolic_solver.py | grep -v safe_eval | wc -l)
-          if [ "$RAW" -gt 0 ]; then
-            grep -n 'eval(' core/symbolic_solver.py | grep -v safe_eval
-            echo "Raw eval() found in symbolic_solver.py!"
-            exit 1
-          fi
-          python -c "
-          from core.safe_eval import safe_eval, SafeEvalError
-          assert safe_eval('2+3', {}) == 5
-          try:
-              safe_eval('__import__(\"os\")', {})
-              exit(1)
-          except SafeEvalError:
-              pass
-          print('Security OK')
-          "
-          if ! OUT=$(python -m pytest tests/ --collect-only -q -p no:warnings 2>&1); then
-            printf '%s\n' "$OUT" | tail -40
-            echo "Test collection failed"
-            exit 1
-          fi
-          printf '%s\n' "$OUT" | tail -1
-
-      - name: Run affected tests or report deferred full suite
+      - name: Select affected tests
+        id: select
         run: |
           python - <<'EOF'
           import importlib.util
+          import json
           import os
           import pathlib
           import subprocess
-          import sys
-          import time
 
           root = pathlib.Path.cwd().resolve()
+          selection_file = pathlib.Path(os.environ.get("RUNNER_TEMP") or root) / "draft-selection.json"
 
 
           def git(*args):
               return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+
+
+          def output(mode):
+              path = os.environ.get("GITHUB_OUTPUT")
+              if not path:
+                  raise SystemExit("GITHUB_OUTPUT is not set; cannot hand the selection to later steps")
+              with open(path, "a", encoding="utf-8") as handle:
+                  handle.write(f"mode={mode}\n")
 
 
           def summary(lines):
@@ -1377,15 +1359,26 @@ jobs:
 
           def defer(reason):
               print(f"FULL SUITE DEFERRED: {reason}")
-              print("Only the light checks ran. The full 4-shard suite runs when this pull request is marked ready for review.")
+              print("No dependency install and no test collection on this draft; only the cheap checks run. The full 4-shard suite and the tests/ collection floor run when this pull request is marked ready for review.")
               summary([
                   "## Draft fast path: full suite deferred",
                   "",
                   f"Reason: {reason}",
                   "",
-                  "Only the light checks ran. The full 4-shard suite runs when this pull request is marked ready for review; until then the required test checks stay red.",
+                  "Only the cheap checks ran (no install, no collection). The full 4-shard suite runs when this pull request is marked ready for review; until then the required test checks stay red.",
               ])
+              output("deferred")
               raise SystemExit(0)
+
+
+          def valid_test_path(path):
+              if not isinstance(path, str) or not path.startswith("tests/") or "\\" in path:
+                  return False
+              parts = pathlib.PurePosixPath(path).parts
+              if ".." in parts or not parts[-1].startswith("test_") or not parts[-1].endswith(".py"):
+                  return False
+              candidate = (root / path).resolve()
+              return candidate.is_file() and (root / "tests").resolve() in candidate.parents
 
 
           parents = git("rev-list", "--parents", "-n", "1", "HEAD")
@@ -1411,27 +1404,71 @@ jobs:
           if result.get("full_suite") is not False:
               defer(str(result.get("reason") or "the selector did not return a narrow selection"))
           tests = result.get("tests")
-          if (
-              not isinstance(tests, list)
-              or not tests
-              or any(not isinstance(t, str) or not t.startswith("tests/") or not (root / t).is_file() for t in tests)
-          ):
+          if not isinstance(tests, list) or not tests or not all(valid_test_path(t) for t in tests) or len(set(tests)) != len(tests):
               raise SystemExit(f"the selector returned an invalid narrow selection: {tests!r}")
 
+          selection_file.write_text(json.dumps(tests), encoding="utf-8")
           print(f"AFFECTED ONLY: {len(tests)} test files")
           for test in tests:
               print(f"  {test}")
+          output("narrow")
+          EOF
+
+      - name: Cheap checks
+        run: |
+          RAW=$(grep -n 'eval(' core/symbolic_solver.py | grep -v safe_eval | wc -l)
+          if [ "$RAW" -gt 0 ]; then
+            grep -n 'eval(' core/symbolic_solver.py | grep -v safe_eval
+            echo "Raw eval() found in symbolic_solver.py!"
+            exit 1
+          fi
+          python -c "
+          from core.safe_eval import safe_eval, SafeEvalError
+          assert safe_eval('2+3', {}) == 5
+          try:
+              safe_eval('__import__(\"os\")', {})
+              exit(1)
+          except SafeEvalError:
+              pass
+          print('Security OK')
+          "
+
+      - name: Install dependencies
+        if: ${{ steps.select.outputs.mode == 'narrow' }}
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements-ci.txt
+
+      - name: Run selected tests
+        if: ${{ steps.select.outputs.mode == 'narrow' }}
+        run: |
+          python - <<'EOF'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import time
+
+          root = pathlib.Path.cwd().resolve()
+          selection_file = pathlib.Path(os.environ.get("RUNNER_TEMP") or root) / "draft-selection.json"
+          tests = json.loads(selection_file.read_text(encoding="utf-8"))
+          if not isinstance(tests, list) or not tests or not all(
+              isinstance(t, str) and t.startswith("tests/") and (root / t).is_file() for t in tests
+          ):
+              raise SystemExit(f"invalid selection file: {tests!r}")
           started = time.monotonic()
           proc = subprocess.run([sys.executable, "-m", "pytest", *tests, "-q", "--tb=short", "-p", "no:warnings"])
           elapsed = time.monotonic() - started
           print(f"affected pytest exit={proc.returncode} seconds={elapsed:.1f}")
-          summary([
-              "## Draft fast path: affected tests only",
-              "",
-              f"{len(tests)} test files selected from {len(changed)} changed files; pytest exit {proc.returncode} in {elapsed:.1f} s.",
-              "",
-              "The full 4-shard suite runs when this pull request is marked ready for review.",
-          ])
+          path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if path:
+              with open(path, "a", encoding="utf-8") as handle:
+                  handle.write(
+                      "## Draft fast path: affected tests only\n\n"
+                      f"{len(tests)} test files; pytest exit {proc.returncode} in {elapsed:.1f} s.\n\n"
+                      "The full 4-shard suite runs when this pull request is marked ready for review.\n"
+                  )
           raise SystemExit(proc.returncode)
           EOF
 

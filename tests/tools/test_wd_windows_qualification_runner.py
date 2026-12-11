@@ -1519,6 +1519,31 @@ def test_real_pytest_loads_reviewed_lifecycle_plugin_despite_repo_root_shadow_an
     assert rows[5]["nodeid"] == "tests/test_shadow_and_nested.py::test_provenance_and_nested_isolation"
     assert rows[6]["exitstatus"] == 0
 
+    # Also verify Windows venv\Scripts\python.exe (venvlauncher.exe -> inner python.exe child PID
+    # inside the owned Win32 Job Object) passes kernel Job-Object PID provenance verification.
+    venv_dir = tmp_path / "fast-venv"
+    venv_build = subprocess.run(
+        [str(py_exe), "-m", "venv", "--without-pip", "--system-site-packages", str(venv_dir)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert venv_build.returncode == 0, venv_build.stdout + venv_build.stderr
+    venv_py = venv_dir / "Scripts" / "python.exe"
+    assert venv_py.is_file()
+    venv_res = _run_real_pytest(
+        shell, tmp_path / "shadow-venv-run", repo, root, venv_py,
+        ["tests/test_shadow_and_nested.py"],
+        ["-IdleTimeoutSeconds", "30", "-PerTestTimeoutSeconds", "30", "-CollectionTimeoutSeconds", "30"],
+    )
+    assert venv_res.returncode == 0, venv_res.stdout + venv_res.stderr
+    assert not shadow_marker.exists()
+    venv_meta = _load(tmp_path / "shadow-venv-run" / "SHORT.json")
+    assert venv_meta["plugin_provenance_verified"] is True
+    assert venv_meta["plugin_provenance_error"] == ""
+    assert Path(venv_meta["actual_plugin_path"]).resolve() == reviewed_plugin
+    assert venv_meta["actual_plugin_sha256"] == reviewed_sha
+    assert venv_meta["configure_pid"] > 0
+    assert venv_meta["collected_items"] == 1 and venv_meta["completed_items"] == 1
+
 
 @pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
 def test_runner_fails_closed_on_unknown_or_mismatched_plugin_provenance(

@@ -217,6 +217,7 @@ public sealed class WdQualProcessRunner : IDisposable {
     private const int JobObjectAssociateCompletionPortInformation = 7;
     private const int JobObjectExtendedLimitInformation = 9;
     private const uint JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO = 4;
+    private const uint JOB_OBJECT_MSG_NEW_PROCESS = 6;
     private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -415,6 +416,9 @@ public sealed class WdQualProcessRunner : IDisposable {
     private int _exitCode = -1;
     private bool _exitCodeCaptured;
     private bool _treeTerminated;
+    private volatile bool _sawActiveProcessZero;
+    private readonly HashSet<int> _ownedPids = new HashSet<int>();
+    private readonly object _pidLock = new object();
     private int _disposed;
 
     public int Id { get { return _pid; } }
@@ -612,6 +616,7 @@ public sealed class WdQualProcessRunner : IDisposable {
             runner._hProcess = pi.hProcess;
             hThread = pi.hThread;
             runner._pid = pi.dwProcessId;
+            runner._ownedPids.Add(pi.dwProcessId);
 
             if (!AssignProcessToJobObject(runner._hJob, runner._hProcess)) {
                 int assignErr = Marshal.GetLastWin32Error();
@@ -692,6 +697,37 @@ public sealed class WdQualProcessRunner : IDisposable {
         }
     }
 
+    private void DrainJobMessagesNonBlocking() {
+        if (_hIocp == IntPtr.Zero) return;
+        while (true) {
+            uint msgId;
+            UIntPtr key;
+            IntPtr overlapped;
+            if (!GetQueuedCompletionStatus(_hIocp, out msgId, out key, out overlapped, 0u)) {
+                break;
+            }
+            if (msgId == JOB_OBJECT_MSG_NEW_PROCESS) {
+                int newPid = unchecked((int)overlapped.ToInt64());
+                if (newPid > 0) {
+                    lock (_pidLock) { _ownedPids.Add(newPid); }
+                }
+            } else if (msgId == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO) {
+                _sawActiveProcessZero = true;
+            }
+        }
+    }
+
+    public bool OwnsProcessId(int candidatePid) {
+        if (candidatePid <= 0) return false;
+        lock (_pidLock) {
+            if (_ownedPids.Contains(candidatePid)) return true;
+        }
+        DrainJobMessagesNonBlocking();
+        lock (_pidLock) {
+            return _ownedPids.Contains(candidatePid);
+        }
+    }
+
     public bool TerminateOwnedTree(uint exitCode, int drainTimeoutMs) {
         if (_hJob == IntPtr.Zero) return true;
         _treeTerminated = true;
@@ -699,7 +735,7 @@ public sealed class WdQualProcessRunner : IDisposable {
         Stopwatch sw = Stopwatch.StartNew();
         bool drained = false;
         while (sw.ElapsedMilliseconds < drainTimeoutMs) {
-            if (GetActiveJobProcesses() == 0) {
+            if (_sawActiveProcessZero || GetActiveJobProcesses() == 0) {
                 drained = true;
                 break;
             }
@@ -710,7 +746,13 @@ public sealed class WdQualProcessRunner : IDisposable {
             UIntPtr key;
             IntPtr overlapped;
             if (GetQueuedCompletionStatus(_hIocp, out msgId, out key, out overlapped, (uint)slice)) {
-                if (msgId == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO) {
+                if (msgId == JOB_OBJECT_MSG_NEW_PROCESS) {
+                    int newPid = unchecked((int)overlapped.ToInt64());
+                    if (newPid > 0) {
+                        lock (_pidLock) { _ownedPids.Add(newPid); }
+                    }
+                } else if (msgId == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO) {
+                    _sawActiveProcessZero = true;
                     drained = true;
                     break;
                 }
@@ -1682,7 +1724,7 @@ function Invoke-WdLifecycleLine {
         [Parameter(Mandatory)] [string] $JsonLine,
         [Parameter(Mandatory)] [long] $EventTicks,
         [Parameter(Mandatory)] [double] $TickFrequency,
-        [Parameter(Mandatory)] [int] $ExpectedChildPid
+        [Parameter(Mandatory)] [WdQualProcessRunner] $OwnedRunner
     )
     try {
         $ev = $JsonLine | ConvertFrom-Json -ErrorAction Stop
@@ -1715,7 +1757,9 @@ function Invoke-WdLifecycleLine {
         $script:actualPluginPath = if ($resolvedPluginFile) { $resolvedPluginFile } else { $rawPluginFile }
         $script:actualPluginSha256 = $rawPluginSha
 
-        if (-not $hasPid -or $evPid -ne $ExpectedChildPid) {
+        # On Windows, venv\Scripts\python.exe is venvlauncher.exe spawning the real python.exe
+        # child inside the owned Win32 Job Object; verify kernel Job Object membership via IOCP.
+        if (-not $hasPid -or -not $OwnedRunner.OwnsProcessId($evPid)) {
             $script:pluginProvenanceVerified = $false
             $script:pluginProvenanceError = 'configure_pid_mismatch'
             return $false
@@ -1831,7 +1875,7 @@ try {
         $nowTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()
         $newLifecycleLines = Read-WdLifecycleLines -Path $lifecyclePath -Offset ([ref]$lifecycleOffset) -Carry ([ref]$lifecycleCarry)
         foreach ($lcLine in $newLifecycleLines) {
-            if (Invoke-WdLifecycleLine -JsonLine $lcLine -EventTicks $nowTicks -TickFrequency $tickFreq -ExpectedChildPid $child.Id) {
+            if (Invoke-WdLifecycleLine -JsonLine $lcLine -EventTicks $nowTicks -TickFrequency $tickFreq -OwnedRunner $child) {
                 $lastIdleActivityTicks = $nowTicks
             }
         }
@@ -1977,7 +2021,7 @@ try {
     # Drain any final lifecycle lines written right as the child exited.
     $finalLcTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()
     foreach ($lcLine in (Read-WdLifecycleLines -Path $lifecyclePath -Offset ([ref]$lifecycleOffset) -Carry ([ref]$lifecycleCarry))) {
-        [void](Invoke-WdLifecycleLine -JsonLine $lcLine -EventTicks $finalLcTicks -TickFrequency $tickFreq -ExpectedChildPid $child.Id)
+        [void](Invoke-WdLifecycleLine -JsonLine $lcLine -EventTicks $finalLcTicks -TickFrequency $tickFreq -OwnedRunner $child)
     }
     if ($pluginProvenanceVerified) {
         $postPluginPath = Resolve-WdCanonicalLeafPath -CandidatePath $progressPluginPath

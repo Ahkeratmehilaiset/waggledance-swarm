@@ -257,15 +257,16 @@ class HybridRetrievalService:
             trace.total_ms = (time.perf_counter() - t0) * 1000
             return trace
 
-        # 2. Ring-1 neighbor cells
+        # 2. Ring-1 neighbor cells. Budget is distinct documents, so a
+        # duplicate of a local hit does not consume k or skip the next cell.
         t_neighbor = time.perf_counter()
-        remaining = k - len(trace.hits)
+        remaining = k - self._distinct_count(trace.hits)
         for neighbor_id in assignment.neighbors_ring1:
             n_hits = self._search_faiss_cell(neighbor_id, query_vec, remaining, "neighbor_faiss")
             if n_hits:
                 trace.hits.extend(n_hits)
                 trace.neighbor_hit = True
-                remaining = k - len(trace.hits)
+                remaining = k - self._distinct_count(trace.hits)
                 if remaining <= 0:
                     break
         trace.neighbor_faiss_ms = (time.perf_counter() - t_neighbor) * 1000
@@ -284,13 +285,13 @@ class HybridRetrievalService:
 
         # 3. Ring-2 (optional)
         if self._ring2_enabled and assignment.neighbors_ring2:
-            remaining = k - len(trace.hits)
+            remaining = k - self._distinct_count(trace.hits)
             for nn_id in assignment.neighbors_ring2:
                 n_hits = self._search_faiss_cell(nn_id, query_vec, remaining, "neighbor_faiss")
                 if n_hits:
                     trace.hits.extend(n_hits)
                     trace.neighbor_hit = True
-                    remaining = k - len(trace.hits)
+                    remaining = k - self._distinct_count(trace.hits)
                     if remaining <= 0:
                         break
             if trace.neighbor_hops_used < 2 and trace.neighbor_hit:
@@ -449,9 +450,17 @@ class HybridRetrievalService:
             trace.global_chroma_ms = (time.perf_counter() - t_global) * 1000
 
     def _sufficient(self, hits: List[HybridHit], k: int) -> bool:
-        """Check if we have enough high-quality hits to stop searching."""
-        good = [h for h in hits if h.score >= self._sufficient_score]
-        return len(good) >= min(k, 3)
+        """Stop when enough distinct high-quality documents are present.
+
+        Copies of the same doc_id do not count toward the quota, so a
+        duplicate across cells cannot hide a later layer.
+        """
+        good_ids = {hit.doc_id for hit in hits if hit.score >= self._sufficient_score}
+        return len(good_ids) >= min(k, 3)
+
+    @staticmethod
+    def _distinct_count(hits: List[HybridHit]) -> int:
+        return len({hit.doc_id for hit in hits})
 
     def _finalize_answer(self, trace: HybridTraceResult, k: int, route_source: str) -> None:
         """Set final answer telemetry from the best deduped hit."""

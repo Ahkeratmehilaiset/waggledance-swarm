@@ -88,3 +88,110 @@ def test_retrieve_uses_get_existing_collection_when_available() -> None:
     assert registry.lookups == ["cell_hub"]
     assert trace.answered_by_layer == "local_faiss"
     assert trace.hits[0].doc_id == "doc-1"
+
+
+def _fixture_hit(doc_id: str, text: str, score: float):
+    return SimpleNamespace(doc_id=doc_id, text=text, score=score, metadata={})
+
+
+_LAYER_FIXTURES = {
+    "mikä on sillan sulkutila": {
+        "local": [_fixture_hit("bridge-status", "Sillan sulkutila on kiinni.", 0.91)],
+        "near": [_fixture_hit("bridge-status", "Sillan sulkutila on kiinni.", 0.95)],
+        "next": [_fixture_hit("bridge-next", "Seuraava kerros: sulku avautuu kello 18.", 0.82)],
+    },
+    "what is the bridge lock state": {
+        "local": [_fixture_hit("lock-state", "The bridge lock state is closed.", 0.92)],
+        "near": [_fixture_hit("lock-state", "The bridge lock state is closed.", 0.96)],
+        "next": [_fixture_hit("lock-next", "Next layer: the lock opens at 18:00.", 0.83)],
+    },
+}
+
+
+class _LayerRegistry:
+    def __init__(self, query: str) -> None:
+        self.query = query
+        self.searched: list[tuple[str, int]] = []
+
+    def get_existing(self, name: str):
+        cell = name[len("cell_") :]
+
+        def search(_vec, k, cell=cell):
+            self.searched.append((cell, k))
+            rows = _LAYER_FIXTURES.get(self.query, {}).get(cell, [])
+            return list(rows[:k]) if k > 0 else []
+
+        return SimpleNamespace(count=1, search=search)
+
+    def get_or_create(self, name: str):
+        raise AssertionError(f"unexpected write-path create for {name}")
+
+    def stats(self) -> dict:
+        return {}
+
+
+class _LayerTopology:
+    def assign_cell(self, intent: str, query: str):
+        return SimpleNamespace(
+            cell_id="local",
+            neighbors_ring1=["near", "next"],
+            neighbors_ring2=[],
+        )
+
+    def stats(self) -> dict:
+        return {}
+
+
+def test_retrieve_counts_distinct_hits_across_local_and_neighbor_cells() -> None:
+    cases = (
+        (
+            "mikä on sillan sulkutila",
+            ("bridge-status", "bridge-next"),
+            (0.95, 0.82),
+        ),
+        (
+            "what is the bridge lock state",
+            ("lock-state", "lock-next"),
+            (0.96, 0.83),
+        ),
+    )
+    for query, doc_ids, scores in cases:
+        registry = _LayerRegistry(query)
+        service = HybridRetrievalService(
+            faiss_registry=registry,
+            topology=_LayerTopology(),
+            vector_store=None,
+            embed_fn=lambda _query: [1.0],
+            enabled=True,
+        )
+
+        trace = asyncio.run(service.retrieve(query, k=2))
+
+        assert [item[0] for item in registry.searched] == ["local", "near", "next"]
+        assert [hit.doc_id for hit in trace.hits] == list(doc_ids)
+        assert [hit.score for hit in trace.hits] == list(scores)
+        assert trace.hits[0].source_layer == "neighbor_faiss"
+        assert trace.answered_by_layer == "neighbor_faiss"
+        assert trace.route_source == "cell:local+ring1"
+        assert trace.neighbor_hops_used == 1
+        assert trace.local_candidates == 1
+        assert trace.neighbor_candidates == 2
+        assert trace.llm_fallback is False
+        assert trace.global_hit is False
+
+    unsupported = _LayerRegistry("unsupported query with no fixture")
+    service = HybridRetrievalService(
+        faiss_registry=unsupported,
+        topology=_LayerTopology(),
+        vector_store=None,
+        embed_fn=lambda _query: [1.0],
+        enabled=True,
+    )
+
+    trace = asyncio.run(service.retrieve("unsupported query with no fixture", k=2))
+
+    assert trace.hits == []
+    assert trace.llm_fallback is True
+    assert trace.answered_by_layer == "llm"
+    assert trace.local_candidates == 0
+    assert trace.neighbor_candidates == 0

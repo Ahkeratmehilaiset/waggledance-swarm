@@ -36,6 +36,25 @@
     still watched under the finite idle/per-test timeouts, drained and waited
     out, and its pytest exit is unchanged. Any other error still aborts through
     the existing cleanup.
+
+.EXAMPLE
+    # Normal small-PR focused invocation (1-5 narrow files via git diff against base):
+    # Escalates fail-closed to FULL if >5 files, broad/unmapped files, or selector uncertainty.
+    .\tools\windows\Run-WdQualificationSuite.ps1 -Phase FOCUSED -RunLabel PR_FOCUSED `
+        -TupleFile .\TUPLE.json -ClaimTaskId my-task -OwnerSessionId my-session `
+        -ChangedFromGit origin/main -IdleTimeoutSeconds 180 -PerTestTimeoutSeconds 300
+
+.EXAMPLE
+    # Explicit narrow file list (also supported via tuple.changed_files / tuple.changed_from_git):
+    .\tools\windows\Run-WdQualificationSuite.ps1 -Phase FOCUSED -RunLabel PR_FOCUSED `
+        -TupleFile .\TUPLE.json -ClaimTaskId my-task -OwnerSessionId my-session `
+        -ChangedFiles 'tools/my_module.py','tests/tools/test_my_module.py'
+
+.EXAMPLE
+    # Explicit batch escalation to FULL regardless of changed-file count:
+    .\tools\windows\Run-WdQualificationSuite.ps1 -Phase FOCUSED -RunLabel BATCH_FULL `
+        -TupleFile .\TUPLE.json -ClaimTaskId my-task -OwnerSessionId my-session `
+        -ChangedFromGit origin/main -ExplicitBatch
 #>
 [CmdletBinding()]
 param(
@@ -1341,13 +1360,28 @@ foreach ($file in $files) {
     }
 }
 
+$effectiveChangedFiles = @($ChangedFiles)
+$effectiveChangedFromGit = $ChangedFromGit
+$effectiveExplicitBatch = [bool]$ExplicitBatch
+if ($effectiveChangedFiles.Count -eq 0 -and -not $effectiveChangedFromGit) {
+    if ($null -ne $tuple.PSObject.Properties['changed_files'] -and @($tuple.changed_files).Count -gt 0) {
+        $effectiveChangedFiles = @($tuple.changed_files | ForEach-Object { [string]$_ })
+    }
+    if ($null -ne $tuple.PSObject.Properties['changed_from_git'] -and [string]$tuple.changed_from_git) {
+        $effectiveChangedFromGit = [string]$tuple.changed_from_git
+    }
+}
+if (-not $effectiveExplicitBatch -and $null -ne $tuple.PSObject.Properties['explicit_batch'] -and [bool]$tuple.explicit_batch) {
+    $effectiveExplicitBatch = $true
+}
+
 $tier = Resolve-WdQualificationTier `
     -RequestedPhase $Phase `
     -RepoRoot $repo `
     -TupleTestPaths @($tuple.test_paths | ForEach-Object { [string]$_ }) `
-    -ChangedFilesList $ChangedFiles `
-    -ChangedFromGitBase $ChangedFromGit `
-    -IsExplicitBatch ([bool]$ExplicitBatch) `
+    -ChangedFilesList $effectiveChangedFiles `
+    -ChangedFromGitBase $effectiveChangedFromGit `
+    -IsExplicitBatch $effectiveExplicitBatch `
     -MaxFocusedCount $MaxFocusedChangedFiles `
     -SelectorPythonPath $SelectorPython `
     -TuplePythonPath ([string]$tuple.python)
@@ -1542,6 +1576,7 @@ $lastRenewUtc = ''
 $timedOut = $false
 $timeoutReason = ''
 $idleDiagnostic = ''
+$quietCpuExtensions = 0
 $jobCpuTotalMs = [long]0
 $jobCpuDeltaSinceLastOutputMs = [long]0
 $activeJobProcessesBeforeCleanup = [uint32]0
@@ -1582,31 +1617,55 @@ try {
     $stopReasons = @('lost_ownership', 'missing', 'no_lease', 'child_gone', 'child_exited')
     $renewActive = $true
     $nextRenew = [datetime]::UtcNow
+    $tickFreq = [double][System.Diagnostics.Stopwatch]::Frequency
     $seenOutputBytes = [long]0
     $cpuWindowBaseMs = [long]0
     $cpuWindowSettled = $false
+    $lastIdleActivityTicks = $child.StartTicks
+    $lastCpuProbeTicks = $child.StartTicks
+    $lastCpuProbeMs = [long]0
     while ($true) {
         $state = Get-WdChildState -Child $child -StartUtc $childStart
         if ($state -ne 'alive') {
             if (-not $renewStop) { $renewStop = $state }
             break
         }
+        $nowTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()
         $curOutputBytes = $child.StdoutBytes + $child.StderrBytes
         if ($curOutputBytes -ne $seenOutputBytes) {
             $seenOutputBytes = $curOutputBytes
-            $cpuWindowBaseMs = $child.GetJobCpuTimeMs()
+            $curCpu = $child.GetJobCpuTimeMs()
+            $cpuWindowBaseMs = $curCpu
+            $lastCpuProbeMs = $curCpu
+            $lastCpuProbeTicks = $nowTicks
+            $lastIdleActivityTicks = $nowTicks
             $cpuWindowSettled = $true
-        } elseif (-not $cpuWindowSettled -and $child.IdleElapsedSeconds -ge 0.3) {
+        } elseif (-not $cpuWindowSettled -and (($nowTicks - $child.StartTicks) / $tickFreq) -ge 0.3) {
             # Exclude initial process startup CPU so a hung child sleeping from t=0 reads ~0ms CPU delta.
-            $cpuWindowBaseMs = $child.GetJobCpuTimeMs()
+            $curCpu = $child.GetJobCpuTimeMs()
+            $cpuWindowBaseMs = $curCpu
+            $lastCpuProbeMs = $curCpu
+            $lastCpuProbeTicks = $nowTicks
             $cpuWindowSettled = $true
+        } elseif ($cpuWindowSettled -and (($nowTicks - $lastCpuProbeTicks) / $tickFreq) -ge 0.5) {
+            # Active CPU work across the owned Job Object is productive, not idle; extend idle clock
+            # while leaving PerTestTimeoutSeconds strictly unmodified to bound infinite CPU spin loops.
+            $curCpu = $child.GetJobCpuTimeMs()
+            $probeDeltaMs = $curCpu - $lastCpuProbeMs
+            $lastCpuProbeMs = $curCpu
+            $lastCpuProbeTicks = $nowTicks
+            if ($probeDeltaMs -ge 50) {
+                $lastIdleActivityTicks = $nowTicks
+                $quietCpuExtensions++
+            }
         }
-        if ($child.IdleElapsedSeconds -ge $IdleTimeoutSeconds) {
+        $effectiveIdleSeconds = [Math]::Max(0.0, ($nowTicks - $lastIdleActivityTicks) / $tickFreq)
+        if ($effectiveIdleSeconds -ge $IdleTimeoutSeconds) {
             $timedOut = $true
             $timeoutReason = 'idle_timeout'
             $jobCpuTotalMs = $child.GetJobCpuTimeMs()
             $jobCpuDeltaSinceLastOutputMs = [Math]::Max([long]0, $jobCpuTotalMs - $cpuWindowBaseMs)
-            $idleDiagnostic = if ($jobCpuDeltaSinceLastOutputMs -ge 100) { 'quiet_cpu_bound' } else { 'blocked_or_hung' }
+            $idleDiagnostic = 'blocked_or_hung'
             $activeJobProcessesBeforeCleanup = $child.GetActiveJobProcesses()
             if (-not $renewStop) { $renewStop = 'idle_timeout' }
             $treeCleanupCompleted = $child.TerminateOwnedTree(124, 5000)
@@ -1617,7 +1676,11 @@ try {
             $timeoutReason = 'per_test_timeout'
             $jobCpuTotalMs = $child.GetJobCpuTimeMs()
             $jobCpuDeltaSinceLastOutputMs = [Math]::Max([long]0, $jobCpuTotalMs - $cpuWindowBaseMs)
-            $idleDiagnostic = if ($jobCpuDeltaSinceLastOutputMs -ge 100) { 'cpu_active_no_test_progress' } else { 'blocked_or_hung_no_test_progress' }
+            $idleDiagnostic = if ($quietCpuExtensions -gt 0 -or $jobCpuDeltaSinceLastOutputMs -ge 100) {
+                'cpu_active_no_test_progress'
+            } else {
+                'blocked_or_hung_no_test_progress'
+            }
             $activeJobProcessesBeforeCleanup = $child.GetActiveJobProcesses()
             if (-not $renewStop) { $renewStop = 'per_test_timeout' }
             $treeCleanupCompleted = $child.TerminateOwnedTree(124, 5000)
@@ -1695,6 +1758,7 @@ $metadata = [ordered]@{
     timed_out                           = $timedOut
     timeout_reason                      = $timeoutReason
     idle_diagnostic                     = $idleDiagnostic
+    quiet_cpu_extensions                = $quietCpuExtensions
     idle_timeout_seconds                = $IdleTimeoutSeconds
     per_test_timeout_seconds            = $PerTestTimeoutSeconds
     job_cpu_total_ms                    = $jobCpuTotalMs
@@ -1736,6 +1800,7 @@ $stderr
     timed_out                           = $timedOut
     timeout_reason                      = $timeoutReason
     idle_diagnostic                     = $idleDiagnostic
+    quiet_cpu_extensions                = $quietCpuExtensions
     job_cpu_total_ms                    = $jobCpuTotalMs
     job_cpu_delta_since_last_output_ms  = $jobCpuDeltaSinceLastOutputMs
     active_job_processes_before_cleanup = $activeJobProcessesBeforeCleanup

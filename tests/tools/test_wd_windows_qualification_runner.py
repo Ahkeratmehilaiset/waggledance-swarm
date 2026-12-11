@@ -781,25 +781,45 @@ def test_idle_timeout_distinguishes_blocked_hang_from_quiet_cpu_and_cleans_only_
         assert not _pid_alive(gc_pid), f"owned grandchild {gc_pid} survived idle timeout cleanup"
         assert bystander.poll() is None and _pid_alive(bystander.pid), "unrelated bystander was harmed"
 
-        # 2. Quiet CPU-bound silent child -> idle_timeout + quiet_cpu_bound diagnostic.
-        cpu = _run(
-            shell, tmp_path / "cpu", root, fake_exe, "FULL",
-            extra_args=["-IdleTimeoutSeconds", "2", "-PerTestTimeoutSeconds", "15"],
+        # 2. Productive quiet CPU-bound child longer than idle (2s) but shorter than per-test (10s)
+        #    MUST NOT be killed as idle -> completes GREEN and records quiet_cpu_extensions!
+        productive_cpu = _run(
+            shell, tmp_path / "cpu-productive", root, fake_exe, "FULL",
+            extra_args=["-IdleTimeoutSeconds", "2", "-PerTestTimeoutSeconds", "10"],
             extra_env={
-                "WD_FAKE_PARTIAL_STDOUT": "before-cpu",
-                "WD_FAKE_CPU_BURN_MS": "15000",
+                "WD_FAKE_PARTIAL_STDOUT": "before-productive-cpu",
+                "WD_FAKE_CPU_BURN_MS": "3000",
                 "WD_FAKE_EXIT": "0",
             },
         )
-        assert cpu.returncode != 0
-        assert "timed out (idle_timeout)" in cpu.stderr
-        cpu_meta = _load(tmp_path / "cpu" / "SHORT.json")
-        assert cpu_meta["timed_out"] is True
-        assert cpu_meta["timeout_reason"] == "idle_timeout"
-        assert cpu_meta["idle_diagnostic"] == "quiet_cpu_bound"
-        assert cpu_meta["job_cpu_delta_since_last_output_ms"] >= 100
-        assert cpu_meta["tree_cleanup_completed"] is True
-        assert (tmp_path / "cpu" / "SHORT.stdout.log").read_text(encoding="utf-8") == "before-cpu"
+        assert productive_cpu.returncode == 0, productive_cpu.stdout + productive_cpu.stderr
+        prod_meta = _load(tmp_path / "cpu-productive" / "SHORT.json")
+        assert prod_meta["timed_out"] is False
+        assert prod_meta["exit_code"] == 0
+        assert prod_meta["quiet_cpu_extensions"] >= 1
+        assert (tmp_path / "cpu-productive" / "SHORT.stdout.log").read_text(encoding="utf-8") == "before-productive-cpu"
+        assert bystander.poll() is None and _pid_alive(bystander.pid), "unrelated bystander was harmed"
+
+        # 3. Runaway quiet CPU spin loop (> per-test 4s) is NOT killed at 2s idle,
+        #    but IS terminated cleanly at 4s per_test_timeout with cpu_active_no_test_progress!
+        runaway_cpu = _run(
+            shell, tmp_path / "cpu-runaway", root, fake_exe, "FULL",
+            extra_args=["-IdleTimeoutSeconds", "2", "-PerTestTimeoutSeconds", "4"],
+            extra_env={
+                "WD_FAKE_PARTIAL_STDOUT": "before-runaway-cpu",
+                "WD_FAKE_CPU_BURN_MS": "20000",
+                "WD_FAKE_EXIT": "0",
+            },
+        )
+        assert runaway_cpu.returncode != 0
+        assert "timed out (per_test_timeout)" in runaway_cpu.stderr
+        runaway_meta = _load(tmp_path / "cpu-runaway" / "SHORT.json")
+        assert runaway_meta["timed_out"] is True
+        assert runaway_meta["timeout_reason"] == "per_test_timeout"
+        assert runaway_meta["idle_diagnostic"] == "cpu_active_no_test_progress"
+        assert runaway_meta["quiet_cpu_extensions"] >= 1
+        assert runaway_meta["tree_cleanup_completed"] is True
+        assert (tmp_path / "cpu-runaway" / "SHORT.stdout.log").read_text(encoding="utf-8") == "before-runaway-cpu"
         assert bystander.poll() is None and _pid_alive(bystander.pid), "unrelated bystander was harmed"
     finally:
         bystander.terminate()
@@ -891,12 +911,13 @@ def _build_selector_repo(base: Path) -> Path:
 def _run_tiered(
     shell: str, run_dir: Path, repo: Path, root: Path, exe: Path, phase: str,
     extra_args: list[str], *, selector_py: str, test_paths: list[str] | None = None,
+    tuple_extra: dict | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "audit").mkdir()
     args_report = run_dir / "child-args.txt"
     tuple_path = run_dir / "TUPLE.json"
-    tuple_path.write_text(json.dumps({
+    tuple_body = {
         "repo": str(repo),
         "head": "fixture",
         "python": str(exe),
@@ -910,7 +931,10 @@ def _run_tiered(
         "basetemp": str(run_dir / "basetemp"),
         "pythonpath": str(repo),
         "pytest_addopts": "-p no:cacheprovider",
-    }), encoding="utf-8")
+    }
+    if tuple_extra:
+        tuple_body.update(tuple_extra)
+    tuple_path.write_text(json.dumps(tuple_body), encoding="utf-8")
     args = [
         "-File", str(RUNNER),
         "-Phase", phase,
@@ -1017,3 +1041,65 @@ def test_two_tier_selector_narrows_1_to_5_files_and_escalates_broad_count_or_exp
     )
     assert bad_ref.returncode != 0 and "Invalid -ChangedFromGit ref" in bad_ref.stderr
     assert not (tmp_path / "bad-ref" / "SHORT.running.json").exists()
+
+    # 7. Real small-PR git diff invocation (-ChangedFromGit AND TUPLE.json changed_from_git fallback).
+    git = shutil.which("git")
+    assert git, "git is required for -ChangedFromGit test"
+    git_env = _env({"GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+                    "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"})
+    for cmd in (
+        [git, "-C", str(repo), "init"],
+        [git, "-C", str(repo), "add", "."],
+        [git, "-C", str(repo), "commit", "-m", "base"],
+    ):
+        r = subprocess.run(cmd, env=git_env, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stdout + r.stderr
+    base_sha = subprocess.check_output([git, "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=15).strip()
+    _write(repo / "tools" / "mod_a.py", "VALUE = 2\n")
+    for cmd in (
+        [git, "-C", str(repo), "add", "tools/mod_a.py"],
+        [git, "-C", str(repo), "commit", "-m", "small PR"],
+    ):
+        r = subprocess.run(cmd, env=git_env, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stdout + r.stderr
+
+    # 7a. CLI -ChangedFromGit <base_sha> takes FOCUSED tier with only tests/tools/test_mod_a.py.
+    git_cli, git_cli_args = _run_tiered(
+        shell, tmp_path / "git-cli", repo, root, fake_exe, "FOCUSED",
+        ["-ChangedFromGit", base_sha], selector_py=sel_py,
+    )
+    assert git_cli.returncode == 0, git_cli.stdout + git_cli.stderr
+    git_cli_meta = _load(tmp_path / "git-cli" / "SHORT.json")
+    assert git_cli_meta["phase"] == "FOCUSED"
+    assert git_cli_meta["test_paths"] == ["tests/tools/test_mod_a.py"]
+    assert git_cli_meta["tier_decision"]["changed_files"] == ["tools/mod_a.py"]
+    assert "test_mod_a.py" in git_cli_args.read_text(encoding="utf-8")
+
+    # 7b. Existing automation style (TUPLE.json changed_from_git without extra CLI args) ALSO takes FOCUSED tier!
+    git_tuple, git_tuple_args = _run_tiered(
+        shell, tmp_path / "git-tuple", repo, root, fake_exe, "FOCUSED",
+        [], selector_py=sel_py, tuple_extra={"changed_from_git": base_sha},
+    )
+    assert git_tuple.returncode == 0, git_tuple.stdout + git_tuple.stderr
+    git_tuple_meta = _load(tmp_path / "git-tuple" / "SHORT.json")
+    assert git_tuple_meta["phase"] == "FOCUSED"
+    assert git_tuple_meta["test_paths"] == ["tests/tools/test_mod_a.py"]
+    assert "test_mod_a.py" in git_tuple_args.read_text(encoding="utf-8")
+
+    # 7c. Adding broad-impact conftest.py to the PR commit escalates -ChangedFromGit fail-closed to FULL.
+    _write(repo / "tests" / "conftest.py", "# broad change\n")
+    for cmd in (
+        [git, "-C", str(repo), "add", "tests/conftest.py"],
+        [git, "-C", str(repo), "commit", "-m", "broad change"],
+    ):
+        r = subprocess.run(cmd, env=git_env, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stdout + r.stderr
+    git_broad, _ = _run_tiered(
+        shell, tmp_path / "git-broad", repo, root, fake_exe, "FOCUSED",
+        ["-ChangedFromGit", base_sha], selector_py=sel_py,
+    )
+    assert git_broad.returncode == 0, git_broad.stdout + git_broad.stderr
+    git_broad_meta = _load(tmp_path / "git-broad" / "SHORT.json")
+    assert git_broad_meta["phase"] == "FULL"
+    assert git_broad_meta["test_paths"] == ["tests"]
+    assert "broad-impact" in git_broad_meta["tier_decision"]["escalation_reason"]

@@ -1305,10 +1305,12 @@ def test_two_tier_selector_narrows_1_to_5_files_and_escalates_broad_count_or_exp
         r = subprocess.run(cmd, env=git_env, capture_output=True, text=True, timeout=30)
         assert r.returncode == 0, r.stdout + r.stderr
 
+    pr_sha = subprocess.check_output([git, "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=15).strip()
+
     # 7a. CLI -ChangedFromGit <base_sha> takes FOCUSED tier with only tests/tools/test_mod_a.py.
     git_cli, git_cli_args = _run_tiered(
         shell, tmp_path / "git-cli", repo, root, fake_exe, "FOCUSED",
-        ["-ChangedFromGit", base_sha], selector_py=sel_py,
+        ["-ChangedFromGit", base_sha], selector_py=sel_py, tuple_extra={"head": pr_sha},
     )
     assert git_cli.returncode == 0, git_cli.stdout + git_cli.stderr
     git_cli_meta = _load(tmp_path / "git-cli" / "SHORT.json")
@@ -1320,7 +1322,7 @@ def test_two_tier_selector_narrows_1_to_5_files_and_escalates_broad_count_or_exp
     # 7b. Existing automation style (TUPLE.json changed_from_git without extra CLI args) ALSO takes FOCUSED tier!
     git_tuple, git_tuple_args = _run_tiered(
         shell, tmp_path / "git-tuple", repo, root, fake_exe, "FOCUSED",
-        [], selector_py=sel_py, tuple_extra={"changed_from_git": base_sha},
+        [], selector_py=sel_py, tuple_extra={"head": pr_sha, "changed_from_git": base_sha},
     )
     assert git_tuple.returncode == 0, git_tuple.stdout + git_tuple.stderr
     git_tuple_meta = _load(tmp_path / "git-tuple" / "SHORT.json")
@@ -1336,17 +1338,19 @@ def test_two_tier_selector_narrows_1_to_5_files_and_escalates_broad_count_or_exp
     ):
         r = subprocess.run(cmd, env=git_env, capture_output=True, text=True, timeout=30)
         assert r.returncode == 0, r.stdout + r.stderr
+    broad_sha = subprocess.check_output([git, "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=15).strip()
     git_broad, _ = _run_tiered(
         shell, tmp_path / "git-broad", repo, root, fake_exe, "FOCUSED",
-        ["-ChangedFromGit", base_sha], selector_py=sel_py,
+        ["-ChangedFromGit", base_sha], selector_py=sel_py, tuple_extra={"head": broad_sha},
     )
     assert git_broad.returncode == 0, git_broad.stdout + git_broad.stderr
     git_broad_meta = _load(tmp_path / "git-broad" / "SHORT.json")
+    assert git_broad_meta["phase"] == "FULL"
     # 7d. Uncommitted working-tree changes fail-closed escalate -ChangedFromGit to FULL.
     _write(repo / "tools" / "uncommitted.py", "DIRTY = True\n")
     git_dirty, _ = _run_tiered(
         shell, tmp_path / "git-dirty", repo, root, fake_exe, "FOCUSED",
-        ["-ChangedFromGit", base_sha], selector_py=sel_py,
+        ["-ChangedFromGit", base_sha], selector_py=sel_py, tuple_extra={"head": broad_sha},
     )
     assert git_dirty.returncode == 0, git_dirty.stdout + git_dirty.stderr
     git_dirty_meta = _load(tmp_path / "git-dirty" / "SHORT.json")
@@ -1580,4 +1584,206 @@ def test_runner_fails_closed_on_unknown_or_mismatched_plugin_provenance(
         assert meta["exit_code"] == 0
         assert meta["plugin_provenance_verified"] is False
         assert meta["plugin_provenance_error"] == expected_err
+
+
+def _init_git_selector_repo(tmp_path: Path) -> tuple[Path, str, dict[str, str], str]:
+    git = shutil.which("git")
+    assert git, "git is required"
+    repo = _build_selector_repo(tmp_path)
+    _write(repo / "tools" / "__init__.py", "")
+    git_env = _env({
+        "GIT_AUTHOR_NAME": "Fixture",
+        "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+        "GIT_COMMITTER_NAME": "Fixture",
+        "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+    })
+    for cmd in (
+        [git, "-C", str(repo), "init"],
+        [git, "-C", str(repo), "add", "."],
+        [git, "-C", str(repo), "commit", "-m", "base"],
+    ):
+        r = subprocess.run(cmd, env=git_env, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stdout + r.stderr
+    base_sha = subprocess.check_output([git, "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=15).strip()
+    return repo, git, git_env, base_sha
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_focused_git_diff_includes_renamed_away_path_so_old_importer_test_is_selected(
+    tmp_path: Path, shell: str, fake_exe: Path
+) -> None:
+    sel_py = _real_python_with_pytest()
+    assert sel_py, "real non-WindowsApps Python with pytest is required"
+    py_exe = Path(sel_py)
+    root = tmp_path / "bridge"
+    _claim(root, lease=30)
+    repo, git, git_env, base_sha = _init_git_selector_repo(tmp_path)
+
+    # Rename tools/mod_a.py -> tools/mod_b.py and add test_mod_b.py, while test_mod_a.py still imports tools.mod_a!
+    r_mv = subprocess.run([git, "-C", str(repo), "mv", "tools/mod_a.py", "tools/mod_b.py"], env=git_env, capture_output=True, text=True, timeout=30)
+    assert r_mv.returncode == 0, r_mv.stdout + r_mv.stderr
+    _write(repo / "tests" / "tools" / "test_mod_b.py", "from tools import mod_b\ndef test_b(): assert mod_b.VALUE == 1\n")
+    for cmd in (
+        [git, "-C", str(repo), "add", "-A"],
+        [git, "-C", str(repo), "commit", "-m", "rename mod_a to mod_b without updating test_mod_a"],
+    ):
+        r = subprocess.run(cmd, env=git_env, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stdout + r.stderr
+    rename_sha = subprocess.check_output([git, "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=15).strip()
+
+    # 1. Tier selection MUST include both renamed-away tools/mod_a.py and new tools/mod_b.py,
+    #    selecting BOTH tests/tools/test_mod_a.py and tests/tools/test_mod_b.py.
+    res, args_report = _run_tiered(
+        shell, tmp_path / "rename-tier", repo, root, fake_exe, "FOCUSED",
+        ["-ChangedFromGit", base_sha], selector_py=sel_py, tuple_extra={"head": rename_sha},
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    meta = _load(tmp_path / "rename-tier" / "SHORT.json")
+    assert meta["phase"] == "FOCUSED"
+    assert "tools/mod_a.py" in meta["tier_decision"]["changed_files"]
+    assert "tools/mod_b.py" in meta["tier_decision"]["changed_files"]
+    assert "tests/tools/test_mod_a.py" in meta["test_paths"]
+    assert "tests/tools/test_mod_b.py" in meta["test_paths"]
+    assert "test_mod_a.py" in args_report.read_text(encoding="utf-8")
+
+    # 2. Real pytest FOCUSED run catches the broken tools.mod_a import instead of passing false-green!
+    hook_plugin = tmp_path / "ext_hook" / "hook_plugin_d15.py"
+    hook_plugin.parent.mkdir(parents=True, exist_ok=True)
+    _write(hook_plugin, "\n".join([
+        "import os",
+        "def pytest_sessionfinish(session, exitstatus):",
+        "    p = os.environ.get('WD_D15_HOOK_REPORT')",
+        "    if p:",
+        "        open(p, 'w', encoding='utf-8').write('{\"kind\":\"summary\",\"refused\":0}\\n')",
+        "",
+    ]))
+    real_dir = tmp_path / "rename-real-pytest"
+    real_dir.mkdir(parents=True, exist_ok=True)
+    (real_dir / "audit").mkdir()
+    real_tuple = real_dir / "TUPLE.json"
+    real_tuple.write_text(json.dumps({
+        "repo": str(repo),
+        "head": rename_sha,
+        "python": str(py_exe),
+        "python_sha256": _sha256(py_exe.read_bytes()),
+        "material_files": ["pin.txt"],
+        "expected_hashes": {"pin.txt": _sha256((repo / "pin.txt").read_bytes())},
+        "hook_path": str(hook_plugin),
+        "hook_sha256": _sha256(hook_plugin.read_bytes()),
+        "hook_audit": str(real_dir / "audit"),
+        "test_paths": ["tests"],
+        "basetemp": str(real_dir / "basetemp"),
+        "pythonpath": f"{hook_plugin.parent};{repo}",
+        "pytest_addopts": "-p no:cacheprovider -p hook_plugin_d15",
+    }), encoding="utf-8")
+    real_res = _ps(shell, [
+        "-File", str(RUNNER),
+        "-Phase", "FOCUSED",
+        "-RunLabel", "SHORT",
+        "-TupleFile", str(real_tuple),
+        "-ClaimTaskId", TASK,
+        "-OwnerSessionId", SESSION,
+        "-RuntimeRoot", str(root),
+        "-BridgeBin", str(BIN),
+        "-RenewIntervalSeconds", "5",
+        "-SelectorPython", sel_py,
+        "-ChangedFromGit", base_sha,
+    ], _env({"AGENT_BRIDGE_OWNER_TOKEN": TOKEN}), timeout=90)
+    assert real_res.returncode != 0, "FOCUSED falsely passed green when renamed-away module broke test_mod_a.py"
+    real_meta = _load(real_dir / "SHORT.json")
+    assert "tests/tools/test_mod_a.py" in real_meta["test_paths"]
+    assert real_meta["exit_code"] != 0
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_runner_refuses_checkout_head_mismatch_before_child_starts_and_records_verified_head(
+    tmp_path: Path, shell: str, fake_exe: Path
+) -> None:
+    sel_py = _real_python()
+    assert sel_py, "real python required"
+    root = tmp_path / "bridge"
+    _claim(root, lease=30)
+    repo, git, git_env, commit_a = _init_git_selector_repo(tmp_path)
+
+    _write(repo / "tools" / "mod_a.py", "VALUE = 2\n")
+    for cmd in (
+        [git, "-C", str(repo), "add", "tools/mod_a.py"],
+        [git, "-C", str(repo), "commit", "-m", "commit B"],
+    ):
+        r = subprocess.run(cmd, env=git_env, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stdout + r.stderr
+    commit_b = subprocess.check_output([git, "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=15).strip()
+    assert commit_a != commit_b
+
+    # 1. FOCUSED run with checkout at commit_b but tuple.head == commit_a MUST fail closed before child starts.
+    mismatch_foc, foc_args = _run_tiered(
+        shell, tmp_path / "mismatch-focused", repo, root, fake_exe, "FOCUSED",
+        ["-ChangedFromGit", commit_a], selector_py=sel_py, tuple_extra={"head": commit_a},
+    )
+    assert mismatch_foc.returncode != 0
+    assert "does not match tuple.head" in mismatch_foc.stderr
+    assert not foc_args.exists(), "child process started despite checkout HEAD != tuple.head"
+    assert not (tmp_path / "mismatch-focused" / "SHORT.running.json").exists()
+    assert not (tmp_path / "mismatch-focused" / "SHORT.json").exists()
+
+    # 2. FULL run on a git checkout with tuple.head == commit_a != commit_b ALSO fails closed before child starts.
+    mismatch_full, full_args = _run_tiered(
+        shell, tmp_path / "mismatch-full", repo, root, fake_exe, "FULL",
+        [], selector_py=sel_py, tuple_extra={"head": commit_a},
+    )
+    assert mismatch_full.returncode != 0
+    assert "does not match tuple.head" in mismatch_full.stderr
+    assert not full_args.exists()
+    assert not (tmp_path / "mismatch-full" / "SHORT.json").exists()
+
+    # 3. Matching tuple.head == commit_b succeeds and records verified actual commit SHA.
+    matched, _ = _run_tiered(
+        shell, tmp_path / "matched-focused", repo, root, fake_exe, "FOCUSED",
+        ["-ChangedFromGit", commit_a], selector_py=sel_py, tuple_extra={"head": commit_b},
+    )
+    assert matched.returncode == 0, matched.stdout + matched.stderr
+    matched_meta = _load(tmp_path / "matched-focused" / "SHORT.json")
+    assert matched_meta["head"] == commit_b
+    assert matched_meta["verified_head"] == commit_b
+    assert matched_meta["tuple_head"] == commit_b
+    assert matched_meta["head_verified"] is True
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_focused_git_status_catches_untracked_files_even_when_git_config_hides_untracked(
+    tmp_path: Path, shell: str, fake_exe: Path
+) -> None:
+    sel_py = _real_python()
+    assert sel_py, "real python required"
+    root = tmp_path / "bridge"
+    _claim(root, lease=30)
+    repo, git, git_env, commit_a = _init_git_selector_repo(tmp_path)
+
+    _write(repo / "tools" / "mod_a.py", "VALUE = 3\n")
+    for cmd in (
+        [git, "-C", str(repo), "add", "tools/mod_a.py"],
+        [git, "-C", str(repo), "commit", "-m", "narrow change"],
+    ):
+        r = subprocess.run(cmd, env=git_env, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stdout + r.stderr
+    commit_b = subprocess.check_output([git, "-C", str(repo), "rev-parse", "HEAD"], text=True, timeout=15).strip()
+
+    # Configure repo to hide untracked files by default (status.showUntrackedFiles=no) and drop an untracked file.
+    r_cfg = subprocess.run([git, "-C", str(repo), "config", "status.showUntrackedFiles", "no"], env=git_env, capture_output=True, text=True, timeout=15)
+    assert r_cfg.returncode == 0, r_cfg.stdout + r_cfg.stderr
+    _write(repo / "tests" / "untracked_conftest_helper.py", "HIDDEN = True\n")
+
+    res, _ = _run_tiered(
+        shell, tmp_path / "hidden-untracked", repo, root, fake_exe, "FOCUSED",
+        ["-ChangedFromGit", commit_a], selector_py=sel_py, tuple_extra={"head": commit_b},
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    meta = _load(tmp_path / "hidden-untracked" / "SHORT.json")
+    assert meta["phase"] == "FULL"
+    assert meta["test_paths"] == ["tests"]
+    assert meta["tier_decision"]["mode"] == "escalated_full"
+    assert meta["tier_decision"]["escalation_reason"] == "uncommitted_changes_present"
+    assert "selector_python" in meta["tier_decision"]
+    assert "selector_script_sha256" in meta["tier_decision"]
+
 

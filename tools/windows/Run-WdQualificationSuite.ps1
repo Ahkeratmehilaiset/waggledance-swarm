@@ -620,7 +620,7 @@ public sealed class WdQualProcessRunner : IDisposable {
 
             if (!AssignProcessToJobObject(runner._hJob, runner._hProcess)) {
                 int assignErr = Marshal.GetLastWin32Error();
-                try { TerminateProcess(runner._hProcess, 1); } catch { }
+                try { TerminateProcess(runner._hProcess, 137u); } catch { }
                 throw new Win32Exception(assignErr, "AssignProcessToJobObject failed");
             }
 
@@ -644,7 +644,7 @@ public sealed class WdQualProcessRunner : IDisposable {
             uint resumeRes = ResumeThread(hThread);
             if (resumeRes == 0xFFFFFFFFu) {
                 int resumeErr = Marshal.GetLastWin32Error();
-                try { TerminateJobObject(runner._hJob, 1); } catch { }
+                try { TerminateJobObject(runner._hJob, 137u); } catch { }
                 throw new Win32Exception(resumeErr, "ResumeThread failed");
             }
             CloseHandle(hThread); hThread = IntPtr.Zero;
@@ -774,7 +774,7 @@ public sealed class WdQualProcessRunner : IDisposable {
         bool errDone = _stderrPump == null || _stderrPump.Join(pumpWaitMs);
         uint active = GetActiveJobProcesses();
         if (!outDone || !errDone || active > 0) {
-            uint code = _hasExited ? unchecked((uint)_exitCode) : 1u;
+            uint code = _hasExited ? unchecked((uint)_exitCode) : 137u;
             return TerminateOwnedTree(code, treeDrainMs);
         }
         return true;
@@ -788,7 +788,7 @@ public sealed class WdQualProcessRunner : IDisposable {
     public void Dispose() {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         if (_hJob != IntPtr.Zero && !_treeTerminated && GetActiveJobProcesses() > 0) {
-            try { TerminateJobObject(_hJob, 1); } catch { }
+            try { TerminateJobObject(_hJob, 137u); } catch { }
         }
         if (_stdoutPump != null) { try { _stdoutPump.Dispose(); } catch { } _stdoutPump = null; }
         if (_stderrPump != null) { try { _stderrPump.Dispose(); } catch { } _stderrPump = null; }
@@ -897,78 +897,78 @@ function Resolve-WdQualificationTier {
         throw 'Tier selection options are not valid for RED phase'
     }
 
-    if ($RequestedPhase -ceq 'RED') {
+    function New-WdTierDecision {
+        param(
+            [Parameter(Mandatory)] [string] $ReqPhase,
+            [Parameter(Mandatory)] [string] $EffPhase,
+            [Parameter(Mandatory)] [string] $Mode,
+            [string[]] $Changed = @(),
+            [int] $MaxCount = $MaxFocusedCount,
+            [bool] $Batch = $false,
+            [bool] $SelInvoked = $false,
+            [string] $SelPy = '',
+            [string] $SelSha = '',
+            [bool] $SelFull = $false,
+            [string] $SelReason = '',
+            [string] $EscReason = '',
+            [string[]] $EffTests = @('tests')
+        )
         return [ordered]@{
-            requested_phase            = 'RED'
-            effective_phase            = 'RED'
-            mode                       = 'red'
-            changed_files              = @()
-            changed_file_count         = 0
-            max_focused_changed_files  = $MaxFocusedCount
-            explicit_batch             = $false
-            selector_invoked           = $false
-            selector_full_suite        = $false
-            selector_reason            = ''
-            escalation_reason          = ''
-            effective_test_paths       = @($TupleTestPaths)
+            requested_phase           = $ReqPhase
+            effective_phase           = $EffPhase
+            mode                      = $Mode
+            changed_files             = @($Changed)
+            changed_file_count        = @($Changed).Count
+            max_focused_changed_files = $MaxCount
+            explicit_batch            = $Batch
+            selector_invoked          = $SelInvoked
+            selector_python           = $SelPy
+            selector_script_sha256    = $SelSha
+            selector_full_suite       = $SelFull
+            selector_reason           = $SelReason
+            escalation_reason         = $EscReason
+            effective_test_paths      = @($EffTests)
         }
+    }
+
+    if ($RequestedPhase -ceq 'RED') {
+        return New-WdTierDecision -ReqPhase 'RED' -EffPhase 'RED' -Mode 'red' -EffTests @($TupleTestPaths)
     }
 
     if ($RequestedPhase -ceq 'FULL') {
         if ((@($TupleTestPaths) -join ',') -cne 'tests') {
             throw 'Full suite must target all tests'
         }
-        return [ordered]@{
-            requested_phase            = 'FULL'
-            effective_phase            = 'FULL'
-            mode                       = if ($IsExplicitBatch) { 'explicit_batch_full' } else { 'explicit_full' }
-            changed_files              = @($normalizedChanged)
-            changed_file_count         = $normalizedChanged.Count
-            max_focused_changed_files  = $MaxFocusedCount
-            explicit_batch             = $IsExplicitBatch
-            selector_invoked           = $false
-            selector_python            = ''
-            selector_script_sha256     = ''
-            selector_full_suite        = $true
-            selector_reason            = ''
-            escalation_reason          = if ($IsExplicitBatch) { 'explicit_batch' } else { 'explicit_full_phase' }
-            effective_test_paths       = @('tests')
-        }
+        return New-WdTierDecision `
+            -ReqPhase 'FULL' `
+            -EffPhase 'FULL' `
+            -Mode $(if ($IsExplicitBatch) { 'explicit_batch_full' } else { 'explicit_full' }) `
+            -Changed @($normalizedChanged) `
+            -Batch $IsExplicitBatch `
+            -SelFull $true `
+            -EscReason $(if ($IsExplicitBatch) { 'explicit_batch' } else { 'explicit_full_phase' }) `
+            -EffTests @('tests')
     }
 
     # RequestedPhase -ceq 'FOCUSED'
     if ($IsExplicitBatch) {
-        return [ordered]@{
-            requested_phase            = 'FOCUSED'
-            effective_phase            = 'FULL'
-            mode                       = 'escalated_full'
-            changed_files              = @($normalizedChanged)
-            changed_file_count         = $normalizedChanged.Count
-            max_focused_changed_files  = $MaxFocusedCount
-            explicit_batch             = $true
-            selector_invoked           = $false
-            selector_full_suite        = $true
-            selector_reason            = ''
-            escalation_reason          = 'explicit_batch'
-            effective_test_paths       = @('tests')
-        }
+        return New-WdTierDecision `
+            -ReqPhase 'FOCUSED' `
+            -EffPhase 'FULL' `
+            -Mode 'escalated_full' `
+            -Changed @($normalizedChanged) `
+            -Batch $true `
+            -SelFull $true `
+            -EscReason 'explicit_batch' `
+            -EffTests @('tests')
     }
 
     if (-not $hasChangedFiles -and -not $hasGitBase) {
-        return [ordered]@{
-            requested_phase            = 'FOCUSED'
-            effective_phase            = 'FOCUSED'
-            mode                       = 'focused_explicit_paths'
-            changed_files              = @()
-            changed_file_count         = 0
-            max_focused_changed_files  = $MaxFocusedCount
-            explicit_batch             = $false
-            selector_invoked           = $false
-            selector_full_suite        = $false
-            selector_reason            = ''
-            escalation_reason          = ''
-            effective_test_paths       = @($TupleTestPaths)
-        }
+        return New-WdTierDecision `
+            -ReqPhase 'FOCUSED' `
+            -EffPhase 'FOCUSED' `
+            -Mode 'focused_explicit_paths' `
+            -EffTests @($TupleTestPaths)
     }
 
     if ($hasGitBase) {
@@ -978,26 +978,14 @@ function Resolve-WdQualificationTier {
         }
         $gitCmd = Get-Command git -ErrorAction SilentlyContinue
         if (-not $gitCmd) {
-            return [ordered]@{
-                requested_phase            = 'FOCUSED'
-                effective_phase            = 'FULL'
-                mode                       = 'escalated_full'
-                changed_files              = @()
-                changed_file_count         = 0
-                max_focused_changed_files  = $MaxFocusedCount
-                explicit_batch             = $false
-                selector_invoked           = $false
-                selector_full_suite        = $true
-                selector_reason            = ''
-                escalation_reason          = 'git_unavailable'
-                effective_test_paths       = @('tests')
-            }
+            return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -SelFull $true -EscReason 'git_unavailable'
         }
-        # Check for uncommitted working-tree changes first: git diff base...HEAD ignores them,
-        # so fail-closed escalate to FULL whenever dirty/untracked work exists.
+        # Check for uncommitted working-tree changes first (explicitly including untracked files
+        # regardless of user/repo status.showUntrackedFiles config): git diff base...HEAD ignores
+        # working-tree state, so fail-closed escalate to FULL whenever dirty/untracked work exists.
         $statusPsi = New-Object System.Diagnostics.ProcessStartInfo
         $statusPsi.FileName = [string]$gitCmd.Source
-        $statusPsi.Arguments = '-C "' + $RepoRoot + '" status --porcelain'
+        $statusPsi.Arguments = '-c core.quotePath=false -C "' + $RepoRoot + '" status --porcelain --untracked-files=all'
         $statusPsi.UseShellExecute = $false
         $statusPsi.CreateNoWindow = $true
         $statusPsi.RedirectStandardOutput = $true
@@ -1010,48 +998,19 @@ function Resolve-WdQualificationTier {
         if (-not $statusExited -or -not $statusOutTask.Wait(5000) -or -not $statusErrTask.Wait(5000)) {
             try { $statusProc.Kill() } catch {}
             $statusProc.Dispose()
-            return [ordered]@{
-                requested_phase            = 'FOCUSED'
-                effective_phase            = 'FULL'
-                mode                       = 'escalated_full'
-                changed_files              = @()
-                changed_file_count         = 0
-                max_focused_changed_files  = $MaxFocusedCount
-                explicit_batch             = $false
-                selector_invoked           = $false
-                selector_python            = ''
-                selector_script_sha256     = ''
-                selector_full_suite        = $true
-                selector_reason            = ''
-                escalation_reason          = 'git_status_timeout'
-                effective_test_paths       = @('tests')
-            }
+            return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -SelFull $true -EscReason 'git_status_timeout'
         }
         $statusOut = $statusOutTask.Result
         $statusExit = $statusProc.ExitCode
         $statusProc.Dispose()
         if ($statusExit -ne 0 -or -not [string]::IsNullOrWhiteSpace($statusOut)) {
-            return [ordered]@{
-                requested_phase            = 'FOCUSED'
-                effective_phase            = 'FULL'
-                mode                       = 'escalated_full'
-                changed_files              = @()
-                changed_file_count         = 0
-                max_focused_changed_files  = $MaxFocusedCount
-                explicit_batch             = $false
-                selector_invoked           = $false
-                selector_python            = ''
-                selector_script_sha256     = ''
-                selector_full_suite        = $true
-                selector_reason            = ''
-                escalation_reason          = if ($statusExit -ne 0) { "git_status_failed (exit $statusExit)" } else { 'uncommitted_changes_present' }
-                effective_test_paths       = @('tests')
-            }
+            $statusEsc = if ($statusExit -ne 0) { "git_status_failed (exit $statusExit)" } else { 'uncommitted_changes_present' }
+            return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -SelFull $true -EscReason $statusEsc
         }
 
         $gitPsi = New-Object System.Diagnostics.ProcessStartInfo
         $gitPsi.FileName = [string]$gitCmd.Source
-        $gitPsi.Arguments = '-C "' + $RepoRoot + '" diff --name-only "' + $ChangedFromGitBase + '...HEAD"'
+        $gitPsi.Arguments = '-c core.quotePath=false -C "' + $RepoRoot + '" diff --no-renames --name-only "' + $ChangedFromGitBase + '...HEAD"'
         $gitPsi.UseShellExecute = $false
         $gitPsi.CreateNoWindow = $true
         $gitPsi.RedirectStandardOutput = $true
@@ -1064,41 +1023,13 @@ function Resolve-WdQualificationTier {
         if (-not $gitExited -or -not $gitOutTask.Wait(5000) -or -not $gitErrTask.Wait(5000)) {
             try { $gitProc.Kill() } catch {}
             $gitProc.Dispose()
-            return [ordered]@{
-                requested_phase            = 'FOCUSED'
-                effective_phase            = 'FULL'
-                mode                       = 'escalated_full'
-                changed_files              = @()
-                changed_file_count         = 0
-                max_focused_changed_files  = $MaxFocusedCount
-                explicit_batch             = $false
-                selector_invoked           = $false
-                selector_python            = ''
-                selector_script_sha256     = ''
-                selector_full_suite        = $true
-                selector_reason            = ''
-                escalation_reason          = 'git_diff_timeout'
-                effective_test_paths       = @('tests')
-            }
+            return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -SelFull $true -EscReason 'git_diff_timeout'
         }
         $gitOut = $gitOutTask.Result
         $gitExit = $gitProc.ExitCode
         $gitProc.Dispose()
         if ($gitExit -ne 0) {
-            return [ordered]@{
-                requested_phase            = 'FOCUSED'
-                effective_phase            = 'FULL'
-                mode                       = 'escalated_full'
-                changed_files              = @()
-                changed_file_count         = 0
-                max_focused_changed_files  = $MaxFocusedCount
-                explicit_batch             = $false
-                selector_invoked           = $false
-                selector_full_suite        = $true
-                selector_reason            = ''
-                escalation_reason          = "git_diff_failed (exit $gitExit)"
-                effective_test_paths       = @('tests')
-            }
+            return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -SelFull $true -EscReason "git_diff_failed (exit $gitExit)"
         }
         foreach ($line in @($gitOut -split "\r?\n")) {
             $norm = Normalize-WdRepoRelativePath $line
@@ -1107,91 +1038,26 @@ function Resolve-WdQualificationTier {
     }
 
     if ($normalizedChanged.Count -eq 0) {
-        return [ordered]@{
-            requested_phase            = 'FOCUSED'
-            effective_phase            = 'FULL'
-            mode                       = 'escalated_full'
-            changed_files              = @()
-            changed_file_count         = 0
-            max_focused_changed_files  = $MaxFocusedCount
-            explicit_batch             = $false
-            selector_invoked           = $false
-            selector_full_suite        = $true
-            selector_reason            = ''
-            escalation_reason          = 'no_changed_files'
-            effective_test_paths       = @('tests')
-        }
+        return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -SelFull $true -EscReason 'no_changed_files'
     }
 
     if ($normalizedChanged.Count -gt $MaxFocusedCount) {
-        return [ordered]@{
-            requested_phase            = 'FOCUSED'
-            effective_phase            = 'FULL'
-            mode                       = 'escalated_full'
-            changed_files              = @($normalizedChanged)
-            changed_file_count         = $normalizedChanged.Count
-            max_focused_changed_files  = $MaxFocusedCount
-            explicit_batch             = $false
-            selector_invoked           = $false
-            selector_full_suite        = $true
-            selector_reason            = ''
-            escalation_reason          = "changed_file_count_exceeded ($($normalizedChanged.Count) > $MaxFocusedCount)"
-            effective_test_paths       = @('tests')
-        }
+        return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -Changed @($normalizedChanged) -SelFull $true -EscReason "changed_file_count_exceeded ($($normalizedChanged.Count) > $MaxFocusedCount)"
     }
 
     $selectorScript = Join-Path $RepoRoot 'tools\select_affected_tests.py'
     if (-not (Test-Path -LiteralPath $selectorScript -PathType Leaf)) {
-        return [ordered]@{
-            requested_phase            = 'FOCUSED'
-            effective_phase            = 'FULL'
-            mode                       = 'escalated_full'
-            changed_files              = @($normalizedChanged)
-            changed_file_count         = $normalizedChanged.Count
-            max_focused_changed_files  = $MaxFocusedCount
-            explicit_batch             = $false
-            selector_invoked           = $false
-            selector_full_suite        = $true
-            selector_reason            = ''
-            escalation_reason          = 'selector_script_missing'
-            effective_test_paths       = @('tests')
-        }
+        return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -Changed @($normalizedChanged) -SelFull $true -EscReason 'selector_script_missing'
     }
 
     $resolvedSelPy = Resolve-WdSelectorPython -Requested $SelectorPythonPath -TuplePython $TuplePythonPath
     if (-not $resolvedSelPy) {
-        return [ordered]@{
-            requested_phase            = 'FOCUSED'
-            effective_phase            = 'FULL'
-            mode                       = 'escalated_full'
-            changed_files              = @($normalizedChanged)
-            changed_file_count         = $normalizedChanged.Count
-            max_focused_changed_files  = $MaxFocusedCount
-            explicit_batch             = $false
-            selector_invoked           = $false
-            selector_full_suite        = $true
-            selector_reason            = ''
-            escalation_reason          = 'selector_python_missing'
-            effective_test_paths       = @('tests')
-        }
+        return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -Changed @($normalizedChanged) -SelFull $true -EscReason 'selector_python_missing'
     }
 
     foreach ($cf in $normalizedChanged) {
         if ($cf.StartsWith('-', [StringComparison]::Ordinal)) {
-            return [ordered]@{
-                requested_phase            = 'FOCUSED'
-                effective_phase            = 'FULL'
-                mode                       = 'escalated_full'
-                changed_files              = @($normalizedChanged)
-                changed_file_count         = $normalizedChanged.Count
-                max_focused_changed_files  = $MaxFocusedCount
-                explicit_batch             = $false
-                selector_invoked           = $false
-                selector_full_suite        = $true
-                selector_reason            = ''
-                escalation_reason          = "unsafe_changed_file_path: $cf"
-                effective_test_paths       = @('tests')
-            }
+            return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -Changed @($normalizedChanged) -SelFull $true -EscReason "unsafe_changed_file_path: $cf"
         }
     }
 
@@ -1213,167 +1079,48 @@ function Resolve-WdQualificationTier {
     if (-not $selExited -or -not $selOutTask.Wait(5000) -or -not $selErrTask.Wait(5000)) {
         try { $selProc.Kill() } catch {}
         $selProc.Dispose()
-        return [ordered]@{
-            requested_phase            = 'FOCUSED'
-            effective_phase            = 'FULL'
-            mode                       = 'escalated_full'
-            changed_files              = @($normalizedChanged)
-            changed_file_count         = $normalizedChanged.Count
-            max_focused_changed_files  = $MaxFocusedCount
-            explicit_batch             = $false
-            selector_invoked           = $true
-            selector_python            = $resolvedSelPy
-            selector_script_sha256     = $selectorScriptSha256
-            selector_full_suite        = $true
-            selector_reason            = ''
-            escalation_reason          = 'selector_timeout'
-            effective_test_paths       = @('tests')
-        }
+        return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -Changed @($normalizedChanged) -SelInvoked $true -SelPy $resolvedSelPy -SelSha $selectorScriptSha256 -SelFull $true -EscReason 'selector_timeout'
     }
     $selOut = $selOutTask.Result
     $selExit = $selProc.ExitCode
     $selProc.Dispose()
     if ($selExit -ne 0) {
-        return [ordered]@{
-            requested_phase            = 'FOCUSED'
-            effective_phase            = 'FULL'
-            mode                       = 'escalated_full'
-            changed_files              = @($normalizedChanged)
-            changed_file_count         = $normalizedChanged.Count
-            max_focused_changed_files  = $MaxFocusedCount
-            explicit_batch             = $false
-            selector_invoked           = $true
-            selector_python            = $resolvedSelPy
-            selector_script_sha256     = $selectorScriptSha256
-            selector_full_suite        = $true
-            selector_reason            = ''
-            escalation_reason          = "selector_exit_nonzero ($selExit)"
-            effective_test_paths       = @('tests')
-        }
+        return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -Changed @($normalizedChanged) -SelInvoked $true -SelPy $resolvedSelPy -SelSha $selectorScriptSha256 -SelFull $true -EscReason "selector_exit_nonzero ($selExit)"
     }
 
     $selObj = $null
     try {
         $selObj = $selOut | ConvertFrom-Json -ErrorAction Stop
     } catch {
-        return [ordered]@{
-            requested_phase            = 'FOCUSED'
-            effective_phase            = 'FULL'
-            mode                       = 'escalated_full'
-            changed_files              = @($normalizedChanged)
-            changed_file_count         = $normalizedChanged.Count
-            max_focused_changed_files  = $MaxFocusedCount
-            explicit_batch             = $false
-            selector_invoked           = $true
-            selector_python            = $resolvedSelPy
-            selector_script_sha256     = $selectorScriptSha256
-            selector_full_suite        = $true
-            selector_reason            = ''
-            escalation_reason          = 'selector_invalid_json'
-            effective_test_paths       = @('tests')
-        }
+        return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -Changed @($normalizedChanged) -SelInvoked $true -SelPy $resolvedSelPy -SelSha $selectorScriptSha256 -SelFull $true -EscReason 'selector_invalid_json'
     }
 
     $hasFullFlag = $null -ne $selObj -and ($null -ne $selObj.PSObject.Properties['full_suite'])
     $hasTestsList = $null -ne $selObj -and ($null -ne $selObj.PSObject.Properties['tests'])
     if (-not $hasFullFlag -or -not $hasTestsList) {
-        return [ordered]@{
-            requested_phase            = 'FOCUSED'
-            effective_phase            = 'FULL'
-            mode                       = 'escalated_full'
-            changed_files              = @($normalizedChanged)
-            changed_file_count         = $normalizedChanged.Count
-            max_focused_changed_files  = $MaxFocusedCount
-            explicit_batch             = $false
-            selector_invoked           = $true
-            selector_python            = $resolvedSelPy
-            selector_script_sha256     = $selectorScriptSha256
-            selector_full_suite        = $true
-            selector_reason            = ''
-            escalation_reason          = 'selector_missing_fields'
-            effective_test_paths       = @('tests')
-        }
+        return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -Changed @($normalizedChanged) -SelInvoked $true -SelPy $resolvedSelPy -SelSha $selectorScriptSha256 -SelFull $true -EscReason 'selector_missing_fields'
     }
 
     $selReason = if ($null -ne $selObj.PSObject.Properties['reason']) { [string]$selObj.reason } else { '' }
     $selectedTests = @($selObj.tests | ForEach-Object { Normalize-WdRepoRelativePath ([string]$_) } | Where-Object { $_ })
     if ([bool]$selObj.full_suite -or $selectedTests.Count -eq 0) {
-        return [ordered]@{
-            requested_phase            = 'FOCUSED'
-            effective_phase            = 'FULL'
-            mode                       = 'escalated_full'
-            changed_files              = @($normalizedChanged)
-            changed_file_count         = $normalizedChanged.Count
-            max_focused_changed_files  = $MaxFocusedCount
-            explicit_batch             = $false
-            selector_invoked           = $true
-            selector_python            = $resolvedSelPy
-            selector_script_sha256     = $selectorScriptSha256
-            selector_full_suite        = $true
-            selector_reason            = $selReason
-            escalation_reason          = if ($selReason) { "selector_full_suite: $selReason" } else { 'selector_full_suite' }
-            effective_test_paths       = @('tests')
-        }
+        $fullEsc = if ($selReason) { "selector_full_suite: $selReason" } else { 'selector_full_suite' }
+        return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -Changed @($normalizedChanged) -SelInvoked $true -SelPy $resolvedSelPy -SelSha $selectorScriptSha256 -SelFull $true -SelReason $selReason -EscReason $fullEsc
     }
 
     $repoFull = [IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
     foreach ($t in $selectedTests) {
         if ([IO.Path]::IsPathRooted($t) -or $t.Split('/') -contains '..') {
-            return [ordered]@{
-                requested_phase            = 'FOCUSED'
-                effective_phase            = 'FULL'
-                mode                       = 'escalated_full'
-                changed_files              = @($normalizedChanged)
-                changed_file_count         = $normalizedChanged.Count
-                max_focused_changed_files  = $MaxFocusedCount
-                explicit_batch             = $false
-                selector_invoked           = $true
-                selector_python            = $resolvedSelPy
-                selector_script_sha256     = $selectorScriptSha256
-                selector_full_suite        = $true
-                selector_reason            = $selReason
-                escalation_reason          = "invalid_selected_test_path: $t"
-                effective_test_paths       = @('tests')
-            }
+            return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -Changed @($normalizedChanged) -SelInvoked $true -SelPy $resolvedSelPy -SelSha $selectorScriptSha256 -SelFull $true -SelReason $selReason -EscReason "invalid_selected_test_path: $t"
         }
         $candidateFull = [IO.Path]::GetFullPath((Join-Path $RepoRoot $t))
         if (-not $candidateFull.StartsWith($repoFull, [StringComparison]::OrdinalIgnoreCase) -or
             -not (Test-Path -LiteralPath $candidateFull -PathType Leaf)) {
-            return [ordered]@{
-                requested_phase            = 'FOCUSED'
-                effective_phase            = 'FULL'
-                mode                       = 'escalated_full'
-                changed_files              = @($normalizedChanged)
-                changed_file_count         = $normalizedChanged.Count
-                max_focused_changed_files  = $MaxFocusedCount
-                explicit_batch             = $false
-                selector_invoked           = $true
-                selector_python            = $resolvedSelPy
-                selector_script_sha256     = $selectorScriptSha256
-                selector_full_suite        = $true
-                selector_reason            = $selReason
-                escalation_reason          = "missing_selected_test_path: $t"
-                effective_test_paths       = @('tests')
-            }
+            return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FULL' -Mode 'escalated_full' -Changed @($normalizedChanged) -SelInvoked $true -SelPy $resolvedSelPy -SelSha $selectorScriptSha256 -SelFull $true -SelReason $selReason -EscReason "missing_selected_test_path: $t"
         }
     }
 
-    return [ordered]@{
-        requested_phase            = 'FOCUSED'
-        effective_phase            = 'FOCUSED'
-        mode                       = 'focused'
-        changed_files              = @($normalizedChanged)
-        changed_file_count         = $normalizedChanged.Count
-        max_focused_changed_files  = $MaxFocusedCount
-        explicit_batch             = $false
-        selector_invoked           = $true
-        selector_python            = $resolvedSelPy
-        selector_script_sha256     = $selectorScriptSha256
-        selector_full_suite        = $false
-        selector_reason            = $selReason
-        escalation_reason          = ''
-        effective_test_paths       = @($selectedTests)
-    }
+    return New-WdTierDecision -ReqPhase 'FOCUSED' -EffPhase 'FOCUSED' -Mode 'focused' -Changed @($normalizedChanged) -SelInvoked $true -SelPy $resolvedSelPy -SelSha $selectorScriptSha256 -SelFull $false -SelReason $selReason -EffTests @($selectedTests)
 }
 
 $canonicalPhase = @('RED', 'FOCUSED', 'FULL') | Where-Object { $_ -ieq $Phase } | Select-Object -First 1
@@ -1464,6 +1211,56 @@ if ($effectiveChangedFiles.Count -eq 0 -and -not $effectiveChangedFromGit) {
 }
 if (-not $effectiveExplicitBatch -and $null -ne $tuple.PSObject.Properties['explicit_batch'] -and [bool]$tuple.explicit_batch) {
     $effectiveExplicitBatch = $true
+}
+
+if (-not [string]::IsNullOrWhiteSpace($effectiveChangedFromGit)) {
+    if ($effectiveChangedFromGit.StartsWith('-', [StringComparison]::Ordinal) -or
+        $effectiveChangedFromGit -notmatch '^[A-Za-z0-9._/@^~-]+$') {
+        throw 'Invalid -ChangedFromGit ref'
+    }
+}
+
+$declaredTupleHead = [string]$tuple.head
+$verifiedLiveHead = ''
+$headVerified = $false
+$recordedHead = $declaredTupleHead
+$repoHasDotGit = Test-Path -LiteralPath (Join-Path $repo '.git')
+$declaredLooksLikeSha = ($declaredTupleHead -match '^[0-9a-fA-F]{40}$')
+if ($repoHasDotGit -or (-not [string]::IsNullOrWhiteSpace($effectiveChangedFromGit)) -or $declaredLooksLikeSha) {
+    $gitHeadCmd = Get-Command git -ErrorAction SilentlyContinue
+    if (-not $gitHeadCmd) {
+        throw 'Unable to verify live git HEAD: git executable unavailable'
+    }
+    $headPsi = New-Object System.Diagnostics.ProcessStartInfo
+    $headPsi.FileName = [string]$gitHeadCmd.Source
+    $headPsi.Arguments = '-C "' + $repo + '" rev-parse --verify HEAD'
+    $headPsi.UseShellExecute = $false
+    $headPsi.CreateNoWindow = $true
+    $headPsi.RedirectStandardOutput = $true
+    $headPsi.RedirectStandardError = $true
+    Apply-WdSanitizedEnvToPsi -Psi $headPsi
+    $headProc = [System.Diagnostics.Process]::Start($headPsi)
+    $headOutTask = $headProc.StandardOutput.ReadToEndAsync()
+    $headErrTask = $headProc.StandardError.ReadToEndAsync()
+    $headExited = $headProc.WaitForExit(30000)
+    if (-not $headExited -or -not $headOutTask.Wait(5000) -or -not $headErrTask.Wait(5000)) {
+        try { $headProc.Kill() } catch {}
+        $headProc.Dispose()
+        throw "Unable to verify live git HEAD for repository '$repo': git rev-parse timed out"
+    }
+    $headOut = ([string]$headOutTask.Result).Trim()
+    $headExit = $headProc.ExitCode
+    $headProc.Dispose()
+    if ($headExit -ne 0 -or $headOut -notmatch '^[0-9a-fA-F]{40}$') {
+        throw "Unable to verify live git HEAD for repository '$repo' (exit $headExit)"
+    }
+    $verifiedLiveHead = $headOut.ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($declaredTupleHead) -or
+        -not [string]::Equals($verifiedLiveHead, $declaredTupleHead.Trim(), [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Live checkout HEAD ($verifiedLiveHead) does not match tuple.head ($declaredTupleHead)"
+    }
+    $headVerified = $true
+    $recordedHead = $verifiedLiveHead
 }
 
 $tier = Resolve-WdQualificationTier `
@@ -1846,6 +1643,10 @@ try {
         tuple_sha256               = (Get-WdSha256Hex -LiteralPath $tuplePath)
         command                    = @($childFileName, $childArgs)
         cwd                        = $repo
+        head                       = $recordedHead
+        tuple_head                 = $declaredTupleHead
+        verified_head              = $verifiedLiveHead
+        head_verified              = $headVerified
         tuple                      = $TupleFile
         test_paths                 = @($effectiveTestPaths)
         material_files             = $files
@@ -2018,10 +1819,18 @@ try {
         $activeJobProcessesBeforeCleanup = $child.GetActiveJobProcesses()
         $treeCleanupCompleted = $child.DrainAndCleanupAfterExit(2000, 5000)
     }
-    # Drain any final lifecycle lines written right as the child exited.
+    # Drain all remaining lifecycle lines written right as the child exited (looping until EOF, not one 64 KiB chunk).
     $finalLcTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()
-    foreach ($lcLine in (Read-WdLifecycleLines -Path $lifecyclePath -Offset ([ref]$lifecycleOffset) -Carry ([ref]$lifecycleCarry))) {
-        [void](Invoke-WdLifecycleLine -JsonLine $lcLine -EventTicks $finalLcTicks -TickFrequency $tickFreq -OwnedRunner $child)
+    for ($drainPass = 0; $drainPass -lt 4096; $drainPass++) {
+        $drainedChunk = @(Read-WdLifecycleLines -Path $lifecyclePath -Offset ([ref]$lifecycleOffset) -Carry ([ref]$lifecycleCarry))
+        if ($drainedChunk.Count -eq 0) { break }
+        foreach ($lcLine in $drainedChunk) {
+            [void](Invoke-WdLifecycleLine -JsonLine $lcLine -EventTicks $finalLcTicks -TickFrequency $tickFreq -OwnedRunner $child)
+        }
+    }
+    if ($lifecycleCarry -and $lifecycleCarry.Trim()) {
+        [void](Invoke-WdLifecycleLine -JsonLine $lifecycleCarry.Trim() -EventTicks $finalLcTicks -TickFrequency $tickFreq -OwnedRunner $child)
+        $lifecycleCarry = ''
     }
     if ($pluginProvenanceVerified) {
         $postPluginPath = Resolve-WdCanonicalLeafPath -CandidatePath $progressPluginPath
@@ -2096,7 +1905,10 @@ $metadata = [ordered]@{
     tree_cleanup_completed              = $treeCleanupCompleted
     command                  = @($childFileName, $childArgs)
     cwd                      = $repo
-    head                     = [string]$tuple.head
+    head                     = $recordedHead
+    tuple_head               = $declaredTupleHead
+    verified_head            = $verifiedLiveHead
+    head_verified            = $headVerified
     test_paths               = @($effectiveTestPaths)
     tuple                    = $TupleFile
     pytest_addopts           = [string]$tuple.pytest_addopts

@@ -101,6 +101,21 @@ file or stateful resource, promotions, merges, deploys, and reviews that depend
 on a new exact head. A blocked lane immediately publishes the blocker and
 claims another eligible ready slice instead of silently waiting.
 
+While a Class A change awaits the operator's merge, including overnight, Lead
+keeps one or two independent follow-up tasks in preparation across the fleet.
+Use the operator's current capacity allowance and reserve for each pool.
+Count both work in progress and locally prepared work toward that limit. Check
+current claims and pending branches before assigning a free builder an isolated
+worktree and a disjoint set of files. Run affected tests and request a local
+content review. Record the base, head, evidence and next owner for the next
+operator window. Formal review still binds to the head that will be merged.
+
+Once the prepared PRs are moving through CI or review, assign one available
+builder a bounded product task in the local autonomous core or Mind. Select a
+measurable outcome and keep its files disjoint from the maintenance work. Mind tasks use only the operator-approved
+content scope. If
+there is no eligible task, record the dependency, its owner and the next check.
+
 Tools remains one bridge identity and one parent consumer. Inside a bounded
 Tools tick it may parallelize read-only discovery, exact-head checks, or
 file-disjoint test processes. Child workers never claim bridge work, emit as

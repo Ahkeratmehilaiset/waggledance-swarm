@@ -2,9 +2,11 @@
 """Offline synthetic-repo unit tests for tools/ci_train_parity.py."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -74,15 +76,31 @@ def _commit_on_new_branch(
     return _git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
-def _run_checker(args: list[str]) -> tuple[int, dict]:
+def _run_checker(
+    args: list[str],
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, dict]:
+    env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(
         [sys.executable, str(SCRIPT), *args],
         capture_output=True,
         text=True,
+        env=env,
         check=False,
     )
     assert proc.stdout.strip(), f"expected JSON stdout, got stderr={proc.stderr!r}"
     return proc.returncode, json.loads(proc.stdout)
+
+
+def _clean_bridge(tmp_path: Path, name: str = "bridge_clean") -> Path:
+    bridge_root = tmp_path / name
+    shared = bridge_root / "shared"
+    shared.mkdir(parents=True, exist_ok=True)
+    (shared / "events.jsonl").write_text("", encoding="utf-8")
+    return bridge_root
 
 
 def test_disjoint_train_passes_and_lists_veto_tasks(tmp_path: Path) -> None:
@@ -113,6 +131,7 @@ def test_disjoint_train_passes_and_lists_veto_tasks(tmp_path: Path) -> None:
     _git(repo, "merge", "--no-ff", c1, "-m", "fold pr 101")
     _git(repo, "merge", "--no-ff", c2, "-m", "fold pr 102")
     train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    bridge_root = _clean_bridge(tmp_path)
 
     rc, out = _run_checker(
         [
@@ -124,14 +143,45 @@ def test_disjoint_train_passes_and_lists_veto_tasks(tmp_path: Path) -> None:
             train_head,
             "--train-task-id",
             "train/batch-1",
+            "--train-author",
+            "fable-5",
             "--constituent",
-            json.dumps({"pr_number": 101, "branch": "lane-a/pr-101", "task_id": "lane-a/pr-101", "head": c1}),
+            json.dumps(
+                {
+                    "pr_number": 101,
+                    "branch": "lane-a/pr-101",
+                    "task_id": "lane-a/pr-101",
+                    "author": "gemini-build-1",
+                    "head": c1,
+                }
+            ),
             "--constituent",
-            json.dumps({"pr_number": 102, "branch": "lane-b/pr-102", "task_id": "lane-b/pr-102", "head": c2}),
+            json.dumps(
+                {
+                    "pr_number": 102,
+                    "branch": "lane-b/pr-102",
+                    "task_id": "lane-b/pr-102",
+                    "author": "grok-build-1",
+                    "head": c2,
+                }
+            ),
+            "--run-veto-scan",
+            "--from-agent",
+            "operator",
+            "--bridge-root",
+            str(bridge_root),
+            "--veto-scanner-python",
+            sys.executable,
+            "--veto-scanner-script",
+            str(VETO_SCANNER.resolve()),
         ]
     )
     assert rc == 0, out
     assert out["ok"] is True
+    assert out["mode"] == "full_merge_evidence"
+    assert out["parity_ok"] is True
+    assert out["veto_clear"] is True
+    assert out["merge_evidence_eligible"] is True
     assert out["problems"] == []
     assert out["live_head_verified"] is True
     assert out["merge_tree_clean"] is True
@@ -146,8 +196,20 @@ def test_disjoint_train_passes_and_lists_veto_tasks(tmp_path: Path) -> None:
     bom_json.write_text(
         json.dumps(
             [
-                {"pr_number": 101, "branch": "lane-a/pr-101", "task_id": "lane-a/pr-101", "head": c1},
-                {"pr_number": 102, "branch": "lane-b/pr-102", "task_id": "lane-b/pr-102", "head": c2},
+                {
+                    "pr_number": 101,
+                    "branch": "lane-a/pr-101",
+                    "task_id": "lane-a/pr-101",
+                    "author": "gemini-build-1",
+                    "head": c1,
+                },
+                {
+                    "pr_number": 102,
+                    "branch": "lane-b/pr-102",
+                    "task_id": "lane-b/pr-102",
+                    "author": "grok-build-1",
+                    "head": c2,
+                },
             ]
         ),
         encoding="utf-8-sig",
@@ -162,13 +224,66 @@ def test_disjoint_train_passes_and_lists_veto_tasks(tmp_path: Path) -> None:
             train_head,
             "--train-task-id",
             "train/batch-1",
+            "--train-author",
+            "fable-5",
             "--constituents-json",
             str(bom_json),
+            "--run-veto-scan",
+            "--from-agent",
+            "operator",
+            "--bridge-root",
+            str(bridge_root),
+            "--veto-scanner-python",
+            sys.executable,
+            "--veto-scanner-script",
+            str(VETO_SCANNER.resolve()),
         ]
     )
     assert rc_bom == 0, out_bom
     assert out_bom["ok"] is True
     assert out_bom["projected_tree"] == out["projected_tree"]
+
+
+def test_no_scan_receipt_is_never_ok_and_marks_parity_only(tmp_path: Path) -> None:
+    """RCO2 R2: omitting --run-veto-scan emits parity_only with veto_clear=null and ok=False."""
+    repo = tmp_path / "repo"
+    base = _init_repo(
+        repo,
+        {
+            "tests/tools/test_hex_p1.py": "a = 0\n",
+            "tests/tools/test_hex_p2.py": "b = 0\n",
+        },
+    )
+    c1 = _commit_on_new_branch(repo, base, "lane-a/p1", {"tests/tools/test_hex_p1.py": "a = 1\n"}, "p1")
+    c2 = _commit_on_new_branch(repo, base, "lane-b/p2", {"tests/tools/test_hex_p2.py": "b = 1\n"}, "p2")
+    _git(repo, "checkout", "-B", "train/noscan", base)
+    _git(repo, "merge", "--no-ff", c1, "-m", "fold p1")
+    _git(repo, "merge", "--no-ff", c2, "-m", "fold p2")
+    train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    rc, out = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--constituent",
+            f"lane-a/p1={c1}",
+            "--constituent",
+            f"lane-b/p2={c2}",
+        ]
+    )
+    assert rc == 1
+    assert out["ok"] is False
+    assert out["mode"] == "parity_only"
+    assert out["parity_ok"] is True
+    assert out["veto_clear"] is None
+    assert out["merge_evidence_eligible"] is False
+    assert out["veto_scanner_path"] is None
+    assert out["veto_scanner_sha256"] is None
+    assert any("parity_only" in p for p in out["problems"])
 
 
 def test_same_file_overlap_refused(tmp_path: Path) -> None:
@@ -370,6 +485,7 @@ def test_live_head_mismatch_refused_by_default(tmp_path: Path) -> None:
     assert any("live checkout HEAD" in p for p in out_refused["problems"])
 
     # Explicit --skip-live-head-check allows offline inspection of a non-checked-out commit
+    bridge_root = _clean_bridge(tmp_path)
     rc_ok, out_ok = _run_checker(
         [
             "--repo",
@@ -378,15 +494,29 @@ def test_live_head_mismatch_refused_by_default(tmp_path: Path) -> None:
             base,
             "--train-head",
             train_head,
+            "--train-task-id",
+            "train/h",
+            "--train-author",
+            "fable-5",
             "--skip-live-head-check",
             "--constituent",
-            f"lane-a/h1={c1}",
+            json.dumps({"task_id": "lane-a/h1", "author": "gemini-build-1", "head": c1}),
             "--constituent",
-            f"lane-b/h2={c2}",
+            json.dumps({"task_id": "lane-b/h2", "author": "grok-build-1", "head": c2}),
+            "--run-veto-scan",
+            "--from-agent",
+            "operator",
+            "--bridge-root",
+            str(bridge_root),
+            "--veto-scanner-python",
+            sys.executable,
+            "--veto-scanner-script",
+            str(VETO_SCANNER.resolve()),
         ]
     )
-    assert rc_ok == 0
+    assert rc_ok == 0, out_ok
     assert out_ok["ok"] is True
+    assert out_ok["parity_ok"] is True
 
 
 def test_class_a_propagation_when_any_constituent_is_class_a(tmp_path: Path) -> None:
@@ -423,7 +553,10 @@ def test_class_a_propagation_when_any_constituent_is_class_a(tmp_path: Path) -> 
             f"lane-b/a-only={c_a}",
         ]
     )
-    assert rc == 0, out
+    assert rc == 1
+    assert out["parity_ok"] is True
+    assert out["mode"] == "parity_only"
+    assert out["ok"] is False
     classes = {c["task_id"]: c["ab_class"] for c in out["constituents"]}
     assert classes == {"lane-a/b-only": "b", "lane-b/a-only": "a"}
     assert out["train_class"] == "a"
@@ -477,6 +610,7 @@ def test_synthetic_land_four_2299_plus_2301_topology_reproduction(tmp_path: Path
     train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
     train_tree = _git(repo, "rev-parse", "HEAD^{tree}").stdout.strip()
 
+    bridge_root = _clean_bridge(tmp_path)
     rc, out = _run_checker(
         [
             "--repo",
@@ -489,11 +623,14 @@ def test_synthetic_land_four_2299_plus_2301_topology_reproduction(tmp_path: Path
             train_tree,
             "--train-task-id",
             "train/land-four-2299-2301",
+            "--train-author",
+            "fable-5",
             "--constituent",
             json.dumps(
                 {
                     "pr_number": 2299,
                     "branch": "gemini-build-1/capacity-fixture-5c7a0c16-d43a4dae",
+                    "author": "gemini-build-1",
                     "head": pr2299,
                 }
             ),
@@ -502,13 +639,25 @@ def test_synthetic_land_four_2299_plus_2301_topology_reproduction(tmp_path: Path
                 {
                     "pr_number": 2301,
                     "branch": "fable-5/xdist-two-races-20261210",
+                    "author": "fable-5",
                     "head": pr2301,
                 }
             ),
+            "--run-veto-scan",
+            "--from-agent",
+            "operator",
+            "--bridge-root",
+            str(bridge_root),
+            "--veto-scanner-python",
+            sys.executable,
+            "--veto-scanner-script",
+            str(VETO_SCANNER.resolve()),
         ]
     )
     assert rc == 0, out
     assert out["ok"] is True
+    assert out["parity_ok"] is True
+    assert out["veto_clear"] is True
     assert out["tree_equal"] is True
     assert out["projected_tree"] == train_tree
     assert out["train_class"] == "a"
@@ -547,6 +696,7 @@ def test_veto_scan_blocks_on_constituent_unretracted_veto_and_clears_after_pass(
     events = shared / "events.jsonl"
     # Train task is clean, c1 is clean, but c2 has an unretracted RCO2 changes_requested!
     rco2_uuid = "76739997-0058-41a2-8514-78ff295537aa"
+    fable_uuid = "f8b1e5c0-3d2a-4e6b-9c1f-7a0d5e2b4c80"
     rows = [
         {
             "ts_utc": "2026-12-12T04:00:00Z",
@@ -556,9 +706,21 @@ def test_veto_scan_blocks_on_constituent_unretracted_veto_and_clears_after_pass(
             "task_id": "lane-b/v2",
             "status": "changes_requested",
             "message": "blocking finding on constituent v2",
-        }
+        },
+        {
+            "ts_utc": "2026-12-12T04:01:00Z",
+            "agent": "fable-5",
+            "agent_uuid": fable_uuid,
+            "type": "decision",
+            "task_id": "lane-b/v2",
+            "status": "rco_pass",
+            "message": "author self-pass must be ignored",
+        },
     ]
     events.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    expected_scanner_path = str(VETO_SCANNER.resolve())
+    expected_scanner_sha256 = hashlib.sha256(VETO_SCANNER.resolve().read_bytes()).hexdigest()
 
     common_args = [
         "--repo",
@@ -569,30 +731,47 @@ def test_veto_scan_blocks_on_constituent_unretracted_veto_and_clears_after_pass(
         train_head,
         "--train-task-id",
         "train/veto-check",
+        "--train-author",
+        "fable-5",
         "--constituent",
-        json.dumps({"pr_number": 401, "task_id": "lane-a/v1", "head": c1}),
+        json.dumps({"pr_number": 401, "task_id": "lane-a/v1", "author": "gemini-build-1", "head": c1}),
         "--constituent",
-        json.dumps({"pr_number": 402, "task_id": "lane-b/v2", "head": c2}),
+        json.dumps({"pr_number": 402, "task_id": "lane-b/v2", "author": "fable-5", "head": c2}),
         "--run-veto-scan",
         "--from-agent",
-        "fable-5",
+        "operator",
         "--bridge-root",
         str(bridge_root),
         "--veto-scanner-python",
         sys.executable,
         "--veto-scanner-script",
-        str(VETO_SCANNER),
+        expected_scanner_path,
     ]
 
     rc_blocked, out_blocked = _run_checker(common_args)
     assert rc_blocked == 1
     assert out_blocked["ok"] is False
     assert out_blocked["veto_scan_executed"] is True
+    assert out_blocked["veto_clear"] is False
+    # RCO2 R3: pinned absolute scanner path and sha256 recorded in receipt
+    assert out_blocked["veto_scanner_path"] == expected_scanner_path
+    assert out_blocked["veto_scanner_sha256"] == expected_scanner_sha256
+    assert out_blocked["veto_scanner_cwd"] == str(ROOT.resolve())
     by_task = {r["task_id"]: r for r in out_blocked["veto_scan_results"]}
     assert by_task["train/veto-check"]["ok"] is True
+    assert by_task["train/veto-check"]["from_agent"] == "operator"
+    assert by_task["train/veto-check"]["author_agent"] == "fable-5"
     assert by_task["lane-a/v1"]["ok"] is True
+    assert by_task["lane-a/v1"]["author_agent"] == "gemini-build-1"
     assert by_task["lane-b/v2"]["ok"] is False
     assert by_task["lane-b/v2"]["exit_code"] == 3
+    assert by_task["lane-b/v2"]["author_agent"] == "fable-5"
+    assert by_task["lane-b/v2"]["scanner_path"] == expected_scanner_path
+    assert by_task["lane-b/v2"]["scanner_sha256"] == expected_scanner_sha256
+    # RCO2 R1: author self-pass was passed --author-agent and ignored as self-review
+    ignored_authors = by_task["lane-b/v2"]["scanner_output"]["ignored_author_events"]
+    assert len(ignored_authors) == 1
+    assert ignored_authors[0]["agent"] == "fable-5"
 
     # Retract / pass the veto on constituent c2 with verified identity -> train scan clears
     rows.append(
@@ -611,6 +790,8 @@ def test_veto_scan_blocks_on_constituent_unretracted_veto_and_clears_after_pass(
     rc_clear, out_clear = _run_checker(common_args)
     assert rc_clear == 0, out_clear
     assert out_clear["ok"] is True
+    assert out_clear["veto_clear"] is True
+    assert out_clear["merge_evidence_eligible"] is True
 
     # A PR-number-scoped veto under a different review task_id still blocks constituent #401
     rows.append(
@@ -635,6 +816,252 @@ def test_veto_scan_blocks_on_constituent_unretracted_veto_and_clears_after_pass(
     assert by_task_pr["lane-a/v1"]["exit_code"] == 3
 
 
+def test_veto_scan_fail_closed_on_missing_author_or_relative_scanner(tmp_path: Path) -> None:
+    """RCO2 R1 & R3: missing author or relative --veto-scanner-script must fail closed (exit 2)."""
+    repo = tmp_path / "repo"
+    base = _init_repo(
+        repo,
+        {
+            "tests/tools/test_hex_r1.py": "a = 0\n",
+            "tests/tools/test_hex_r2.py": "b = 0\n",
+        },
+    )
+    c1 = _commit_on_new_branch(repo, base, "lane-a/r1", {"tests/tools/test_hex_r1.py": "a = 1\n"}, "r1")
+    c2 = _commit_on_new_branch(repo, base, "lane-b/r2", {"tests/tools/test_hex_r2.py": "b = 1\n"}, "r2")
+    _git(repo, "checkout", "-B", "train/r", base)
+    _git(repo, "merge", "--no-ff", c1, "-m", "fold r1")
+    _git(repo, "merge", "--no-ff", c2, "-m", "fold r2")
+    train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    bridge_root = _clean_bridge(tmp_path)
+
+    # Missing constituent author -> exit 2
+    rc_no_auth, out_no_auth = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--train-task-id",
+            "train/r",
+            "--train-author",
+            "fable-5",
+            "--constituent",
+            json.dumps({"task_id": "lane-a/r1", "head": c1}),
+            "--constituent",
+            json.dumps({"task_id": "lane-b/r2", "author": "grok-build-1", "head": c2}),
+            "--run-veto-scan",
+            "--from-agent",
+            "operator",
+            "--bridge-root",
+            str(bridge_root),
+            "--veto-scanner-python",
+            sys.executable,
+            "--veto-scanner-script",
+            str(VETO_SCANNER.resolve()),
+        ]
+    )
+    assert rc_no_auth == 2 and out_no_auth["ok"] is False
+
+    # Missing --train-author -> exit 2
+    rc_no_tauth, out_no_tauth = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--train-task-id",
+            "train/r",
+            "--constituent",
+            json.dumps({"task_id": "lane-a/r1", "author": "gemini-build-1", "head": c1}),
+            "--constituent",
+            json.dumps({"task_id": "lane-b/r2", "author": "grok-build-1", "head": c2}),
+            "--run-veto-scan",
+            "--from-agent",
+            "operator",
+            "--bridge-root",
+            str(bridge_root),
+            "--veto-scanner-python",
+            sys.executable,
+            "--veto-scanner-script",
+            str(VETO_SCANNER.resolve()),
+        ]
+    )
+    assert rc_no_tauth == 2 and out_no_tauth["ok"] is False
+
+    # Relative --veto-scanner-script -> exit 2
+    rc_rel, out_rel = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--train-task-id",
+            "train/r",
+            "--train-author",
+            "fable-5",
+            "--constituent",
+            json.dumps({"task_id": "lane-a/r1", "author": "gemini-build-1", "head": c1}),
+            "--constituent",
+            json.dumps({"task_id": "lane-b/r2", "author": "grok-build-1", "head": c2}),
+            "--run-veto-scan",
+            "--from-agent",
+            "operator",
+            "--bridge-root",
+            str(bridge_root),
+            "--veto-scanner-python",
+            sys.executable,
+            "--veto-scanner-script",
+            "tools/check_bridge_changes_requested.py",
+        ]
+    )
+    assert rc_rel == 2 and out_rel["ok"] is False
+    assert any("absolute path" in p for p in out_rel["problems"])
+
+
+def test_expected_patch_id_and_nul_delimited_special_paths(tmp_path: Path) -> None:
+    """RCO1 A1 & A2: optional expected_patch_id verification and -z handling of special filenames."""
+    repo = tmp_path / "repo"
+    special_path = "tests/tools/test_hex_'quoted' file.py"
+    base = _init_repo(
+        repo,
+        {
+            special_path: "x = 0\n",
+            "tests/tools/test_hex_plain.py": "y = 0\n",
+        },
+    )
+    c1 = _commit_on_new_branch(repo, base, "lane-a/sp", {special_path: "x = 42\n"}, "edit special path")
+    c2 = _commit_on_new_branch(repo, base, "lane-b/pl", {"tests/tools/test_hex_plain.py": "y = 99\n"}, "edit plain")
+    _git(repo, "checkout", "-B", "train/sp", base)
+    _git(repo, "merge", "--no-ff", c1, "-m", "fold sp")
+    _git(repo, "merge", "--no-ff", c2, "-m", "fold pl")
+    train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    bridge_root = _clean_bridge(tmp_path)
+
+    # First run to obtain the real stable patch-id for c1
+    rc_probe, out_probe = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--train-task-id",
+            "train/sp",
+            "--train-author",
+            "fable-5",
+            "--constituent",
+            json.dumps({"task_id": "lane-a/sp", "author": "gemini-build-1", "head": c1}),
+            "--constituent",
+            json.dumps({"task_id": "lane-b/pl", "author": "grok-build-1", "head": c2}),
+            "--run-veto-scan",
+            "--from-agent",
+            "operator",
+            "--bridge-root",
+            str(bridge_root),
+            "--veto-scanner-python",
+            sys.executable,
+            "--veto-scanner-script",
+            str(VETO_SCANNER.resolve()),
+        ]
+    )
+    assert rc_probe == 0, out_probe
+    c1_item = [c for c in out_probe["constituents"] if c["task_id"] == "lane-a/sp"][0]
+    assert c1_item["files"] == [special_path]
+    assert c1_item["blobs"][0]["constituent_blob"] is not None
+    assert c1_item["blobs_match"] is True
+    real_pid = c1_item["patch_id_own"]
+
+    # Matching expected_patch_id passes
+    rc_match, out_match = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--train-task-id",
+            "train/sp",
+            "--train-author",
+            "fable-5",
+            "--constituent",
+            json.dumps(
+                {
+                    "task_id": "lane-a/sp",
+                    "author": "gemini-build-1",
+                    "head": c1,
+                    "expected_patch_id": real_pid,
+                }
+            ),
+            "--constituent",
+            json.dumps({"task_id": "lane-b/pl", "author": "grok-build-1", "head": c2}),
+            "--run-veto-scan",
+            "--from-agent",
+            "operator",
+            "--bridge-root",
+            str(bridge_root),
+            "--veto-scanner-python",
+            sys.executable,
+            "--veto-scanner-script",
+            str(VETO_SCANNER.resolve()),
+        ]
+    )
+    assert rc_match == 0, out_match
+    c1_m = [c for c in out_match["constituents"] if c["task_id"] == "lane-a/sp"][0]
+    assert c1_m["expected_patch_id"] == real_pid
+    assert c1_m["expected_patch_id_equal"] is True
+
+    # Mismatched expected_patch_id fails closed
+    wrong_pid = "0" * 40
+    rc_bad, out_bad = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--train-task-id",
+            "train/sp",
+            "--train-author",
+            "fable-5",
+            "--constituent",
+            json.dumps(
+                {
+                    "task_id": "lane-a/sp",
+                    "author": "gemini-build-1",
+                    "head": c1,
+                    "expected_patch_id": wrong_pid,
+                }
+            ),
+            "--constituent",
+            json.dumps({"task_id": "lane-b/pl", "author": "grok-build-1", "head": c2}),
+            "--run-veto-scan",
+            "--from-agent",
+            "operator",
+            "--bridge-root",
+            str(bridge_root),
+            "--veto-scanner-python",
+            sys.executable,
+            "--veto-scanner-script",
+            str(VETO_SCANNER.resolve()),
+        ]
+    )
+    assert rc_bad == 1
+    assert out_bad["ok"] is False
+    assert out_bad["parity_ok"] is False
+    c1_b = [c for c in out_bad["constituents"] if c["task_id"] == "lane-a/sp"][0]
+    assert c1_b["expected_patch_id_equal"] is False
+    assert any("expected_patch_id" in p for p in out_bad["problems"])
+
+
 def test_constituent_file_deletion_and_missing_deletion_refused(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     base = _init_repo(
@@ -656,6 +1083,7 @@ def test_constituent_file_deletion_and_missing_deletion_refused(tmp_path: Path) 
     _git(repo, "merge", "--no-ff", c_edit, "-m", "fold edit")
     good_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
 
+    bridge_root = _clean_bridge(tmp_path)
     rc_ok, out_ok = _run_checker(
         [
             "--repo",
@@ -664,10 +1092,23 @@ def test_constituent_file_deletion_and_missing_deletion_refused(tmp_path: Path) 
             base,
             "--train-head",
             good_head,
+            "--train-task-id",
+            "train/with-deletion",
+            "--train-author",
+            "fable-5",
             "--constituent",
-            f"lane-a/delete-old={c_del}",
+            json.dumps({"task_id": "lane-a/delete-old", "author": "gemini-build-1", "head": c_del}),
             "--constituent",
-            f"lane-b/edit-keep={c_edit}",
+            json.dumps({"task_id": "lane-b/edit-keep", "author": "grok-build-1", "head": c_edit}),
+            "--run-veto-scan",
+            "--from-agent",
+            "operator",
+            "--bridge-root",
+            str(bridge_root),
+            "--veto-scanner-python",
+            sys.executable,
+            "--veto-scanner-script",
+            str(VETO_SCANNER.resolve()),
         ]
     )
     assert rc_ok == 0, out_ok
@@ -752,3 +1193,105 @@ def test_fail_closed_on_missing_or_invalid_inputs(tmp_path: Path) -> None:
         ]
     )
     assert rc3 == 2 and out3["ok"] is False
+
+
+def test_three_constituent_fold_is_read_only_and_ps1_wrapper_runs(tmp_path: Path) -> None:
+    """Covers Codex P1 (multi-step commit-operand fold without mutating .git/objects)
+    and Codex P2 (launching a .ps1 WD_BRIDGE_PYTHON_WRAPPER via PowerShell -File)."""
+    repo = tmp_path / "repo"
+    base = _init_repo(
+        repo,
+        {
+            "tests/tools/test_hex_t1.py": "a = 0\n",
+            "tests/tools/test_hex_t2.py": "b = 0\n",
+            "tests/tools/test_hex_t3.py": "c = 0\n",
+        },
+    )
+    c1 = _commit_on_new_branch(repo, base, "lane-a/t1", {"tests/tools/test_hex_t1.py": "a = 1\n"}, "t1")
+    c2 = _commit_on_new_branch(repo, base, "lane-b/t2", {"tests/tools/test_hex_t2.py": "b = 2\n"}, "t2")
+    c3 = _commit_on_new_branch(repo, base, "lane-c/t3", {"tests/tools/test_hex_t3.py": "c = 3\n"}, "t3")
+
+    _git(repo, "checkout", "-B", "train/three", base)
+    _git(repo, "merge", "--no-ff", c1, "-m", "fold t1")
+    _git(repo, "merge", "--no-ff", c2, "-m", "fold t2")
+    _git(repo, "merge", "--no-ff", c3, "-m", "fold t3")
+    train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    bridge_root = _clean_bridge(tmp_path)
+
+    objects_before = sorted(p.relative_to(repo / ".git" / "objects") for p in (repo / ".git" / "objects").rglob("*") if p.is_file())
+
+    ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if ps_exe:
+        wrapper_ps1 = tmp_path / "Invoke-TestBridgePython.ps1"
+        wrapper_ps1.write_text(
+            f"& '{sys.executable}' @args\nexit $LASTEXITCODE\n",
+            encoding="utf-8",
+        )
+        rc, out = _run_checker(
+            [
+                "--repo",
+                str(repo),
+                "--train-base",
+                base,
+                "--train-head",
+                train_head,
+                "--train-task-id",
+                "train/three",
+                "--train-author",
+                "fable-5",
+                "--constituent",
+                json.dumps({"task_id": "lane-a/t1", "author": "gemini-build-1", "head": c1}),
+                "--constituent",
+                json.dumps({"task_id": "lane-b/t2", "author": "grok-build-1", "head": c2}),
+                "--constituent",
+                json.dumps({"task_id": "lane-c/t3", "author": "fable-5", "head": c3}),
+                "--run-veto-scan",
+                "--from-agent",
+                "operator",
+                "--bridge-root",
+                str(bridge_root),
+                "--veto-scanner-root",
+                str(ROOT.resolve()),
+            ],
+            extra_env={"WD_BRIDGE_PYTHON_WRAPPER": str(wrapper_ps1.resolve())},
+        )
+    else:
+        rc, out = _run_checker(
+            [
+                "--repo",
+                str(repo),
+                "--train-base",
+                base,
+                "--train-head",
+                train_head,
+                "--train-task-id",
+                "train/three",
+                "--train-author",
+                "fable-5",
+                "--constituent",
+                json.dumps({"task_id": "lane-a/t1", "author": "gemini-build-1", "head": c1}),
+                "--constituent",
+                json.dumps({"task_id": "lane-b/t2", "author": "grok-build-1", "head": c2}),
+                "--constituent",
+                json.dumps({"task_id": "lane-c/t3", "author": "fable-5", "head": c3}),
+                "--run-veto-scan",
+                "--from-agent",
+                "operator",
+                "--bridge-root",
+                str(bridge_root),
+                "--veto-scanner-python",
+                sys.executable,
+                "--veto-scanner-script",
+                str(VETO_SCANNER.resolve()),
+            ]
+        )
+
+    assert rc == 0, out
+    assert out["ok"] is True
+    assert out["veto_clear"] is True
+    assert len(out["merge_tree_steps"]) == 3
+    assert out["veto_scanner_path"] == str(VETO_SCANNER.resolve())
+    assert out["veto_scanner_sha256"] == hashlib.sha256(VETO_SCANNER.resolve().read_bytes()).hexdigest()
+
+    objects_after = sorted(p.relative_to(repo / ".git" / "objects") for p in (repo / ".git" / "objects").rglob("*") if p.is_file())
+    assert objects_after == objects_before

@@ -1,0 +1,754 @@
+# SPDX-License-Identifier: BUSL-1.1
+"""Offline synthetic-repo unit tests for tools/ci_train_parity.py."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "tools" / "ci_train_parity.py"
+VETO_SCANNER = ROOT / "tools" / "check_bridge_changes_requested.py"
+
+
+def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "Train Test",
+            "GIT_AUTHOR_EMAIL": "train-test@example.invalid",
+            "GIT_COMMITTER_NAME": "Train Test",
+            "GIT_COMMITTER_EMAIL": "train-test@example.invalid",
+            "GIT_AUTHOR_DATE": "2026-12-12T00:00:00Z",
+            "GIT_COMMITTER_DATE": "2026-12-12T00:00:00Z",
+        }
+    )
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "-c", "core.autocrlf=false", "-c", "core.quotePath=false", *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if check and proc.returncode != 0:
+        raise AssertionError(f"git {args} failed ({proc.returncode}): {proc.stderr or proc.stdout}")
+    return proc
+
+
+def _init_repo(path: Path, initial_files: dict[str, str]) -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-b", "main")
+    _git(path, "config", "user.name", "Train Test")
+    _git(path, "config", "user.email", "train-test@example.invalid")
+    for rel, content in initial_files.items():
+        fp = path / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(content, encoding="utf-8", newline="\n")
+    _git(path, "add", "-A")
+    _git(path, "commit", "-m", "initial base")
+    return _git(path, "rev-parse", "HEAD").stdout.strip()
+
+
+def _commit_on_new_branch(
+    repo: Path,
+    base: str,
+    branch: str,
+    updates: dict[str, str | None],
+    message: str,
+) -> str:
+    _git(repo, "checkout", "-B", branch, base)
+    for rel, content in updates.items():
+        fp = repo / rel
+        if content is None:
+            if fp.exists():
+                fp.unlink()
+        else:
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8", newline="\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", message)
+    return _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def _run_checker(args: list[str]) -> tuple[int, dict]:
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.stdout.strip(), f"expected JSON stdout, got stderr={proc.stderr!r}"
+    return proc.returncode, json.loads(proc.stdout)
+
+
+def test_disjoint_train_passes_and_lists_veto_tasks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = _init_repo(
+        repo,
+        {
+            "tests/tools/test_hex_alpha.py": "def test_a():\n    assert True\n",
+            "tests/tools/test_hex_beta.py": "def test_b():\n    assert True\n",
+        },
+    )
+    c1 = _commit_on_new_branch(
+        repo,
+        base,
+        "lane-a/pr-101",
+        {"tests/tools/test_hex_alpha.py": "def test_a():\n    assert 1 + 1 == 2\n"},
+        "pr 101",
+    )
+    c2 = _commit_on_new_branch(
+        repo,
+        base,
+        "lane-b/pr-102",
+        {"tests/tools/test_hex_beta.py": "def test_b():\n    assert 2 + 2 == 4\n"},
+        "pr 102",
+    )
+
+    _git(repo, "checkout", "-B", "train/batch-1", base)
+    _git(repo, "merge", "--no-ff", c1, "-m", "fold pr 101")
+    _git(repo, "merge", "--no-ff", c2, "-m", "fold pr 102")
+    train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    rc, out = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--train-task-id",
+            "train/batch-1",
+            "--constituent",
+            json.dumps({"pr_number": 101, "branch": "lane-a/pr-101", "task_id": "lane-a/pr-101", "head": c1}),
+            "--constituent",
+            json.dumps({"pr_number": 102, "branch": "lane-b/pr-102", "task_id": "lane-b/pr-102", "head": c2}),
+        ]
+    )
+    assert rc == 0, out
+    assert out["ok"] is True
+    assert out["problems"] == []
+    assert out["live_head_verified"] is True
+    assert out["merge_tree_clean"] is True
+    assert out["tree_equal"] is True
+    assert out["pairwise_overlap"] == []
+    assert out["train_class"] == "b"
+    assert out["veto_scan_task_ids"] == ["train/batch-1", "lane-a/pr-101", "lane-b/pr-102"]
+    assert all(c["patch_id_equal"] and c["blobs_match"] for c in out["constituents"])
+
+    # Also verify --constituents-json tolerates UTF-8 with BOM (PowerShell 5.1 Set-Content -Encoding UTF8)
+    bom_json = tmp_path / "constituents_bom.json"
+    bom_json.write_text(
+        json.dumps(
+            [
+                {"pr_number": 101, "branch": "lane-a/pr-101", "task_id": "lane-a/pr-101", "head": c1},
+                {"pr_number": 102, "branch": "lane-b/pr-102", "task_id": "lane-b/pr-102", "head": c2},
+            ]
+        ),
+        encoding="utf-8-sig",
+    )
+    rc_bom, out_bom = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--train-task-id",
+            "train/batch-1",
+            "--constituents-json",
+            str(bom_json),
+        ]
+    )
+    assert rc_bom == 0, out_bom
+    assert out_bom["ok"] is True
+    assert out_bom["projected_tree"] == out["projected_tree"]
+
+
+def test_same_file_overlap_refused(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = _init_repo(
+        repo,
+        {"tests/tools/test_hex_shared.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n"},
+    )
+    c1 = _commit_on_new_branch(
+        repo,
+        base,
+        "lane-a/top",
+        {"tests/tools/test_hex_shared.py": "LINE1_A\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n"},
+        "edit top",
+    )
+    c2 = _commit_on_new_branch(
+        repo,
+        base,
+        "lane-b/bottom",
+        {"tests/tools/test_hex_shared.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nLINE8_B\n"},
+        "edit bottom",
+    )
+    _git(repo, "checkout", "-B", "train/overlap", base)
+    _git(repo, "merge", "--no-ff", c1, "-m", "fold c1")
+    _git(repo, "merge", "--no-ff", c2, "-m", "fold c2")
+    train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    rc, out = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--constituent",
+            f"lane-a/top={c1}",
+            "--constituent",
+            f"lane-b/bottom={c2}",
+        ]
+    )
+    assert rc == 1
+    assert out["ok"] is False
+    assert len(out["pairwise_overlap"]) == 1
+    assert out["pairwise_overlap"][0]["files"] == ["tests/tools/test_hex_shared.py"]
+    assert any("pairwise file overlap" in p for p in out["problems"])
+
+
+def test_patch_id_changed_after_train_merge_refused(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = _init_repo(
+        repo,
+        {
+            "tests/tools/test_hex_one.py": "x = 1\n",
+            "tests/tools/test_hex_two.py": "y = 1\n",
+        },
+    )
+    c1 = _commit_on_new_branch(repo, base, "lane-a/one", {"tests/tools/test_hex_one.py": "x = 2\n"}, "one")
+    c2 = _commit_on_new_branch(repo, base, "lane-b/two", {"tests/tools/test_hex_two.py": "y = 2\n"}, "two")
+
+    _git(repo, "checkout", "-B", "train/tampered", base)
+    _git(repo, "merge", "--no-ff", c1, "-m", "fold c1")
+    _git(repo, "merge", "--no-ff", c2, "-m", "fold c2")
+    # Silently tweak constituent 1 inside the train branch after merge
+    (repo / "tests/tools/test_hex_one.py").write_text("x = 999\n", encoding="utf-8", newline="\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "silent post-merge edit")
+    train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    rc, out = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--constituent",
+            f"lane-a/one={c1}",
+            "--constituent",
+            f"lane-b/two={c2}",
+        ]
+    )
+    assert rc == 1
+    assert out["ok"] is False
+    assert out["tree_equal"] is False
+    c1_out = [c for c in out["constituents"] if c["task_id"] == "lane-a/one"][0]
+    assert c1_out["patch_id_equal"] is False
+    assert c1_out["blobs_match"] is False
+    assert any("stable patch-id changed" in p for p in out["problems"])
+
+
+def test_merge_tree_conflict_refused(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = _init_repo(repo, {"tests/tools/test_hex_conflict.py": "val = 'base'\n"})
+    c1 = _commit_on_new_branch(repo, base, "lane-a/c1", {"tests/tools/test_hex_conflict.py": "val = 'a'\n"}, "c1")
+    c2 = _commit_on_new_branch(repo, base, "lane-b/c2", {"tests/tools/test_hex_conflict.py": "val = 'b'\n"}, "c2")
+
+    # Even if someone forces a manual resolution commit on a train branch, checker must refuse
+    train_head = _commit_on_new_branch(
+        repo, base, "train/forced", {"tests/tools/test_hex_conflict.py": "val = 'ab'\n"}, "forced manual resolve"
+    )
+    rc, out = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--constituent",
+            f"lane-a/c1={c1}",
+            "--constituent",
+            f"lane-b/c2={c2}",
+        ]
+    )
+    assert rc == 1
+    assert out["ok"] is False
+    assert out["merge_tree_clean"] is False
+    assert any("git merge-tree conflict" in p for p in out["problems"])
+
+
+def test_extra_unattributed_file_and_blob_mismatch_refused(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = _init_repo(
+        repo,
+        {
+            "tests/tools/test_hex_f1.py": "a = 0\n",
+            "tests/tools/test_hex_f2.py": "b = 0\n",
+        },
+    )
+    c1 = _commit_on_new_branch(repo, base, "lane-a/f1", {"tests/tools/test_hex_f1.py": "a = 1\n"}, "f1")
+    c2 = _commit_on_new_branch(repo, base, "lane-b/f2", {"tests/tools/test_hex_f2.py": "b = 1\n"}, "f2")
+
+    _git(repo, "checkout", "-B", "train/extra", base)
+    _git(repo, "merge", "--no-ff", c1, "-m", "fold f1")
+    _git(repo, "merge", "--no-ff", c2, "-m", "fold f2")
+    (repo / "tests/tools/test_hex_sneaky.py").write_text("sneaky = True\n", encoding="utf-8", newline="\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "sneak extra file")
+    train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    rc, out = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--constituent",
+            f"lane-a/f1={c1}",
+            "--constituent",
+            f"lane-b/f2={c2}",
+        ]
+    )
+    assert rc == 1
+    assert out["ok"] is False
+    assert out["tree_equal"] is False
+    assert any("candidate train tree" in p for p in out["problems"])
+
+
+def test_live_head_mismatch_refused_by_default(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = _init_repo(
+        repo,
+        {
+            "tests/tools/test_hex_h1.py": "a = 0\n",
+            "tests/tools/test_hex_h2.py": "b = 0\n",
+        },
+    )
+    c1 = _commit_on_new_branch(repo, base, "lane-a/h1", {"tests/tools/test_hex_h1.py": "a = 1\n"}, "h1")
+    c2 = _commit_on_new_branch(repo, base, "lane-b/h2", {"tests/tools/test_hex_h2.py": "b = 1\n"}, "h2")
+    _git(repo, "checkout", "-B", "train/h", base)
+    _git(repo, "merge", "--no-ff", c1, "-m", "fold h1")
+    _git(repo, "merge", "--no-ff", c2, "-m", "fold h2")
+    train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # Move live checkout away from train_head
+    _git(repo, "checkout", base)
+
+    rc_refused, out_refused = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--constituent",
+            f"lane-a/h1={c1}",
+            "--constituent",
+            f"lane-b/h2={c2}",
+        ]
+    )
+    assert rc_refused == 1
+    assert out_refused["ok"] is False
+    assert out_refused["live_head_verified"] is False
+    assert any("live checkout HEAD" in p for p in out_refused["problems"])
+
+    # Explicit --skip-live-head-check allows offline inspection of a non-checked-out commit
+    rc_ok, out_ok = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--skip-live-head-check",
+            "--constituent",
+            f"lane-a/h1={c1}",
+            "--constituent",
+            f"lane-b/h2={c2}",
+        ]
+    )
+    assert rc_ok == 0
+    assert out_ok["ok"] is True
+
+
+def test_class_a_propagation_when_any_constituent_is_class_a(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = _init_repo(
+        repo,
+        {
+            "tests/tools/test_hex_b_item.py": "b = 0\n",
+            "tools/ci_train_parity.py": "# a-class path\n",
+        },
+    )
+    c_b = _commit_on_new_branch(
+        repo, base, "lane-a/b-only", {"tests/tools/test_hex_b_item.py": "b = 1\n"}, "b change"
+    )
+    c_a = _commit_on_new_branch(
+        repo, base, "lane-b/a-only", {"tools/ci_train_parity.py": "# a-class updated\n"}, "a change"
+    )
+    _git(repo, "checkout", "-B", "train/mixed", base)
+    _git(repo, "merge", "--no-ff", c_b, "-m", "fold b")
+    _git(repo, "merge", "--no-ff", c_a, "-m", "fold a")
+    train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    rc, out = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--constituent",
+            f"lane-a/b-only={c_b}",
+            "--constituent",
+            f"lane-b/a-only={c_a}",
+        ]
+    )
+    assert rc == 0, out
+    classes = {c["task_id"]: c["ab_class"] for c in out["constituents"]}
+    assert classes == {"lane-a/b-only": "b", "lane-b/a-only": "a"}
+    assert out["train_class"] == "a"
+
+
+def test_synthetic_land_four_2299_plus_2301_topology_reproduction(tmp_path: Path) -> None:
+    """Reproduces the exact land-four topology offline: two PRs branched from an older
+    main (6faea1be equivalent) folded onto an advanced train base (a0ae270d equivalent)
+    with zero conflicts, unchanged stable patch-ids, exact blob parity, and tree equality."""
+    repo = tmp_path / "repo"
+    old_main = _init_repo(
+        repo,
+        {
+            ".github/workflows/ci.yml": "name: ci\n",
+            "tests/tools/test_bridge_capacity_worker_usage.py": "def test_cap():\n    assert True\n",
+            "tests/tools/test_wd_bridge_limited_bootstrap.py": "def test_boot():\n    assert True\n",
+            "tests/tools/test_wd_codex_conversation.py": "def test_conv():\n    assert True\n",
+        },
+    )
+    # Main advances with unrelated PRs (#2303, #2300, #2305, #2306 equivalent)
+    advanced_main = _commit_on_new_branch(
+        repo,
+        old_main,
+        "main",
+        {".github/workflows/ci.yml": "name: ci\n# draft selector first\n"},
+        "unrelated main advance (#2306)",
+    )
+    # Constituent 2299 and 2301 branched off old_main
+    pr2299 = _commit_on_new_branch(
+        repo,
+        old_main,
+        "gemini-build-1/capacity-fixture-5c7a0c16-d43a4dae",
+        {"tests/tools/test_bridge_capacity_worker_usage.py": "def test_cap():\n    assert 2299 == 2299\n"},
+        "PR 2299 fixture",
+    )
+    pr2301 = _commit_on_new_branch(
+        repo,
+        old_main,
+        "fable-5/xdist-two-races-20261210",
+        {
+            "tests/tools/test_wd_bridge_limited_bootstrap.py": "def test_boot():\n    assert 2301 == 2301\n",
+            "tests/tools/test_wd_codex_conversation.py": "def test_conv():\n    assert 2301 == 2301\n",
+        },
+        "PR 2301 private pwsh cache",
+    )
+
+    # Build train on advanced_main by folding 2299 then 2301
+    _git(repo, "checkout", "-B", "train/land-four-2299-2301", advanced_main)
+    _git(repo, "merge", "--no-ff", pr2299, "-m", "fold 2299")
+    _git(repo, "merge", "--no-ff", pr2301, "-m", "fold 2301")
+    train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    train_tree = _git(repo, "rev-parse", "HEAD^{tree}").stdout.strip()
+
+    rc, out = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            advanced_main,
+            "--train-head",
+            train_head,
+            "--train-tree",
+            train_tree,
+            "--train-task-id",
+            "train/land-four-2299-2301",
+            "--constituent",
+            json.dumps(
+                {
+                    "pr_number": 2299,
+                    "branch": "gemini-build-1/capacity-fixture-5c7a0c16-d43a4dae",
+                    "head": pr2299,
+                }
+            ),
+            "--constituent",
+            json.dumps(
+                {
+                    "pr_number": 2301,
+                    "branch": "fable-5/xdist-two-races-20261210",
+                    "head": pr2301,
+                }
+            ),
+        ]
+    )
+    assert rc == 0, out
+    assert out["ok"] is True
+    assert out["tree_equal"] is True
+    assert out["projected_tree"] == train_tree
+    assert out["train_class"] == "a"
+    assert out["veto_scan_task_ids"] == [
+        "train/land-four-2299-2301",
+        "gemini-build-1/capacity-fixture-5c7a0c16-d43a4dae",
+        "fable-5/xdist-two-races-20261210",
+    ]
+    for c in out["constituents"]:
+        assert c["own_merge_base"] == old_main
+        assert c["patch_id_equal"] is True
+        assert c["blobs_match"] is True
+
+
+def test_veto_scan_blocks_on_constituent_unretracted_veto_and_clears_after_pass(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    base = _init_repo(
+        repo,
+        {
+            "tests/tools/test_hex_v1.py": "a = 0\n",
+            "tests/tools/test_hex_v2.py": "b = 0\n",
+        },
+    )
+    c1 = _commit_on_new_branch(repo, base, "lane-a/v1", {"tests/tools/test_hex_v1.py": "a = 1\n"}, "v1")
+    c2 = _commit_on_new_branch(repo, base, "lane-b/v2", {"tests/tools/test_hex_v2.py": "b = 1\n"}, "v2")
+    _git(repo, "checkout", "-B", "train/veto-check", base)
+    _git(repo, "merge", "--no-ff", c1, "-m", "fold v1")
+    _git(repo, "merge", "--no-ff", c2, "-m", "fold v2")
+    train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    bridge_root = tmp_path / "bridge"
+    shared = bridge_root / "shared"
+    shared.mkdir(parents=True)
+    events = shared / "events.jsonl"
+    # Train task is clean, c1 is clean, but c2 has an unretracted RCO2 changes_requested!
+    rco2_uuid = "76739997-0058-41a2-8514-78ff295537aa"
+    rows = [
+        {
+            "ts_utc": "2026-12-12T04:00:00Z",
+            "agent": "claude-rco-2",
+            "agent_uuid": rco2_uuid,
+            "type": "decision",
+            "task_id": "lane-b/v2",
+            "status": "changes_requested",
+            "message": "blocking finding on constituent v2",
+        }
+    ]
+    events.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    common_args = [
+        "--repo",
+        str(repo),
+        "--train-base",
+        base,
+        "--train-head",
+        train_head,
+        "--train-task-id",
+        "train/veto-check",
+        "--constituent",
+        json.dumps({"pr_number": 401, "task_id": "lane-a/v1", "head": c1}),
+        "--constituent",
+        json.dumps({"pr_number": 402, "task_id": "lane-b/v2", "head": c2}),
+        "--run-veto-scan",
+        "--from-agent",
+        "fable-5",
+        "--bridge-root",
+        str(bridge_root),
+        "--veto-scanner-python",
+        sys.executable,
+        "--veto-scanner-script",
+        str(VETO_SCANNER),
+    ]
+
+    rc_blocked, out_blocked = _run_checker(common_args)
+    assert rc_blocked == 1
+    assert out_blocked["ok"] is False
+    assert out_blocked["veto_scan_executed"] is True
+    by_task = {r["task_id"]: r for r in out_blocked["veto_scan_results"]}
+    assert by_task["train/veto-check"]["ok"] is True
+    assert by_task["lane-a/v1"]["ok"] is True
+    assert by_task["lane-b/v2"]["ok"] is False
+    assert by_task["lane-b/v2"]["exit_code"] == 3
+
+    # Retract / pass the veto on constituent c2 with verified identity -> train scan clears
+    rows.append(
+        {
+            "ts_utc": "2026-12-12T04:05:00Z",
+            "agent": "claude-rco-2",
+            "agent_uuid": rco2_uuid,
+            "type": "decision",
+            "task_id": "lane-b/v2",
+            "status": "rco_pass",
+            "message": "blocker resolved",
+        }
+    )
+    events.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    rc_clear, out_clear = _run_checker(common_args)
+    assert rc_clear == 0, out_clear
+    assert out_clear["ok"] is True
+
+    # A PR-number-scoped veto under a different review task_id still blocks constituent #401
+    rows.append(
+        {
+            "ts_utc": "2026-12-12T04:06:00Z",
+            "agent": "claude-rco-2",
+            "agent_uuid": rco2_uuid,
+            "type": "decision",
+            "task_id": "review-pr-401-rco2",
+            "status": "changes_requested",
+            "payload": {"pr_number": 401},
+            "message": "blocking finding by PR number",
+        }
+    )
+    events.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    rc_pr_blocked, out_pr_blocked = _run_checker(common_args)
+    assert rc_pr_blocked == 1
+    assert out_pr_blocked["ok"] is False
+    by_task_pr = {r["task_id"]: r for r in out_pr_blocked["veto_scan_results"]}
+    assert by_task_pr["lane-a/v1"]["ok"] is False
+    assert by_task_pr["lane-a/v1"]["exit_code"] == 3
+
+
+def test_constituent_file_deletion_and_missing_deletion_refused(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = _init_repo(
+        repo,
+        {
+            "tests/tools/test_hex_obsolete.py": "old = True\n",
+            "tests/tools/test_hex_keep.py": "keep = 0\n",
+        },
+    )
+    c_del = _commit_on_new_branch(
+        repo, base, "lane-a/delete-old", {"tests/tools/test_hex_obsolete.py": None}, "delete obsolete"
+    )
+    c_edit = _commit_on_new_branch(
+        repo, base, "lane-b/edit-keep", {"tests/tools/test_hex_keep.py": "keep = 1\n"}, "edit keep"
+    )
+
+    _git(repo, "checkout", "-B", "train/with-deletion", base)
+    _git(repo, "merge", "--no-ff", c_del, "-m", "fold deletion")
+    _git(repo, "merge", "--no-ff", c_edit, "-m", "fold edit")
+    good_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    rc_ok, out_ok = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            good_head,
+            "--constituent",
+            f"lane-a/delete-old={c_del}",
+            "--constituent",
+            f"lane-b/edit-keep={c_edit}",
+        ]
+    )
+    assert rc_ok == 0, out_ok
+    assert out_ok["ok"] is True
+
+    # Restore deleted file on the train branch -> must fail closed on tree, patch-id, and blob parity
+    (repo / "tests/tools/test_hex_obsolete.py").write_text("old = True\n", encoding="utf-8", newline="\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "accidentally restore deleted file")
+    bad_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    rc_bad, out_bad = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            bad_head,
+            "--constituent",
+            f"lane-a/delete-old={c_del}",
+            "--constituent",
+            f"lane-b/edit-keep={c_edit}",
+        ]
+    )
+    assert rc_bad == 1
+    assert out_bad["ok"] is False
+    assert out_bad["tree_equal"] is False
+    del_item = [c for c in out_bad["constituents"] if c["task_id"] == "lane-a/delete-old"][0]
+    assert del_item["blobs_match"] is False
+    assert del_item["patch_id_equal"] is False
+
+
+def test_fail_closed_on_missing_or_invalid_inputs(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = _init_repo(repo, {"tests/tools/test_hex_x.py": "x = 0\n"})
+    c1 = _commit_on_new_branch(repo, base, "lane-a/only-one", {"tests/tools/test_hex_x.py": "x = 1\n"}, "one")
+
+    # Fewer than 2 constituents -> exit 2
+    rc1, out1 = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            c1,
+            "--constituent",
+            f"lane-a/only-one={c1}",
+        ]
+    )
+    assert rc1 == 2 and out1["ok"] is False
+
+    # Missing both --train-head and --train-tree -> exit 2
+    rc2, out2 = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--constituent",
+            f"lane-a/a={c1}",
+            "--constituent",
+            f"lane-b/b={c1}",
+        ]
+    )
+    assert rc2 == 2 and out2["ok"] is False
+
+    # Duplicate constituent task_id -> exit 2
+    rc3, out3 = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            c1,
+            "--constituent",
+            f"dup/task={c1}",
+            "--constituent",
+            f"dup/task={c1}",
+        ]
+    )
+    assert rc3 == 2 and out3["ok"] is False

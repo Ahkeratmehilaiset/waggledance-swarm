@@ -1196,8 +1196,10 @@ def test_fail_closed_on_missing_or_invalid_inputs(tmp_path: Path) -> None:
 
 
 def test_three_constituent_fold_is_read_only_and_ps1_wrapper_runs(tmp_path: Path) -> None:
-    """Covers Codex P1 (multi-step commit-operand fold without mutating .git/objects)
-    and Codex P2 (launching a .ps1 WD_BRIDGE_PYTHON_WRAPPER via PowerShell -File)."""
+    """Covers Codex P1 (multi-step commit-operand fold without mutating .git/objects),
+    RCO2 wrapper fix (literal package-relative tool name matching ValidatePattern +
+    bundle manifest provenance), RCO1 -Command exit-code forwarding (exit 3 preserved
+    even when .ps1 wrapper never calls exit), and optional --expected-scanner-sha256."""
     repo = tmp_path / "repo"
     base = _init_repo(
         repo,
@@ -1218,44 +1220,103 @@ def test_three_constituent_fold_is_read_only_and_ps1_wrapper_runs(tmp_path: Path
     train_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
     bridge_root = _clean_bridge(tmp_path)
 
-    objects_before = sorted(p.relative_to(repo / ".git" / "objects") for p in (repo / ".git" / "objects").rglob("*") if p.is_file())
+    objects_before = sorted(
+        p.relative_to(repo / ".git" / "objects")
+        for p in (repo / ".git" / "objects").rglob("*")
+        if p.is_file()
+    )
 
     ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
     if ps_exe:
-        wrapper_ps1 = tmp_path / "Invoke-TestBridgePython.ps1"
+        bundle_dir = tmp_path / "bundle"
+        bundle_dir.mkdir(parents=True)
+        manifest_path = bundle_dir / "deployment-manifest.json"
+        manifest_path.write_text('{"release":"synthetic-test-bundle"}\n', encoding="utf-8")
+        expected_manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+
+        # Mimic real Invoke-WdBridgePython.ps1: enforces ValidatePattern on $Tool
+        # (rejects drive letters / colons) and deliberately NEVER calls `exit`.
+        wrapper_ps1 = bundle_dir / "Invoke-WdBridgePython.ps1"
         wrapper_ps1.write_text(
-            f"& '{sys.executable}' @args\nexit $LASTEXITCODE\n",
+            "param(\n"
+            "  [Parameter(Mandatory=$true, Position=0)]\n"
+            "  [ValidatePattern('^[A-Za-z0-9_./\\\\-]+\\.py$')]\n"
+            "  [string]$Tool,\n"
+            "  [Parameter(ValueFromRemainingArguments=$true)]\n"
+            "  [string[]]$ToolArgs\n"
+            ")\n"
+            f"$target = Join-Path '{ROOT.resolve()}' $Tool\n"
+            f"& '{sys.executable}' $target @ToolArgs\n",
             encoding="utf-8",
         )
+        expected_wrapper_sha = hashlib.sha256(wrapper_ps1.read_bytes()).hexdigest()
+
+        base_args = [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--train-task-id",
+            "train/three",
+            "--train-author",
+            "fable-5",
+            "--constituent",
+            json.dumps({"task_id": "lane-a/t1", "author": "gemini-build-1", "head": c1}),
+            "--constituent",
+            json.dumps({"task_id": "lane-b/t2", "author": "grok-build-1", "head": c2}),
+            "--constituent",
+            json.dumps({"task_id": "lane-c/t3", "author": "fable-5", "head": c3}),
+            "--run-veto-scan",
+            "--from-agent",
+            "operator",
+            "--bridge-root",
+            str(bridge_root),
+        ]
         rc, out = _run_checker(
-            [
-                "--repo",
-                str(repo),
-                "--train-base",
-                base,
-                "--train-head",
-                train_head,
-                "--train-task-id",
-                "train/three",
-                "--train-author",
-                "fable-5",
-                "--constituent",
-                json.dumps({"task_id": "lane-a/t1", "author": "gemini-build-1", "head": c1}),
-                "--constituent",
-                json.dumps({"task_id": "lane-b/t2", "author": "grok-build-1", "head": c2}),
-                "--constituent",
-                json.dumps({"task_id": "lane-c/t3", "author": "fable-5", "head": c3}),
-                "--run-veto-scan",
-                "--from-agent",
-                "operator",
-                "--bridge-root",
-                str(bridge_root),
-                "--veto-scanner-root",
-                str(ROOT.resolve()),
-            ],
+            base_args,
             extra_env={"WD_BRIDGE_PYTHON_WRAPPER": str(wrapper_ps1.resolve())},
         )
+        assert rc == 0, out
+        assert out["ok"] is True
+        assert out["veto_clear"] is True
+        assert out["veto_scanner_mode"] == "wrapper_ps1"
+        assert out["veto_scanner_tool_arg"] == "tools/check_bridge_changes_requested.py"
+        assert out["veto_scanner_path"] == str(wrapper_ps1.resolve())
+        assert out["veto_scanner_sha256"] == expected_wrapper_sha
+        assert out["veto_scanner_manifest_path"] == str(manifest_path.resolve())
+        assert out["veto_scanner_manifest_sha256"] == expected_manifest_sha
+
+        # RCO1 exit-code forwarding check: seed a veto block and confirm exit_code == 3
+        # is preserved even though the .ps1 wrapper never calls `exit`.
+        events = bridge_root / "shared" / "events.jsonl"
+        events.write_text(
+            json.dumps(
+                {
+                    "ts_utc": "2026-12-12T04:00:00Z",
+                    "agent": "claude-rco-2",
+                    "agent_uuid": "76739997-0058-41a2-8514-78ff295537aa",
+                    "type": "decision",
+                    "task_id": "lane-b/t2",
+                    "status": "changes_requested",
+                    "message": "blocking finding for exit-3 forwarding check",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        rc_blk, out_blk = _run_checker(
+            base_args,
+            extra_env={"WD_BRIDGE_PYTHON_WRAPPER": str(wrapper_ps1.resolve())},
+        )
+        assert rc_blk == 1
+        assert out_blk["ok"] is False
+        by_t = {r["task_id"]: r for r in out_blk["veto_scan_results"]}
+        assert by_t["lane-b/t2"]["exit_code"] == 3
+        assert by_t["lane-b/t2"]["scanner_tool_arg"] == "tools/check_bridge_changes_requested.py"
     else:
+        expected_script_sha = hashlib.sha256(VETO_SCANNER.resolve().read_bytes()).hexdigest()
         rc, out = _run_checker(
             [
                 "--repo",
@@ -1283,15 +1344,52 @@ def test_three_constituent_fold_is_read_only_and_ps1_wrapper_runs(tmp_path: Path
                 sys.executable,
                 "--veto-scanner-script",
                 str(VETO_SCANNER.resolve()),
+                "--expected-scanner-sha256",
+                expected_script_sha,
             ]
         )
+        assert rc == 0, out
+        assert out["ok"] is True
+        assert out["veto_scanner_sha256"] == expected_script_sha
 
-    assert rc == 0, out
-    assert out["ok"] is True
-    assert out["veto_clear"] is True
     assert len(out["merge_tree_steps"]) == 3
-    assert out["veto_scanner_path"] == str(VETO_SCANNER.resolve())
-    assert out["veto_scanner_sha256"] == hashlib.sha256(VETO_SCANNER.resolve().read_bytes()).hexdigest()
 
-    objects_after = sorted(p.relative_to(repo / ".git" / "objects") for p in (repo / ".git" / "objects").rglob("*") if p.is_file())
+    # Also verify --expected-scanner-sha256 refuses mismatch fail-closed (exit 2)
+    rc_pin, out_pin = _run_checker(
+        [
+            "--repo",
+            str(repo),
+            "--train-base",
+            base,
+            "--train-head",
+            train_head,
+            "--train-task-id",
+            "train/three",
+            "--train-author",
+            "fable-5",
+            "--constituent",
+            json.dumps({"task_id": "lane-a/t1", "author": "gemini-build-1", "head": c1}),
+            "--constituent",
+            json.dumps({"task_id": "lane-b/t2", "author": "grok-build-1", "head": c2}),
+            "--run-veto-scan",
+            "--from-agent",
+            "operator",
+            "--bridge-root",
+            str(bridge_root),
+            "--veto-scanner-python",
+            sys.executable,
+            "--veto-scanner-script",
+            str(VETO_SCANNER.resolve()),
+            "--expected-scanner-sha256",
+            "0" * 64,
+        ]
+    )
+    assert rc_pin == 2 and out_pin["ok"] is False
+    assert any("sha256 mismatch" in p for p in out_pin["problems"])
+
+    objects_after = sorted(
+        p.relative_to(repo / ".git" / "objects")
+        for p in (repo / ".git" / "objects").rglob("*")
+        if p.is_file()
+    )
     assert objects_after == objects_before

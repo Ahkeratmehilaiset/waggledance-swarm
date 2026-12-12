@@ -47,6 +47,8 @@ from tools.check_standing_consensus_sign_class import classify_ab
 
 SCHEMA_VERSION = "wd.ci-train-parity.v1"
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_PINNED_VETO_TOOL_NAME = "tools/check_bridge_changes_requested.py"
 _BRIDGE_ENV_PREFIXES = (
     "AGENT_BRIDGE_",
     "WD_BRIDGE_",
@@ -261,16 +263,56 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _find_bundle_manifest(wrapper_path: Path) -> tuple[str | None, str | None]:
+    """Locate a pinned bundle deployment-manifest.json near the wrapper for provenance."""
+    candidates: list[Path] = []
+    bundle_env = os.environ.get("WD_REBOOT_BUNDLE", "").strip()
+    if bundle_env:
+        bp = Path(bundle_env)
+        if bp.is_absolute():
+            candidates.append(bp / "deployment-manifest.json")
+    for parent in (wrapper_path.parent, *wrapper_path.parents[:2]):
+        candidates.append(parent / "deployment-manifest.json")
+    seen: set[Path] = set()
+    for cand in candidates:
+        resolved = cand.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if resolved.is_file():
+            return str(resolved), _sha256_file(resolved)
+    return None, None
+
+
 def _resolve_veto_scanner(
     *,
     scanner_python: str | None,
     scanner_script: Path | None,
     scanner_root: Path | None,
-) -> tuple[list[str], Path, str, Path]:
-    """Resolve the pinned veto scanner executable, absolute script, sha256, and cwd.
+    expected_scanner_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Resolve the pinned veto scanner provenance and invocation spec.
 
-    Fail-closed: never resolves a relative script against caller cwd.
+    - Explicit ``--veto-scanner-script``: requires an absolute path, verifies optional
+      ``--expected-scanner-sha256``, and executes directly with explicit cwd.
+    - Installed wrapper (``WD_BRIDGE_PYTHON_WRAPPER``): passes the literal
+      package-relative tool name ``tools/check_bridge_changes_requested.py``
+      (required by ``Invoke-WdBridgePython.ps1`` ValidatePattern), forwards
+      ``$LASTEXITCODE`` via PowerShell ``-Command`` for ``.ps1`` wrappers, and
+      records wrapper + bundle manifest SHA-256 provenance.
     """
+    exp_sha: str | None = None
+    if expected_scanner_sha256 is not None:
+        exp_sha = expected_scanner_sha256.strip().lower()
+        if not _HEX64_RE.match(exp_sha):
+            raise TrainParityInputError(
+                f"--expected-scanner-sha256 must be a 64-char lowercase hex SHA-256, got: {expected_scanner_sha256!r}"
+            )
+
     if scanner_script is not None:
         if not scanner_script.is_absolute():
             raise TrainParityInputError(
@@ -293,8 +335,24 @@ def _resolve_veto_scanner(
                 if resolved_script.parent.name == "tools" and len(resolved_script.parents) >= 2
                 else resolved_script.parent
             )
+        actual_sha = _sha256_file(resolved_script)
+        if exp_sha is not None and actual_sha != exp_sha:
+            raise TrainParityInputError(
+                f"veto scanner sha256 mismatch for {resolved_script}: expected={exp_sha}, actual={actual_sha}"
+            )
         py_exe = (scanner_python or "").strip() or sys.executable
-        return [py_exe, str(resolved_script)], resolved_script, _sha256_file(resolved_script), cwd
+        return {
+            "mode": "explicit_script",
+            "cmd_prefix": [py_exe, str(resolved_script)],
+            "ps1_wrapper": None,
+            "ps_exe": None,
+            "tool_arg": str(resolved_script),
+            "scanner_path": str(resolved_script),
+            "scanner_sha256": actual_sha,
+            "manifest_path": None,
+            "manifest_sha256": None,
+            "cwd": cwd,
+        }
 
     wrapper = os.environ.get("WD_BRIDGE_PYTHON_WRAPPER", "").strip()
     if not wrapper:
@@ -308,47 +366,46 @@ def _resolve_veto_scanner(
             f"fail-closed: WD_BRIDGE_PYTHON_WRAPPER must be an existing absolute path, got: {wrapper!r}"
         )
 
-    root_candidate: Path | None = scanner_root
-    if root_candidate is None:
-        for env_key in ("WD_BRIDGE_INSTALLED_ROOT", "WD_REPO_ROOT"):
-            val = os.environ.get(env_key, "").strip()
-            if val:
-                root_candidate = Path(val)
-                break
-    if root_candidate is None:
-        raise TrainParityInputError(
-            "fail-closed: wrapper veto scan requires an explicit absolute --veto-scanner-root "
-            "(or WD_BRIDGE_INSTALLED_ROOT / WD_REPO_ROOT) so scanner resolution never depends on caller cwd"
-        )
-    if not root_candidate.is_absolute():
-        raise TrainParityInputError(
-            f"fail-closed: veto scanner root must be an absolute path, got: {root_candidate}"
-        )
-    resolved_root = root_candidate.resolve()
-    resolved_script = (resolved_root / "tools" / "check_bridge_changes_requested.py").resolve()
-    if not resolved_script.is_file():
-        raise TrainParityInputError(
-            f"fail-closed: installed veto scanner not found at {resolved_script}"
-        )
     resolved_wrapper = wrapper_path.resolve()
+    wrapper_sha = _sha256_file(resolved_wrapper)
+    if exp_sha is not None and wrapper_sha != exp_sha:
+        raise TrainParityInputError(
+            f"veto wrapper sha256 mismatch for {resolved_wrapper}: expected={exp_sha}, actual={wrapper_sha}"
+        )
+    manifest_path, manifest_sha = _find_bundle_manifest(resolved_wrapper)
+    cwd = resolved_wrapper.parent
+
     if resolved_wrapper.suffix.lower() == ".ps1":
         ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
         if not ps_exe:
             raise TrainParityInputError(
                 f"fail-closed: cannot launch PowerShell wrapper {resolved_wrapper} (no powershell/pwsh found)"
             )
-        wrapper_cmd = [
-            ps_exe,
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(resolved_wrapper),
-            str(resolved_script),
-        ]
-    else:
-        wrapper_cmd = [str(resolved_wrapper), str(resolved_script)]
-    return wrapper_cmd, resolved_script, _sha256_file(resolved_script), resolved_root
+        return {
+            "mode": "wrapper_ps1",
+            "cmd_prefix": None,
+            "ps1_wrapper": str(resolved_wrapper),
+            "ps_exe": ps_exe,
+            "tool_arg": _PINNED_VETO_TOOL_NAME,
+            "scanner_path": str(resolved_wrapper),
+            "scanner_sha256": wrapper_sha,
+            "manifest_path": manifest_path,
+            "manifest_sha256": manifest_sha,
+            "cwd": cwd,
+        }
+
+    return {
+        "mode": "wrapper_exe",
+        "cmd_prefix": [str(resolved_wrapper), _PINNED_VETO_TOOL_NAME],
+        "ps1_wrapper": None,
+        "ps_exe": None,
+        "tool_arg": _PINNED_VETO_TOOL_NAME,
+        "scanner_path": str(resolved_wrapper),
+        "scanner_sha256": wrapper_sha,
+        "manifest_path": manifest_path,
+        "manifest_sha256": manifest_sha,
+        "cwd": cwd,
+    }
 
 
 def _run_veto_scan_for_task(
@@ -358,14 +415,10 @@ def _run_veto_scan_for_task(
     author_agent: str,
     pr_number: int | None = None,
     bridge_root: Path | None,
-    scanner_cmd_prefix: Sequence[str],
-    scanner_script_path: Path,
-    scanner_script_sha256: str,
-    scanner_cwd: Path,
+    scanner_spec: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Run the installed pinned veto scanner read-only for one task_id."""
-    cmd = [
-        *scanner_cmd_prefix,
+    scanner_args = [
         "--task-id",
         task_id,
         "--from-agent",
@@ -375,11 +428,35 @@ def _run_veto_scan_for_task(
         "--json",
     ]
     if pr_number is not None:
-        cmd.extend(["--pr-number", str(pr_number)])
+        scanner_args.extend(["--pr-number", str(pr_number)])
     if bridge_root is not None:
-        cmd.extend(["--bridge-root", str(bridge_root)])
+        scanner_args.extend(["--bridge-root", str(bridge_root)])
 
-    proc = subprocess.run(cmd, cwd=str(scanner_cwd), capture_output=True, text=True, check=False)
+    if scanner_spec["ps1_wrapper"] is not None:
+        ps_tokens = [
+            scanner_spec["ps1_wrapper"],
+            scanner_spec["tool_arg"],
+            *scanner_args,
+        ]
+        ps_command = "& " + " ".join(_ps_quote(tok) for tok in ps_tokens) + "; exit $LASTEXITCODE"
+        cmd = [
+            scanner_spec["ps_exe"],
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            ps_command,
+        ]
+    else:
+        cmd = [*scanner_spec["cmd_prefix"], *scanner_args]
+
+    proc = subprocess.run(
+        cmd,
+        cwd=str(scanner_spec["cwd"]),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     parsed: Any = None
     if proc.stdout.strip():
         try:
@@ -401,9 +478,13 @@ def _run_veto_scan_for_task(
         "pr_number": pr_number,
         "from_agent": from_agent,
         "author_agent": author_agent,
-        "scanner_path": str(scanner_script_path),
-        "scanner_sha256": scanner_script_sha256,
-        "scanner_cwd": str(scanner_cwd),
+        "scanner_mode": scanner_spec["mode"],
+        "scanner_tool_arg": scanner_spec["tool_arg"],
+        "scanner_path": scanner_spec["scanner_path"],
+        "scanner_sha256": scanner_spec["scanner_sha256"],
+        "scanner_manifest_path": scanner_spec["manifest_path"],
+        "scanner_manifest_sha256": scanner_spec["manifest_sha256"],
+        "scanner_cwd": str(scanner_spec["cwd"]),
         "ok": proc.returncode == 0 and decision == "clear" and clear_flag,
         "exit_code": proc.returncode,
         "decision": decision,
@@ -472,6 +553,7 @@ def check_train_parity(
     scanner_python: str | None = None,
     scanner_script: Path | None = None,
     scanner_root: Path | None = None,
+    expected_scanner_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate all integration-train parity invariants fail-closed."""
     repo_path = Path(repo).resolve()
@@ -753,8 +835,12 @@ def check_train_parity(
     veto_task_ids = [tid for tid, _, _ in veto_scan_targets]
 
     veto_scan_results: list[dict[str, Any]] = []
+    veto_scanner_mode: str | None = None
+    veto_scanner_tool_arg: str | None = None
     veto_scanner_path: str | None = None
     veto_scanner_sha256: str | None = None
+    veto_scanner_manifest_path: str | None = None
+    veto_scanner_manifest_sha256: str | None = None
     veto_scanner_cwd: str | None = None
     veto_clear: bool | None = None
 
@@ -771,14 +857,19 @@ def check_train_parity(
                     f"--run-veto-scan requires non-empty 'author' for constituent {item['task_id']!r}"
                 )
 
-        cmd_prefix, resolved_script, script_sha256, resolved_cwd = _resolve_veto_scanner(
+        scanner_spec = _resolve_veto_scanner(
             scanner_python=scanner_python,
             scanner_script=scanner_script,
             scanner_root=scanner_root,
+            expected_scanner_sha256=expected_scanner_sha256,
         )
-        veto_scanner_path = str(resolved_script)
-        veto_scanner_sha256 = script_sha256
-        veto_scanner_cwd = str(resolved_cwd)
+        veto_scanner_mode = scanner_spec["mode"]
+        veto_scanner_tool_arg = scanner_spec["tool_arg"]
+        veto_scanner_path = scanner_spec["scanner_path"]
+        veto_scanner_sha256 = scanner_spec["scanner_sha256"]
+        veto_scanner_manifest_path = scanner_spec["manifest_path"]
+        veto_scanner_manifest_sha256 = scanner_spec["manifest_sha256"]
+        veto_scanner_cwd = str(scanner_spec["cwd"])
 
         all_vetos_clear = True
         for tid, pr_num, auth in veto_scan_targets:
@@ -789,10 +880,7 @@ def check_train_parity(
                 author_agent=auth,
                 pr_number=pr_num,
                 bridge_root=bridge_root,
-                scanner_cmd_prefix=cmd_prefix,
-                scanner_script_path=resolved_script,
-                scanner_script_sha256=script_sha256,
-                scanner_cwd=resolved_cwd,
+                scanner_spec=scanner_spec,
             )
             veto_scan_results.append(res)
             if not res["ok"]:
@@ -837,8 +925,12 @@ def check_train_parity(
         "train_ab_classification": combined_cls,
         "veto_scan_task_ids": veto_task_ids,
         "veto_scan_executed": run_veto_scan,
+        "veto_scanner_mode": veto_scanner_mode,
+        "veto_scanner_tool_arg": veto_scanner_tool_arg,
         "veto_scanner_path": veto_scanner_path,
         "veto_scanner_sha256": veto_scanner_sha256,
+        "veto_scanner_manifest_path": veto_scanner_manifest_path,
+        "veto_scanner_manifest_sha256": veto_scanner_manifest_sha256,
         "veto_scanner_cwd": veto_scanner_cwd,
         "veto_scan_results": veto_scan_results,
         "constituents": resolved_items,
@@ -900,7 +992,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bridge-root", default=None, help="Optional --bridge-root passed to veto scanner")
     p.add_argument("--veto-scanner-python", default=None, help="Explicit Python executable for veto scanner")
     p.add_argument("--veto-scanner-script", default=None, help="Explicit ABSOLUTE path to check_bridge_changes_requested.py")
-    p.add_argument("--veto-scanner-root", default=None, help="Explicit ABSOLUTE installed root directory used as cwd for veto scanner")
+    p.add_argument("--veto-scanner-root", default=None, help="Explicit ABSOLUTE installed root directory used as cwd for explicit veto scanner")
+    p.add_argument("--expected-scanner-sha256", default=None, help="Optional 64-char SHA-256 pin verified against the resolved scanner or wrapper file")
     return p
 
 
@@ -934,6 +1027,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             scanner_python=args.veto_scanner_python,
             scanner_script=Path(args.veto_scanner_script) if args.veto_scanner_script else None,
             scanner_root=Path(args.veto_scanner_root) if args.veto_scanner_root else None,
+            expected_scanner_sha256=args.expected_scanner_sha256,
         )
     except (TrainParityInputError, OSError, json.JSONDecodeError) as exc:
         err_doc = {

@@ -154,15 +154,13 @@ def test_handle_query_emits_opt_in_runtime_summary_receipt(tmp_path: Path) -> No
     assert metrics["deterministic_route_attempt_total"] == 1
     assert metrics["deterministic_route_selected_total"] == 1
     assert metrics["deterministic_route_fallback_total"] == 0
-    # P0.1: the detect.fixture answer has no independent check, so it stays
-    # explicitly unverified and is never counted as a verified builtin success.
-    assert metrics["deterministic_builtin_verified_success_total"] == 0
-    assert metrics["deterministic_hint_skipped_builtin_precedence_total"] == 0
+    assert metrics["deterministic_builtin_verified_success_total"] == 1
+    assert metrics["deterministic_hint_skipped_builtin_precedence_total"] == 1
     assert metrics["deterministic_last_selected_count"] == 1
     assert metrics["deterministic_last_fallback_used"] is False
-    assert metrics["deterministic_last_builtin_solver_succeeded"] is False
+    assert metrics["deterministic_last_builtin_solver_succeeded"] is True
     assert metrics["deterministic_selected_ratio"] == 1.0
-    assert metrics["deterministic_builtin_success_ratio"] == 0.0
+    assert metrics["deterministic_builtin_success_ratio"] == 1.0
     assert metrics["default_runtime_receipt_emission_changed"] is False
     assert metrics["runtime_authority_changed"] is False
 
@@ -307,15 +305,13 @@ def test_handle_query_without_runtime_receipt_sink_records_default_off_metrics()
     assert metrics["deterministic_route_attempt_total"] == 1
     assert metrics["deterministic_route_selected_total"] == 1
     assert metrics["deterministic_route_fallback_total"] == 0
-    # P0.1: the detect.fixture answer has no independent check, so it stays
-    # explicitly unverified and is never counted as a verified builtin success.
-    assert metrics["deterministic_builtin_verified_success_total"] == 0
-    assert metrics["deterministic_hint_skipped_builtin_precedence_total"] == 0
+    assert metrics["deterministic_builtin_verified_success_total"] == 1
+    assert metrics["deterministic_hint_skipped_builtin_precedence_total"] == 1
     assert metrics["deterministic_last_selected_count"] == 1
     assert metrics["deterministic_last_fallback_used"] is False
-    assert metrics["deterministic_last_builtin_solver_succeeded"] is False
+    assert metrics["deterministic_last_builtin_solver_succeeded"] is True
     assert metrics["deterministic_selected_ratio"] == 1.0
-    assert metrics["deterministic_builtin_success_ratio"] == 0.0
+    assert metrics["deterministic_builtin_success_ratio"] == 1.0
 
 
 def test_handle_query_records_fallback_route_without_selected_capability() -> None:

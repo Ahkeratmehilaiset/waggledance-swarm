@@ -469,7 +469,7 @@ def test_symbolic_model_with_inputs_stays_unverified(tmp_path, monkeypatch):
 # -- mission path: positive step only on a verified answer -----------------
 
 
-def _mission(tmp_path, monkeypatch, capability_id, description, results):
+def _mission_run(tmp_path, monkeypatch, capability_ids, description, results):
     from waggledance.core.autonomy.runtime import AutonomyRuntime
 
     monkeypatch.chdir(tmp_path)
@@ -477,8 +477,11 @@ def _mission(tmp_path, monkeypatch, capability_id, description, results):
                               enable_persistence=False)
     runtime.trust = MagicMock()
     runtime.replay = MagicMock()
-    steps = [MagicMock(capability_id=capability_id, completed=False)
-             for _ in results]
+    runtime.case_store = MagicMock()
+    if isinstance(capability_ids, str):
+        capability_ids = [capability_ids] * len(results)
+    steps = [MagicMock(capability_id=cid, completed=False)
+             for cid in capability_ids]
     plan = MagicMock(steps=steps, is_complete=False)
     runtime.planner = MagicMock()
     runtime.planner.create_plan.return_value = plan
@@ -488,6 +491,12 @@ def _mission(tmp_path, monkeypatch, capability_id, description, results):
         MagicMock(executed=executed, result=result) for executed, result in results
     ]
     runtime.execute_mission("act", description)
+    return runtime, steps
+
+
+def _mission(tmp_path, monkeypatch, capability_id, description, results):
+    runtime, steps = _mission_run(tmp_path, monkeypatch, capability_id,
+                                  description, results)
     trust = [c.kwargs["success"] for c in runtime.trust.record_observation.call_args_list]
     replay = [
         (c.kwargs.get("result"), (c.kwargs.get("payload") or {}).get("verification"))
@@ -567,6 +576,122 @@ def test_mission_non_solver_explicit_failure_is_not_success(tmp_path, monkeypatc
     assert trust == [False]
     assert steps[0].completed is False
     assert replay == [("ok", "rejected")]
+
+
+# -- mission case: persisted verification evidence and grade -----------------
+
+
+def _saved_mission_case(tmp_path, monkeypatch, capability_ids, description, results):
+    runtime, _steps = _mission_run(tmp_path, monkeypatch, capability_ids,
+                                   description, results)
+    saved = runtime.case_store.save_case.call_args.args[0]
+    assert saved == runtime.case_builder._cases[-1].to_dict()
+    return saved
+
+
+def _step_checks(saved):
+    return [(s["capability_id"], s["status"], s.get("independent_check"),
+             s.get("independent_expected"))
+            for s in saved["verifier_result"]["mission_steps"]]
+
+
+def test_mission_case_keeps_verified_evidence(tmp_path, monkeypatch):
+    saved = _saved_mission_case(
+        tmp_path, monkeypatch, "solve.math", "calculate (9-4)*2",
+        [(True, {"success": True, "value": "10", "error": None, "unit": None})])
+    vr = saved["verifier_result"]
+    assert vr["passed"] is True and vr["unverified"] is False
+    assert _step_checks(saved) == [("solve.math", "passed", "confirmed", "10")]
+    assert saved["quality_grade"] == "gold"
+
+
+def test_mission_case_keeps_verified_zero(tmp_path, monkeypatch):
+    saved = _saved_mission_case(
+        tmp_path, monkeypatch, "solve.math", "calculate 7 - 7",
+        [(True, {"success": True, "value": "0"})])
+    assert saved["verifier_result"]["passed"] is True
+    assert _step_checks(saved) == [("solve.math", "passed", "confirmed", "0")]
+    assert saved["quality_grade"] == "gold"
+
+
+def test_mission_case_multi_step_all_verified(tmp_path, monkeypatch):
+    saved = _saved_mission_case(
+        tmp_path, monkeypatch, "solve.math", "calculate (9-4)*2",
+        [(True, {"success": True, "value": "10"}),
+         (True, {"success": True, "value": 10})])
+    assert saved["verifier_result"]["passed"] is True
+    assert [c[1] for c in _step_checks(saved)] == ["passed", "passed"]
+    assert saved["quality_grade"] == "gold"
+
+
+def test_mission_case_wrong_answer_is_rejected(tmp_path, monkeypatch):
+    saved = _saved_mission_case(
+        tmp_path, monkeypatch, "solve.math", "calculate (9-4)*2",
+        [(True, {"success": True, "value": "11"})])
+    vr = saved["verifier_result"]
+    assert vr["passed"] is False and vr["unverified"] is False
+    assert vr["first_stop"] == "step rejected"
+    assert _step_checks(saved) == [("solve.math", "rejected", "contradicted", "10")]
+    assert saved["quality_grade"] == "bronze"
+
+
+def test_mission_case_partial_chain_is_rejected(tmp_path, monkeypatch):
+    saved = _saved_mission_case(
+        tmp_path, monkeypatch, "solve.math", "calculate (9-4)*2",
+        [(True, {"success": True, "value": "10"}),
+         (True, {"success": True, "value": "11"})])
+    vr = saved["verifier_result"]
+    assert vr["passed"] is False
+    assert [c[1] for c in _step_checks(saved)] == ["passed", "rejected"]
+    assert saved["quality_grade"] == "bronze"
+
+
+def test_mission_case_denied_step_is_not_run(tmp_path, monkeypatch):
+    saved = _saved_mission_case(
+        tmp_path, monkeypatch, "solve.math", "calculate (9-4)*2", [(False, None)])
+    vr = saved["verifier_result"]
+    assert vr["passed"] is False and vr["unverified"] is False
+    assert vr["first_stop"] == "step not run"
+    assert saved["quality_grade"] == "bronze"
+
+
+def test_mission_case_unverified_answer_is_not_promoted(tmp_path, monkeypatch):
+    saved = _saved_mission_case(
+        tmp_path, monkeypatch, "solve.math", "calculate sqrt(16)",
+        [(True, {"success": True, "value": "4"})])
+    vr = saved["verifier_result"]
+    assert vr["passed"] is False and vr["unverified"] is True
+    assert saved["quality_grade"] == "bronze"
+
+
+def test_mission_case_legacy_steps_are_not_verified(tmp_path, monkeypatch):
+    saved = _saved_mission_case(
+        tmp_path, monkeypatch, "sense.mqtt_ingest", "read sensors",
+        [(True, {"topic": "hive/1"})])
+    vr = saved["verifier_result"]
+    assert vr["passed"] is False and vr["unverified"] is True
+    assert _step_checks(saved) == [("sense.mqtt_ingest", "legacy", None, None)]
+    assert saved["quality_grade"] == "bronze"
+
+
+def test_mission_case_mixed_verified_and_legacy_is_not_verified(tmp_path, monkeypatch):
+    saved = _saved_mission_case(
+        tmp_path, monkeypatch, ["solve.math", "sense.mqtt_ingest"],
+        "calculate (9-4)*2",
+        [(True, {"success": True, "value": "10"}), (True, {"topic": "hive/1"})])
+    vr = saved["verifier_result"]
+    assert vr["passed"] is False and vr["unverified"] is True
+    assert [c[1] for c in _step_checks(saved)] == ["passed", "legacy"]
+    assert saved["quality_grade"] == "bronze"
+
+
+def test_mission_case_conflict_is_quarantined(tmp_path, monkeypatch):
+    saved = _saved_mission_case(
+        tmp_path, monkeypatch, "solve.math", "calculate (9-4)*2",
+        [(True, {"success": True, "value": "10", "conflict": True})])
+    vr = saved["verifier_result"]
+    assert vr["passed"] is False and vr["conflict"] is True
+    assert saved["quality_grade"] == "quarantine"
 
 
 # -- Dream helper: no promotion without verified answers --------------------
@@ -673,3 +798,155 @@ def test_non_solver_capability_skips_independent_check():
 
 def test_nan_is_never_a_math_answer():
     assert _check({"success": True, "value": math.nan}, ["success", "value"]).passed is False
+
+
+# -- the ten SOLVE/DETECT capabilities without an independent checker --------
+
+_UNCHECKED = [
+    "solve.constraints", "solve.pattern_match", "solve.neural_classifier",
+    "solve.thermal", "solve.stats", "solve.causal", "solve.bee_domain",
+    "detect.seasonal_rules", "detect.anomaly", "analyze.routing",
+]
+
+
+def _passing_result(capability_id):
+    from waggledance.core.capabilities.registry import CapabilityRegistry
+
+    cap = CapabilityRegistry().get(capability_id)
+    result = {"result": "computed"}
+    for key in cap.success_criteria:
+        result[key] = True
+    return result
+
+
+def test_the_ten_are_exactly_the_unchecked_solver_capabilities():
+    from waggledance.core.autonomy.runtime import (
+        INDEPENDENTLY_CHECKED_CAPABILITIES,
+        _is_solver_category,
+    )
+    from waggledance.core.capabilities.registry import CapabilityRegistry
+
+    registry = CapabilityRegistry()
+    solver_ids = {c.capability_id for c in registry.list_all() if _is_solver_category(c)}
+    assert solver_ids - INDEPENDENTLY_CHECKED_CAPABILITIES == set(_UNCHECKED)
+    assert {"solve.bee_domain", "analyze.routing"} <= set(_UNCHECKED)
+
+
+@pytest.mark.parametrize("capability_id", _UNCHECKED)
+def test_unchecked_capability_mission_completes_without_verified_evidence(
+    tmp_path, monkeypatch, capability_id,
+):
+    runtime, steps = _mission_run(tmp_path, monkeypatch, capability_id,
+                                  "assess the hive", [(True, _passing_result(capability_id))])
+    assert steps[0].completed is True
+    trust = [c.kwargs["success"] for c in runtime.trust.record_observation.call_args_list]
+    assert trust == [True]
+    replay = [(c.kwargs.get("payload") or {}).get("verification")
+              for c in runtime.replay.record_mission_event.call_args_list
+              if c.args[1].startswith("action.")]
+    assert replay == ["no_independent_check"]
+    saved = runtime.case_store.save_case.call_args.args[0]
+    vr = saved["verifier_result"]
+    assert vr["passed"] is False and vr["unverified"] is True
+    assert _step_checks(saved) == [(capability_id, "no_check", "not_available", None)]
+    assert saved["quality_grade"] == "bronze"
+
+
+@pytest.mark.parametrize("capability_id", _UNCHECKED)
+def test_unchecked_capability_explicit_failure_is_rejected(tmp_path, monkeypatch, capability_id):
+    result = _passing_result(capability_id)
+    result["success"] = False
+    runtime, steps = _mission_run(tmp_path, monkeypatch, capability_id,
+                                  "assess the hive", [(True, result)])
+    assert steps[0].completed is False
+    assert [c.kwargs["success"] for c in runtime.trust.record_observation.call_args_list] == [False]
+    assert runtime.case_store.save_case.call_args.args[0]["verifier_result"]["first_stop"] == "step rejected"
+
+
+@pytest.mark.parametrize("capability_id", _UNCHECKED)
+def test_unchecked_capability_missing_evidence_is_rejected(tmp_path, monkeypatch, capability_id):
+    runtime, steps = _mission_run(tmp_path, monkeypatch, capability_id,
+                                  "assess the hive", [(True, {"result": "computed"})])
+    assert steps[0].completed is False
+    assert [c.kwargs["success"] for c in runtime.trust.record_observation.call_args_list] == [False]
+
+
+@pytest.mark.parametrize("capability_id", _UNCHECKED)
+def test_unchecked_capability_invalid_value_and_conflict_are_rejected(
+    tmp_path, monkeypatch, capability_id,
+):
+    bad_value = dict(_passing_result(capability_id), value=float("nan"))
+    conflicted = dict(_passing_result(capability_id), conflict=True)
+    runtime, steps = _mission_run(tmp_path, monkeypatch, capability_id,
+                                  "assess the hive", [(True, bad_value)])
+    assert steps[0].completed is False
+    runtime, steps = _mission_run(tmp_path, monkeypatch, capability_id,
+                                  "assess the hive", [(True, conflicted)])
+    assert steps[0].completed is False
+    assert runtime.case_store.save_case.call_args.args[0]["quality_grade"] == "quarantine"
+
+
+@pytest.mark.parametrize("capability_id", _UNCHECKED)
+def test_unchecked_capability_never_promotes_a_dream_chain(tmp_path, monkeypatch, capability_id):
+    traj = _dream(tmp_path, monkeypatch, "assess the hive", [capability_id],
+                  [(True, _passing_result(capability_id))])
+    assert traj.verifier_result["outcome"] == "inconclusive"
+    assert traj.quality_grade is QualityGrade.BRONZE
+
+
+@pytest.mark.parametrize("capability_id", _UNCHECKED)
+def test_unchecked_capability_helper_marks_not_available(tmp_path, monkeypatch, capability_id):
+    from waggledance.core.autonomy.runtime import AutonomyRuntime
+
+    monkeypatch.chdir(tmp_path)
+    runtime = AutonomyRuntime(profile="TEST", enable_magma=False, enable_persistence=False)
+    cap = runtime.capability_registry.get(capability_id)
+    verdict = runtime._verify_capability_result(cap, "assess the hive",
+                                                _passing_result(capability_id))
+    assert verdict.passed is True and verdict.unverified is False
+    assert verdict.details["independent_check"] == "not_available"
+
+
+def test_mixed_math_and_unchecked_mission_is_not_verified(tmp_path, monkeypatch):
+    saved = _saved_mission_case(
+        tmp_path, monkeypatch, ["solve.math", "solve.thermal"], "calculate (9-4)*2",
+        [(True, {"success": True, "value": "10"}), (True, {"success": True})])
+    vr = saved["verifier_result"]
+    assert vr["passed"] is False and vr["unverified"] is True
+    assert [c[1] for c in _step_checks(saved)] == ["passed", "no_check"]
+
+
+def test_unchecked_capability_query_path_keeps_contract_without_confirmation(tmp_path, monkeypatch):
+    """Query path: established contract (pass, trust, confidence), never 'confirmed'."""
+    from types import SimpleNamespace
+
+    from waggledance.core.autonomy.runtime import AutonomyRuntime
+    from waggledance.core.capabilities.registry import CapabilityRegistry
+    from waggledance.core.domain.autonomy import CapabilityContract
+
+    monkeypatch.chdir(tmp_path)
+    registry = CapabilityRegistry(load_builtins=False)
+    cap = CapabilityContract(capability_id="solve.thermal",
+                             category=CapabilityCategory.SOLVE,
+                             success_criteria=["success"])
+    registry.register(cap)
+    runtime = AutonomyRuntime(capability_registry=registry, enable_persistence=False)
+    runtime.trust = MagicMock()
+    runtime.provenance = MagicMock()
+    route = SimpleNamespace(
+        selection=SimpleNamespace(selected=[cap], fallback_used=False),
+        quality_path="gold", autonomy_consult=None, autonomy_served=False,
+        solver_call_trace=[])
+    runtime.solver_router.route = lambda _i, _q, _c: route
+    runtime.action_bus.register_executor("solve.thermal",
+                                         lambda _a: {"success": True, "value": 21.5})
+    runtime.handle_query("thermal load")
+
+    verdict = runtime.verifier.recent_results()[-1]
+    assert verdict.passed is True
+    assert verdict.details["independent_check"] == "not_available"
+    case = runtime.case_builder._cases[-1]
+    assert case.verifier_result["independent_check"] == "not_available"
+    assert runtime.trust.record_observation.call_args.kwargs["success"] is True
+    source = runtime.provenance.record_provenance.call_args.kwargs["source_type"]
+    assert source == "inferred_by_solver"

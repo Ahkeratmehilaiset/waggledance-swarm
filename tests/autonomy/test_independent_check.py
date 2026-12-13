@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import builtins
+import math
 from fractions import Fraction
 
 import pytest
@@ -367,3 +368,90 @@ def test_check_solver_result_unsupported_cases():
         raise RuntimeError("registry down")
 
     assert ic.check_solver_result("solve.symbolic", "m", {"value": 1}, broken).status == ic.UNSUPPORTED
+
+
+# -- magnitude-only out-of-range answers (RCO2 note on cda43142) ------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [10 ** 61, -(10 ** 61), 2 ** 401, -(2 ** 401), 1e61, -1e61, 1e-61, -1e-61,
+     "10e60", "-10e60", "0.1e-60", "-0.1e-60", "1000000000000000000000000000000000000000e30"],
+)
+def test_well_formed_answer_outside_range_is_contradicted(value):
+    verdict = ic.check_math_query("2 + 2", value)
+    assert verdict.status == ic.CONTRADICTED, verdict
+    assert verdict.expected == "4"
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["1e61", "4e61", "-4e61", "1e-61", "4" + "0" * 70, "4." + "0" * 40,
+     "-4." + "0" * 40, "1" * 41, "9" * 65],
+)
+def test_lexical_cap_answers_stay_unverified(value):
+    assert ic.check_math_query("2 + 2", value).status == ic.UNSUPPORTED
+
+
+def test_lexical_cap_answers_are_never_parsed(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("Decimal built for a capped answer")
+
+    monkeypatch.setattr(ic, "Decimal", refuse)
+    for text in ("1e61", "4e61", "4." + "0" * 40, "4" + "0" * 70):
+        assert ic._classify(text)[2] is False
+
+
+def test_classify_answer_contract_unchanged():
+    assert ic.classify_answer(10 ** 61) == (ic.OUT_OF_BOUNDS, None)
+    assert ic.classify_answer(1e61) == (ic.OUT_OF_BOUNDS, None)
+    assert ic.classify_answer("10e60") == (ic.OUT_OF_BOUNDS, None)
+    assert ic.classify_answer("1e61") == (ic.OUT_OF_BOUNDS, None)
+    assert ic.classify_answer("4") == (ic.NUMBER, Fraction(4))
+    assert ic.classify_answer(True) == (ic.NOT_A_NUMBER, None)
+    assert ic.classify_answer(float("nan")) == (ic.NOT_A_NUMBER, None)
+
+
+def test_out_of_range_expected_value_stays_unverified():
+    # expected 1e61 is itself outside the answer range: nothing is rejected
+    assert ic.check_math_query("10**61", 10 ** 61).status == ic.UNSUPPORTED
+    assert ic.check_math_query("10**61", 1e61).status == ic.UNSUPPORTED
+    assert ic.check_math_query("10**61", "10e60").status == ic.UNSUPPORTED
+
+
+def test_float_noise_at_the_range_edges_stays_unverified():
+    below_edge = math.nextafter(1e-60, 0.0)
+    assert ic.check_math_query("1 / 10**60", below_edge).status == ic.UNSUPPORTED
+    assert ic.check_math_query("1 / 10**60", 1e-60).status == ic.CONFIRMED
+    above_edge = math.nextafter(1e60, math.inf)
+    assert ic.check_math_query("10**60", above_edge).status == ic.UNSUPPORTED
+    assert ic.check_math_query("10**60", 1e60).status == ic.CONFIRMED
+    # zero: a subnormal within 4 ulps is noise, a clearly nonzero value is not
+    assert ic.check_math_query("7 - 7", 5e-324).status == ic.UNSUPPORTED
+    assert ic.check_math_query("7 - 7", 1e-61).status == ic.CONTRADICTED
+    assert ic.check_math_query("7 - 7", 0.0).status == ic.CONFIRMED
+
+
+def test_bool_and_nonfinite_answers_still_contradicted():
+    for value in (True, False, float("nan"), float("inf"), "-Infinity"):
+        assert ic.check_math_query("2 + 2", value).status == ic.CONTRADICTED
+
+
+def test_out_of_range_answer_gets_negative_verifier_outcome():
+    from waggledance.core.reasoning.verifier import Verifier
+
+    verifier = Verifier()
+    for value, passed, unverified, first_stop in (
+        (10 ** 61, False, False, "wrong result"),
+        (1e61, False, False, "wrong result"),
+        ("10e60", False, False, "wrong result"),
+        ("1e61", False, True, "unverified"),
+        ("4", True, False, None),
+    ):
+        envelope = verifier.verify_simple({"success": True, "value": value},
+                                          ["success", "value"])
+        combined = verifier.apply_independent_check(
+            envelope, ic.check_math_query("2 + 2", value))
+        assert combined.passed is passed, value
+        assert combined.unverified is unverified, value
+        assert combined.details.get("first_stop") == first_stop, value

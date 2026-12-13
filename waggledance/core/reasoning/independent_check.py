@@ -30,6 +30,11 @@ where the solver's own float arithmetic could legitimately round either
 way, an answer equal to one of the two adjacent roundings stays
 unsupported (unverified) rather than being confirmed or rejected; any
 other answer is contradicted. There is no relative tolerance.
+
+Answers beyond the lexical caps (text length, digit count, exponent) are
+never parsed and stay unsupported. A well-formed answer whose magnitude
+alone is out of range is contradicted when the expected value is in
+range (it cannot be that value), unless it is float noise at the edge.
 """
 
 from __future__ import annotations
@@ -187,6 +192,53 @@ def _in_answer_range(value: Fraction) -> bool:
     return value == 0 or MIN_ANSWER_MAGNITUDE <= abs(value) <= MAX_ANSWER_MAGNITUDE
 
 
+def _classify(value: Any) -> Tuple[str, Optional[Fraction], bool]:
+    """``(kind, exact value, magnitude_only)`` of a solver answer.
+
+    ``magnitude_only`` is True when an ``out_of_bounds`` answer is a
+    well-formed number whose only problem is its magnitude (an int beyond
+    the bit or range limit, a float outside 1e-60..1e60, or text that
+    passed the length, digit and exponent caps but parsed outside that
+    range). Lexical cap failures are never parsed and are not
+    magnitude-only.
+    """
+    if isinstance(value, bool):
+        return NOT_A_NUMBER, None, False
+    if isinstance(value, int):
+        if value.bit_length() > MAX_RESULT_BITS:
+            return OUT_OF_BOUNDS, None, True
+        exact = Fraction(value)
+        if _in_answer_range(exact):
+            return NUMBER, exact, False
+        return OUT_OF_BOUNDS, None, True
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return NOT_A_NUMBER, None, False
+        if value != 0 and not (1e-60 <= abs(value) <= 1e60):
+            return OUT_OF_BOUNDS, None, True
+        return NUMBER, Fraction(value), False
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) > MAX_ANSWER_CHARS:
+            return OUT_OF_BOUNDS, None, False
+        match = _TEXT_ANSWER.fullmatch(text)
+        if match is None or not (match.group(2) or match.group(3)):
+            return NOT_A_NUMBER, None, False
+        digits = (match.group(2) or "") + (match.group(3) or "")
+        if len(digits.lstrip("0")) > MAX_ANSWER_DIGITS:
+            return OUT_OF_BOUNDS, None, False
+        if match.group(4) is not None and abs(int(match.group(4))) > MAX_ANSWER_EXPONENT:
+            return OUT_OF_BOUNDS, None, False
+        try:
+            exact = Fraction(Decimal(text))
+        except (InvalidOperation, ValueError):
+            return NOT_A_NUMBER, None, False
+        if _in_answer_range(exact):
+            return NUMBER, exact, False
+        return OUT_OF_BOUNDS, None, True
+    return NOT_A_NUMBER, None, False
+
+
 def classify_answer(value: Any) -> Tuple[str, Optional[Fraction]]:
     """``(kind, exact value)`` of a solver answer.
 
@@ -194,37 +246,8 @@ def classify_answer(value: Any) -> Tuple[str, Optional[Fraction]]:
     digit count and exponent of a text answer are checked on the text
     itself, before any ``Decimal`` or ``Fraction`` is built.
     """
-    if isinstance(value, bool):
-        return NOT_A_NUMBER, None
-    if isinstance(value, int):
-        if value.bit_length() > MAX_RESULT_BITS:
-            return OUT_OF_BOUNDS, None
-        exact = Fraction(value)
-        return (NUMBER, exact) if _in_answer_range(exact) else (OUT_OF_BOUNDS, None)
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            return NOT_A_NUMBER, None
-        if value != 0 and not (1e-60 <= abs(value) <= 1e60):
-            return OUT_OF_BOUNDS, None
-        return NUMBER, Fraction(value)
-    if isinstance(value, str):
-        text = value.strip()
-        if len(text) > MAX_ANSWER_CHARS:
-            return OUT_OF_BOUNDS, None
-        match = _TEXT_ANSWER.fullmatch(text)
-        if match is None or not (match.group(2) or match.group(3)):
-            return NOT_A_NUMBER, None
-        digits = (match.group(2) or "") + (match.group(3) or "")
-        if len(digits.lstrip("0")) > MAX_ANSWER_DIGITS:
-            return OUT_OF_BOUNDS, None
-        if match.group(4) is not None and abs(int(match.group(4))) > MAX_ANSWER_EXPONENT:
-            return OUT_OF_BOUNDS, None
-        try:
-            exact = Fraction(Decimal(text))
-        except (InvalidOperation, ValueError):
-            return NOT_A_NUMBER, None
-        return (NUMBER, exact) if _in_answer_range(exact) else (OUT_OF_BOUNDS, None)
-    return NOT_A_NUMBER, None
+    kind, exact, _magnitude_only = _classify(value)
+    return kind, exact
 
 
 def parse_answer(value: Any) -> Optional[Fraction]:
@@ -295,8 +318,15 @@ def _float_noise(expected: Fraction, value: float) -> bool:
 
 def _compare(expected: Fraction, value: Any, source: str) -> IndependentVerdict:
     canonical = _canonical(expected)
-    kind, answer = classify_answer(value)
+    kind, answer, magnitude_only = _classify(value)
     if kind == OUT_OF_BOUNDS:
+        if magnitude_only and _in_answer_range(expected):
+            # a well-formed number whose magnitude lies outside the range
+            # that contains the expected value cannot be its answer, unless
+            # it is float noise at the range edge
+            if isinstance(value, float) and _float_noise(expected, value):
+                return IndependentVerdict(UNSUPPORTED, f"{source}: float rounding uncertain", canonical)
+            return IndependentVerdict(CONTRADICTED, f"{source}: answer magnitude outside range", canonical)
         return IndependentVerdict(UNSUPPORTED, f"{source}: answer outside bounds", canonical)
     if kind == NOT_A_NUMBER or answer is None:
         return IndependentVerdict(CONTRADICTED, f"{source}: answer is not a number", canonical)

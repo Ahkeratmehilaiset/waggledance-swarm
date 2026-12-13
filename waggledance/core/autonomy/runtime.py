@@ -906,23 +906,9 @@ class AutonomyRuntime:
         # 6. Verification (if executed)
         verifier_result = None
         if action_result.executed:
-            verifier_result = self.verifier.verify_simple(
-                action_result.result or {},
-                expected_fields=primary_cap.success_criteria,
+            verifier_result = self._verify_capability_result(
+                primary_cap, query, action_result.result,
             )
-            # P0.1: a solver answer that passed its own checks is verified
-            # only by an independent check against trusted input; anything
-            # uncheckable stays explicitly unverified.
-            if verifier_result.passed and _is_solver_category(primary_cap):
-                verifier_result = self.verifier.apply_independent_check(
-                    verifier_result,
-                    check_solver_result(
-                        primary_cap.capability_id,
-                        query,
-                        action_result.result or {},
-                        model_lookup=self._symbolic_model_lookup(),
-                    ),
-                )
             # MAGMA: record verification outcome
             if self.audit and verifier_result and AuditEntry is not None:
                 if verifier_result.passed:
@@ -1252,13 +1238,14 @@ class AutonomyRuntime:
                 self._magma_safe("audit.step", self.audit.record_action_event,
                     action.action_id, action_status,
                     capability_id=step.capability_id)
-            # A step counts as succeeded only when it executed and its
-            # result passed the capability's own field checks; execution
-            # alone is not success.
-            step_ok = bool(result.executed) and self.verifier.verify_simple(
-                result.result or {}, expected_fields=cap.success_criteria,
-            ).passed
-            if self.trust:
+            # Execution is not success. A solver (SOLVE/DETECT) step succeeds
+            # only when its answer is independently verified against the
+            # step's input; an uncheckable answer is unverified (no trust
+            # record, no completion). Other capabilities keep the legacy
+            # contract (execution), unless the result reports failure itself.
+            step_status = self._mission_step_status(cap, description, result)
+            step_ok = step_status in ("passed", "legacy")
+            if self.trust and step_status != "unverified":
                 self._magma_safe("trust.step", self.trust.record_observation,
                     "capability", step.capability_id,
                     success=step_ok,
@@ -1266,7 +1253,8 @@ class AutonomyRuntime:
             if self.replay:
                 self._magma_safe("replay.step", self.replay.record_mission_event,
                     goal.goal_id, f"action.{action_status}",
-                    payload={"capability_id": step.capability_id},
+                    payload={"capability_id": step.capability_id,
+                             "verification": step_status},
                     step_order=step_idx + 1,
                     capability_id=step.capability_id,
                     action_id=action.action_id,
@@ -1566,10 +1554,17 @@ class AutonomyRuntime:
             if not query:
                 continue
 
+            # Each step of the chain is "passed", "rejected", "unverified" or
+            # "skipped"; only passed steps score. A chain counts as a success
+            # (and may be promoted) only when every step passed, so a
+            # rejected, unverified or skipped step can never be averaged
+            # away.
             alt_scores: List[float] = []
+            alt_status: List[str] = []
             for cap_id in alt_chain:
                 cap = self.capability_registry.get(cap_id)
                 if cap is None:
+                    alt_status.append("skipped")
                     continue
                 action = Action(
                     capability_id=cap_id,
@@ -1582,26 +1577,38 @@ class AutonomyRuntime:
                         context={"synthetic": True, "trajectory_origin": "simulated"},
                     )
                     if action_result.executed:
-                        v_result = self.verifier.verify_simple(
-                            action_result.result or {},
-                            expected_fields=cap.success_criteria,
+                        v_result = self._verify_capability_result(
+                            cap, query, action_result.result,
                         )
-                        alt_scores.append(v_result.confidence if v_result else 0.0)
+                        if v_result.passed:
+                            alt_status.append("passed")
+                            alt_scores.append(v_result.confidence)
+                        else:
+                            alt_status.append(
+                                "unverified" if v_result.unverified else "rejected"
+                            )
+                            alt_scores.append(0.0)
+                    else:
+                        alt_status.append("skipped")
                 except Exception as exc:
+                    alt_status.append("skipped")
                     log.debug("Dream eval failed for %s: %s", cap_id, exc)
 
             # Re-score the trajectory based on real execution
             if alt_scores:
-                avg_score = sum(alt_scores) / len(alt_scores)
-                if avg_score >= 0.3:
+                avg_score = sum(alt_scores) / len(alt_status)
+                traj.verifier_result["real_eval_score"] = round(avg_score, 3)
+                if all(s == "passed" for s in alt_status) and avg_score >= 0.3:
                     traj.verifier_result["outcome"] = "success"
-                    traj.verifier_result["real_eval_score"] = round(avg_score, 3)
-                    # Upgrade quality grade if real eval succeeded
-                    if avg_score >= 0.6:
+                    # Upgrade quality grade if real eval succeeded; never
+                    # over a quarantined or better trajectory.
+                    if (avg_score >= 0.6
+                            and traj.quality_grade == QualityGrade.BRONZE):
                         traj.quality_grade = QualityGrade.SILVER
-                else:
+                elif "rejected" in alt_status:
                     traj.verifier_result["outcome"] = "failure"
-                    traj.verifier_result["real_eval_score"] = round(avg_score, 3)
+                else:
+                    traj.verifier_result["outcome"] = "inconclusive"
 
         # Recompute insight score after real evaluation
         from waggledance.core.learning.dream_mode import compute_insight_score
@@ -1613,6 +1620,43 @@ class AutonomyRuntime:
         return dream_session
 
     # ── Independent verification inputs (P0.1) ─────────────
+
+    def _verify_capability_result(self, cap, query: str, result: Any):
+        """Field checks plus, for solver capabilities, the independent check.
+
+        ``query`` is the input the capability was asked (trusted input);
+        the expected answer never comes from ``result``. Returns a
+        ``VerifierResult`` that is passed, rejected, or explicitly
+        unverified.
+        """
+        raw = result if isinstance(result, dict) else {}
+        verdict = self.verifier.verify_simple(
+            raw, expected_fields=cap.success_criteria,
+        )
+        if verdict.passed and _is_solver_category(cap):
+            verdict = self.verifier.apply_independent_check(
+                verdict,
+                check_solver_result(
+                    cap.capability_id, query, raw,
+                    model_lookup=self._symbolic_model_lookup(),
+                ),
+            )
+        return verdict
+
+    def _mission_step_status(self, cap, step_input: str, result: Any) -> str:
+        """``not_run``, ``passed``, ``rejected``, ``unverified`` or ``legacy``."""
+        if not result.executed:
+            return "not_run"
+        if _is_solver_category(cap):
+            verdict = self._verify_capability_result(cap, step_input, result.result)
+            if verdict.passed:
+                return "passed"
+            return "unverified" if verdict.unverified else "rejected"
+        raw = result.result if isinstance(result.result, dict) else {}
+        status = raw.get("success")
+        if status is not None and status is not True:
+            return "rejected"
+        return "legacy"
 
     def _adapter_can_handle(self, capability_id: str, query: str) -> bool:
         """Whether the capability's adapter can evaluate this query at all.

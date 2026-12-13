@@ -39,7 +39,9 @@ class VerifierResult:
     conflict: bool = False
     hallucination: bool = False
     # True when the result passed its own checks but no independent check
-    # could confirm the answer: not passed, not rejected, never promoted.
+    # could confirm the answer. It is not passed and never promoted; it is
+    # recorded as unverified rather than failed (no trust, ledger or
+    # confidence move), and graded like a rejection (BRONZE).
     unverified: bool = False
     details: Dict[str, Any] = field(default_factory=dict)
     verified_at: float = field(default_factory=time.time)

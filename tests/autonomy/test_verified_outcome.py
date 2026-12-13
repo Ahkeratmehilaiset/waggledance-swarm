@@ -466,53 +466,199 @@ def test_symbolic_model_with_inputs_stays_unverified(tmp_path, monkeypatch):
     assert case.quality_grade is QualityGrade.BRONZE
 
 
-# -- mission path: execution alone is not success --------------------------
+# -- mission path: positive step only on a verified answer -----------------
 
 
-def test_mission_step_with_failed_result_is_not_trusted_success(tmp_path, monkeypatch):
+def _mission(tmp_path, monkeypatch, capability_id, description, results):
     from waggledance.core.autonomy.runtime import AutonomyRuntime
 
     monkeypatch.chdir(tmp_path)
     runtime = AutonomyRuntime(profile="TEST", enable_magma=False,
                               enable_persistence=False)
     runtime.trust = MagicMock()
-    step = MagicMock(capability_id="solve.math", completed=False)
-    plan = MagicMock(steps=[step], is_complete=False)
+    runtime.replay = MagicMock()
+    steps = [MagicMock(capability_id=capability_id, completed=False)
+             for _ in results]
+    plan = MagicMock(steps=steps, is_complete=False)
     runtime.planner = MagicMock()
     runtime.planner.create_plan.return_value = plan
     runtime.planner.estimate_quality_path.return_value = "bronze"
     runtime.action_bus = MagicMock()
-    runtime.action_bus.submit.return_value = MagicMock(
-        executed=True, result={"success": False, "error": "Could not evaluate"})
+    runtime.action_bus.submit.side_effect = [
+        MagicMock(executed=executed, result=result) for executed, result in results
+    ]
+    runtime.execute_mission("act", description)
+    trust = [c.kwargs["success"] for c in runtime.trust.record_observation.call_args_list]
+    replay = [
+        (c.kwargs.get("result"), (c.kwargs.get("payload") or {}).get("verification"))
+        for c in runtime.replay.record_mission_event.call_args_list
+        if c.args[1].startswith("action.")
+    ]
+    return steps, trust, replay
 
-    runtime.execute_mission("act", "calculate 2 +")
 
-    calls = runtime.trust.record_observation.call_args_list
-    assert calls and calls[-1].kwargs["success"] is False
-    assert step.completed is False
+def test_mission_solver_wrong_value_is_not_a_step_success(tmp_path, monkeypatch):
+    """RCO2 B2: success=True with value 11 for (9-4)*2 must not count."""
+    steps, trust, replay = _mission(
+        tmp_path, monkeypatch, "solve.math", "calculate (9-4)*2",
+        [(True, {"success": True, "value": "11"})])
+    assert trust == [False]
+    assert steps[0].completed is False
+    assert replay == [("ok", "rejected")]
 
 
-def test_mission_step_with_passing_result_is_trusted_success(tmp_path, monkeypatch):
+def test_mission_solver_failed_result_is_not_a_step_success(tmp_path, monkeypatch):
+    steps, trust, replay = _mission(
+        tmp_path, monkeypatch, "solve.math", "calculate 2 +",
+        [(True, {"success": False, "error": "Could not evaluate"})])
+    assert trust == [False]
+    assert steps[0].completed is False
+    assert replay == [("ok", "rejected")]
+
+
+def test_mission_solver_verified_answer_is_a_step_success(tmp_path, monkeypatch):
+    steps, trust, replay = _mission(
+        tmp_path, monkeypatch, "solve.math", "calculate 2 + 2",
+        [(True, {"success": True, "value": "4"})])
+    assert trust == [True]
+    assert steps[0].completed is True
+    assert replay == [("ok", "passed")]
+
+
+def test_mission_solver_genuine_zero_is_a_step_success(tmp_path, monkeypatch):
+    steps, trust, replay = _mission(
+        tmp_path, monkeypatch, "solve.math", "calculate 7 - 7",
+        [(True, {"success": True, "value": "0"})])
+    assert trust == [True]
+    assert steps[0].completed is True
+
+
+def test_mission_solver_uncheckable_answer_is_unverified(tmp_path, monkeypatch):
+    steps, trust, replay = _mission(
+        tmp_path, monkeypatch, "solve.math", "calculate sqrt(16)",
+        [(True, {"success": True, "value": "4"})])
+    assert trust == []
+    assert steps[0].completed is False
+    assert replay == [("ok", "unverified")]
+
+
+def test_mission_not_executed_step(tmp_path, monkeypatch):
+    steps, trust, replay = _mission(
+        tmp_path, monkeypatch, "solve.math", "calculate 2 + 2", [(False, None)])
+    assert trust == [False]
+    assert steps[0].completed is False
+    assert replay == [("failed", "not_run")]
+
+
+def test_mission_non_solver_keeps_legacy_contract(tmp_path, monkeypatch):
+    """RCO1 N1: a non-solver step that omits its criteria keys still completes."""
+    steps, trust, replay = _mission(
+        tmp_path, monkeypatch, "sense.mqtt_ingest", "read sensors",
+        [(True, {"topic": "hive/1"}), (True, {})])
+    assert trust == [True, True]
+    assert [s.completed for s in steps] == [True, True]
+    assert replay == [("ok", "legacy"), ("ok", "legacy")]
+
+
+def test_mission_non_solver_explicit_failure_is_not_success(tmp_path, monkeypatch):
+    steps, trust, replay = _mission(
+        tmp_path, monkeypatch, "retrieve.hot_cache", "look up",
+        [(True, {"success": False})])
+    assert trust == [False]
+    assert steps[0].completed is False
+    assert replay == [("ok", "rejected")]
+
+
+# -- Dream helper: no promotion without verified answers --------------------
+
+
+def _dream(tmp_path, monkeypatch, query, chain, results, grade=None):
+    from types import SimpleNamespace
+
     from waggledance.core.autonomy.runtime import AutonomyRuntime
+    from waggledance.core.learning import dream_mode
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(dream_mode, "compute_insight_score", lambda session: 0.0)
     runtime = AutonomyRuntime(profile="TEST", enable_magma=False,
                               enable_persistence=False)
-    runtime.trust = MagicMock()
-    step = MagicMock(capability_id="solve.math", completed=False)
-    plan = MagicMock(steps=[step], is_complete=True)
-    runtime.planner = MagicMock()
-    runtime.planner.create_plan.return_value = plan
-    runtime.planner.estimate_quality_path.return_value = "bronze"
     runtime.action_bus = MagicMock()
-    runtime.action_bus.submit.return_value = MagicMock(
-        executed=True, result={"success": True, "value": "4"})
+    runtime.action_bus.submit.side_effect = [
+        MagicMock(executed=executed, result=result) for executed, result in results
+    ]
+    traj = SimpleNamespace(
+        goal=SimpleNamespace(description=query),
+        counterfactual_alternatives=list(chain),
+        verifier_result={},
+        quality_grade=grade or QualityGrade.BRONZE,
+    )
+    session = SimpleNamespace(simulated_trajectories=[traj], insight_score=0.0,
+                              insights_found=0)
+    runtime._evaluate_dream_alternatives(session)
+    return traj
 
-    runtime.execute_mission("act", "calculate 2 + 2")
 
-    calls = runtime.trust.record_observation.call_args_list
-    assert calls and calls[-1].kwargs["success"] is True
-    assert step.completed is True
+def test_dream_contradicted_answer_is_not_promoted(tmp_path, monkeypatch):
+    """RCO2 B1: success=True with a wrong value must not reach SILVER."""
+    traj = _dream(tmp_path, monkeypatch, "calculate (9-4)*2", ["solve.math"],
+                  [(True, {"success": True, "value": "11"})])
+    assert traj.verifier_result["outcome"] == "failure"
+    assert traj.quality_grade is QualityGrade.BRONZE
+
+
+def test_dream_failed_chain_does_not_reach_the_success_line(tmp_path, monkeypatch):
+    """RCO2 B1: a failed check's 0.3 confidence no longer counts as success."""
+    traj = _dream(tmp_path, monkeypatch, "calculate 2 +", ["solve.math"],
+                  [(True, {"success": False, "value": 0})])
+    assert traj.verifier_result["outcome"] == "failure"
+    assert traj.verifier_result["real_eval_score"] == 0.0
+    assert traj.quality_grade is QualityGrade.BRONZE
+
+
+def test_dream_verified_chain_is_promoted(tmp_path, monkeypatch):
+    traj = _dream(tmp_path, monkeypatch, "calculate (9-4)*2", ["solve.math"],
+                  [(True, {"success": True, "value": "10"})])
+    assert traj.verifier_result["outcome"] == "success"
+    assert traj.quality_grade is QualityGrade.SILVER
+
+
+def test_dream_genuine_zero_is_promoted(tmp_path, monkeypatch):
+    traj = _dream(tmp_path, monkeypatch, "calculate 7 - 7", ["solve.math"],
+                  [(True, {"success": True, "value": "0"})])
+    assert traj.verifier_result["outcome"] == "success"
+    assert traj.quality_grade is QualityGrade.SILVER
+
+
+def test_dream_unverified_answer_is_inconclusive(tmp_path, monkeypatch):
+    traj = _dream(tmp_path, monkeypatch, "calculate sqrt(16)", ["solve.math"],
+                  [(True, {"success": True, "value": "4"})])
+    assert traj.verifier_result["outcome"] == "inconclusive"
+    assert traj.quality_grade is QualityGrade.BRONZE
+
+
+def test_dream_partially_failed_chain_is_not_promoted_by_average(tmp_path, monkeypatch):
+    traj = _dream(tmp_path, monkeypatch, "calculate (9-4)*2",
+                  ["solve.math", "solve.math", "solve.math"],
+                  [(True, {"success": True, "value": "10"}),
+                   (True, {"success": True, "value": "10"}),
+                   (True, {"success": True, "value": "11"})])
+    assert traj.verifier_result["outcome"] == "failure"
+    assert traj.quality_grade is QualityGrade.BRONZE
+
+
+def test_dream_skipped_step_blocks_promotion(tmp_path, monkeypatch):
+    traj = _dream(tmp_path, monkeypatch, "calculate (9-4)*2",
+                  ["no.such.capability", "solve.math"],
+                  [(True, {"success": True, "value": "10"})])
+    assert traj.verifier_result["outcome"] == "inconclusive"
+    assert traj.quality_grade is QualityGrade.BRONZE
+
+
+def test_dream_never_overrides_quarantine(tmp_path, monkeypatch):
+    traj = _dream(tmp_path, monkeypatch, "calculate (9-4)*2", ["solve.math"],
+                  [(True, {"success": True, "value": "10"})],
+                  grade=QualityGrade.QUARANTINE)
+    assert traj.quality_grade is QualityGrade.QUARANTINE
 
 
 def test_non_solver_capability_skips_independent_check():

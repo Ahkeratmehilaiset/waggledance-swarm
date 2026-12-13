@@ -289,6 +289,52 @@ def test_finite_motive_valence_is_kept():
     assert _restore({"description": "d", "motive_valence": -1}).motive_valence == -1.0
 
 
+@pytest.mark.parametrize("value", [10**309, -(10**309)], ids=["plus", "minus"])
+def test_oversized_integer_motive_valence_restores_default(value, caplog):
+    with caplog.at_level("WARNING", logger="waggledance.domain.autonomy"):
+        goal = _restore({"description": "d", "motive_valence": value})
+    assert goal.motive_valence == 0.0
+    assert goal.description == "d"
+    messages = " ".join(r.getMessage() for r in caplog.records)
+    assert "motive_valence is int" in messages
+    assert str(value)[:20] not in messages
+
+
+@pytest.mark.parametrize("value,expected", [
+    (10**308, 1e308), (-(10**308), -1e308), (1.7976931348623157e308, 1.7976931348623157e308),
+    (0, 0.0),
+], ids=["int-max-plus", "int-max-minus", "float-max", "zero"])
+def test_large_finite_motive_valence_is_kept(value, expected):
+    restored = _restore({"description": "d", "motive_valence": value}).motive_valence
+    assert isinstance(restored, float)
+    assert restored == expected
+
+
+def test_oversized_valence_row_reloads_through_case_store(tmp_path):
+    from waggledance.adapters.persistence.sqlite_case_store import SQLiteCaseStore
+
+    db = tmp_path / "case_store.db"
+    store = SQLiteCaseStore(db_path=str(db))
+    for valence in (10**309, -(10**309), 0.5):
+        case = CaseTrajectory(goal=Goal(type=GoalType.DIAGNOSE, description="d"),
+                              selected_capabilities=[_SOLVER],
+                              verifier_result={"passed": True})
+        case.grade()
+        stored = case.to_dict()
+        stored["goal"]["motive_valence"] = valence
+        store.save_case(stored, intent="math")
+    if hasattr(store, "close"):
+        store.close()
+    reopened = SQLiteCaseStore(db_path=str(db))
+    try:
+        rows = reopened.fetch_pending(limit=10)
+    finally:
+        if hasattr(reopened, "close"):
+            reopened.close()
+    restored = [CaseTrajectory.from_stored_dict(row) for row in rows]
+    assert sorted(c.goal.motive_valence for c in restored) == [0.0, 0.0, 0.5]
+
+
 def _stored_case(grade_flag, description, cap=_SOLVER):
     verifier = {"passed": True}
     if grade_flag == "quarantine":

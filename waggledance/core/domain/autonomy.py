@@ -230,9 +230,15 @@ class Goal:
 
         def _valence() -> float:
             value = d.get("motive_valence", 0.0)
-            if (isinstance(value, (int, float)) and not isinstance(value, bool)
-                    and math.isfinite(value)):
-                return float(value)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                try:
+                    # A JSON integer beyond the float range (10**309)
+                    # overflows here; treat it like any non-finite value.
+                    number = float(value)
+                except OverflowError:
+                    number = math.inf
+                if math.isfinite(number):
+                    return number
             _invalid("motive_valence", value)
             return 0.0
 

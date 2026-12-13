@@ -27,8 +27,9 @@ non-integral value) its correct rounding to six significant digits, the
 format MathSolver prints; a float answer also confirms when it is the
 correctly rounded double of the exact value. Near a rounding boundary,
 where the solver's own float arithmetic could legitimately round either
-way, an answer that is not exact stays unsupported (unverified) rather
-than being confirmed or rejected. There is no relative tolerance.
+way, an answer equal to one of the two adjacent roundings stays
+unsupported (unverified) rather than being confirmed or rejected; any
+other answer is contradicted. There is no relative tolerance.
 """
 
 from __future__ import annotations
@@ -250,12 +251,23 @@ def round_significant(value: Fraction, digits: int = SIGNIFICANT_DIGITS) -> Frac
     return Fraction(round(value * scale)) / scale
 
 
-def _near_rounding_boundary(expected: Fraction) -> bool:
+def _boundary_roundings(expected: Fraction) -> frozenset:
+    """The two adjacent six-digit roundings when ``expected`` is near a boundary.
+
+    Near a rounding boundary the solver's float arithmetic may legitimately
+    land on either side, so exactly these two values are plausible; an
+    empty set means ``expected`` is not near a boundary. Computed exactly
+    (sign, exponent and decade crossings included, e.g. 9.999995 gives
+    9.99999 and 10).
+    """
     if expected == 0:
-        return False
+        return frozenset()
     delta = abs(expected) * BOUNDARY_BAND
-    return (round_significant(expected - delta)
-            != round_significant(expected + delta))
+    low = round_significant(expected - delta)
+    high = round_significant(expected + delta)
+    if low == high:
+        return frozenset()
+    return frozenset({low, high})
 
 
 def _canonical(value: Fraction) -> str:
@@ -296,7 +308,9 @@ def _compare(expected: Fraction, value: Any, source: str) -> IndependentVerdict:
         return IndependentVerdict(UNSUPPORTED, f"{source}: float rounding uncertain", canonical)
     if not _in_answer_range(expected):
         return IndependentVerdict(UNSUPPORTED, f"{source}: expected value outside bounds", canonical)
-    if expected.denominator != 1 and _near_rounding_boundary(expected):
+    if expected.denominator != 1 and answer in _boundary_roundings(expected):
+        # one of the two plausible roundings near a boundary: either could be
+        # the solver's correct output, so neither confirmed nor rejected
         return IndependentVerdict(UNSUPPORTED, f"{source}: answer near a rounding boundary", canonical)
     if answers_match(expected, answer) and not isinstance(value, float):
         return IndependentVerdict(CONFIRMED, f"{source}: six-digit rounding", canonical)

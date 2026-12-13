@@ -146,16 +146,73 @@ def test_round_significant_exact(value, digits, expected):
         ("7 - 7", "1e-7", ic.CONTRADICTED, "0"),
         ("1.0000005 * 1", "1", ic.CONFIRMED, "1"),
         ("1.0000005 * 1", "1.00001", ic.CONTRADICTED, "1"),
-        # exact value 1.000005 is a six-digit rounding tie: only exact confirms
+        # exact value 1.000005 is a six-digit rounding tie: only exact
+        # confirms, the two adjacent roundings stay unverified, anything
+        # else is contradicted
         ("1.000005 * 1", "1.000005", ic.CONFIRMED, "1"),
         ("1.000005 * 1", "1", ic.UNSUPPORTED, "1"),
+        ("1.000005 * 1", "1.00000", ic.UNSUPPORTED, "1"),
         ("1.000005 * 1", "1.00001", ic.UNSUPPORTED, "1"),
+        ("1.000005 * 1", 1, ic.UNSUPPORTED, "1"),
+        ("1.000005 * 1", "999", ic.CONTRADICTED, "1"),
+        ("1.000005 * 1", 999, ic.CONTRADICTED, "1"),
+        ("1.000005 * 1", "1.00002", ic.CONTRADICTED, "1"),
+        ("1.000005 * 1", "0.99999", ic.CONTRADICTED, "1"),
+        ("1.000005 * 1", "-1", ic.CONTRADICTED, "1"),
+        # negative tie
+        ("-1.000005 * 1", "-1", ic.UNSUPPORTED, "-1"),
+        ("-1.000005 * 1", "-1.00001", ic.UNSUPPORTED, "-1"),
+        ("-1.000005 * 1", "999", ic.CONTRADICTED, "-1"),
+        ("-1.000005 * 1", "1", ic.CONTRADICTED, "-1"),
+        # decade crossing: 9.999995 lies between 9.99999 and 10.0000
+        ("9.999995 * 1", "10", ic.UNSUPPORTED, "10"),
+        ("9.999995 * 1", "9.99999", ic.UNSUPPORTED, "10"),
+        ("9.999995 * 1", "9.999995", ic.CONFIRMED, "10"),
+        ("9.999995 * 1", "0", ic.CONTRADICTED, "10"),
+        ("9.999995 * 1", "10.0001", ic.CONTRADICTED, "10"),
+        ("9.999995 * 1", "9.99998", ic.CONTRADICTED, "10"),
+        # small exponent: tie at 1.000005e-7
+        ("0.0000001000005 * 1", "1e-7", ic.UNSUPPORTED, "1e-07"),
+        ("0.0000001000005 * 1", "1.00001e-7", ic.UNSUPPORTED, "1e-07"),
+        ("0.0000001000005 * 1", "1e-6", ic.CONTRADICTED, "1e-07"),
     ],
 )
 def test_precision_cases(query, value, status, expected):
     verdict = ic.check_math_query(query, value)
     assert verdict.status == status, verdict
     assert verdict.expected == expected
+
+
+@pytest.mark.parametrize(
+    "expected, roundings",
+    [
+        (Fraction(1000005, 1000000), {Fraction(1), Fraction(100001, 100000)}),
+        (Fraction(-1000005, 1000000), {Fraction(-1), Fraction(-100001, 100000)}),
+        (Fraction(9999995, 1000000), {Fraction(999999, 100000), Fraction(10)}),
+        (Fraction(2, 3), set()),
+        (Fraction(0), set()),
+    ],
+)
+def test_boundary_roundings_are_the_two_adjacent_values(expected, roundings):
+    assert ic._boundary_roundings(expected) == roundings
+
+
+def test_wrong_answer_near_a_boundary_is_rejected_by_the_verifier():
+    from waggledance.core.reasoning.verifier import Verifier
+
+    verifier = Verifier()
+    for value, passed, unverified, first_stop in (
+        ("999", False, False, "wrong result"),
+        ("1", False, True, "unverified"),
+        ("1.000005", True, False, None),
+    ):
+        envelope = verifier.verify_simple({"success": True, "value": value},
+                                          ["success", "value"])
+        combined = verifier.apply_independent_check(
+            envelope, ic.check_math_query("1.000005 * 1", value))
+        assert combined.passed is passed
+        assert combined.unverified is unverified
+        assert combined.details.get("first_stop") == first_stop
 
 
 def test_float_answers_exact_double_noise_and_wrong():

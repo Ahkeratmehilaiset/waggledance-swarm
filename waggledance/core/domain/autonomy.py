@@ -174,7 +174,8 @@ class Goal:
     def from_stored_dict(cls, d: Optional[Dict[str, Any]]) -> Optional["Goal"]:
         """Rebuild a Goal from ``to_dict`` output; ``None`` for no goal.
 
-        Unknown enum values fall back to the defaults (with a warning) and
+        Unknown enum values fall back to the defaults (with a warning that
+        names the field and the stored type, never the value) and
         unparsable timestamps to "now", so an old or partial record still
         loads. The commitment flags fail closed: only a stored JSON ``true``
         restores ``carry_forward`` or ``promise_to_user``; ``"false"``,
@@ -191,13 +192,15 @@ class Goal:
             return None
         log = logging.getLogger("waggledance.domain.autonomy")
 
-        def _enum(enum_cls, value, default):
+        def _enum(name, enum_cls, default):
+            value = d.get(name)
             try:
                 return enum_cls(value)
-            except ValueError:
+            except (ValueError, TypeError):
+                # name the field and the stored type, never the stored value
                 log.warning(
-                    "Goal.from_stored_dict: unknown %s %r, using %s",
-                    enum_cls.__name__, value, default.value,
+                    "Goal.from_stored_dict: unknown %s in %s (stored %s), using %s",
+                    enum_cls.__name__, name, type(value).__name__, default.value,
                 )
                 return default
 
@@ -252,10 +255,10 @@ class Goal:
 
         goal = cls(
             goal_id=_text("goal_id") or _uuid(),
-            type=_enum(GoalType, d.get("type"), GoalType.OBSERVE),
+            type=_enum("type", GoalType, GoalType.OBSERVE),
             description=_text("description"),
             priority=_priority(),
-            status=_enum(GoalStatus, d.get("status"), GoalStatus.PROPOSED),
+            status=_enum("status", GoalStatus, GoalStatus.PROPOSED),
             source=_text("source"),
             profile=_text("profile"),
             parent_goal_id=_optional_text("parent_goal_id"),

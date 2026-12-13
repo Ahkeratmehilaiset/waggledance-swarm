@@ -401,3 +401,76 @@ def test_malformed_descriptions_complete_a_night_cycle(tmp_path):
     assert result.anti_patterns_learned == 1
     assert result.report is not None
     assert all(isinstance(p.description, str) for p in memory.get_procedures(include_anti=True))
+
+
+# -- unknown enum values are logged without the stored value -----------------
+
+_ENUM_MARKER = "enum-marker-4b7e"
+_UNKNOWN_ENUM = [
+    _ENUM_MARKER,
+    [_ENUM_MARKER],
+    {_ENUM_MARKER: 1},
+    {"nested": [{"deep": _ENUM_MARKER}]},
+    [{"k": [_ENUM_MARKER]}],
+    7,
+    1.5,
+    True,
+]
+_ENUM_FIELDS = [("type", GoalType, "observe"), ("status", GoalStatus, "proposed")]
+
+
+def _assert_safe_records(records):
+    for record in records:
+        assert _ENUM_MARKER not in record.getMessage()
+        assert _ENUM_MARKER not in repr(record.args)
+        assert _ENUM_MARKER not in str(record.msg)
+
+
+@pytest.mark.parametrize("field,enum_cls,default", _ENUM_FIELDS, ids=["type", "status"])
+@pytest.mark.parametrize("value", _UNKNOWN_ENUM,
+                         ids=["str", "list", "dict", "nested-dict", "nested-list",
+                              "int", "float", "bool"])
+def test_unknown_enum_warning_never_contains_the_stored_value(field, enum_cls, default,
+                                                                value, caplog):
+    with caplog.at_level("WARNING", logger="waggledance.domain.autonomy"):
+        goal = _restore({"description": "d", field: value})
+    assert getattr(goal, field) is enum_cls(default)
+    assert goal.description == "d"
+    records = [r for r in caplog.records if enum_cls.__name__ in r.getMessage()]
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert f"unknown {enum_cls.__name__}" in message
+    assert field in message
+    assert type(value).__name__ in message
+    assert default in message
+    _assert_safe_records(caplog.records)
+
+
+@pytest.mark.parametrize("field,enum_cls,default", _ENUM_FIELDS, ids=["type", "status"])
+def test_unknown_enum_warning_through_a_whole_stored_case(field, enum_cls, default, caplog):
+    stored = _stored_case("gold", "a valid description")
+    stored["goal"][field] = {"nested": [_ENUM_MARKER]}
+    with caplog.at_level("WARNING", logger="waggledance.domain.autonomy"):
+        restored = CaseTrajectory.from_stored_dict(stored)
+    assert getattr(restored.goal, field) is enum_cls(default)
+    assert restored.goal.description == "a valid description"
+    assert restored.quality_grade is QualityGrade.GOLD
+    assert any(f"unknown {enum_cls.__name__}" in r.getMessage() for r in caplog.records)
+    _assert_safe_records(caplog.records)
+
+
+@pytest.mark.parametrize("field,enum_cls,stored", [
+    ("type", GoalType, "diagnose"), ("type", GoalType, "observe"),
+    ("status", GoalStatus, "accepted"), ("status", GoalStatus, "proposed"),
+])
+def test_valid_enum_values_are_kept_without_a_warning(field, enum_cls, stored, caplog):
+    with caplog.at_level("WARNING", logger="waggledance.domain.autonomy"):
+        goal = _restore({"description": "d", field: stored})
+    assert getattr(goal, field) is enum_cls(stored)
+    assert not [r for r in caplog.records if enum_cls.__name__ in r.getMessage()]
+
+
+def test_missing_enum_fields_use_defaults():
+    goal = _restore({"description": "d"})
+    assert goal.type is GoalType.OBSERVE
+    assert goal.status is GoalStatus.PROPOSED

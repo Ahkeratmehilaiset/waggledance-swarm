@@ -35,6 +35,9 @@ Answers beyond the lexical caps (text length, digit count, exponent) are
 never parsed and stay unsupported. A well-formed answer whose magnitude
 alone is out of range is contradicted when the expected value is in
 range (it cannot be that value), unless it is float noise at the edge.
+When the exact expected value is itself outside 1e-60..1e60, no numeric
+answer is confirmed or rejected: it stays unsupported, even if it equals
+the nearest double of an endpoint.
 """
 
 from __future__ import annotations
@@ -330,14 +333,17 @@ def _compare(expected: Fraction, value: Any, source: str) -> IndependentVerdict:
         return IndependentVerdict(UNSUPPORTED, f"{source}: answer outside bounds", canonical)
     if kind == NOT_A_NUMBER or answer is None:
         return IndependentVerdict(CONTRADICTED, f"{source}: answer is not a number", canonical)
+    if not _in_answer_range(expected):
+        # checked before any confirmation: an exact value just outside the
+        # range (10**60 + 1) shares its nearest double with the endpoint,
+        # so a nearest-double match would otherwise confirm it
+        return IndependentVerdict(UNSUPPORTED, f"{source}: expected value outside bounds", canonical)
     if answer == expected:
         return IndependentVerdict(CONFIRMED, source, canonical)
     if isinstance(value, float) and value == float(expected):
         return IndependentVerdict(CONFIRMED, f"{source}: nearest double", canonical)
     if isinstance(value, float) and _float_noise(expected, value):
         return IndependentVerdict(UNSUPPORTED, f"{source}: float rounding uncertain", canonical)
-    if not _in_answer_range(expected):
-        return IndependentVerdict(UNSUPPORTED, f"{source}: expected value outside bounds", canonical)
     if expected.denominator != 1 and answer in _boundary_roundings(expected):
         # one of the two plausible roundings near a boundary: either could be
         # the solver's correct output, so neither confirmed nor rejected

@@ -419,6 +419,81 @@ def test_out_of_range_expected_value_stays_unverified():
     assert ic.check_math_query("10**61", "10e60").status == ic.UNSUPPORTED
 
 
+_OUTSIDE = 10 ** 60 + 1
+_INSIDE = 10 ** 60 - 1
+
+
+@pytest.mark.parametrize("expression,value", [
+    ("10**60 + 1", 1e60),
+    ("-(10**60 + 1)", -1e60),
+    ("1 / (10**60 + 1)", 1e-60),
+    ("-1 / (10**60 + 1)", -1e-60),
+    ("10**60 + 1", _OUTSIDE),
+    ("10**60 + 1", 10 ** 60),
+    ("10**60 + 1", "1e60"),
+    ("1 / (10**60 + 1)", "1e-60"),
+], ids=["upper-plus-float", "upper-minus-float", "lower-plus-float", "lower-minus-float",
+        "upper-exact-int", "upper-endpoint-int", "upper-endpoint-text", "lower-endpoint-text"])
+def test_expected_just_outside_range_is_never_confirmed(expression, value):
+    # each float here is the nearest double of the exact expected value, and
+    # also of the endpoint, so a nearest-double match must not confirm it
+    assert ic.check_math_query(expression, value).status == ic.UNSUPPORTED
+
+
+@pytest.mark.parametrize("expression,value", [
+    ("10**60", 1e60), ("-(10**60)", -1e60), ("10**60", 10 ** 60), ("10**60", "1e60"),
+    ("1 / 10**60", 1e-60), ("-1 / 10**60", -1e-60), ("1 / 10**60", "1e-60"),
+    ("10**60 - 1", _INSIDE), ("10**60 - 1", 1e60), ("-(10**60 - 1)", -1e60),
+    ("1 / (10**60 - 1)", 1e-60), ("-1 / (10**60 - 1)", -1e-60),
+    ("7 - 7", 0), ("7 - 7", 0.0),
+], ids=["upper-float", "upper-minus-float", "upper-int", "upper-text",
+        "lower-float", "lower-minus-float", "lower-text",
+        "inside-upper-int", "inside-upper-float", "inside-upper-minus-float",
+        "inside-lower-float", "inside-lower-minus-float", "zero-int", "zero-float"])
+def test_endpoints_and_just_inside_still_confirm(expression, value):
+    assert ic.check_math_query(expression, value).status == ic.CONFIRMED
+
+
+@pytest.mark.parametrize("expression,value", [
+    ("10**60 - 1", 5), ("-(10**60 - 1)", 1e60), ("1 / (10**60 - 1)", 2e-60),
+    ("10**60", 1e59),
+], ids=["inside-upper-wrong", "inside-upper-sign", "inside-lower-wrong", "endpoint-wrong"])
+def test_wrong_answer_just_inside_range_is_still_contradicted(expression, value):
+    assert ic.check_math_query(expression, value).status == ic.CONTRADICTED
+
+
+@pytest.mark.parametrize("value", ["abc", True, float("nan"), float("-inf"), None, [1]])
+def test_malformed_answer_for_out_of_range_expected_is_contradicted(value):
+    assert ic.check_math_query("10**60 + 1", value).status == ic.CONTRADICTED
+    assert ic.check_math_query("1 / (10**60 + 1)", value).status == ic.CONTRADICTED
+
+
+@pytest.mark.parametrize("formula,value,status", [
+    ("10**60 + 1", 1e60, "unsupported"),
+    ("-(10**60 + 1)", -1e60, "unsupported"),
+    ("1 / (10**60 + 1)", 1e-60, "unsupported"),
+    ("-1 / (10**60 + 1)", -1e-60, "unsupported"),
+    ("10**60", 1e60, "confirmed"),
+    ("1 / 10**60", 1e-60, "confirmed"),
+    ("10**60 - 1", 1e60, "confirmed"),
+    ("10**60 - 1", 5, "contradicted"),
+])
+def test_closed_symbolic_formula_range_edges(formula, value, status):
+    model = {"formulas": [{"formula": formula}]}
+    assert ic.check_symbolic_model(model, value).status == status
+    verdict = ic.check_solver_result("solve.symbolic", "edge model", {"value": value},
+                                     lambda _query: model)
+    assert verdict.status == status
+
+
+def test_solver_result_math_range_edges():
+    outside = ic.check_solver_result("solve.math", "calculate 10**60 + 1", {"value": 1e60})
+    assert outside.status == ic.UNSUPPORTED
+    assert outside.reason.endswith("expected value outside bounds")
+    endpoint = ic.check_solver_result("solve.math", "calculate 10**60", {"value": 1e60})
+    assert endpoint.status == ic.CONFIRMED
+
+
 def test_float_noise_at_the_range_edges_stays_unverified():
     below_edge = math.nextafter(1e-60, 0.0)
     assert ic.check_math_query("1 / 10**60", below_edge).status == ic.UNSUPPORTED

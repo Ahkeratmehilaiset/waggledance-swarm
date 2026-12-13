@@ -32,6 +32,7 @@ from waggledance.core.autonomy_growth.runtime_hint_extractor import (
 from waggledance.core.capabilities.registry import CapabilityRegistry
 from waggledance.core.domain.autonomy import (
     Action,
+    CapabilityCategory,
     Goal,
     QualityGrade,
 )
@@ -41,6 +42,7 @@ from waggledance.core.memory.working_memory import WorkingMemory
 from waggledance.core.planning.planner import Planner
 from waggledance.core.policy.policy_engine import PolicyEngine
 from waggledance.core.reasoning.solver_router import SolverRouter
+from waggledance.core.reasoning.independent_check import check_solver_result
 from waggledance.core.reasoning.verifier import Verifier
 from waggledance.core.world.world_model import WorldModel
 
@@ -103,6 +105,13 @@ def _make_adapter_executor(adapter):
         return _run_maybe_async(result)
 
     return executor
+
+
+def _is_solver_category(capability: Any) -> bool:
+    """Solver answers (SOLVE/DETECT) need an independent check to verify."""
+    return getattr(capability, "category", None) in (
+        CapabilityCategory.SOLVE, CapabilityCategory.DETECT,
+    )
 
 
 class AutonomyRuntime:
@@ -901,9 +910,27 @@ class AutonomyRuntime:
                 action_result.result or {},
                 expected_fields=primary_cap.success_criteria,
             )
+            # P0.1: a solver answer that passed its own checks is verified
+            # only by an independent check against trusted input; anything
+            # uncheckable stays explicitly unverified.
+            if verifier_result.passed and _is_solver_category(primary_cap):
+                verifier_result = self.verifier.apply_independent_check(
+                    verifier_result,
+                    check_solver_result(
+                        primary_cap.capability_id,
+                        query,
+                        action_result.result or {},
+                        model_lookup=self._symbolic_model_lookup(),
+                    ),
+                )
             # MAGMA: record verification outcome
             if self.audit and verifier_result and AuditEntry is not None:
-                v_status = "passed" if verifier_result.passed else "failed"
+                if verifier_result.passed:
+                    v_status = "passed"
+                elif verifier_result.unverified:
+                    v_status = "unverified"
+                else:
+                    v_status = "failed"
                 self._magma_safe("audit.verification", self.audit.record,
                     AuditEntry(
                         event_type=f"verification.{v_status}",
@@ -941,9 +968,10 @@ class AutonomyRuntime:
                 self._deterministic_hint_skipped_builtin_precedence_total += 1
 
         # 6b. Record prediction error + update capability confidence
+        unverified = bool(verifier_result is not None and verifier_result.unverified)
         if action_result.executed:
             v_confidence = verifier_result.confidence if verifier_result else 0.0
-            if self.prediction_ledger:
+            if self.prediction_ledger and not unverified:
                 self._persist_safe("ledger.record",
                     self.prediction_ledger.record,
                     query_id=action.action_id,
@@ -951,18 +979,21 @@ class AutonomyRuntime:
                     verified=verified_ok,
                     confidence=v_confidence,
                     intent=intent)
-            # A result whose own success flag is present but not exactly True
-            # is a self-reported failure (for example a missing model): it is
-            # recorded as unverified in the ledger and trust, but it carries
-            # no evidence about answer quality, so capability confidence is
-            # left unchanged instead of moving in either direction.
-            raw_result = action_result.result or {}
-            self_reported_failure = (
-                isinstance(raw_result, dict)
-                and "success" in raw_result
-                and raw_result["success"] is not True
+            # Capability confidence moves only on evidence about the answer:
+            # a verified answer raises it, a rejected one (including a
+            # self-reported failure such as R3) lowers it. It stays unchanged
+            # when the answer is explicitly unverified, or when the solver
+            # independently had nothing to evaluate (its adapter cannot
+            # handle the query, e.g. the R1 missing model): the router's
+            # precondition was wrong, not the capability.
+            no_evaluable_input = not self._adapter_can_handle(
+                primary_cap.capability_id, query
             )
-            if self.capability_confidence and not self_reported_failure:
+            if (
+                self.capability_confidence
+                and not unverified
+                and not no_evaluable_input
+            ):
                 self._persist_safe("confidence.update",
                     self.capability_confidence.update,
                     primary_cap.capability_id, verified_ok)
@@ -975,7 +1006,11 @@ class AutonomyRuntime:
                     self.world_model)
 
             # 6b-ii. Track verification failures on user entity (v3.3)
-            if not verified_ok and self.world_model.graph is not None:
+            if (
+                not verified_ok
+                and not unverified
+                and self.world_model.graph is not None
+            ):
                 user_ent = self.world_model.get_user_entity()
                 if user_ent:
                     self._persist_safe("user_entity.vfail",
@@ -1001,13 +1036,18 @@ class AutonomyRuntime:
             self._magma_safe("event_log.case", self.event_log.log_case_trajectory,
                 case.trajectory_id, case.quality_grade.value,
                 intent=intent, capability=primary_cap.capability_id)
-        if self.trust:
+        if self.trust and not unverified:
             self._magma_safe("trust.capability", self.trust.record_observation,
                 "capability", primary_cap.capability_id,
                 success=action_result.executed and verified_ok,
                 quality_path=route_result.quality_path)
         if self.provenance:
-            src = "confirmed_by_verifier" if verified_ok else "proposed_by_llm"
+            if verified_ok:
+                src = "confirmed_by_verifier"
+            elif unverified:
+                src = "inferred_by_solver"
+            else:
+                src = "proposed_by_llm"
             conf = verifier_result.confidence if verifier_result else 0.5
             self._magma_safe("provenance.case", self.provenance.record_provenance,
                 fact_id=f"case:{case.trajectory_id}",
@@ -1212,10 +1252,16 @@ class AutonomyRuntime:
                 self._magma_safe("audit.step", self.audit.record_action_event,
                     action.action_id, action_status,
                     capability_id=step.capability_id)
+            # A step counts as succeeded only when it executed and its
+            # result passed the capability's own field checks; execution
+            # alone is not success.
+            step_ok = bool(result.executed) and self.verifier.verify_simple(
+                result.result or {}, expected_fields=cap.success_criteria,
+            ).passed
             if self.trust:
                 self._magma_safe("trust.step", self.trust.record_observation,
                     "capability", step.capability_id,
-                    success=result.executed,
+                    success=step_ok,
                     quality_path=self.planner.estimate_quality_path(plan))
             if self.replay:
                 self._magma_safe("replay.step", self.replay.record_mission_event,
@@ -1242,7 +1288,7 @@ class AutonomyRuntime:
                         capability_id=step.capability_id,
                     ))
 
-            if result.executed:
+            if step_ok:
                 step.completed = True
             else:
                 all_succeeded = False
@@ -1540,13 +1586,7 @@ class AutonomyRuntime:
                             action_result.result or {},
                             expected_fields=cap.success_criteria,
                         )
-                        # A failed verification scores 0.0: its 0.3
-                        # confidence must not reach the 0.3 success line.
-                        alt_scores.append(
-                            v_result.confidence
-                            if v_result is not None and v_result.passed
-                            else 0.0
-                        )
+                        alt_scores.append(v_result.confidence if v_result else 0.0)
                 except Exception as exc:
                     log.debug("Dream eval failed for %s: %s", cap_id, exc)
 
@@ -1571,6 +1611,45 @@ class AutonomyRuntime:
             if t.verifier_result.get("outcome") != "inconclusive"
         )
         return dream_session
+
+    # ── Independent verification inputs (P0.1) ─────────────
+
+    def _adapter_can_handle(self, capability_id: str, query: str) -> bool:
+        """Whether the capability's adapter can evaluate this query at all.
+
+        Uses the adapter's own ``can_handle`` (for ``solve.symbolic`` a
+        model-registry lookup, for ``solve.math`` an expression test), never
+        the solver's result. Returns ``True`` when that cannot be decided, so
+        the confidence exemption is never granted by default.
+        """
+        try:
+            adapter = self.capability_registry.get_executor(capability_id)
+        except Exception:
+            return True
+        can_handle = getattr(adapter, "can_handle", None)
+        if not callable(can_handle):
+            return True
+        try:
+            return bool(can_handle(query))
+        except Exception:
+            return True
+
+    def _symbolic_model_lookup(self):
+        """Read-only model definition lookup for the independent check.
+
+        Reads the configured model registry that the ``solve.symbolic``
+        adapter was built with; the solver itself is not called. ``None``
+        when no registry is available, which leaves answers unverified.
+        """
+        try:
+            adapter = self.capability_registry.get_executor("solve.symbolic")
+        except Exception:
+            return None
+        registry = getattr(adapter, "_registry", None)
+        get = getattr(registry, "get", None)
+        if not callable(get):
+            return None
+        return get
 
     # ── Graph updates ─────────────────────────────────────
 

@@ -171,3 +171,43 @@ def test_goal_survives_case_store_reload(tmp_path):
     assert restored.goal is not None
     assert restored.goal.to_dict() == goal.to_dict()
     assert restored.quality_grade is QualityGrade.GOLD
+
+
+# -- review follow-ups -------------------------------------------------------
+
+
+@pytest.mark.parametrize("stored", ["false", "true", 1, 0, "yes", None])
+def test_goal_commitment_flags_fail_closed(stored):
+    restored = CaseTrajectory.from_stored_dict(
+        {"goal": {"description": "g", "carry_forward": stored,
+                  "promise_to_user": stored}}
+    )
+    assert restored.goal.carry_forward is False
+    assert restored.goal.promise_to_user is False
+
+
+def test_goal_commitment_flags_restore_json_true():
+    restored = CaseTrajectory.from_stored_dict(
+        {"goal": {"description": "g", "carry_forward": True,
+                  "promise_to_user": True}}
+    )
+    assert restored.goal.carry_forward is True
+    assert restored.goal.promise_to_user is True
+
+
+def test_unknown_goal_enum_is_logged(caplog):
+    with caplog.at_level("WARNING", logger="waggledance.domain.autonomy"):
+        CaseTrajectory.from_stored_dict(
+            {"goal": {"description": "g", "type": "no-such-type"}}
+        )
+    assert any("unknown GoalType" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("passed", [1, "1", "true", 1.0])
+def test_non_boolean_passed_is_never_verified(passed):
+    """Strict bool: only JSON true counts; a SQLite summary int is not evidence."""
+    assert _grade([_SOLVER], {"passed": passed}) is QualityGrade.BRONZE
+
+
+def test_unverified_solver_answer_is_bronze():
+    assert _grade([_SOLVER], {"passed": False, "unverified": True}) is QualityGrade.BRONZE

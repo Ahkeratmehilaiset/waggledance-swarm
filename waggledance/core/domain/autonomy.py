@@ -16,6 +16,7 @@ units of the autonomy runtime:
 
 from __future__ import annotations
 
+import logging
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -172,8 +173,11 @@ class Goal:
     def from_stored_dict(cls, d: Optional[Dict[str, Any]]) -> Optional["Goal"]:
         """Rebuild a Goal from ``to_dict`` output; ``None`` for no goal.
 
-        Unknown enum values fall back to the defaults and unparsable
-        timestamps to "now", so an old or partial record still loads.
+        Unknown enum values fall back to the defaults (with a warning) and
+        unparsable timestamps to "now", so an old or partial record still
+        loads. The commitment flags fail closed: only a stored JSON ``true``
+        restores ``carry_forward`` or ``promise_to_user``; ``"false"``,
+        ``1`` or any other value restores ``False``.
         """
         if not isinstance(d, dict):
             return None
@@ -182,6 +186,10 @@ class Goal:
             try:
                 return enum_cls(value)
             except ValueError:
+                logging.getLogger("waggledance.domain.autonomy").warning(
+                    "Goal.from_stored_dict: unknown %s %r, using %s",
+                    enum_cls.__name__, value, default.value,
+                )
                 return default
 
         def _time(value) -> Optional[datetime]:
@@ -201,8 +209,8 @@ class Goal:
             source=d.get("source") or "",
             profile=d.get("profile") or "",
             parent_goal_id=d.get("parent_goal_id"),
-            carry_forward=bool(d.get("carry_forward", False)),
-            promise_to_user=bool(d.get("promise_to_user", False)),
+            carry_forward=d.get("carry_forward") is True,
+            promise_to_user=d.get("promise_to_user") is True,
             blocked_reason=d.get("blocked_reason") or "",
             resume_after=_time(d.get("resume_after")),
             active_motive_id=d.get("active_motive_id") or "",

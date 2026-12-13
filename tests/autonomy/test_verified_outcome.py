@@ -1,30 +1,44 @@
 # SPDX-License-Identifier: Apache-2.0
-"""P0.1: a solver result is verified only when it reports success exactly.
+"""P0.1: a solver result is verified only when its answer is independently right.
 
-Covers the verify_simple outcome predicate and the runtime confidence rule:
+Covers the verify_simple / verify field checks and the runtime path:
 
 * ``success`` must be exactly ``True``; presence alone no longer passes.
-* Valid falsy results (``0``, ``"0"``) and optional ``None`` fields pass.
-* A self-reported failure (``success`` present and not ``True``) leaves
-  capability confidence unchanged, also after a cold reload.
-* The dream helper does not count a failed verification as a success.
+* ``value`` must be a finite number or a non-empty, finite-looking string.
+* Valid zero results and optional ``None`` fields pass.
+* A solver answer that passes those checks is verified only when an
+  independent check against the original query (``solve.math``) or the
+  configured model formula (``solve.symbolic``) confirms it. A wrong answer
+  is rejected; an uncheckable answer stays explicitly unverified.
+* Capability confidence rises only on a verified answer, falls on a rejected
+  one (R3, wrong value, missing status), and stays unchanged for an
+  unverified answer or when the adapter had nothing to evaluate (R1).
+* A mission step counts as success only when its result passes its checks.
 
-The runtime cases use two real solver adapters, a temporary working
-directory and file persistence there; no services are started.
+The runtime cases use the real ``solve.math`` and ``solve.symbolic``
+adapters, a temporary working directory and file persistence there; no
+services are started.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
+from waggledance.core.domain.autonomy import (
+    Action,
+    CapabilityCategory,
+    CapabilityContract,
+    QualityGrade,
+)
 from waggledance.core.reasoning.verifier import Verifier
 
 
-# -- verify_simple outcome predicate --------------------------------------
+# -- verify_simple field checks -------------------------------------------
 
 
 def _check(result, fields):
@@ -38,12 +52,14 @@ def _check(result, fields):
         {"success": True, "value": "0"},
         {"success": True, "value": 0},
         {"success": True, "value": 0.0},
+        {"success": True, "value": -2.5},
         {"success": True, "value": "10", "error": None, "note": None},
     ],
 )
 def test_valid_results_pass(result):
     v = _check(result, ["success", "value"])
     assert v.passed is True
+    assert v.unverified is False
     assert v.success_criteria_met == ["success", "value"]
     assert v.success_criteria_failed == []
     assert "first_stop" not in v.details
@@ -61,6 +77,14 @@ def test_valid_results_pass(result):
         ({"success": True}, ["success", "value"], "missing result", "value"),
         ({"success": True, "value": None}, ["success", "value"], "missing result", "value"),
         ({"success": True, "value": True}, ["success", "value"], "wrong result type", "value"),
+        ({"success": True, "value": ""}, ["success", "value"], "wrong result type", "value"),
+        ({"success": True, "value": "   "}, ["success", "value"], "wrong result type", "value"),
+        ({"success": True, "value": float("nan")}, ["success", "value"], "wrong result type", "value"),
+        ({"success": True, "value": float("inf")}, ["success", "value"], "wrong result type", "value"),
+        ({"success": True, "value": "NaN"}, ["success", "value"], "wrong result type", "value"),
+        ({"success": True, "value": "-Infinity"}, ["success", "value"], "wrong result type", "value"),
+        ({"success": True, "value": []}, ["success", "value"], "wrong result type", "value"),
+        ({"success": True, "value": {}}, ["success", "value"], "wrong result type", "value"),
         ({"success": False, "error": "Model not found"}, ["success"], "unsuccessful", "success"),
         ({"success": False, "error": "Could not evaluate"}, ["success", "value"], "missing result", "value"),
     ],
@@ -68,6 +92,7 @@ def test_valid_results_pass(result):
 def test_invalid_results_fail_with_first_stop(result, fields, first_stop, failed_field):
     v = _check(result, fields)
     assert v.passed is False
+    assert v.unverified is False
     assert v.details["first_stop"] == first_stop
     assert failed_field in v.success_criteria_failed
     assert failed_field not in v.success_criteria_met
@@ -92,10 +117,11 @@ def test_unexpected_success_false_still_fails():
     assert v.details["first_stop"] == "unsuccessful"
 
 
-def test_generic_fields_keep_presence_semantics():
-    v = _check({"answer": 42}, ["answer"])
-    assert v.passed is True
+def test_legacy_non_solver_contracts_keep_presence_semantics():
+    assert _check({"answer": 42}, ["answer"]).passed is True
     assert _check({"answer": 0}, ["answer"]).passed is True
+    assert _check({"data_received": "yes"}, ["data_received"]).passed is True
+    assert _check({"success": True, "hits": []}, ["success"]).passed is True
 
 
 def test_caller_dict_is_not_modified():
@@ -106,10 +132,82 @@ def test_caller_dict_is_not_modified():
     assert v.details is not original
 
 
-# -- runtime: R1 to R3 through handle_query with cold reload ---------------
+# -- full verify() uses the same field checks ------------------------------
 
 
-def _runtime(tmp_path: Path, monkeypatch, with_zero_model: bool):
+def _full(result, criteria):
+    cap = CapabilityContract("solve.math", CapabilityCategory.SOLVE,
+                             success_criteria=criteria)
+    return Verifier().verify(Action(capability_id="solve.math"), cap,
+                             action_result=result)
+
+
+def test_full_verify_has_no_substring_match():
+    v = _full({"error": "Unsuccessful run", "value": 2}, ["success", "value"])
+    assert v.passed is False
+    assert "success" in v.success_criteria_failed
+
+
+def test_full_verify_accepts_valid_zero():
+    assert _full({"success": True, "value": 0}, ["success", "value"]).passed is True
+
+
+def test_full_verify_rejects_success_false_and_bad_value():
+    assert _full({"success": False, "value": 2}, ["success", "value"]).passed is False
+    assert _full({"success": True, "value": float("nan")}, ["success", "value"]).passed is False
+
+
+# -- apply_independent_check ----------------------------------------------
+
+
+class _Verdict:
+    def __init__(self, status, expected=None):
+        self.status = status
+        self.reason = "test"
+        self.expected = expected
+
+
+def test_independent_confirmed_keeps_pass():
+    v = Verifier()
+    envelope = v.verify_simple({"success": True, "value": "10"}, ["success", "value"])
+    combined = v.apply_independent_check(envelope, _Verdict("confirmed", "10"))
+    assert combined.passed is True and combined.unverified is False
+    assert combined.details["independent_check"] == "confirmed"
+    assert v.stats()["total"] == 1
+
+
+def test_independent_contradicted_rejects():
+    v = Verifier()
+    envelope = v.verify_simple({"success": True, "value": "11"}, ["success", "value"])
+    combined = v.apply_independent_check(envelope, _Verdict("contradicted", "10"))
+    assert combined.passed is False and combined.unverified is False
+    assert combined.details["first_stop"] == "wrong result"
+    assert combined.details["independent_expected"] == "10"
+    assert "value" in combined.success_criteria_failed
+    assert v.stats()["failed"] == 1
+
+
+def test_independent_unsupported_is_unverified_not_rejected():
+    v = Verifier()
+    envelope = v.verify_simple({"success": True, "value": "4"}, ["success", "value"])
+    combined = v.apply_independent_check(envelope, _Verdict("unsupported"))
+    assert combined.passed is False and combined.unverified is True
+    assert combined.details["first_stop"] == "unverified"
+    assert combined.to_dict()["unverified"] is True
+    stats = v.stats()
+    assert stats["unverified"] == 1 and stats["failed"] == 0 and stats["passed"] == 0
+
+
+def test_independent_check_never_rescues_a_failed_envelope():
+    v = Verifier()
+    envelope = v.verify_simple({"success": False, "value": "10"}, ["success", "value"])
+    assert v.apply_independent_check(envelope, _Verdict("confirmed", "10")) is envelope
+
+
+# -- runtime: handle_query with cold reload --------------------------------
+
+
+def _runtime(tmp_path: Path, monkeypatch, models=None):
     from core.symbolic_solver import ModelRegistry
     from waggledance.adapters.capabilities.math_solver_adapter import MathSolverAdapter
     from waggledance.adapters.capabilities.symbolic_solver_adapter import (
@@ -137,14 +235,8 @@ def _runtime(tmp_path: Path, monkeypatch, with_zero_model: bool):
 
     models_dir = tmp_path / "models"
     models_dir.mkdir()
-    if with_zero_model:
-        (models_dir / "zero.yaml").write_text(
-            json.dumps({
-                "model_id": "formula zero model",
-                "formulas": [{"name": "constant_zero", "formula": "7 - 7"}],
-            }),
-            encoding="utf-8",
-        )
+    for name, model in (models or {}).items():
+        (models_dir / f"{name}.yaml").write_text(json.dumps(model), encoding="utf-8")
     registry = TwoSolverRegistry()
     registry.register_executor(
         "solve.symbolic",
@@ -162,6 +254,8 @@ def _runtime(tmp_path: Path, monkeypatch, with_zero_model: bool):
         enable_magma=False,
         enable_persistence=True,
     )
+    runtime.trust = MagicMock()
+    runtime.provenance = MagicMock()
     assert runtime.capability_confidence is not None
     assert runtime.prediction_ledger is not None
     return runtime
@@ -186,92 +280,250 @@ def _cold_confidence(capability_id: str) -> float:
     return CapabilityConfidenceTracker().get_confidence(capability_id)
 
 
-def _last_verifier(runtime):
+def _run(runtime, query, context, capability_id):
+    tracker = runtime.capability_confidence
+    before = tracker.get_confidence(capability_id)
+    ledger_before = len(runtime.prediction_ledger.recent(1000))
+    runtime.handle_query(query, dict(context))
     results = runtime.verifier.recent_results()
     assert results, "the solver path did not reach the verifier"
-    return results[-1]
+    case = runtime.case_builder._cases[-1]
+    assert case.selected_capabilities[0].capability_id == capability_id
+    after = tracker.get_confidence(capability_id)
+    ledger_after = len(runtime.prediction_ledger.recent(1000))
+    _close(runtime)
+    return results[-1], case, before, after, ledger_after - ledger_before
+
+
+def _provenance_source(runtime):
+    call = runtime.provenance.record_provenance.call_args
+    return call.kwargs["source_type"]
+
+
+def _trust_calls(runtime):
+    return runtime.trust.record_observation.call_args_list
+
+
+_ZERO_MODEL = {"model_id": "formula zero model",
+               "formulas": [{"name": "constant_zero", "formula": "7 - 7"}]}
+_TEN_MODEL = {"model_id": "formula ten model",
+              "formulas": [{"name": "ten", "formula": "(9 - 4) * 2"}]}
 
 
 def test_r1_missing_model_failure_leaves_confidence_unchanged(tmp_path, monkeypatch):
-    runtime = _runtime(tmp_path, monkeypatch, with_zero_model=False)
-    tracker = runtime.capability_confidence
-    before = tracker.get_confidence("solve.symbolic")
-
-    runtime.handle_query("formula missing model", {"model_available": True})
-
-    verdict = _last_verifier(runtime)
+    runtime = _runtime(tmp_path, monkeypatch)
+    verdict, case, before, after, ledger_rows = _run(
+        runtime, "formula missing model", {"model_available": True}, "solve.symbolic")
     assert verdict.passed is False
     assert verdict.details["first_stop"] == "unsuccessful"
-    assert tracker.get_confidence("solve.symbolic") == before
-    ledger = runtime.prediction_ledger.recent(10)
-    assert ledger and ledger[-1].actual_outcome == "fail"
-    _close(runtime)
+    assert after == before
     assert _cold_confidence("solve.symbolic") == before
+    assert case.quality_grade is QualityGrade.BRONZE
+    assert ledger_rows == 1
+    assert runtime.prediction_ledger.recent(1)[-1].actual_outcome == "fail"
+    assert _trust_calls(runtime)[-1].kwargs["success"] is False
+    assert _provenance_source(runtime) != "confirmed_by_verifier"
 
 
-def test_r2_zero_result_is_a_verified_success(tmp_path, monkeypatch):
-    runtime = _runtime(tmp_path, monkeypatch, with_zero_model=True)
-    tracker = runtime.capability_confidence
-    before = tracker.get_confidence("solve.symbolic")
-
-    runtime.handle_query("formula zero model", {"model_available": True})
-
-    verdict = _last_verifier(runtime)
+def test_r2_symbolic_zero_is_independently_verified(tmp_path, monkeypatch):
+    runtime = _runtime(tmp_path, monkeypatch, {"zero": _ZERO_MODEL})
+    verdict, case, before, after, _ = _run(
+        runtime, "formula zero model", {"model_available": True}, "solve.symbolic")
     assert verdict.passed is True
-    after = tracker.get_confidence("solve.symbolic")
+    assert verdict.details["independent_check"] == "confirmed"
+    assert verdict.details["independent_expected"] == "0"
     assert after > before
-    _close(runtime)
     assert _cold_confidence("solve.symbolic") == pytest.approx(after)
+    assert case.quality_grade is QualityGrade.GOLD
+    assert _provenance_source(runtime) == "confirmed_by_verifier"
 
 
-def test_r3_math_failure_never_raises_confidence(tmp_path, monkeypatch):
-    runtime = _runtime(tmp_path, monkeypatch, with_zero_model=False)
-    tracker = runtime.capability_confidence
-    before = tracker.get_confidence("solve.math")
-
-    runtime.handle_query("calculate 2 +", {"numbers_present": True})
-
-    verdict = _last_verifier(runtime)
+def test_r3_math_failure_lowers_confidence(tmp_path, monkeypatch):
+    runtime = _runtime(tmp_path, monkeypatch)
+    verdict, case, before, after, ledger_rows = _run(
+        runtime, "calculate 2 +", {"numbers_present": True}, "solve.math")
     assert verdict.passed is False
     assert verdict.details["first_stop"] == "missing result"
-    assert tracker.get_confidence("solve.math") <= before
-    _close(runtime)
-    assert _cold_confidence("solve.math") <= before
+    assert after < before
+    assert _cold_confidence("solve.math") == pytest.approx(after)
+    assert case.quality_grade is QualityGrade.BRONZE
+    assert ledger_rows == 1
 
 
-# -- dream helper: failed verification is not a success --------------------
+def test_math_correct_answer_is_verified(tmp_path, monkeypatch):
+    runtime = _runtime(tmp_path, monkeypatch)
+    verdict, case, before, after, _ = _run(
+        runtime, "calculate (9-4)*2", {"numbers_present": True}, "solve.math")
+    assert verdict.passed is True
+    assert verdict.details["independent_check"] == "confirmed"
+    assert after > before
+    assert case.quality_grade is QualityGrade.GOLD
 
 
-def test_dream_helper_scores_failed_verification_as_zero(tmp_path, monkeypatch):
+def test_math_genuine_zero_is_verified(tmp_path, monkeypatch):
+    runtime = _runtime(tmp_path, monkeypatch)
+    verdict, case, before, after, _ = _run(
+        runtime, "calculate 7 - 7", {"numbers_present": True}, "solve.math")
+    assert verdict.passed is True
+    assert verdict.details["independent_expected"] == "0"
+    assert after > before
+    assert case.quality_grade is QualityGrade.GOLD
+
+
+def test_math_wrong_value_with_success_true_is_rejected(tmp_path, monkeypatch):
+    """Truth-sheet P06 shape: success=True, well-formed value, wrong answer."""
+    from core.math_solver import MathSolver
+
+    monkeypatch.setattr(MathSolver, "solve", classmethod(lambda cls, text: "11"))
+    runtime = _runtime(tmp_path, monkeypatch)
+    verdict, case, before, after, ledger_rows = _run(
+        runtime, "calculate (9-4)*2", {"numbers_present": True}, "solve.math")
+    assert verdict.passed is False
+    assert verdict.unverified is False
+    assert verdict.details["first_stop"] == "wrong result"
+    assert verdict.details["independent_expected"] == "10"
+    assert after < before
+    assert case.quality_grade is QualityGrade.BRONZE
+    assert ledger_rows == 1
+    assert _trust_calls(runtime)[-1].kwargs["success"] is False
+    assert _provenance_source(runtime) == "proposed_by_llm"
+
+
+def test_symbolic_wrong_value_is_rejected(tmp_path, monkeypatch):
+    from core.symbolic_solver import SymbolicSolver
+
+    original = SymbolicSolver.solve
+
+    def wrong(self, model_id, inputs=None):
+        result = original(self, model_id, inputs)
+        result.value = 11
+        return result
+
+    monkeypatch.setattr(SymbolicSolver, "solve", wrong)
+    runtime = _runtime(tmp_path, monkeypatch, {"ten": _TEN_MODEL})
+    verdict, case, before, after, _ = _run(
+        runtime, "formula ten model", {"model_available": True}, "solve.symbolic")
+    assert verdict.passed is False
+    assert verdict.details["first_stop"] == "wrong result"
+    assert after < before
+    assert case.quality_grade is QualityGrade.BRONZE
+
+
+def test_math_missing_success_on_result_bearing_path_is_rejected(tmp_path, monkeypatch):
+    from waggledance.adapters.capabilities.math_solver_adapter import MathSolverAdapter
+
+    monkeypatch.setattr(MathSolverAdapter, "execute",
+                        lambda self, query: {"value": "10", "capability_id": "solve.math"})
+    runtime = _runtime(tmp_path, monkeypatch)
+    verdict, case, before, after, _ = _run(
+        runtime, "calculate (9-4)*2", {"numbers_present": True}, "solve.math")
+    assert verdict.passed is False
+    assert verdict.details["first_stop"] == "missing status"
+    assert after < before
+    assert case.quality_grade is QualityGrade.BRONZE
+
+
+def test_math_optional_none_fields_still_verify(tmp_path, monkeypatch):
+    from waggledance.adapters.capabilities.math_solver_adapter import MathSolverAdapter
+
+    monkeypatch.setattr(
+        MathSolverAdapter, "execute",
+        lambda self, query: {"success": True, "value": "10", "error": None,
+                             "unit": None, "capability_id": "solve.math"})
+    runtime = _runtime(tmp_path, monkeypatch)
+    verdict, case, before, after, _ = _run(
+        runtime, "calculate (9-4)*2", {"numbers_present": True}, "solve.math")
+    assert verdict.passed is True
+    assert after > before
+    assert case.quality_grade is QualityGrade.GOLD
+
+
+def test_uncheckable_math_answer_stays_unverified(tmp_path, monkeypatch):
+    runtime = _runtime(tmp_path, monkeypatch)
+    verdict, case, before, after, ledger_rows = _run(
+        runtime, "calculate sqrt(16)", {"numbers_present": True}, "solve.math")
+    assert verdict.passed is False
+    assert verdict.unverified is True
+    assert verdict.details["first_stop"] == "unverified"
+    assert after == before
+    assert _cold_confidence("solve.math") == before
+    assert case.quality_grade is QualityGrade.BRONZE
+    assert ledger_rows == 0
+    assert _trust_calls(runtime) == []
+    assert _provenance_source(runtime) == "inferred_by_solver"
+
+
+def test_symbolic_model_with_inputs_stays_unverified(tmp_path, monkeypatch):
+    model = {"model_id": "formula input model",
+             "variables": {"x": {"default": 3}},
+             "formulas": [{"name": "double", "formula": "x * 2"}]}
+    runtime = _runtime(tmp_path, monkeypatch, {"input": model})
+    verdict, case, before, after, _ = _run(
+        runtime, "formula input model", {"model_available": True}, "solve.symbolic")
+    assert verdict.passed is False
+    assert verdict.unverified is True
+    assert after == before
+    assert case.quality_grade is QualityGrade.BRONZE
+
+
+# -- mission path: execution alone is not success --------------------------
+
+
+def test_mission_step_with_failed_result_is_not_trusted_success(tmp_path, monkeypatch):
     from waggledance.core.autonomy.runtime import AutonomyRuntime
-    from waggledance.core.domain.autonomy import CaseTrajectory, Goal, QualityGrade
-    from waggledance.core.learning import dream_mode
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(dream_mode, "compute_insight_score", lambda session: 0.0)
-    runtime = AutonomyRuntime(
-        profile="TEST", enable_magma=False, enable_persistence=False
-    )
-    cap = MagicMock()
-    cap.success_criteria = ["success"]
-    runtime.capability_registry = MagicMock()
-    runtime.capability_registry.get.return_value = cap
+    runtime = AutonomyRuntime(profile="TEST", enable_magma=False,
+                              enable_persistence=False)
+    runtime.trust = MagicMock()
+    step = MagicMock(capability_id="solve.math", completed=False)
+    plan = MagicMock(steps=[step], is_complete=False)
+    runtime.planner = MagicMock()
+    runtime.planner.create_plan.return_value = plan
+    runtime.planner.estimate_quality_path.return_value = "bronze"
     runtime.action_bus = MagicMock()
     runtime.action_bus.submit.return_value = MagicMock(
-        executed=True, result={"success": False, "error": "Model not found"}
-    )
-    traj = CaseTrajectory(
-        goal=Goal(description="formula missing model"),
-        quality_grade=QualityGrade.BRONZE,
-        verifier_result={"outcome": "inconclusive"},
-        counterfactual_alternatives=["solve.symbolic"],
-    )
-    session = MagicMock()
-    session.simulated_trajectories = [traj]
+        executed=True, result={"success": False, "error": "Could not evaluate"})
 
-    runtime._evaluate_dream_alternatives(session)
+    runtime.execute_mission("act", "calculate 2 +")
 
-    runtime.action_bus.submit.assert_called_once()
-    assert traj.verifier_result["outcome"] == "failure"
-    assert traj.verifier_result["real_eval_score"] == 0.0
-    assert traj.quality_grade is QualityGrade.BRONZE
+    calls = runtime.trust.record_observation.call_args_list
+    assert calls and calls[-1].kwargs["success"] is False
+    assert step.completed is False
+
+
+def test_mission_step_with_passing_result_is_trusted_success(tmp_path, monkeypatch):
+    from waggledance.core.autonomy.runtime import AutonomyRuntime
+
+    monkeypatch.chdir(tmp_path)
+    runtime = AutonomyRuntime(profile="TEST", enable_magma=False,
+                              enable_persistence=False)
+    runtime.trust = MagicMock()
+    step = MagicMock(capability_id="solve.math", completed=False)
+    plan = MagicMock(steps=[step], is_complete=True)
+    runtime.planner = MagicMock()
+    runtime.planner.create_plan.return_value = plan
+    runtime.planner.estimate_quality_path.return_value = "bronze"
+    runtime.action_bus = MagicMock()
+    runtime.action_bus.submit.return_value = MagicMock(
+        executed=True, result={"success": True, "value": "4"})
+
+    runtime.execute_mission("act", "calculate 2 + 2")
+
+    calls = runtime.trust.record_observation.call_args_list
+    assert calls and calls[-1].kwargs["success"] is True
+    assert step.completed is True
+
+
+def test_non_solver_capability_skips_independent_check():
+    from waggledance.core.autonomy.runtime import _is_solver_category
+
+    assert _is_solver_category(CapabilityContract("solve.math", CapabilityCategory.SOLVE))
+    assert _is_solver_category(CapabilityContract("detect.anomaly", CapabilityCategory.DETECT))
+    for category in (CapabilityCategory.RETRIEVE, CapabilityCategory.EXPLAIN,
+                     CapabilityCategory.SENSE, CapabilityCategory.VERIFY):
+        assert not _is_solver_category(CapabilityContract("x", category))
+
+
+def test_nan_is_never_a_math_answer():
+    assert _check({"success": True, "value": math.nan}, ["success", "value"]).passed is False

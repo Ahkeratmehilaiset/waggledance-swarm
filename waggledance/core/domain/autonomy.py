@@ -17,6 +17,7 @@ units of the autonomy runtime:
 from __future__ import annotations
 
 import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -178,19 +179,62 @@ class Goal:
         loads. The commitment flags fail closed: only a stored JSON ``true``
         restores ``carry_forward`` or ``promise_to_user``; ``"false"``,
         ``1`` or any other value restores ``False``.
+
+        Text fields are kept only when stored as strings; any other value
+        (number, boolean, object, array) restores the field default with a
+        warning that names the field and the type, never the value. Downstream
+        readers such as procedural memory slice ``description``, so a
+        non-text value must not survive the reload. ``priority`` keeps only
+        an integer and ``motive_valence`` only a finite number.
         """
         if not isinstance(d, dict):
             return None
+        log = logging.getLogger("waggledance.domain.autonomy")
 
         def _enum(enum_cls, value, default):
             try:
                 return enum_cls(value)
             except ValueError:
-                logging.getLogger("waggledance.domain.autonomy").warning(
+                log.warning(
                     "Goal.from_stored_dict: unknown %s %r, using %s",
                     enum_cls.__name__, value, default.value,
                 )
                 return default
+
+        def _invalid(name, value) -> None:
+            log.warning(
+                "Goal.from_stored_dict: %s is %s, not the stored type; "
+                "using the default", name, type(value).__name__,
+            )
+
+        def _text(name) -> str:
+            value = d.get(name)
+            if value is None or isinstance(value, str):
+                return value or ""
+            _invalid(name, value)
+            return ""
+
+        def _optional_text(name) -> Optional[str]:
+            value = d.get(name)
+            if value is None or isinstance(value, str):
+                return value
+            _invalid(name, value)
+            return None
+
+        def _priority() -> int:
+            value = d.get("priority", 50)
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+            _invalid("priority", value)
+            return 50
+
+        def _valence() -> float:
+            value = d.get("motive_valence", 0.0)
+            if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                    and math.isfinite(value)):
+                return float(value)
+            _invalid("motive_valence", value)
+            return 0.0
 
         def _time(value) -> Optional[datetime]:
             if isinstance(value, str) and value:
@@ -201,20 +245,20 @@ class Goal:
             return None
 
         goal = cls(
-            goal_id=d.get("goal_id") or _uuid(),
+            goal_id=_text("goal_id") or _uuid(),
             type=_enum(GoalType, d.get("type"), GoalType.OBSERVE),
-            description=d.get("description") or "",
-            priority=d.get("priority", 50),
+            description=_text("description"),
+            priority=_priority(),
             status=_enum(GoalStatus, d.get("status"), GoalStatus.PROPOSED),
-            source=d.get("source") or "",
-            profile=d.get("profile") or "",
-            parent_goal_id=d.get("parent_goal_id"),
+            source=_text("source"),
+            profile=_text("profile"),
+            parent_goal_id=_optional_text("parent_goal_id"),
             carry_forward=d.get("carry_forward") is True,
             promise_to_user=d.get("promise_to_user") is True,
-            blocked_reason=d.get("blocked_reason") or "",
+            blocked_reason=_text("blocked_reason"),
             resume_after=_time(d.get("resume_after")),
-            active_motive_id=d.get("active_motive_id") or "",
-            motive_valence=d.get("motive_valence", 0.0),
+            active_motive_id=_text("active_motive_id"),
+            motive_valence=_valence(),
         )
         goal.created_at = _time(d.get("created_at")) or goal.created_at
         goal.updated_at = _time(d.get("updated_at")) or goal.updated_at

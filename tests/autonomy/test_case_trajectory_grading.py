@@ -211,3 +211,147 @@ def test_non_boolean_passed_is_never_verified(passed):
 
 def test_unverified_solver_answer_is_bronze():
     assert _grade([_SOLVER], {"passed": False, "unverified": True}) is QualityGrade.BRONZE
+
+
+# -- v9: stored goal field types (malformed legacy rows) ---------------------
+
+_MARKER = "hidden-marker-9f2c"
+_NON_TEXT = [7, True, 1.5, {_MARKER: 1}, [_MARKER], {}, []]
+
+
+def _restore(goal_dict):
+    return CaseTrajectory.from_stored_dict({"goal": goal_dict}).goal
+
+
+@pytest.mark.parametrize("value", _NON_TEXT)
+def test_non_text_description_restores_empty(value, caplog):
+    with caplog.at_level("WARNING", logger="waggledance.domain.autonomy"):
+        goal = _restore({"description": value, "type": "diagnose"})
+    assert goal.description == ""
+    assert goal.type is GoalType.DIAGNOSE
+    messages = " ".join(r.getMessage() for r in caplog.records)
+    if value:  # falsy {} and [] were already "" before this change
+        assert "description" in messages
+    assert _MARKER not in messages
+
+
+@pytest.mark.parametrize("text", ["", "  keep  spaces  ", "x" * 300, "kev\u00e4t \u00e4\u00f6"])
+def test_text_description_is_kept_verbatim(text):
+    assert _restore({"description": text}).description == text
+
+
+@pytest.mark.parametrize("name", ["source", "profile", "blocked_reason", "active_motive_id"])
+@pytest.mark.parametrize("value", _NON_TEXT)
+def test_non_text_fields_restore_empty(name, value):
+    goal = _restore({"description": "d", name: value})
+    assert getattr(goal, name) == ""
+    assert goal.description == "d"
+
+
+@pytest.mark.parametrize("value", _NON_TEXT)
+def test_non_text_ids_fail_closed(value):
+    goal = _restore({"description": "d", "goal_id": value, "parent_goal_id": value})
+    assert isinstance(goal.goal_id, str) and goal.goal_id
+    assert goal.goal_id != str(value)
+    assert goal.parent_goal_id is None
+
+
+def test_valid_fields_survive_with_one_malformed_field():
+    stored = _goal().to_dict()
+    stored["description"] = {_MARKER: 1}
+    goal = _restore(stored)
+    expected = _goal().to_dict()
+    expected["description"] = ""
+    actual = goal.to_dict()
+    assert {k: v for k, v in actual.items() if k not in ("goal_id", "created_at", "updated_at")} == {
+        k: v for k, v in expected.items() if k not in ("goal_id", "created_at", "updated_at")
+    }
+    assert goal.goal_id == stored["goal_id"]
+
+
+@pytest.mark.parametrize("value", [True, False, "70", 70.5, None, [70]])
+def test_non_integer_priority_restores_default(value):
+    assert _restore({"description": "d", "priority": value}).priority == 50
+
+
+def test_integer_priority_is_kept():
+    assert _restore({"description": "d", "priority": 0}).priority == 0
+    assert _restore({"description": "d", "priority": 90}).priority == 90
+
+
+@pytest.mark.parametrize("value", [True, "0.5", float("nan"), float("inf"), None, [0.5]])
+def test_invalid_motive_valence_restores_default(value):
+    assert _restore({"description": "d", "motive_valence": value}).motive_valence == 0.0
+
+
+def test_finite_motive_valence_is_kept():
+    assert _restore({"description": "d", "motive_valence": 0.25}).motive_valence == 0.25
+    assert _restore({"description": "d", "motive_valence": -1}).motive_valence == -1.0
+
+
+def _stored_case(grade_flag, description, cap=_SOLVER):
+    verifier = {"passed": True}
+    if grade_flag == "quarantine":
+        verifier["hallucination"] = True
+    case = CaseTrajectory(
+        goal=Goal(type=GoalType.DIAGNOSE, description="original"),
+        selected_capabilities=[cap],
+        verifier_result=verifier,
+        profile="TEST",
+    )
+    case.grade()
+    stored = case.to_dict()
+    stored["goal"]["description"] = description
+    return stored
+
+
+@pytest.mark.parametrize("grade_flag,expected", [
+    ("gold", QualityGrade.GOLD), ("quarantine", QualityGrade.QUARANTINE),
+])
+@pytest.mark.parametrize("value", [7, True, {_MARKER: 1}, [_MARKER]])
+def test_malformed_description_reloads_into_procedural_memory(grade_flag, expected, value):
+    from waggledance.core.learning.procedural_memory import ProceduralMemory
+
+    case = CaseTrajectory.from_stored_dict(_stored_case(grade_flag, value))
+    assert case.quality_grade is expected
+    proc = ProceduralMemory().learn_from_case(case)
+    assert proc is not None
+    assert proc.description == ""
+    assert proc.goal_type == "diagnose"
+    assert proc.is_anti_pattern is (expected is QualityGrade.QUARANTINE)
+
+
+def test_valid_description_reloads_into_procedural_memory():
+    from waggledance.core.learning.procedural_memory import ProceduralMemory
+
+    memory = ProceduralMemory()
+    long_text = "y" * 250
+    proc = memory.learn_from_case(
+        CaseTrajectory.from_stored_dict(_stored_case("gold", long_text)))
+    assert proc.description == long_text[:200]
+    assert [p.procedure_id for p in memory.get_procedures(goal_type="diagnose")] == [
+        proc.procedure_id]
+
+
+def test_malformed_descriptions_complete_a_night_cycle(tmp_path):
+    from waggledance.core.learning.night_learning_pipeline import NightLearningPipeline
+    from waggledance.core.learning.procedural_memory import ProceduralMemory
+    from waggledance.core.specialist_models.model_store import ModelStore
+    from waggledance.core.specialist_models.specialist_trainer import SpecialistTrainer
+
+    trainer = SpecialistTrainer(
+        model_store=ModelStore(store_path=str(tmp_path / "models.json")),
+        min_samples=2, canary_hours=0,
+    )
+    memory = ProceduralMemory()
+    pipeline = NightLearningPipeline(
+        profile="TEST", specialist_trainer=trainer, procedural_memory=memory)
+    cases = [CaseTrajectory.from_stored_dict(_stored_case("gold", 7)),
+             CaseTrajectory.from_stored_dict(
+                 _stored_case("quarantine", {_MARKER: 1}, cap=_EXPLAIN))]
+    result = pipeline.run_cycle(day_cases=cases)
+    assert result.errors == []
+    assert result.procedures_learned == 1
+    assert result.anti_patterns_learned == 1
+    assert result.report is not None
+    assert all(isinstance(p.description, str) for p in memory.get_procedures(include_anti=True))

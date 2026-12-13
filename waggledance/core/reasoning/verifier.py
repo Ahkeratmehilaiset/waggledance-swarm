@@ -82,6 +82,21 @@ def _result_type_error(value: Any) -> bool:
     return True
 
 
+# Evidence keys that only the verifier writes. An executor result that
+# carries any of them (a stale or forged verdict) has them dropped from the
+# copied details, so persisted evidence always comes from this verifier.
+_VERIFIER_EVIDENCE_KEYS = frozenset({
+    "independent_check", "independent_reason", "independent_expected",
+    "first_stop",
+})
+
+
+def _evidence_copy(action_result: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy of ``action_result`` without the verifier-owned evidence keys."""
+    return {k: v for k, v in action_result.items()
+            if k not in _VERIFIER_EVIDENCE_KEYS}
+
+
 def _check_fields(
     fields: List[str], result: Dict[str, Any],
 ) -> Tuple[List[str], List[str], Optional[str]]:
@@ -168,13 +183,14 @@ class Verifier:
                 snapshot_before, snapshot_after
             )
 
-        # 2. Check success criteria
-        criteria_met = []
-        criteria_failed = []
-        if capability and capability.success_criteria:
-            criteria_met, criteria_failed = self._check_criteria(
-                capability.success_criteria, action_result
-            )
+        # 2. Check success criteria. The field checks always run: without
+        # criteria (or without a capability) a present ``success`` flag must
+        # still be exactly True and a present ``value`` must have a valid
+        # type, the same as in ``verify_simple``.
+        criteria = list(capability.success_criteria or []) if capability else []
+        criteria_met, criteria_failed, first_stop = _check_fields(
+            criteria, action_result,
+        )
 
         # 3. Detect side effects
         side_effects = []
@@ -199,6 +215,15 @@ class Verifier:
             residual_improvement, conflict, hallucination,
         )
 
+        details = _evidence_copy(action_result)
+        if not passed:
+            if first_stop is None and conflict:
+                first_stop = "conflict"
+            if first_stop is None and hallucination:
+                first_stop = "hallucination"
+            if first_stop is not None:
+                details["first_stop"] = first_stop
+
         result = VerifierResult(
             passed=passed,
             confidence=confidence,
@@ -208,7 +233,7 @@ class Verifier:
             side_effects=side_effects,
             conflict=conflict,
             hallucination=hallucination,
-            details=action_result,
+            details=details,
         )
 
         self._verification_log.append(result)
@@ -236,7 +261,9 @@ class Verifier:
         (one of ``missing status``, ``missing result``, ``wrong status
         type``, ``unsuccessful``, ``wrong result type``, ``conflict``,
         ``hallucination``); ``details`` is a copy, the caller's dict is not
-        modified.
+        modified. Evidence keys the verifier owns (``independent_check``,
+        ``independent_reason``, ``independent_expected``, ``first_stop``)
+        are never copied from ``action_result``.
         """
         met, failed, first_stop = _check_fields(expected_fields or [], action_result)
 
@@ -248,7 +275,7 @@ class Verifier:
             first_stop = "hallucination"
 
         passed = first_stop is None
-        details = dict(action_result)
+        details = _evidence_copy(action_result)
         if first_stop is not None:
             details["first_stop"] = first_stop
 

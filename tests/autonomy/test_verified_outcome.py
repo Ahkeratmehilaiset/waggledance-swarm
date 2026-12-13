@@ -950,3 +950,145 @@ def test_unchecked_capability_query_path_keeps_contract_without_confirmation(tmp
     assert runtime.trust.record_observation.call_args.kwargs["success"] is True
     source = runtime.provenance.record_provenance.call_args.kwargs["source_type"]
     assert source == "inferred_by_solver"
+
+
+# -- v13: full verify runs the field checks without criteria; reserved
+#    evidence fields come only from the verifier ---------------------------
+
+_EVIDENCE_MARK = "executor-marker-31c9"
+_RAW_EVIDENCE = {
+    "independent_check": "confirmed",
+    "independent_reason": _EVIDENCE_MARK,
+    "independent_expected": _EVIDENCE_MARK,
+    "first_stop": _EVIDENCE_MARK,
+}
+
+
+def _cap_variant(kind):
+    if kind == "absent":
+        return None
+    criteria = [] if kind == "empty" else ["value"]
+    return CapabilityContract("solve.math", CapabilityCategory.SOLVE,
+                              success_criteria=criteria)
+
+
+@pytest.mark.parametrize("kind", ["absent", "empty", "value-only"])
+@pytest.mark.parametrize("status", [False, 1, "true", 0])
+def test_full_verify_rejects_non_true_status_without_criteria(kind, status):
+    raw = {"success": status, "value": 3}
+    v = Verifier().verify(Action(capability_id="solve.math"), _cap_variant(kind),
+                          action_result=raw)
+    assert v.passed is False
+    assert "success" in v.success_criteria_failed
+    expected_stop = "unsuccessful" if isinstance(status, bool) else "wrong status type"
+    assert v.details["first_stop"] == expected_stop
+
+
+@pytest.mark.parametrize("kind", ["absent", "empty", "value-only"])
+@pytest.mark.parametrize("raw", [
+    {"success": True, "value": 3},
+    {"success": True, "value": 0},
+    {"success": None, "value": 0},
+    {"value": "0"},
+    {"success": True, "value": None} ,
+], ids=["true", "true-zero", "none-status", "no-status-text-zero", "none-value"])
+def test_full_verify_keeps_valid_and_optional_none(kind, raw):
+    if kind == "value-only" and raw.get("value") is None:
+        pytest.skip("value is a required criterion here")
+    v = Verifier().verify(Action(capability_id="solve.math"), _cap_variant(kind),
+                          action_result=dict(raw))
+    assert v.passed is True
+    assert "first_stop" not in v.details
+
+
+@pytest.mark.parametrize("kind", ["absent", "empty"])
+def test_full_verify_rejects_bad_value_type_without_criteria(kind):
+    v = Verifier().verify(Action(capability_id="solve.math"), _cap_variant(kind),
+                          action_result={"success": True, "value": float("nan")})
+    assert v.passed is False
+    assert v.details["first_stop"] == "wrong result type"
+
+
+@pytest.mark.parametrize("status", [True, False])
+def test_full_verify_drops_executor_evidence_fields(status):
+    raw = {"success": status, "value": 3, "unit": "kg", **_RAW_EVIDENCE}
+    snapshot = json.loads(json.dumps(raw))
+    v = Verifier().verify(Action(capability_id="solve.math"), _cap_variant("empty"),
+                          action_result=raw)
+    assert raw == snapshot
+    assert v.details is not raw
+    assert v.details["unit"] == "kg" and v.details["value"] == 3
+    for key in ("independent_check", "independent_reason", "independent_expected"):
+        assert key not in v.details
+    if status:
+        assert "first_stop" not in v.details
+    else:
+        assert v.details["first_stop"] == "unsuccessful"
+    assert _EVIDENCE_MARK not in json.dumps(v.details)
+
+
+@pytest.mark.parametrize("status", [True, False])
+def test_verify_simple_drops_executor_evidence_fields(status):
+    raw = {"success": status, "value": "10", "unit": None, **_RAW_EVIDENCE}
+    snapshot = dict(raw)
+    v = Verifier().verify_simple(raw, expected_fields=["success", "value"])
+    assert raw == snapshot
+    assert v.details["unit"] is None and v.details["value"] == "10"
+    for key in ("independent_check", "independent_reason", "independent_expected"):
+        assert key not in v.details
+    if status:
+        assert "first_stop" not in v.details
+    else:
+        assert v.details["first_stop"] == "unsuccessful"
+
+
+def _mission_with_marks(tmp_path, monkeypatch, description, raw):
+    saved = _saved_mission_case(tmp_path, monkeypatch, "solve.math", description,
+                                [(True, {**raw, **_RAW_EVIDENCE})])
+    assert _EVIDENCE_MARK not in json.dumps(saved)
+    step = saved["verifier_result"]["mission_steps"][0]
+    return saved, step
+
+
+def test_rejected_envelope_mission_keeps_only_verifier_evidence(tmp_path, monkeypatch):
+    saved, step = _mission_with_marks(tmp_path, monkeypatch, "calculate (9-4)*2",
+                                      {"success": False, "value": "10"})
+    assert step == {"capability_id": "solve.math", "status": "rejected",
+                    "first_stop": "unsuccessful"}
+    assert saved["verifier_result"]["passed"] is False
+    assert saved["quality_grade"] == "bronze"
+
+
+def test_contradicted_mission_keeps_only_verifier_evidence(tmp_path, monkeypatch):
+    saved, step = _mission_with_marks(tmp_path, monkeypatch, "calculate (9-4)*2",
+                                      {"success": True, "value": "11"})
+    assert step == {"capability_id": "solve.math", "status": "rejected",
+                    "independent_check": "contradicted", "independent_expected": "10",
+                    "first_stop": "wrong result"}
+    assert saved["quality_grade"] == "bronze"
+
+
+def test_unsupported_mission_keeps_only_verifier_evidence(tmp_path, monkeypatch):
+    saved, step = _mission_with_marks(tmp_path, monkeypatch, "calculate sqrt(16)",
+                                      {"success": True, "value": "4"})
+    assert step == {"capability_id": "solve.math", "status": "unverified",
+                    "independent_check": "unsupported", "first_stop": "unverified"}
+    assert saved["verifier_result"]["unverified"] is True
+    assert saved["quality_grade"] == "bronze"
+
+
+def test_valid_mission_keeps_only_verifier_evidence(tmp_path, monkeypatch):
+    saved, step = _mission_with_marks(tmp_path, monkeypatch, "calculate (9-4)*2",
+                                      {"success": True, "value": "10"})
+    assert step == {"capability_id": "solve.math", "status": "passed",
+                    "independent_check": "confirmed", "independent_expected": "10"}
+    assert saved["verifier_result"]["passed"] is True
+    assert saved["quality_grade"] == "gold"
+
+
+def test_valid_mission_without_marks_is_unchanged(tmp_path, monkeypatch):
+    saved = _saved_mission_case(tmp_path, monkeypatch, "solve.math", "calculate (9-4)*2",
+                                [(True, {"success": True, "value": "10"})])
+    assert saved["verifier_result"]["mission_steps"][0] == {
+        "capability_id": "solve.math", "status": "passed",
+        "independent_check": "confirmed", "independent_expected": "10"}

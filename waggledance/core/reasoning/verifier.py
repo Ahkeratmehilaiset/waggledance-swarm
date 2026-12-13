@@ -146,14 +146,76 @@ class Verifier:
         action_result: Dict[str, Any],
         expected_fields: Optional[List[str]] = None,
     ) -> VerifierResult:
-        """Simplified verification without world snapshots."""
-        expected_fields = expected_fields or []
-        met = [f for f in expected_fields if f in action_result]
-        failed = [f for f in expected_fields if f not in action_result]
+        """Simplified verification without world snapshots.
 
-        conflict = action_result.get("conflict", False)
-        hallucination = action_result.get("hallucination", False)
-        passed = len(failed) == 0 and not conflict and not hallucination
+        A result passes only when every expected field is present and not
+        ``None``, a ``success`` flag (expected or not) is exactly ``True``,
+        a ``value`` field is not a Boolean, and neither ``conflict`` nor
+        ``hallucination`` is set. Valid falsy results such as ``0`` or
+        ``"0"`` pass, and fields that are not expected may be ``None``.
+
+        A ``success`` flag is the solver's self-report, not proof that the
+        answer is correct; callers that can check the answer independently
+        must still do so.
+
+        The first failing check is recorded in ``details["first_stop"]``
+        (one of ``missing status``, ``missing result``, ``wrong status
+        type``, ``unsuccessful``, ``wrong result type``, ``conflict``,
+        ``hallucination``); ``details`` is a copy, the caller's dict is not
+        modified.
+        """
+        expected_fields = expected_fields or []
+        met: List[str] = []
+        failed: List[str] = []
+        first_stop: Optional[str] = None
+
+        # 1. Presence: an expected field must exist and must not be None.
+        for f in expected_fields:
+            if action_result.get(f) is None:
+                failed.append(f)
+                if first_stop is None:
+                    first_stop = (
+                        "missing status" if f == "success" else "missing result"
+                    )
+            else:
+                met.append(f)
+
+        # 2. Status: a success flag, when present, must be exactly True.
+        if first_stop is None and "success" in action_result:
+            status = action_result["success"]
+            if not isinstance(status, bool):
+                first_stop = "wrong status type"
+            elif status is not True:
+                first_stop = "unsuccessful"
+            if first_stop is not None:
+                if "success" in met:
+                    met.remove("success")
+                if "success" not in failed:
+                    failed.append("success")
+
+        # 3. Result type: a Boolean is not a result value.
+        if (
+            first_stop is None
+            and "value" in action_result
+            and isinstance(action_result["value"], bool)
+        ):
+            first_stop = "wrong result type"
+            if "value" in met:
+                met.remove("value")
+            if "value" not in failed:
+                failed.append("value")
+
+        conflict = bool(action_result.get("conflict", False))
+        hallucination = bool(action_result.get("hallucination", False))
+        if first_stop is None and conflict:
+            first_stop = "conflict"
+        if first_stop is None and hallucination:
+            first_stop = "hallucination"
+
+        passed = first_stop is None
+        details = dict(action_result)
+        if first_stop is not None:
+            details["first_stop"] = first_stop
 
         result = VerifierResult(
             passed=passed,
@@ -162,7 +224,7 @@ class Verifier:
             success_criteria_failed=failed,
             conflict=conflict,
             hallucination=hallucination,
-            details=action_result,
+            details=details,
         )
         self._verification_log.append(result)
         return result

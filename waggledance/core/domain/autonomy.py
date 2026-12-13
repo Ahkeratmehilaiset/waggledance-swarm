@@ -168,6 +168,50 @@ class Goal:
             "updated_at": self.updated_at.isoformat(),
         }
 
+    @classmethod
+    def from_stored_dict(cls, d: Optional[Dict[str, Any]]) -> Optional["Goal"]:
+        """Rebuild a Goal from ``to_dict`` output; ``None`` for no goal.
+
+        Unknown enum values fall back to the defaults and unparsable
+        timestamps to "now", so an old or partial record still loads.
+        """
+        if not isinstance(d, dict):
+            return None
+
+        def _enum(enum_cls, value, default):
+            try:
+                return enum_cls(value)
+            except ValueError:
+                return default
+
+        def _time(value) -> Optional[datetime]:
+            if isinstance(value, str) and value:
+                try:
+                    return datetime.fromisoformat(value)
+                except ValueError:
+                    return None
+            return None
+
+        goal = cls(
+            goal_id=d.get("goal_id") or _uuid(),
+            type=_enum(GoalType, d.get("type"), GoalType.OBSERVE),
+            description=d.get("description") or "",
+            priority=d.get("priority", 50),
+            status=_enum(GoalStatus, d.get("status"), GoalStatus.PROPOSED),
+            source=d.get("source") or "",
+            profile=d.get("profile") or "",
+            parent_goal_id=d.get("parent_goal_id"),
+            carry_forward=bool(d.get("carry_forward", False)),
+            promise_to_user=bool(d.get("promise_to_user", False)),
+            blocked_reason=d.get("blocked_reason") or "",
+            resume_after=_time(d.get("resume_after")),
+            active_motive_id=d.get("active_motive_id") or "",
+            motive_valence=d.get("motive_valence", 0.0),
+        )
+        goal.created_at = _time(d.get("created_at")) or goal.created_at
+        goal.updated_at = _time(d.get("updated_at")) or goal.updated_at
+        return goal
+
 
 @dataclass(slots=True)
 class WorldSnapshot:
@@ -425,19 +469,29 @@ class CaseTrajectory:
 
         Gold: solver + verifier confirmed, residual reduction > 50%
         Silver: capability chain OK, partial verification
-        Bronze: LLM-only or unverified
+        Bronze: LLM-only or unverified, or a verifier rejection
         Quarantine: conflicting signals or hallucination flag
+
+        A ``passed`` value that is present and not exactly ``True`` is an
+        explicit rejection: a rejected solver attempt is not partial
+        verification, so it grades BRONZE, never SILVER. Quarantine still
+        takes precedence over every other grade.
         """
         has_solver = any(
             c.category in (CapabilityCategory.SOLVE, CapabilityCategory.DETECT)
             for c in self.selected_capabilities
         )
-        verifier_pass = self.verifier_result.get("passed", False)
+        verifier_pass = self.verifier_result.get("passed") is True
+        verifier_rejected = (
+            "passed" in self.verifier_result and not verifier_pass
+        )
         has_conflict = self.verifier_result.get("conflict", False)
         has_hallucination = self.verifier_result.get("hallucination", False)
 
         if has_conflict or has_hallucination:
             self.quality_grade = QualityGrade.QUARANTINE
+        elif verifier_rejected:
+            self.quality_grade = QualityGrade.BRONZE
         elif has_solver and verifier_pass:
             self.quality_grade = QualityGrade.GOLD
         elif has_solver or verifier_pass:
@@ -507,6 +561,7 @@ class CaseTrajectory:
 
         return cls(
             trajectory_id=d.get("trajectory_id", _uuid()),
+            goal=Goal.from_stored_dict(d.get("goal")),
             quality_grade=grade,
             selected_capabilities=caps,
             verifier_result=d.get("verifier_result") or {},

@@ -951,7 +951,18 @@ class AutonomyRuntime:
                     verified=verified_ok,
                     confidence=v_confidence,
                     intent=intent)
-            if self.capability_confidence:
+            # A result whose own success flag is present but not exactly True
+            # is a self-reported failure (for example a missing model): it is
+            # recorded as unverified in the ledger and trust, but it carries
+            # no evidence about answer quality, so capability confidence is
+            # left unchanged instead of moving in either direction.
+            raw_result = action_result.result or {}
+            self_reported_failure = (
+                isinstance(raw_result, dict)
+                and "success" in raw_result
+                and raw_result["success"] is not True
+            )
+            if self.capability_confidence and not self_reported_failure:
                 self._persist_safe("confidence.update",
                     self.capability_confidence.update,
                     primary_cap.capability_id, verified_ok)
@@ -1529,7 +1540,13 @@ class AutonomyRuntime:
                             action_result.result or {},
                             expected_fields=cap.success_criteria,
                         )
-                        alt_scores.append(v_result.confidence if v_result else 0.0)
+                        # A failed verification scores 0.0: its 0.3
+                        # confidence must not reach the 0.3 success line.
+                        alt_scores.append(
+                            v_result.confidence
+                            if v_result is not None and v_result.passed
+                            else 0.0
+                        )
                 except Exception as exc:
                     log.debug("Dream eval failed for %s: %s", cap_id, exc)
 

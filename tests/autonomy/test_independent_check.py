@@ -96,11 +96,134 @@ def test_parse_answer_rejects(value):
     assert ic.parse_answer(value) is None
 
 
-def test_match_exact_for_integers_and_six_digits_otherwise():
+def test_match_exact_or_correct_six_digit_rounding_only():
     assert ic.answers_match(Fraction(10), Fraction(10))
     assert not ic.answers_match(Fraction(10), Fraction(1000001, 100000))
     assert ic.answers_match(Fraction(10, 3), Fraction(333333, 100000))
     assert not ic.answers_match(Fraction(10, 3), Fraction(3334, 1000))
+    # no relative tolerance: a value inside 5e-6 that is not the rounding fails
+    assert not ic.answers_match(Fraction(1, 8), Fraction(1250006, 10_000_000))
+    assert not ic.answers_match(Fraction(2, 3), Fraction(666666, 1_000_000))
+    assert not ic.answers_match(Fraction(10, 3), Fraction(3333333, 1_000_000))
+
+
+@pytest.mark.parametrize(
+    "value, digits, expected",
+    [
+        (Fraction(10, 3), 6, Fraction(333333, 100000)),
+        (Fraction(2, 3), 6, Fraction(666667, 1000000)),
+        (Fraction(-2, 3), 6, Fraction(-666667, 1000000)),
+        (Fraction(1, 10 ** 16), 6, Fraction(1, 10 ** 16)),
+        (Fraction(1234565, 1000000), 6, Fraction(123456, 100000)),   # half to even
+        (Fraction(1234575, 1000000), 6, Fraction(123458, 100000)),
+        (Fraction(9999995, 10000000), 6, Fraction(1)),
+        (Fraction(0), 6, Fraction(0)),
+    ],
+)
+def test_round_significant_exact(value, digits, expected):
+    assert ic.round_significant(value, digits) == expected
+
+
+# -- precision corrections (Lead v3 probes) --------------------------------
+
+
+@pytest.mark.parametrize(
+    "query, value, status, expected",
+    [
+        ("1 / 8", "0.1250006", ic.CONTRADICTED, "0.125"),
+        ("1 / 8", "0.125", ic.CONFIRMED, "0.125"),
+        ("1 / 8", 0.125, ic.CONFIRMED, "0.125"),
+        ("10000000000000000.1 - 10000000000000000", "0", ic.CONTRADICTED, "0.1"),
+        ("10000000000000000.1 - 10000000000000000", "0.1", ic.CONFIRMED, "0.1"),
+        ("1.0000000000000001 - 1", "0", ic.CONTRADICTED, "1e-16"),
+        ("1.0000000000000001 - 1", "1e-16", ic.CONFIRMED, "1e-16"),
+        ("2/3", "0.666667", ic.CONFIRMED, "0.666667"),
+        ("2/3", "0.666666", ic.CONTRADICTED, "0.666667"),
+        ("2/3", "0.6666667", ic.CONTRADICTED, "0.666667"),
+        ("0.1 + 0.2", "0.3", ic.CONFIRMED, "0.3"),
+        ("7 - 7", "0", ic.CONFIRMED, "0"),
+        ("7 - 7", "0.0", ic.CONFIRMED, "0"),
+        ("7 - 7", "1e-7", ic.CONTRADICTED, "0"),
+        ("1.0000005 * 1", "1", ic.CONFIRMED, "1"),
+        ("1.0000005 * 1", "1.00001", ic.CONTRADICTED, "1"),
+        # exact value 1.000005 is a six-digit rounding tie: only exact confirms
+        ("1.000005 * 1", "1.000005", ic.CONFIRMED, "1"),
+        ("1.000005 * 1", "1", ic.UNSUPPORTED, "1"),
+        ("1.000005 * 1", "1.00001", ic.UNSUPPORTED, "1"),
+    ],
+)
+def test_precision_cases(query, value, status, expected):
+    verdict = ic.check_math_query(query, value)
+    assert verdict.status == status, verdict
+    assert verdict.expected == expected
+
+
+def test_float_answers_exact_double_noise_and_wrong():
+    model = {"formulas": [{"formula": "10 / 3"}]}
+    assert ic.check_symbolic_model(model, 10 / 3).status == ic.CONFIRMED
+    one_ulp_off = 3.333333333333333
+    assert one_ulp_off != 10 / 3
+    assert ic.check_symbolic_model(model, one_ulp_off).status == ic.UNSUPPORTED
+    assert ic.check_symbolic_model(model, 3.33333).status == ic.CONTRADICTED
+    assert ic.check_symbolic_model(model, 3.4).status == ic.CONTRADICTED
+
+
+# -- bounds checked before Decimal / Fraction --------------------------------
+
+
+def test_literal_length_boundary():
+    assert ic.evaluate_arithmetic("1" * 40) == int("1" * 40)
+    with pytest.raises(ValueError, match="unsupported: literal outside bounds"):
+        ic.evaluate_arithmetic("1" * 41)
+    assert ic.evaluate_arithmetic("0." + "1" * 38) == Fraction(int("1" * 38), 10 ** 38)
+    with pytest.raises(ValueError, match="unsupported: literal outside bounds"):
+        ic.evaluate_arithmetic("0." + "1" * 39)
+
+
+@pytest.mark.parametrize(
+    "value, kind",
+    [
+        ("1" * 40, ic.NUMBER),
+        ("1" * 41, ic.OUT_OF_BOUNDS),
+        ("0." + "0" * 20 + "1" * 40, ic.NUMBER),
+        ("1" * 65, ic.OUT_OF_BOUNDS),
+        ("1e60", ic.NUMBER),
+        ("1e61", ic.OUT_OF_BOUNDS),
+        ("1e-60", ic.NUMBER),
+        ("1e-61", ic.OUT_OF_BOUNDS),
+        ("1e99999", ic.NOT_A_NUMBER),
+        ("1e999999999", ic.NOT_A_NUMBER),
+        (10 ** 60, ic.NUMBER),
+        (10 ** 60 + 1, ic.OUT_OF_BOUNDS),
+        (2 ** 401, ic.OUT_OF_BOUNDS),
+        (1e60, ic.NUMBER),
+        (1e61, ic.OUT_OF_BOUNDS),
+        (1e-61, ic.OUT_OF_BOUNDS),
+        (0.0, ic.NUMBER),
+        ("-0", ic.NUMBER),
+        (".5", ic.NUMBER),
+        ("5.", ic.NUMBER),
+        (".", ic.NOT_A_NUMBER),
+        ("e5", ic.NOT_A_NUMBER),
+        ("+", ic.NOT_A_NUMBER),
+    ],
+)
+def test_answer_bounds(value, kind):
+    assert ic.classify_answer(value)[0] == kind
+
+
+def test_out_of_bounds_answer_is_unverified_not_rejected():
+    assert ic.check_math_query("2 + 2", "4" + "0" * 70).status == ic.UNSUPPORTED
+    assert ic.check_math_query("2 + 2", "4e61").status == ic.UNSUPPORTED
+
+
+def test_huge_exponent_text_never_builds_a_number(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("Decimal built for an unbounded answer")
+
+    monkeypatch.setattr(ic, "Decimal", refuse)
+    for text in ("1e999", "1" * 41, "9" * 65):
+        assert ic.classify_answer(text)[0] in (ic.OUT_OF_BOUNDS, ic.NOT_A_NUMBER)
 
 
 # -- solve.math --------------------------------------------------------------

@@ -16,8 +16,19 @@ explicitly unverified and must not promote it.
 
 Arithmetic is evaluated by walking a parsed syntax tree with exact
 ``Fraction`` values. Only number literals, ``+ - * / // % **``, unary
-``+``/``-`` and parentheses are accepted, under fixed size bounds. Nothing
-is passed to ``eval``, ``exec`` or ``compile`` for execution.
+``+``/``-`` and parentheses are accepted, under fixed size bounds. Number
+literals are read from their exact decimal text (never through a binary
+float), and every literal and answer is size-checked before any
+``Decimal`` or ``Fraction`` is built. Nothing is passed to ``eval``,
+``exec`` or ``compile`` for execution.
+
+An answer is confirmed only when it equals the exact value, or (for a
+non-integral value) its correct rounding to six significant digits, the
+format MathSolver prints; a float answer also confirms when it is the
+correctly rounded double of the exact value. Near a rounding boundary,
+where the solver's own float arithmetic could legitimately round either
+way, an answer that is not exact stays unsupported (unverified) rather
+than being confirmed or rejected. There is no relative tolerance.
 """
 
 from __future__ import annotations
@@ -28,7 +39,7 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 CONFIRMED = "confirmed"
 CONTRADICTED = "contradicted"
@@ -38,8 +49,21 @@ MAX_EXPRESSION_CHARS = 200
 MAX_NODES = 64
 MAX_EXPONENT = 64
 MAX_RESULT_BITS = 400
+MAX_LITERAL_CHARS = 40          # one number literal in an expression
+MAX_ANSWER_CHARS = 64           # an answer given as text
+MAX_ANSWER_DIGITS = 40          # significand digits of a text answer
+MAX_ANSWER_EXPONENT = 60        # |exponent| of a text answer's e-part
+MAX_ANSWER_MAGNITUDE = Fraction(10) ** 60
+MIN_ANSWER_MAGNITUDE = Fraction(1, 10 ** 60)
 # MathSolver prints non-integral results with six significant digits.
-RELATIVE_TOLERANCE = Fraction(5, 1_000_000)
+SIGNIFICANT_DIGITS = 6
+# Relative width of the band around a rounding boundary inside which the
+# solver's float arithmetic may round either way (answers there that are
+# not exact stay unverified). Never used to confirm an answer.
+BOUNDARY_BAND = Fraction(1, 10 ** 12)
+# A float answer within this many ulps of the exact value, but not its
+# correctly rounded double, is float noise: unverified, not rejected.
+FLOAT_NOISE_ULPS = 4
 
 # Query words that only announce a calculation. Anything else alphabetic
 # makes the query unsupported (functions, units, conversions, percent-of).
@@ -48,6 +72,8 @@ _LEAD_PHRASES = (
     "calculate", "paljonko", "compute", "montako", "laske", "eval",
 )
 _ALLOWED_CHARS = re.compile(r"^[0-9.+\-*/%() ]+$")
+_LITERAL = re.compile(r"\d+(\.\d*)?|\.\d+")
+_TEXT_ANSWER = re.compile(r"([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d{1,4}))?")
 
 
 @dataclass(frozen=True)
@@ -68,15 +94,17 @@ class _Undefined(Exception):
 # -- restricted arithmetic -------------------------------------------------
 
 
-def _number(node: ast.Constant) -> Fraction:
+def _number(node: ast.Constant, source: str) -> Fraction:
+    """Exact value of a literal, read from its decimal text in ``source``."""
     value = node.value
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise _Unsupported("non-numeric literal")
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise _Unsupported("non-finite literal")
-        return Fraction(Decimal(repr(value)))
-    return Fraction(value)
+    lexeme = ast.get_source_segment(source, node)
+    if lexeme is None or len(lexeme) > MAX_LITERAL_CHARS:
+        raise _Unsupported("literal outside bounds")
+    if not _LITERAL.fullmatch(lexeme):
+        raise _Unsupported("literal form")
+    return Fraction(Decimal(lexeme))
 
 
 def _check_size(value: Fraction) -> Fraction:
@@ -86,17 +114,17 @@ def _check_size(value: Fraction) -> Fraction:
     return value
 
 
-def _evaluate(node: ast.AST) -> Fraction:
+def _evaluate(node: ast.AST, source: str) -> Fraction:
     if isinstance(node, ast.Expression):
-        return _evaluate(node.body)
+        return _evaluate(node.body, source)
     if isinstance(node, ast.Constant):
-        return _check_size(_number(node))
+        return _check_size(_number(node, source))
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        operand = _evaluate(node.operand)
+        operand = _evaluate(node.operand, source)
         return operand if isinstance(node.op, ast.UAdd) else -operand
     if isinstance(node, ast.BinOp):
-        left = _evaluate(node.left)
-        right = _evaluate(node.right)
+        left = _evaluate(node.left, source)
+        right = _evaluate(node.right, source)
         op = node.op
         if isinstance(op, ast.Add):
             return _check_size(left + right)
@@ -139,7 +167,7 @@ def evaluate_arithmetic(expression: str) -> Fraction:
     if sum(1 for _ in ast.walk(tree)) > MAX_NODES:
         raise ValueError("unsupported: expression too large")
     try:
-        return _evaluate(tree)
+        return _evaluate(tree, text)
     except _Unsupported as exc:
         raise ValueError(f"unsupported: {exc}") from exc
     except _Undefined as exc:
@@ -149,49 +177,130 @@ def evaluate_arithmetic(expression: str) -> Fraction:
 # -- answer comparison -----------------------------------------------------
 
 
-def parse_answer(value: Any) -> Optional[Fraction]:
-    """Exact numeric value of a solver answer, or ``None`` if not numeric."""
+NUMBER = "number"
+NOT_A_NUMBER = "not_a_number"
+OUT_OF_BOUNDS = "out_of_bounds"
+
+
+def _in_answer_range(value: Fraction) -> bool:
+    return value == 0 or MIN_ANSWER_MAGNITUDE <= abs(value) <= MAX_ANSWER_MAGNITUDE
+
+
+def classify_answer(value: Any) -> Tuple[str, Optional[Fraction]]:
+    """``(kind, exact value)`` of a solver answer.
+
+    ``kind`` is ``number``, ``not_a_number`` or ``out_of_bounds``. Length,
+    digit count and exponent of a text answer are checked on the text
+    itself, before any ``Decimal`` or ``Fraction`` is built.
+    """
     if isinstance(value, bool):
-        return None
+        return NOT_A_NUMBER, None
     if isinstance(value, int):
-        return Fraction(value)
+        if value.bit_length() > MAX_RESULT_BITS:
+            return OUT_OF_BOUNDS, None
+        exact = Fraction(value)
+        return (NUMBER, exact) if _in_answer_range(exact) else (OUT_OF_BOUNDS, None)
     if isinstance(value, float):
         if not math.isfinite(value):
-            return None
-        return Fraction(Decimal(repr(value)))
+            return NOT_A_NUMBER, None
+        if value != 0 and not (1e-60 <= abs(value) <= 1e60):
+            return OUT_OF_BOUNDS, None
+        return NUMBER, Fraction(value)
     if isinstance(value, str):
         text = value.strip()
-        if not re.fullmatch(r"[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?", text):
-            return None
+        if len(text) > MAX_ANSWER_CHARS:
+            return OUT_OF_BOUNDS, None
+        match = _TEXT_ANSWER.fullmatch(text)
+        if match is None or not (match.group(2) or match.group(3)):
+            return NOT_A_NUMBER, None
+        digits = (match.group(2) or "") + (match.group(3) or "")
+        if len(digits.lstrip("0")) > MAX_ANSWER_DIGITS:
+            return OUT_OF_BOUNDS, None
+        if match.group(4) is not None and abs(int(match.group(4))) > MAX_ANSWER_EXPONENT:
+            return OUT_OF_BOUNDS, None
         try:
-            return Fraction(Decimal(text))
+            exact = Fraction(Decimal(text))
         except (InvalidOperation, ValueError):
-            return None
-    return None
+            return NOT_A_NUMBER, None
+        return (NUMBER, exact) if _in_answer_range(exact) else (OUT_OF_BOUNDS, None)
+    return NOT_A_NUMBER, None
+
+
+def parse_answer(value: Any) -> Optional[Fraction]:
+    """Exact numeric value of a solver answer, or ``None``."""
+    kind, exact = classify_answer(value)
+    return exact if kind == NUMBER else None
+
+
+def _floor_log10(value: Fraction) -> int:
+    """Exact ``floor(log10(value))`` for ``value > 0``."""
+    k = len(str(value.numerator)) - len(str(value.denominator))
+    while Fraction(10) ** k > value:
+        k -= 1
+    while Fraction(10) ** (k + 1) <= value:
+        k += 1
+    return k
+
+
+def round_significant(value: Fraction, digits: int = SIGNIFICANT_DIGITS) -> Fraction:
+    """``value`` correctly rounded (half to even) to ``digits`` significant digits."""
+    if value == 0:
+        return value
+    scale = Fraction(10) ** (digits - 1 - _floor_log10(abs(value)))
+    return Fraction(round(value * scale)) / scale
+
+
+def _near_rounding_boundary(expected: Fraction) -> bool:
+    if expected == 0:
+        return False
+    delta = abs(expected) * BOUNDARY_BAND
+    return (round_significant(expected - delta)
+            != round_significant(expected + delta))
 
 
 def _canonical(value: Fraction) -> str:
     if value.denominator == 1:
         return str(value.numerator)
-    return f"{float(value):.6g}"
+    # format the exactly rounded value, so a tie shows the correct rounding
+    return f"{float(round_significant(value)):.6g}"
 
 
 def answers_match(expected: Fraction, answer: Fraction) -> bool:
-    """Exact for integral expectations, six significant digits otherwise."""
+    """Exact value, or for a non-integral value its correct six-digit rounding."""
+    if answer == expected:
+        return True
     if expected.denominator == 1:
-        return answer == expected
-    return abs(answer - expected) <= RELATIVE_TOLERANCE * abs(expected)
+        return False
+    return answer == round_significant(expected)
+
+
+def _float_noise(expected: Fraction, value: float) -> bool:
+    nearest = float(expected)
+    if not math.isfinite(nearest):
+        return False
+    return abs(Fraction(value) - expected) <= FLOAT_NOISE_ULPS * Fraction(math.ulp(nearest))
 
 
 def _compare(expected: Fraction, value: Any, source: str) -> IndependentVerdict:
-    answer = parse_answer(value)
-    if answer is None:
-        return IndependentVerdict(CONTRADICTED, f"{source}: answer is not a number",
-                                  _canonical(expected))
-    if answers_match(expected, answer):
-        return IndependentVerdict(CONFIRMED, source, _canonical(expected))
-    return IndependentVerdict(CONTRADICTED, f"{source}: answer differs",
-                              _canonical(expected))
+    canonical = _canonical(expected)
+    kind, answer = classify_answer(value)
+    if kind == OUT_OF_BOUNDS:
+        return IndependentVerdict(UNSUPPORTED, f"{source}: answer outside bounds", canonical)
+    if kind == NOT_A_NUMBER or answer is None:
+        return IndependentVerdict(CONTRADICTED, f"{source}: answer is not a number", canonical)
+    if answer == expected:
+        return IndependentVerdict(CONFIRMED, source, canonical)
+    if isinstance(value, float) and value == float(expected):
+        return IndependentVerdict(CONFIRMED, f"{source}: nearest double", canonical)
+    if isinstance(value, float) and _float_noise(expected, value):
+        return IndependentVerdict(UNSUPPORTED, f"{source}: float rounding uncertain", canonical)
+    if not _in_answer_range(expected):
+        return IndependentVerdict(UNSUPPORTED, f"{source}: expected value outside bounds", canonical)
+    if expected.denominator != 1 and _near_rounding_boundary(expected):
+        return IndependentVerdict(UNSUPPORTED, f"{source}: answer near a rounding boundary", canonical)
+    if answers_match(expected, answer) and not isinstance(value, float):
+        return IndependentVerdict(CONFIRMED, f"{source}: six-digit rounding", canonical)
+    return IndependentVerdict(CONTRADICTED, f"{source}: answer differs", canonical)
 
 
 # -- per-capability checks ---------------------------------------------------

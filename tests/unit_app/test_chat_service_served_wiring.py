@@ -83,7 +83,12 @@ def test_hotcache_served_records_pending_no_raw(
     raw = "when is power cheapest SECRET-TOKEN-xyz"
 
     async def _run():
-        result = await svc.handle(ChatRequest(query=raw, profile="HOME"))
+        result = await svc.handle(ChatRequest(
+            query=raw,
+            profile="HOME",
+            authorization_scope="scope:home",
+            source_revision="rev-1",
+        ))
         assert result.source == "hotcache"
         await _drain(svc)
 
@@ -113,7 +118,12 @@ def test_hotcache_claim_window_evidence_opt_in_records_served_point_only(
     mock_hot_cache.get.return_value = "cached answer"
 
     async def _run():
-        result = await svc.handle(ChatRequest(query="private hotcache query", profile="HOME"))
+        result = await svc.handle(ChatRequest(
+            query="private hotcache query",
+            profile="HOME",
+            authorization_scope="scope:home",
+            source_revision="rev-1",
+        ))
         assert result.source == "hotcache"
         await _drain(svc)
 
@@ -164,7 +174,12 @@ def test_emit_failure_never_breaks_serving(
     mock_hot_cache.get.return_value = "cached answer"
 
     async def _run():
-        result = await svc.handle(ChatRequest(query="q", profile="HOME"))
+        result = await svc.handle(ChatRequest(
+            query="q",
+            profile="HOME",
+            authorization_scope="scope:home",
+            source_revision="rev-1",
+        ))
         assert result.response == "cached answer" and result.source == "hotcache"
 
     asyncio.run(_run())                                         # no exception escaped -> fail-open

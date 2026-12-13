@@ -6,11 +6,12 @@ All memory access goes through MemoryService.retrieve_context().
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import time
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from waggledance.application.dto.chat_dto import ChatRequest, ChatResult
 from waggledance.core.domain.task import TaskRequest
@@ -87,6 +88,52 @@ LOW_CONFIDENCE_GAP_THRESHOLD = 0.6
 _CHAT_SERVED_KNOWN_PROFILES = frozenset({"GADGET", "COTTAGE", "HOME", "FACTORY"})
 _DEFAULT_CHAT_SERVED_RECEIPT_OUT_DIR = "data/runtime/chat_served_receipts"
 _DEFAULT_CHAT_CLAIM_WINDOW_ID = "chat_served_runtime_window"
+
+_CACHE_KEY_VERSION = "v2"
+_UNTRUSTED_CACHE_BINDING_TOKENS = frozenset({
+    "unknown",
+    "unverified",
+    "none",
+    "null",
+    "*",
+    "any",
+    "all",
+})
+_UNTRUSTED_SOURCE_REVISION_TOKENS = _UNTRUSTED_CACHE_BINDING_TOKENS | frozenset({
+    "latest",
+})
+
+
+@dataclass(frozen=True)
+class _VerifiedCacheBinding:
+    """Verified context tuple bound to a single canonical hot-cache key."""
+
+    key: str
+    profile: str
+    authorization_scope: str
+    source_revision: str
+    user_id: str | None
+    language: str
+    query: str
+
+
+def _normalize_verified_binding_token(
+    value: object,
+    *,
+    untrusted_tokens: frozenset[str] = _UNTRUSTED_CACHE_BINDING_TOKENS,
+    uppercase: bool = False,
+) -> str | None:
+    """Return a normalized non-empty token or None (fail closed)."""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
+        return None
+    if stripped.lower() in untrusted_tokens:
+        return None
+    return stripped.upper() if uppercase else stripped
 
 
 def _config_bool(value) -> bool:
@@ -176,10 +223,24 @@ class ChatService:
             detected_language=trace_language,
         )
 
-        cache_key = req.query.strip().lower()
-        cached = self._hot_cache.get(cache_key)
-        record_route_stage("hot_cache", hit=cached is not None)
-        if cached is not None:
+        # Resolve and verify cache context (profile, authorization_scope,
+        # source_revision, optional user_id, language, case-preserving query)
+        # before any hot-cache read. Fail closed by bypassing cache when any
+        # required binding cannot be verified.
+        cache_binding = self._resolve_verified_cache_binding(req, language)
+        cache_key = cache_binding.key if cache_binding is not None else None
+        cached: str | None = None
+        if cache_key is not None and self._verify_cache_binding(req, language, cache_binding):
+            raw_cached = self._hot_cache.get(cache_key)
+            if isinstance(raw_cached, str) and raw_cached.strip():
+                cached = raw_cached
+        cache_hit = (
+            cached is not None
+            and self._verify_cache_binding(req, language, cache_binding)
+        )
+        record_route_stage("hot_cache", hit=cache_hit, bypassed=cache_key is None)
+        if cache_hit:
+            assert cached is not None
             elapsed = (time.monotonic() - start) * 1000
             self._record_telemetry("hotcache", 1.0, elapsed, True, req.query)
             self._emit_served(
@@ -219,9 +280,10 @@ class ChatService:
             memory_score=memory_score,
         )
 
-        self._query_frequency[cache_key] = (
-            self._query_frequency.get(cache_key, 0) + 1
-        )
+        if cache_key is not None:
+            self._query_frequency[cache_key] = (
+                self._query_frequency.get(cache_key, 0) + 1
+            )
 
         mm_enabled = bool(self._config.get("advanced_learning.micro_model_enabled", False))
         mm_hit = False
@@ -258,8 +320,9 @@ class ChatService:
             )
             if solver_result is not None:
                 elapsed = (time.monotonic() - start) * 1000
-                if should_cache_result_simple(solver_result, self._query_frequency.get(cache_key, 0)):
-                    self._hot_cache.set(cache_key, solver_result, ttl=3600)
+                self._store_hot_cache_if_verified(
+                    req, language, cache_binding, solver_result
+                )
                 self._record_telemetry("solver", 0.95, elapsed, True, req.query)
                 await self._record_case(req.query, solver_result, 0.95,
                                         "solver", "solver", elapsed)
@@ -293,7 +356,7 @@ class ChatService:
         if self._hybrid_retrieval and self._hybrid_retrieval.enabled:
             hybrid_trace = await self._try_hybrid_retrieval(
                 req.query, features.solver_intent, language, cache_key, start,
-                req.profile)
+                req.profile, req=req, cache_binding=cache_binding)
             hybrid_answered = bool(hybrid_trace and hybrid_trace.get("answered"))
             record_route_stage(
                 "hybrid_retrieval_8_cell",
@@ -430,8 +493,9 @@ class ChatService:
             round_table_used=round_table_used,
         )
 
-        if should_cache_result(result, self._query_frequency.get(cache_key, 0)):
-            self._hot_cache.set(cache_key, result.response, ttl=3600)
+        self._store_hot_cache_if_verified(
+            req, language, cache_binding, result.response, policy_result=result
+        )
 
         elapsed = (time.monotonic() - start) * 1000
 
@@ -677,9 +741,125 @@ class ChatService:
         except Exception:
             log.debug("Failed to record chat case", exc_info=True)
 
+    @classmethod
+    def _resolve_verified_cache_binding(
+        cls,
+        req: ChatRequest,
+        language: str,
+    ) -> _VerifiedCacheBinding | None:
+        """Build a context-bound hot-cache key or return None (fail closed)."""
+        profile = _normalize_verified_binding_token(req.profile, uppercase=True)
+        if profile is None:
+            return None
+
+        authorization_scope = _normalize_verified_binding_token(
+            getattr(req, "authorization_scope", None)
+        )
+        if authorization_scope is None:
+            return None
+
+        source_revision = _normalize_verified_binding_token(
+            getattr(req, "source_revision", None),
+            untrusted_tokens=_UNTRUSTED_SOURCE_REVISION_TOKENS,
+        )
+        if source_revision is None:
+            return None
+
+        raw_user_id = getattr(req, "user_id", None)
+        if raw_user_id is None:
+            user_id: str | None = None
+        else:
+            if not isinstance(raw_user_id, str):
+                return None
+            stripped_user_id = raw_user_id.strip()
+            if not stripped_user_id or any(
+                ord(ch) < 32 or ord(ch) == 127 for ch in stripped_user_id
+            ):
+                return None
+            user_id = stripped_user_id
+
+        if not isinstance(language, str):
+            return None
+        lang_norm = language.strip()
+        if not lang_norm or any(ord(ch) < 32 or ord(ch) == 127 for ch in lang_norm):
+            return None
+
+        if not isinstance(req.query, str):
+            return None
+        query_norm = req.query.strip()
+        if not query_norm:
+            return None
+
+        payload = json.dumps(
+            [
+                _CACHE_KEY_VERSION,
+                profile,
+                authorization_scope,
+                source_revision,
+                user_id,
+                lang_norm,
+                query_norm,
+            ],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return _VerifiedCacheBinding(
+            key=f"{_CACHE_KEY_VERSION}:{digest}",
+            profile=profile,
+            authorization_scope=authorization_scope,
+            source_revision=source_revision,
+            user_id=user_id,
+            language=lang_norm,
+            query=query_norm,
+        )
+
+    @classmethod
+    def _verify_cache_binding(
+        cls,
+        req: ChatRequest,
+        language: str,
+        binding: _VerifiedCacheBinding | None,
+    ) -> bool:
+        """Re-verify that request context still matches the bound cache key."""
+        if binding is None:
+            return False
+        current = cls._resolve_verified_cache_binding(req, language)
+        return current is not None and current == binding
+
+    def _store_hot_cache_if_verified(
+        self,
+        req: ChatRequest,
+        language: str,
+        cache_binding: _VerifiedCacheBinding | None,
+        value: str,
+        *,
+        policy_result: object | None = None,
+    ) -> bool:
+        """Write to hot cache only under a verified binding and caching policy."""
+        if cache_binding is None or not self._verify_cache_binding(
+            req, language, cache_binding
+        ):
+            return False
+        if not isinstance(value, str) or not value.strip():
+            return False
+        freq = self._query_frequency.get(cache_binding.key, 0)
+        allowed = (
+            should_cache_result(policy_result, freq)
+            if policy_result is not None
+            else should_cache_result_simple(value, freq)
+        )
+        if not allowed:
+            return False
+        self._hot_cache.set(cache_binding.key, value, ttl=3600)
+        return True
+
     async def _try_hybrid_retrieval(
         self, query: str, intent: str, language: str,
-        cache_key: str, start: float, profile: str,
+        cache_key: str | None, start: float, profile: str,
+        *,
+        req: ChatRequest | None = None,
+        cache_binding: _VerifiedCacheBinding | None = None,
     ) -> dict | None:
         """Try hybrid FAISS + hex-cell retrieval. Returns dict with trace and optional result."""
         try:
@@ -737,8 +917,14 @@ class ChatService:
                 elapsed = (time.monotonic() - start) * 1000
 
                 source = trace_result.answered_by_layer
-                if should_cache_result_simple(response, self._query_frequency.get(cache_key, 0)):
-                    self._hot_cache.set(cache_key, response, ttl=3600)
+                if (
+                    req is not None
+                    and cache_binding is not None
+                    and cache_key == cache_binding.key
+                ):
+                    self._store_hot_cache_if_verified(
+                        req, language, cache_binding, response
+                    )
 
                 self._record_telemetry(source, confidence, elapsed, True, query)
                 await self._record_low_confidence_gap(

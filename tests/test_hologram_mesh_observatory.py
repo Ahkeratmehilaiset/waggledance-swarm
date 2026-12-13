@@ -353,7 +353,12 @@ class TestCacheAwareTrace:
             config=config,
         )
 
-        req = ChatRequest(query="hello", language="en")
+        req = ChatRequest(
+            query="hello",
+            language="en",
+            authorization_scope="scope:home",
+            source_revision="rev-1",
+        )
         result = asyncio.run(svc.handle(req))
         assert result.source == "hotcache"
         assert result.cached is True

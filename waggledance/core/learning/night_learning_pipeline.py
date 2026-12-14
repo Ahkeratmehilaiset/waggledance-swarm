@@ -22,6 +22,7 @@ The pipeline integrates:
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from dataclasses import dataclass, field
@@ -36,6 +37,7 @@ from waggledance.core.learning.legacy_converter import LegacyConverter, LegacyRe
 from waggledance.core.learning.morning_report import MorningReport, MorningReportBuilder
 from waggledance.core.learning.procedural_memory import ProceduralMemory
 from waggledance.core.learning.profile_procedural import (
+    PROFILES,
     ProfileProceduralError,
     ProfileProceduralStore,
 )
@@ -62,6 +64,7 @@ class NightLearningResult:
     procedures_learned: int = 0
     anti_patterns_learned: int = 0
     world_updates: int = 0
+    exclusions: int = 0
 
     # Quality summary
     gold_count: int = 0
@@ -89,6 +92,7 @@ class NightLearningResult:
             "legacy_converted": self.legacy_converted,
             "models_trained": self.models_trained,
             "procedures_learned": self.procedures_learned,
+            "exclusions": self.exclusions,
             "quality": {
                 "gold": self.gold_count,
                 "silver": self.silver_count,
@@ -183,11 +187,16 @@ class NightLearningPipeline:
             # Phase 3: Quality grading
             self._grade_cases(all_cases, result)
 
+            admitted = all_cases
+            if self._profile_store is not None:
+                admitted = [case for case in all_cases if self._admit_profile_case(case)]
+                result.exclusions = len(all_cases) - len(admitted)
+
             # Phase 4: Specialist model training
-            self._train_specialists(all_cases, result)
+            self._train_specialists(admitted, result)
 
             # Phase 5: Procedural memory update
-            self._update_procedural(all_cases, result)
+            self._update_procedural(admitted, result)
 
             # Phase 6: Generate morning report
             result.report = self._generate_report(
@@ -279,6 +288,30 @@ class NightLearningPipeline:
             )
         return self._profile_store.visible_procedures(self._profile)
 
+    def _admit_profile_case(self, case: CaseTrajectory) -> bool:
+        """Exclude invalid evidence once, before training and durable observation."""
+        if case.profile != self._profile or case.profile not in PROFILES:
+            return False
+        if case.quality_grade not in (QualityGrade.GOLD, QualityGrade.QUARANTINE):
+            return True
+        if case.goal is None or not case.selected_capabilities:
+            return False
+        tokens = [case.trajectory_id, *(c.capability_id for c in case.selected_capabilities)]
+        if any(not isinstance(t, str) or not t or t.strip() != t for t in tokens):
+            return False
+        if case.quality_grade == QualityGrade.QUARANTINE:
+            return True
+        verdict = case.verifier_result
+        if not isinstance(verdict, dict) or copy.copy(case).grade() != QualityGrade.GOLD:
+            return False
+        status = verdict.get("independent_check")
+        if status == "confirmed":
+            return True
+        steps = verdict.get("mission_steps")
+        return (status != "not_available" and isinstance(steps, list) and bool(steps)
+                and all(isinstance(step, dict) and step.get("status") == "passed"
+                        and step.get("independent_check") == "confirmed" for step in steps))
+
     def _update_procedural(
         self,
         cases: List[CaseTrajectory],
@@ -303,17 +336,6 @@ class NightLearningPipeline:
     ):
         """Record one case into the profile store, or fail that case closed."""
         if case.quality_grade not in (QualityGrade.GOLD, QualityGrade.QUARANTINE):
-            return
-        if not case.profile:
-            result.errors.append(
-                f"profile store refused {case.trajectory_id}: profile is missing"
-            )
-            return
-        if case.profile != self._profile:
-            result.errors.append(
-                f"profile store refused {case.trajectory_id}: "
-                f"case profile {case.profile} is not pipeline profile {self._profile}"
-            )
             return
         chain = tuple(
             capability.capability_id for capability in case.selected_capabilities
@@ -369,6 +391,13 @@ class NightLearningPipeline:
     def last_result(self) -> Optional[NightLearningResult]:
         return self._history[-1] if self._history else None
 
+    def _procedure_stats(self) -> dict:
+        if self._profile_store is None:
+            return self._procedural.stats()
+        rows = self.read_learned_procedures()
+        proven = sum(row["success_count"] > 0 for row in rows)
+        return {"total": len(rows), "proven": proven, "anti_patterns": len(rows) - proven}
+
     def stats(self) -> dict:
         return {
             "profile": self._profile,
@@ -376,6 +405,6 @@ class NightLearningPipeline:
             "total_cycles": len(self._history),
             "quality_gate": self._quality_gate.stats(),
             "specialist_trainer": self._trainer.stats(),
-            "procedural_memory": self._procedural.stats(),
+            "procedural_memory": self._procedure_stats(),
             "converter": self._converter.stats(),
         }

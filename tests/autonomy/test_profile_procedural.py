@@ -42,6 +42,11 @@ def _case(profile: str, grade: QualityGrade, chain: str = "solve.math") -> CaseT
     )
 
 
+def _confirmed(case: CaseTrajectory) -> CaseTrajectory:
+    case.verifier_result = {"passed": True, "independent_check": "confirmed"}
+    return case
+
+
 def test_profiles_stay_separate_across_cold_read(tmp_path):
     path = tmp_path / "procedures.db"
     store = ProfileProceduralStore(str(path))
@@ -199,7 +204,7 @@ def test_pipeline_hides_conflict_after_restart(tmp_path):
     )
     result = pipeline.run_cycle(
         day_cases=[
-            _case("COTTAGE", QualityGrade.GOLD),
+            _confirmed(_case("COTTAGE", QualityGrade.GOLD)),
             _case("COTTAGE", QualityGrade.QUARANTINE),
         ]
     )
@@ -221,7 +226,7 @@ def test_pipeline_hides_conflict_after_restart(tmp_path):
     reverse_result = reverse_pipeline.run_cycle(
         day_cases=[
             _case("COTTAGE", QualityGrade.QUARANTINE),
-            _case("COTTAGE", QualityGrade.GOLD),
+            _confirmed(_case("COTTAGE", QualityGrade.GOLD)),
         ]
     )
     assert reverse_result.errors == []
@@ -234,10 +239,13 @@ def test_pipeline_refuses_a_missing_or_foreign_profile(tmp_path):
         specialist_trainer=_Trainer(),
         procedural_persist_path=str(tmp_path / "procedures.db"),
     )
-    foreign = pipeline.run_cycle(day_cases=[_case("HOME", QualityGrade.GOLD)])
-    assert foreign.errors
-    missing = pipeline.run_cycle(day_cases=[_case("", QualityGrade.GOLD)])
-    assert missing.errors
+    foreign = pipeline.run_cycle(day_cases=[_confirmed(_case("HOME", QualityGrade.GOLD))])
+    assert foreign.errors == []
+    assert foreign.exclusions == 1
+    assert foreign.to_dict()["exclusions"] == 1
+    missing = pipeline.run_cycle(day_cases=[_confirmed(_case("", QualityGrade.GOLD))])
+    assert missing.errors == []
+    assert missing.exclusions == 1
     assert pipeline.read_learned_procedures() == []
     assert foreign.procedures_learned == 0
     assert missing.procedures_learned == 0
@@ -250,6 +258,73 @@ def test_pipeline_without_persist_path_keeps_memory(tmp_path):
     assert result.procedures_learned == 1
     with pytest.raises(ProfileProceduralError):
         pipeline.read_learned_procedures()
+
+
+def test_mixed_rows_exclude_invalid_without_failing(tmp_path):
+    path = tmp_path / "procedures.db"
+    pipeline = NightLearningPipeline(
+        profile="HOME",
+        specialist_trainer=_Trainer(),
+        procedural_persist_path=str(path),
+    )
+    blank = _confirmed(_case("HOME", QualityGrade.GOLD))
+    blank.selected_capabilities[0].capability_id = " "
+    result = pipeline.run_cycle(
+        day_cases=[
+            _confirmed(_case("HOME", QualityGrade.GOLD, "solve.math")),
+            blank,
+            _case("HOME", QualityGrade.GOLD),
+        ]
+    )
+    assert result.errors == []
+    assert result.exclusions == 2
+    assert result.to_dict()["exclusions"] == 2
+    assert result.success is True
+    rows = pipeline.read_learned_procedures()
+    assert rows[0]["capability_chain"] == ["solve.math"]
+    assert rows[0]["success_count"] == 1
+
+
+def test_confirmed_gold_conflicts_with_quarantine(tmp_path):
+    path = tmp_path / "procedures.db"
+    pipeline = NightLearningPipeline(
+        profile="FACTORY",
+        specialist_trainer=_Trainer(),
+        procedural_persist_path=str(path),
+    )
+    result = pipeline.run_cycle(
+        day_cases=[
+            _confirmed(_case("FACTORY", QualityGrade.GOLD)),
+            _case("FACTORY", QualityGrade.QUARANTINE),
+        ]
+    )
+    assert result.errors == []
+    assert result.exclusions == 0
+    assert pipeline.read_learned_procedures() == []
+
+
+def test_unverified_legacy_gold_is_excluded(tmp_path):
+    path = tmp_path / "procedures.db"
+    pipeline = NightLearningPipeline(
+        profile="DEFAULT",
+        specialist_trainer=_Trainer(),
+        procedural_persist_path=str(path),
+    )
+    legacy = _case("DEFAULT", QualityGrade.GOLD)
+    legacy.verifier_result = {"passed": False}
+    steps = _case("DEFAULT", QualityGrade.GOLD, "solve.symbolic")
+    steps.verifier_result = {
+        "passed": True,
+        "mission_steps": [
+            {"capability_id": "solve.symbolic", "status": "passed", "independent_check": "confirmed"}
+        ],
+    }
+    result = pipeline.run_cycle(day_cases=[legacy, steps])
+    assert result.errors == []
+    assert result.exclusions == 1
+    rows = pipeline.read_learned_procedures()
+    assert [row["capability_chain"] for row in rows] == [["solve.symbolic"]]
+    assert rows[0]["success_count"] == 1
 
 
 def test_same_id_is_scoped_to_profile_and_conflicts_are_not_lost(tmp_path):
@@ -269,3 +344,25 @@ def test_non_boolean_evidence_refused(tmp_path):
     with pytest.raises(ProfileProceduralError):
         store.observe(profile="HOME", goal_type="observe", capability_chain=("solve.math",),
                       trajectory_id="id", positive="false")
+
+
+@pytest.mark.parametrize("bad", ["blank", "space", "failed", "r1"])
+def test_invalid_procedure_is_counted_once_without_replay(tmp_path, bad):
+    pipeline = NightLearningPipeline(
+        profile="HOME", specialist_trainer=_Trainer(),
+        procedural_persist_path=str(tmp_path / "night.db"),
+    )
+    case = _confirmed(_case("HOME", QualityGrade.GOLD))
+    if bad == "blank":
+        case.trajectory_id = " "
+    elif bad == "space":
+        case.selected_capabilities[0].capability_id = "solve.math "
+    elif bad == "failed":
+        case.verifier_result = {"passed": True, "mission_steps": [
+            {"status": "failed", "independent_check": "confirmed"}
+        ]}
+    else:
+        case.verifier_result = {"passed": True}
+    result = pipeline.run_cycle(day_cases=[case])
+    assert result.success and result.exclusions == 1
+    assert pipeline.read_learned_procedures() == []

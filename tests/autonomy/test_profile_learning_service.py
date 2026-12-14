@@ -429,20 +429,96 @@ class TestErrorsAckCountAndMetricsGuards:
         assert res["success"] is False and res["acknowledged"] is False
         assert metrics.preds == [] and metrics.grades == []
 
-    def test_ack_exception_fails_closed_and_scheduler_does_not_bump_cooldown(self):
+    def test_ack_exception_applies_bounded_backoff_and_preserves_last_success(self, monkeypatch):
+        import waggledance.application.services.autonomy_service as svc_mod
+
+        now = [10000.0]
+        monkeypatch.setattr(svc_mod.time, "time", lambda: now[0])
+
         store = _ProfileStore()
         for i in range(10):
             store.add("HOME", f"h-{i}")
         store.fail_ack = OSError("sqlite readonly")
-        metrics = _Metrics()
-        svc = _svc(profile="HOME", pipeline=_Pipeline("HOME"), store=store, metrics=metrics)
+        pipe, metrics = _Pipeline("HOME"), _Metrics()
+        svc = _svc(profile="HOME", pipeline=pipe, store=store, metrics=metrics)
+        svc._learning_failure_backoff_base = 60.0
+        svc._learning_failure_backoff_max = 150.0
+        svc._last_auto_trigger_time = 1000.0  # prior successful auto-trigger
 
+        # 1st failure: sets 60s backoff, does NOT override prior last success or emit metrics
         svc._maybe_trigger_learning()
-        assert svc._last_auto_trigger_time == 0.0 and metrics.grades == []
+        assert len(pipe.calls) == 1
+        assert svc._last_auto_trigger_time == 1000.0
+        assert metrics.grades == []
+        status = svc.get_learning_status()["scheduler"]
+        assert status["consecutive_failures"] == 1
+        assert status["next_retry_at"] == 10060.0
 
+        # Immediate tick and tick at +59s are suppressed by cooldown
+        svc._maybe_trigger_learning()
+        now[0] = 10059.0
+        svc._maybe_trigger_learning()
+        assert len(pipe.calls) == 1
+
+        # At +60s, 2nd failure doubles backoff to 120s (still < max 150s)
+        now[0] = 10060.0
+        svc._maybe_trigger_learning()
+        assert len(pipe.calls) == 2
+        assert svc._last_auto_trigger_time == 1000.0
+        assert svc.get_learning_status()["scheduler"]["consecutive_failures"] == 2
+        assert svc.get_learning_status()["scheduler"]["next_retry_at"] == 10180.0
+
+        # At +120s, 3rd failure is bounded at max=150s (not 240s)
+        now[0] = 10180.0
+        svc._maybe_trigger_learning()
+        assert len(pipe.calls) == 3
+        assert svc.get_learning_status()["scheduler"]["consecutive_failures"] == 3
+        assert svc.get_learning_status()["scheduler"]["next_retry_at"] == 10330.0
+
+        # Recovery after cooldown expires resets backoff and updates last success
         store.fail_ack = None
+        now[0] = 10329.0
         svc._maybe_trigger_learning()
-        assert svc._last_auto_trigger_time > 0.0 and store.pending_count_profile("HOME") == 0
+        assert len(pipe.calls) == 3
+        now[0] = 10330.0
+        svc._maybe_trigger_learning()
+        assert len(pipe.calls) == 4
+        assert svc._last_auto_trigger_time == 10330.0
+        assert svc.get_learning_status()["scheduler"]["consecutive_failures"] == 0
+        assert svc.get_learning_status()["scheduler"]["next_retry_at"] == 0.0
+        assert store.pending_count_profile("HOME") == 0
+
+    def test_manual_retry_allowed_during_failure_cooldown_and_resets_backoff_on_success(self, monkeypatch):
+        import waggledance.application.services.autonomy_service as svc_mod
+
+        now = [20000.0]
+        monkeypatch.setattr(svc_mod.time, "time", lambda: now[0])
+
+        store = _ProfileStore()
+        for i in range(10):
+            store.add("HOME", f"h-{i}")
+        store.fail_ack = OSError("transient lock")
+        pipe = _Pipeline("HOME")
+        svc = _svc(profile="HOME", pipeline=pipe, store=store)
+        svc._last_auto_trigger_time = 5000.0
+
+        # Trigger scheduler failure -> enters cooldown
+        svc._maybe_trigger_learning()
+        assert len(pipe.calls) == 1
+        assert svc.get_learning_status()["scheduler"]["consecutive_failures"] == 1
+
+        # Scheduler tick blocked, but explicit manual retry still runs immediately
+        svc._maybe_trigger_learning()
+        assert len(pipe.calls) == 1
+        store.fail_ack = None
+        res = svc.run_learning_cycle()
+        assert res["success"] is True and res["acknowledged"] is True
+        assert len(pipe.calls) == 2
+        # Manual success resets failure backoff without overwriting last auto-trigger success
+        assert svc._last_auto_trigger_time == 5000.0
+        assert svc.get_learning_status()["scheduler"]["consecutive_failures"] == 0
+        assert svc.get_learning_status()["scheduler"]["next_retry_at"] == 0.0
+        assert store.pending_count_profile("HOME") == 0
 
     def test_metrics_errors_and_invalid_values_never_cause_replay_or_bad_emissions(self):
         # 1) Failing metrics sink never prevents ack or causes replay

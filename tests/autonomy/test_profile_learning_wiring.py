@@ -49,6 +49,31 @@ def test_container_uses_private_store_beside_configured_db(tmp_path):
     first._profile_store.observe(profile="HOME", goal_type="observe",
                                  capability_chain=("solve.math",), trajectory_id="test", positive=True)
     assert (tmp_path / "night_procedures.db").exists()
-    assert len(Container(settings).night_pipeline.read_learned_procedures()) == 1
+    cold = Container(settings).night_pipeline
+    assert len(cold.read_learned_procedures()) == 1
+    assert cold.stats()["procedural_memory"] == {"total": 1, "proven": 1, "anti_patterns": 0}
     settings.get_profile = lambda: "FACTORY"
     assert Container(settings).night_pipeline.read_learned_procedures() == []
+
+
+def test_bad_procedure_cannot_pin_the_next_service_cycle(tmp_path):
+    store = SQLiteCaseStore(str(tmp_path / "cases.db"))
+    pipeline = NightLearningPipeline(profile="HOME", procedural_persist_path=str(tmp_path / "night.db"))
+    service = AutonomyService(runtime=SimpleNamespace(case_store=store),
+                              night_pipeline=pipeline, profile="HOME")
+    service.stop_learning_scheduler()
+    try:
+        for tid, goal in (("bad", None), ("good", {"type": "observe", "profile": "HOME"})):
+            store.save_case({
+                "trajectory_id": tid, "profile": "HOME", "quality_grade": "gold", "goal": goal,
+                "selected_capabilities": [{"capability_id": "solve.math", "category": "solve"}],
+                "verifier_result": {"passed": True, "independent_check": "confirmed"},
+            })
+        result = service.run_learning_cycle()
+        assert result["success"] is True, result
+        assert result["acknowledged"] is True
+        assert store.pending_count_profile("HOME") == 0
+        assert service.run_learning_cycle()["cases_built"] == 0
+        assert [p["success_count"] for p in pipeline.read_learned_procedures()] == [1]
+    finally:
+        store.close()

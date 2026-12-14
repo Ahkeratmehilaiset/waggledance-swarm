@@ -162,3 +162,39 @@ def test_zero_limit_and_invalid_limit(store):
     with pytest.raises(ValueError):
         store.fetch_pending_profile("HOME", -1)
     assert store.pending_count_profile("HOME") == 1
+
+
+def test_upgrade_holds_existing_cases_without_replay(tmp_path):
+    path = str(tmp_path / "existing.db")
+    # Simulate the original schema, before profile receipts were installed.
+    old = SQLiteCaseStore(path)
+    old.close()
+    with sqlite3.connect(path) as conn:
+        for event in ("insert", "update", "delete"):
+            conn.execute(f"DROP TRIGGER IF EXISTS profile_learning_{event}")
+        conn.execute("DROP TABLE IF EXISTS profile_learning_watermark")
+        payload = ('{"trajectory_id":"legacy","profile":"HOME","quality_grade":"gold",'
+                   '"selected_capabilities":[{"capability_id":"solve.symbolic"}],'
+                   '"verifier_result":{"passed":true}}')
+        conn.execute(
+            "INSERT INTO case_trajectories (trajectory_id, profile, data, created_at) "
+            "VALUES ('legacy', 'HOME', ?, 1)", (payload,))
+    conn.close()
+
+    for _ in range(2):
+        db = SQLiteCaseStore(path)
+        try:
+            assert db.fetch_pending_profile("HOME") == []
+            assert db.legacy_count_profile("HOME") == 1
+            assert db.legacy_count_profile("FACTORY") == 0
+            assert db._conn.execute("SELECT data FROM case_trajectories").fetchone()[0] == payload
+        finally:
+            db.close()
+
+    db = SQLiteCaseStore(path)
+    try:
+        save(db, "fresh")
+        assert [r["trajectory_id"] for r in db.fetch_pending_profile("HOME")] == ["fresh"]
+        assert db.legacy_count_profile("HOME") == 1
+    finally:
+        db.close()

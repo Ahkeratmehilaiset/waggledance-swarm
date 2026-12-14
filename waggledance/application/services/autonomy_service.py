@@ -213,6 +213,10 @@ class AutonomyService:
         self._learning_scheduler_stop = threading.Event()
         self._learning_scheduler_thread: Optional[threading.Thread] = None
         self._last_auto_trigger_time = 0.0
+        self._learning_failure_backoff_base = 60.0
+        self._learning_failure_backoff_max = 3600.0
+        self._learning_consecutive_failures = 0
+        self._learning_next_retry_time = 0.0
         # Auto-start scheduler if night pipeline is configured
         if self._night_pipeline is not None:
             self.start_learning_scheduler()
@@ -313,14 +317,26 @@ class AutonomyService:
         if pending is None or pending < self._learning_min_pending:
             return
 
-        elapsed = time.time() - self._last_auto_trigger_time
-        if elapsed < self._learning_scheduler_interval:
+        now = time.time()
+        if now - self._last_auto_trigger_time < self._learning_scheduler_interval:
+            return
+        if now < self._learning_next_retry_time:
             return
 
         log.info("Learning scheduler (%s): %d pending cases, triggering cycle", profile, pending)
         result = self.run_learning_cycle()
+        now_after = time.time()
         if result.get("success") is True:
-            self._last_auto_trigger_time = time.time()
+            self._last_auto_trigger_time = now_after
+            self._learning_consecutive_failures = 0
+            self._learning_next_retry_time = 0.0
+        else:
+            self._learning_consecutive_failures += 1
+            backoff = min(
+                self._learning_failure_backoff_max,
+                self._learning_failure_backoff_base * (2 ** min(self._learning_consecutive_failures - 1, 20)),
+            )
+            self._learning_next_retry_time = now_after + backoff
         log.info(
             "Learning scheduler cycle result: success=%s, cases_built=%s, models_trained=%s",
             result.get("success", False),
@@ -711,6 +727,9 @@ class AutonomyService:
                 log.warning("Failed to emit learning KPI metrics for %s: %s", profile, m_err)
                 out["metrics_error"] = m_err
 
+        if hasattr(self, "_learning_next_retry_time"):
+            self._learning_consecutive_failures = 0
+            self._learning_next_retry_time = 0.0
         out["success"] = True
         return out
 
@@ -742,6 +761,8 @@ class AutonomyService:
                 "interval_s": self._learning_scheduler_interval,
                 "min_pending": self._learning_min_pending,
                 "last_auto_trigger": self._last_auto_trigger_time,
+                "consecutive_failures": self._learning_consecutive_failures,
+                "next_retry_at": self._learning_next_retry_time,
             },
             "last_result": last.to_dict() if last else None,
             "pipeline_stats": self._night_pipeline.stats(),

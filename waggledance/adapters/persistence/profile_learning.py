@@ -17,6 +17,8 @@ def _check_profile(profile: str) -> None:
 def _ensure_watermark(conn: sqlite3.Connection) -> None:
     """Install once, under the store lock. Never inherit the global cutoff.
 
+    Existing rows enter a separate legacy state. Only new observations
+    enter the automatic learning queue.
     Each save gets a new identity even when time, ID and payload all match.
     Triggers keep that invariant for writers using other connections too.
     """
@@ -34,7 +36,7 @@ def _ensure_watermark(conn: sqlite3.Connection) -> None:
                 profile TEXT NOT NULL,
                 stored_at REAL NOT NULL,
                 version TEXT NOT NULL DEFAULT (hex(randomblob(16))),
-                acknowledged INTEGER NOT NULL DEFAULT 0
+                acknowledged INTEGER NOT NULL DEFAULT 0 CHECK (acknowledged IN (-1, 0, 1))
             )
         """)
         conn.execute("""
@@ -43,8 +45,10 @@ def _ensure_watermark(conn: sqlite3.Connection) -> None:
             WHERE acknowledged = 0
         """)
         conn.execute("""
-            INSERT OR IGNORE INTO profile_learning_watermark (trajectory_id, profile, stored_at)
-            SELECT trajectory_id, profile, created_at FROM case_trajectories
+            -- -1 = held for explicit legacy review, 0 = pending, 1 = processed.
+            INSERT OR IGNORE INTO profile_learning_watermark
+                (trajectory_id, profile, stored_at, acknowledged)
+            SELECT trajectory_id, profile, created_at, -1 FROM case_trajectories
         """)
         # REPLACE can omit DELETE triggers. Reset explicitly on every insert.
         conn.execute("""
@@ -76,6 +80,20 @@ class ProfileLearningMixin:
 
     _conn: sqlite3.Connection
     _lock: threading.Lock
+
+    def _initialize_learning_receipts(self) -> None:
+        """Install before the first save so new cases never enter the legacy inventory."""
+        with self._lock:
+            _ensure_watermark(self._conn)
+
+    def legacy_count_profile(self, profile: str) -> int:
+        """Count held observations without forwarding them for training."""
+        _check_profile(profile)
+        with self._lock:
+            return self._conn.execute("""
+                SELECT COUNT(*) FROM profile_learning_watermark
+                WHERE profile = ? AND acknowledged = -1
+            """, (profile,)).fetchone()[0]
 
     def fetch_pending_profile(self, profile: str, limit: int = 5000) -> list[dict[str, Any]]:
         """Return oldest first. Retain the raw rows for acknowledge_profile."""

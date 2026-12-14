@@ -15,7 +15,6 @@ import sqlite3
 import threading
 import time
 from typing import Any, Dict, List, Optional
-
 from .profile_learning import ProfileLearningMixin
 
 logger = logging.getLogger(__name__)
@@ -36,6 +35,7 @@ class SQLiteCaseStore(ProfileLearningMixin):
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._create_tables()
+        self._initialize_learning_receipts()
 
     def _create_tables(self) -> None:
         self._conn.executescript("""

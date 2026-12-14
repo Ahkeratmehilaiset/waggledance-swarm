@@ -279,7 +279,7 @@ class TestCaseTrajectoryBuilder:
         )
         assert case.quality_grade == QualityGrade.GOLD
 
-    def test_build_solver_no_verifier(self):
+    def test_build_solver_rejected_by_verifier(self):
         builder = CaseTrajectoryBuilder()
         solver = CapabilityContract("solve.math", CapabilityCategory.SOLVE)
         verifier_result = VerifierResult(passed=False)
@@ -290,7 +290,8 @@ class TestCaseTrajectoryBuilder:
             capabilities=[solver],
             verifier_result=verifier_result,
         )
-        assert case.quality_grade == QualityGrade.SILVER
+        # P0.2: a rejected solver attempt is not partial verification.
+        assert case.quality_grade == QualityGrade.BRONZE
 
     def test_build_llm_only_bronze(self):
         builder = CaseTrajectoryBuilder()

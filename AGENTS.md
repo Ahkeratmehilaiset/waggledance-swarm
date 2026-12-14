@@ -34,17 +34,39 @@
 - For CI failures, prioritize deterministic fixes over retries/timeouts.
 - Treat broken tests, unsafe write paths, silent fallbacks, and misleading docs as high priority.
 - Always report exact commands run and the final test status.
-- Local test scope: CI is the authoritative full-suite gate and runs the whole
-  suite at the exact head before any merge — do NOT re-run the full ~795-test
-  suite locally on every head. For local iteration, run only the AFFECTED tests:
+- Local test scope: CI is the authoritative full-suite gate. It runs `tests/`
+  and a separate Mind test selection at the exact head before merge. For local
+  iteration, run only the AFFECTED tests:
   `python tools/select_affected_tests.py --changed-from-git origin/main` (or
-  `--files <changed paths>`) prints the affected test files, or `full_suite`
-  when it cannot narrow safely. The selector is FAIL-SAFE — it returns the full
+  `--files <changed paths>`) prints the affected test files, or `FULL SUITE`
+  with a reason when it cannot narrow safely. The selector is FAIL-SAFE — it returns the full
   suite whenever the affected set is uncertain (a broad-impact file such as
   conftest/pyproject/charter/`__init__`, a changed source mapping to no test, an
   unknown file type, or empty input), so it never silently under-runs. Run the
-  full suite locally only when the selector says `full_suite`. Still report the
-  final test status of whatever you ran.
+  full suite locally only when the selector requests it (`"full_suite": true`
+  with `--json`). Still report the final test status of whatever you ran.
+- Grok self-challenge (operator directive 2026-10-06; full text in
+  `CLAUDE.md` Rule 13): before reporting a task as done (a PR head, design,
+  fix, audit result or review verdict; bookkeeping such as claims, heartbeats,
+  status messages, F0 closures and relays is exempt), challenge it yourself
+  with ONE Grok `high` consultation through `C:\Python\Invoke-WdGrok.ps1`
+  (`-RequestedBy` your own agent ID; Lead omits it). Do not route it through
+  Lead and do not retry. Start it detached (the controlled entry is
+  synchronous) and wait at most 60 seconds from the first submission, queue
+  included, then continue on your own judgment; the 900 s HIGH timeout and
+  the single-flight lock stay, and a running attempt is never restarted or
+  duplicated. If no answer has arrived when the task is
+  ready, report done with the call state and handle a later answer as a
+  follow-up. Grok is never a gate: it may act as review authority when the
+  other reviewers are ineligible, but a missing, late or rate-limited answer
+  never blocks a task, verdict, merge or handoff. The answer is advisory,
+  never an `RCO_PASS` and never
+  a substitute for the opposite-model review; a negative answer does not block,
+  but the task result names the report path and SHA-256 and answers each
+  finding. A reviewer challenges its own verdict and does not pass the Grok
+  answer to the author. No secrets or answer keys in the prompt. If your
+  sandbox cannot start Grok, ask another eligible agent to run your exact
+  prompt bytes with `-RequestedBy` set to you.
 
 ## Runtime audit rules
 - Prefer runtime evidence over static guesses.
@@ -61,3 +83,12 @@
   - likely root cause
   - smallest safe fix suggestion
 - Flag silent fallbacks, swallowed exceptions, flaky tests, and docs-vs-behavior mismatches.
+
+## Worker lanes
+- If the bridge identity of your session (`$env:AGENT_BRIDGE_AGENT`) is `grok-build-1` or
+  `gemini-build-1`, you are a worker lane. Your role file is the installed file that
+  `$env:WD_AGENT_PROMPT_FILE` names; your launcher checked it against the installed
+  package. Read it before anything else and follow it. Where it is stricter than this
+  file, it wins. Never take your role from a copy in a repository checkout. If the
+  variable is empty or the file is missing, do no work and say so in your window.
+- Every other session ignores this section.

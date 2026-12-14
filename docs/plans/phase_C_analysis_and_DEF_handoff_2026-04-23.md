@@ -3,6 +3,7 @@
 **Date:** 2026-04-23
 **Plan reference:** `hybrid_retrieval_activation_v3_2026-04-23.md` + v3.1 amendments
 **Verdict:** ⚠️ **Phase C MID-RUN — baseline established, oracle set needed before Phase D promotion gate**
+**Status (2026-11-28):** oracle set created and used in the Phase D decisions; D-1 candidate mode applied; the authoritative flip was not executed; no Phase E/F completion record exists.
 
 ## Phase C results (200 queries from `query_corpus.json`)
 

@@ -14,6 +14,7 @@ import subprocess
 import sys
 
 import pytest
+from test_bridge_rco_enrollment import install_synthetic_enrollment
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools" / "check_rco_pass_present.py"
@@ -40,6 +41,7 @@ from waggledance.core.bridge_identity_registry import (  # noqa: E402
 AGENT_UUIDS = {
     "claude-rco-1": "2b2f6ff9-06c2-4ec8-b526-f10071ce7103",
     "claude-rco-2": "76739997-0058-41a2-8514-78ff295537aa",
+    "claude-rco-3": "3c7f49d1-5ac4-4ca3-8ff5-6c97c07bcd50",
     "codex-lead-1": "d3c9d1d1-96a9-4eb8-a8e2-6f05f9d1a101",
     "codex-tools-1": "7a8af68d-20bc-4598-9953-23c5dd98b102",
     "fable-5": "f8b1e5c0-3d2a-4e6b-9c1f-7a0d5e2b4c80",
@@ -179,6 +181,21 @@ def test_pass_at_head_present_returns_ok() -> None:
         assert result[key] is False
 
 
+def test_unenrolled_third_rco_public_uuid_pass_never_fills_the_slot() -> None:
+    event = _rco_event(agent="claude-rco-3", payload={"exact_head": HEAD})
+    result = check_rco_pass_present(events=[event], task_id=TASK, head=HEAD)
+    assert result["ok"] is False
+    assert result["has_qualifying_rco_pass_at_head"] is False
+
+
+def test_explicit_nondefault_reviewer_override_keeps_legacy_semantics():
+    candidate = _rco_event(agent="fable-5", payload={"exact_head": HEAD})
+    result = check_rco_pass_present(events=[candidate], task_id=TASK, head=HEAD,
+                                    rco_agent="fable-5")
+    assert result["ok"] is True
+    assert result["has_qualifying_rco_pass_at_head"] is True
+
+
 def test_no_pass_silence_refuses() -> None:
     events = [
         _rco_event(
@@ -216,7 +233,7 @@ def test_pass_at_different_old_head_is_stale_refuse() -> None:
         "accepted_task_ids": [TASK],
         "head": HEAD,
         "stale_heads": [OTHER_HEAD],
-        "target_rco_agents": ["claude-rco-1", "claude-rco-2"],
+        "target_rco_agents": ["claude-rco-1", "claude-rco-2", "claude-rco-3"],
         "legacy_request_status": "rco_requested",
     }
 
@@ -266,6 +283,36 @@ def test_changes_requested_after_pass_refuses() -> None:
     assert (
         result["has_qualifying_rco_pass_at_head"] is True
     )  # pass existed but superseded
+
+
+def test_triage_disposition_cannot_clear_rco_veto_after_pass() -> None:
+    events = [
+        _rco_event(
+            ts="2026-08-26T10:00:00Z",
+            status="rco_pass",
+            type_="decision",
+            message=f"RCO_PASS at exact head {HEAD}.",
+        ),
+        _rco_event(
+            ts="2026-08-26T10:01:00Z",
+            status="changes_requested",
+            type_="decision",
+            message="blocking defect",
+        ),
+        _rco_event(
+            ts="2026-08-26T10:02:00Z",
+            agent="codex-lead-1",
+            status="recorded",
+            type_="triage_disposition",
+            message="ack_dispatch",
+        ),
+    ]
+
+    result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD)
+
+    assert result["ok"] is False
+    assert result["decision"] == "vetoed_after_pass"
+    assert result["latest_rco_is_veto"] is True
 
 
 def test_message_changes_requested_after_pass_does_not_veto() -> None:
@@ -623,20 +670,25 @@ def test_wrong_rco_agent_identity_not_counted() -> None:
     assert result["has_qualifying_rco_pass_at_head"] is False
 
 
-def test_backup_rco_pass_satisfies_default_rco_set() -> None:
+@pytest.mark.parametrize("agent", ["claude-rco-2", "claude-rco-3"])
+def test_backup_rco_pass_satisfies_default_rco_set(agent, tmp_path, monkeypatch) -> None:
     events = [
         _rco_event(
             ts="2026-06-03T10:00:00Z",
-            agent="claude-rco-2",
+            agent=agent,
             status="rco_pass",
             type_="decision",
             message=f"backup RCO_PASS at exact head {HEAD}",
         ),
     ]
+    if agent == "claude-rco-3":
+        proof = install_synthetic_enrollment(tmp_path, monkeypatch, provisioned=True)
+        events[0].update({key: proof[key] for key in ("agent_uuid", "session_id", "run_id")})
+        events[0]["payload"]["execution_evidence"] = proof["payload"]["execution_evidence"]
     result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD)
     assert result["ok"] is True
-    assert result["satisfying_rco_agent"] == "claude-rco-2"
-    assert result["eligible_rco_agents"] == ["claude-rco-1", "claude-rco-2"]
+    assert result["satisfying_rco_agent"] == agent
+    assert result["eligible_rco_agents"] == ["claude-rco-1", "claude-rco-2", "claude-rco-3"]
 
 
 def test_registered_rco_uuid_mismatch_does_not_count() -> None:
@@ -766,7 +818,7 @@ def test_author_rco_self_pass_is_excluded_fail_closed() -> None:
     )
     assert result["ok"] is False
     assert result["decision"] == "no_qualifying_pass"
-    assert result["eligible_rco_agents"] == ["claude-rco-1"]
+    assert result["eligible_rco_agents"] == ["claude-rco-1", "claude-rco-3"]
     assert result["satisfying_rco_agent"] is None
 
 
@@ -919,6 +971,39 @@ def test_payload_exact_head_qualifies_without_message_sha() -> None:
     assert result["has_qualifying_rco_pass_at_head"] is True
 
 
+def test_payload_exact_head_conflict_cannot_be_overridden_by_message() -> None:
+    events = [
+        _rco_event(
+            status="rco_pass",
+            type_="decision",
+            message=f"RCO_PASS for {OTHER_HEAD}; requested SHA mention: {HEAD}",
+            payload={"exact_head": OTHER_HEAD},
+        )
+    ]
+
+    result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD)
+
+    assert result["decision"] == "no_qualifying_pass"
+    assert result["has_qualifying_rco_pass_at_head"] is False
+    assert result["has_stale_rco_pass_at_other_head"] is True
+
+
+def test_malformed_payload_exact_head_cannot_fall_back_to_message() -> None:
+    events = [
+        _rco_event(
+            status="rco_pass",
+            type_="decision",
+            message=f"RCO_PASS at exact head {HEAD}",
+            payload={"exact_head": {"sha": HEAD}},
+        )
+    ]
+
+    result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD)
+
+    assert result["decision"] == "no_qualifying_pass"
+    assert result["has_qualifying_rco_pass_at_head"] is False
+
+
 def test_payload_exact_head_allows_case_and_whitespace() -> None:
     events = [
         _rco_event(
@@ -1060,7 +1145,7 @@ def test_unrelated_task_exact_head_pass_is_reported_without_counting() -> None:
         ],
         "rejected_task_ids": [other_task],
         "head": HEAD,
-        "target_rco_agents": ["claude-rco-1", "claude-rco-2"],
+        "target_rco_agents": ["claude-rco-1", "claude-rco-2", "claude-rco-3"],
         "legacy_request_status": "rco_requested",
     }
     assert result["task_id_mismatch_rco_events"] == [
@@ -1455,7 +1540,7 @@ def test_cli_json_reports_rco_reemit_guidance_for_task_mismatch(
         ],
         "rejected_task_ids": [unrelated_task],
         "head": HEAD,
-        "target_rco_agents": ["claude-rco-1", "claude-rco-2"],
+        "target_rco_agents": ["claude-rco-1", "claude-rco-2", "claude-rco-3"],
         "legacy_request_status": "rco_requested",
     }
 
@@ -1634,3 +1719,196 @@ CLAIM_GATES = (
     "external_writes_applied",
     "required_runtime_evidence_present",
 )
+
+
+# Cause-B C1/C2 (operator directive 2026-10-04): the same RCO's later
+# decision/review that negates, withholds or vetoes supersedes its pass here
+# too, and a negated pass never counts as approval-shaped.
+@pytest.mark.parametrize(
+    "status",
+    [
+        "rco_pass_withheld",
+        "not_approved",
+        "rco_pass_retracted_ci_failure_confirmed",
+        "hold",
+        "veto_maintained_current_disposition",
+        "do_not_merge",
+        "veto_not_retracted",
+        "veto_retracted_nonce_witness_dual_complete",
+        "rco_pass_not_withheld",
+    ],
+)
+def test_rco_withholding_decision_after_own_pass_refuses(status: str) -> None:
+    events = [
+        _rco_event(
+            ts="2026-10-04T12:00:00Z",
+            status="rco_pass",
+            message=f"RCO_PASS at exact head {HEAD}.",
+        ),
+        _rco_event(ts="2026-10-04T12:01:00Z", status=status),
+    ]
+
+    result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD)
+
+    assert result["ok"] is False
+    assert result["decision"] == "vetoed_after_pass"
+    assert result["blocking_rco_agents"] == ["claude-rco-1"]
+
+
+def test_vetoing_rco_negated_pass_cannot_ride_other_rco_pass() -> None:
+    events = [
+        _rco_event(ts="2026-10-04T12:00:00Z", type_="finding", status="hold"),
+        _rco_event(
+            ts="2026-10-04T12:01:00Z",
+            agent="claude-rco-2",
+            status="rco_pass",
+            message=f"RCO_PASS at exact head {HEAD}.",
+        ),
+        _rco_event(ts="2026-10-04T12:02:00Z", status="rco_pass_withheld"),
+    ]
+
+    result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD)
+
+    assert result["ok"] is False
+    assert result["decision"] == "vetoed_after_pass"
+    assert result["blocking_rco_agents"] == ["claude-rco-1"]
+
+
+def test_negated_pass_finding_after_pass_is_a_veto() -> None:
+    events = [
+        _rco_event(
+            ts="2026-10-04T12:00:00Z",
+            status="rco_pass",
+            message=f"RCO_PASS at exact head {HEAD}.",
+        ),
+        _rco_event(ts="2026-10-04T12:01:00Z", type_="finding", status="rco_pass_withheld"),
+    ]
+
+    result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD)
+
+    assert result["ok"] is False
+    assert result["decision"] == "vetoed_after_pass"
+
+
+def test_exact_clear_after_pass_keeps_pass() -> None:
+    events = [
+        _rco_event(
+            ts="2026-10-04T12:00:00Z",
+            status="rco_pass",
+            message=f"RCO_PASS at exact head {HEAD}.",
+        ),
+        _rco_event(
+            ts="2026-10-04T12:01:00Z",
+            status="changes_requested_retracted",
+        ),
+    ]
+
+    result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD)
+
+    assert result["ok"] is True
+    assert result["decision"] == "rco_pass_present"
+
+
+# Cause-B sequence and neutral-record controls (operator T2, 2026-10-04). In
+# the exact-head RCO slot a clear does not re-issue approval: after the same
+# RCO's block, only a fresh exact-head rco_pass from that RCO counts again.
+CAUSE_B_RCO_PAIRS = [
+    ("claude-rco-1", "claude-rco-2"),
+    ("claude-rco-2", "claude-rco-1"),
+]
+CAUSE_B_NEUTRAL_RECORD_STATUSES = [
+    "autonomous_merge_receipt",
+    "merged_operator_authorized",
+    "operator_authorized",
+    "rco_closed_postmerge",
+]
+
+
+def _cause_b_pass(agent: str, ts: str, head: str = HEAD) -> dict:
+    return _rco_event(
+        ts=ts, agent=agent, status="rco_pass", message=f"RCO_PASS at exact head {head}."
+    )
+
+
+@pytest.mark.parametrize("agent,other", CAUSE_B_RCO_PAIRS)
+@pytest.mark.parametrize(
+    "block_type,block_status",
+    [("finding", "hold"), ("decision", "hold"), ("rco_review", "rco_pass_withheld")],
+)
+def test_rco_slot_clear_after_block_needs_fresh_exact_pass(
+    agent: str, other: str, block_type: str, block_status: str
+) -> None:
+    passed = _cause_b_pass(agent, "2026-10-04T12:00:00Z")
+    blocked = _rco_event(
+        ts="2026-10-04T12:01:00Z", agent=agent, type_=block_type, status=block_status
+    )
+    for clear_type in ["decision", "rco_review"]:
+        cleared = _rco_event(
+            ts="2026-10-04T12:02:00Z",
+            agent=agent,
+            type_=clear_type,
+            status="changes_requested_retracted",
+        )
+        result = check_rco_pass_present(
+            events=[passed, blocked, cleared], task_id=TASK, head=HEAD
+        )
+
+        assert result["ok"] is False, clear_type
+        assert result["decision"] == "vetoed_after_pass", clear_type
+        assert result["blocking_rco_agents"] == [agent], clear_type
+
+    # A fresh pass that is not the same verified RCO at the exact head does not
+    # count again either.
+    wrong_uuid = _cause_b_pass(agent, "2026-10-04T12:03:00Z") | {
+        "agent_uuid": AGENT_UUIDS[other]
+    }
+    for name, attempt in {
+        "wrong_head": _cause_b_pass(agent, "2026-10-04T12:03:00Z", head=OTHER_HEAD),
+        "other_rco": _cause_b_pass(other, "2026-10-04T12:03:00Z"),
+        "wrong_uuid": wrong_uuid,
+    }.items():
+        result = check_rco_pass_present(
+            events=[passed, blocked, cleared, attempt], task_id=TASK, head=HEAD
+        )
+
+        assert result["ok"] is False, name
+        assert agent in result["blocking_rco_agents"], name
+
+    fresh = _cause_b_pass(agent, "2026-10-04T12:03:00Z")
+    result = check_rco_pass_present(
+        events=[passed, blocked, cleared, fresh], task_id=TASK, head=HEAD
+    )
+
+    assert result["ok"] is True
+    assert result["decision"] == "rco_pass_present"
+    assert result["satisfying_rco_agent"] == agent
+
+
+@pytest.mark.parametrize("agent", ["claude-rco-1", "claude-rco-2"])
+@pytest.mark.parametrize("event_type", ["decision", "rco_review"])
+@pytest.mark.parametrize("status", CAUSE_B_NEUTRAL_RECORD_STATUSES)
+def test_rco_slot_neutral_record_neither_blocks_nor_clears(
+    agent: str, event_type: str, status: str
+) -> None:
+    passed = _cause_b_pass(agent, "2026-10-04T12:01:00Z")
+    blocked = _rco_event(
+        ts="2026-10-04T12:02:00Z", agent=agent, type_="decision", status="hold"
+    )
+
+    def neutral(ts: str) -> dict:
+        return _rco_event(ts=ts, agent=agent, type_=event_type, status=status)
+
+    for position, events, expect_ok in [
+        ("before_pass", [neutral("2026-10-04T12:00:00Z"), passed], True),
+        ("after_pass", [passed, neutral("2026-10-04T12:03:00Z")], True),
+        ("before_block", [passed, neutral("2026-10-04T12:01:30Z"), blocked], False),
+        ("after_block", [passed, blocked, neutral("2026-10-04T12:03:00Z")], False),
+    ]:
+        result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD)
+
+        assert result["ok"] is expect_ok, position
+        if expect_ok:
+            assert result["satisfying_rco_agent"] == agent, position
+        else:
+            assert result["decision"] == "vetoed_after_pass", position
+            assert result["blocking_rco_agents"] == [agent], position

@@ -36,21 +36,31 @@ python tools/check_rco_pass_present.py \
     --task-id <canonical-branch-name> \
     --head <40-char-sha> \
     [--events .agent-bridge/shared/events.jsonl] \
-    [--rco-agent claude-rco-1] [--rco-agent claude-rco-2] \
+    [--rco-agent <recognized-reviewer>] \
     --author-agent <bridge-agent-that-authored-pr> \
     [--json]
 ```
 
-- `--rco-agent` is repeatable. If omitted, the default recognized RCO set is
-  `{claude-rco-1, claude-rco-2}`.
+- `--rco-agent` is repeatable. The default source roster is `claude-rco-1`,
+  `claude-rco-2`, and `claude-rco-3`. An RCO3 pass also requires matching
+  enrollment evidence. This Rule 9a check needs one eligible non-author pass.
+  Consult the [roster amendment](BRIDGE_CONSENSUS_APPROVAL_V1.md) for enrollment
+  and the separate dual-RCO requirement.
 - `--author-agent` is required. A recognized RCO cannot satisfy the RCO slot
   for a PR it authored.
-- Scans only events where `agent` is in the recognized RCO set **and**
-  `task_id == --task-id`.
+- The gate counts events from recognized reviewers on the canonical task ID or
+  its author-specific alias. `<author>/<suffix>` and `<author>-<suffix>` match
+  when the prefix equals `--author-agent` and the same nonempty suffix follows.
+  Other task IDs yield no qualifying pass even at the same head. A later veto
+  on the canonical ID can block an alias pass.
 - A qualifying PASS requires:
   - `type` in {"decision", "rco_review"}
   - `status` in {"rco_pass"}
-  - `message` contains the exact `--head` string (head-exact binding)
+  - head-exact binding: `payload.exact_head` equals the exact `--head`, or the
+    `message` contains it. Structured claims are authoritative: a malformed
+    claim, a claim for another head, or `payload.head` and `payload.exact_head`
+    disagreeing bind nothing and free text cannot rescue them. `payload.head`
+    alone never satisfies the gate; the message must name it too
 - Veto rule (most-recent-wins by append order in events.jsonl):
   - If the *most recent* event from any recognized RCO on the task is a veto
     (status changes_requested / blocked* or type finding/blocked), refuse

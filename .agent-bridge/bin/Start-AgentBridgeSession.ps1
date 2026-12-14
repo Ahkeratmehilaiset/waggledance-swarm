@@ -12,6 +12,10 @@
     remain available to Claude Code or Codex after the script returns:
 
       . .\.agent-bridge\bin\Start-AgentBridgeSession.ps1 -Agent codex
+
+    An indexed watcher takes all five Wake parameters. Bootstrap waits for
+    its startup marker after the lease and canonical cursor checks. The
+    optional publication can still be building when the watcher is ready.
 #>
 [CmdletBinding()]
 param(
@@ -32,11 +36,38 @@ param(
     [switch] $SkipWakeWatcher,
     [switch] $SkipHeartbeatJob,
     [switch] $RequireDedicatedWorktree,
-    [string] $PrimaryRepoRoot = 'C:\Python\project2-master'
+    [string] $PrimaryRepoRoot = 'C:\Python\project2-master',
+
+    [string] $WakeFleetDirectory,
+    [string] $WakeLaneDirectory,
+    [string] $WakeFleetRunId,
+    [string] $WakeLogGeneration,
+    [string] $WakeSessionGeneration,
+    [ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string] $WakeFleetRecordSha256
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+$wakeEnabled = $env:WAGGLE_BRIDGE_WAKE_ENABLED -ne '0'
+$watchOptions = @{}
+if (-not $SkipWakeWatcher -and $wakeEnabled) {
+    $wakeNames = @('WakeFleetDirectory', 'WakeLaneDirectory', 'WakeFleetRunId',
+        'WakeLogGeneration', 'WakeSessionGeneration')
+    foreach ($name in $wakeNames) {
+        if ($PSBoundParameters.ContainsKey($name)) { $watchOptions[$name] = $PSBoundParameters[$name] }
+    }
+    if ($watchOptions.Count -gt 0 -and ($watchOptions.Count -ne $wakeNames.Count -or
+        @($watchOptions.Values | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count -gt 0)) {
+        throw 'Indexed wake watcher requires all five Wake parameters'
+    }
+    if ($PSBoundParameters.ContainsKey('WakeFleetRecordSha256')) {
+        if (!$watchOptions.Count) { throw 'Fleet record hash requires indexed wake parameters' }
+        $watchOptions.WakeFleetRecordSha256 = $WakeFleetRecordSha256
+    }
+}
+$indexedWake = $watchOptions.Count -gt 0
+$requireWakeReady = $indexedWake -or ![string]::IsNullOrWhiteSpace($env:WD_PAIRED_WAKE_RUN_ID)
 
 $sessionIdentity = Join-Path $PSScriptRoot 'AgentBridgeSessionIdentity.ps1'
 . $sessionIdentity
@@ -83,8 +114,6 @@ $runtimeDirs = @(
     $runtimeFull,
     (Join-Path $runtimeFull 'shared'),
     (Join-Path $runtimeFull 'work_queue'),
-    (Join-Path $runtimeFull 'work_queue\claims'),
-    (Join-Path $runtimeFull 'work_queue\done'),
     (Join-Path $runtimeFull 'outbox'),
     (Join-Path $runtimeFull "outbox\$Agent"),
     (Join-Path $runtimeFull 'inbox'),
@@ -140,6 +169,28 @@ if (-not $SkipGitStatus) {
     } catch {
         $gitBranch = ''
     }
+}
+
+# Drain only the isolated accepted-v1 queue before emitting liveness or
+# deciding whether incoming work already has a canonical received ACK. The
+# helper has no legacy-bulk fallback and processes each hash-bound leaf alone.
+$acceptedDrain = Join-Path $PSScriptRoot 'Drain-AcceptedBridgeQueue.ps1'
+if (Test-Path -LiteralPath $acceptedDrain -PathType Leaf) {
+    try {
+        $acceptedDrainSummary = (& $acceptedDrain `
+            -BridgeRoot $runtimeFull -ReceiptJson -HonorReplayBackoff) |
+            ConvertFrom-Json -ErrorAction Stop
+        if ([int64]$acceptedDrainSummary.failed -gt 0) {
+            throw "accepted-v1 drain failed for $($acceptedDrainSummary.failed) WAL(s)"
+        }
+    } catch {
+        Write-Warning (
+            'Start-AgentBridgeSession: accepted-v1 drain retained queued WALs: ' +
+            $_.Exception.Message
+        )
+    }
+} else {
+    Write-Warning "Start-AgentBridgeSession: accepted-v1 drain helper missing: $acceptedDrain"
 }
 
 if (-not $SkipLiveness) {
@@ -203,22 +254,60 @@ function Stop-AgentBridgeExistingJob {
 # (Watch-Bridge.ps1 short-circuits on that). The job is recorded in
 # $env:AGENT_BRIDGE_WAKE_JOB so the agent shell can stop it on exit.
 $wakeJobId = ''
-$wakeEnabled = $env:WAGGLE_BRIDGE_WAKE_ENABLED -ne '0'
+$wakeReady = $null
 if ((-not $SkipWakeWatcher) -and $wakeEnabled) {
     $watchScript = Join-Path $PSScriptRoot 'Watch-Bridge.ps1'
-    if (Test-Path -LiteralPath $watchScript) {
+    if (Test-Path -LiteralPath $watchScript -PathType Leaf) {
+        $wakeJob = $null
+        $wakeReadyPath = $null
         try {
             $wakeJobName = "agent-bridge-watcher-$Agent"
-            Stop-AgentBridgeExistingJob -Name $wakeJobName -EnvName 'AGENT_BRIDGE_WAKE_JOB'
-            $job = Start-Job -Name $wakeJobName -ScriptBlock {
-                param($scriptPath, $agentArg, $runtimeArg)
-                & $scriptPath -Agent $agentArg -RuntimeRoot $runtimeArg
-            } -ArgumentList $watchScript, $Agent, $runtimeFull
-            $wakeJobId = $job.Id
+            if ($env:WD_PAIRED_WAKE_RUN_ID) {
+                if (@(Get-Job -Name $wakeJobName -ErrorAction SilentlyContinue |
+                        Where-Object { $_.State -notin 'Stopped','Completed','Failed' }).Count) {
+                    throw 'Paired wake has an existing session watcher job'
+                }
+            } else {
+                Stop-AgentBridgeExistingJob -Name $wakeJobName -EnvName 'AGENT_BRIDGE_WAKE_JOB'
+            }
+            if ($requireWakeReady) {
+                $wakeReadyCandidate = Join-Path $runtimeFull ("wake-watcher-ready-" + [guid]::NewGuid().ToString('N'))
+                if (Test-Path -LiteralPath $wakeReadyCandidate) { throw 'Watcher readiness path already exists' }
+                $wakeReadyPath = $wakeReadyCandidate
+                $watchOptions.ReadyPath = $wakeReadyPath
+            }
+            $wakeStartup = [Diagnostics.Stopwatch]::StartNew()
+            $wakeJob = Start-Job -Name $wakeJobName -ScriptBlock {
+                param($scriptPath, $agentArg, $runtimeArg, [hashtable]$optionsArg)
+                & $scriptPath -Agent $agentArg -RuntimeRoot $runtimeArg @optionsArg
+            } -ArgumentList $watchScript, $Agent, $runtimeFull, $watchOptions
+            if ($requireWakeReady) {
+                while ($true) {
+                    if ($wakeJob.State -notin @('NotStarted', 'Running')) {
+                        Receive-Job -Job $wakeJob -Keep -ErrorAction Stop | Out-Null
+                        throw "Watcher exited before reporting readiness ($($wakeJob.State))"
+                    }
+                    if ($wakeStartup.ElapsedMilliseconds -ge 10000) { throw 'Watcher readiness timed out' }
+                    if ([IO.File]::Exists($wakeReadyPath) -and $wakeJob.State -eq 'Running') {
+                        $wakeReady = $true
+                        break
+                    }
+                    Start-Sleep -Milliseconds 50
+                }
+            }
+            $wakeJobId = $wakeJob.Id
             $env:AGENT_BRIDGE_WAKE_JOB = [string]$wakeJobId
         } catch {
+            if ($requireWakeReady) {
+                if ($null -ne $wakeJob) { Remove-Job -Job $wakeJob -Force -ErrorAction SilentlyContinue }
+                throw "Start-AgentBridgeSession: indexed wake watcher startup failed: $($_.Exception.Message)"
+            }
             Write-Warning "Start-AgentBridgeSession: could not start wake watcher: $($_.Exception.Message)"
+        } finally {
+            if ($wakeReadyPath) { Remove-Item -LiteralPath $wakeReadyPath -ErrorAction SilentlyContinue }
         }
+    } elseif ($requireWakeReady) {
+        throw "Start-AgentBridgeSession: indexed wake watcher startup failed: watcher script is missing"
     }
 }
 
@@ -227,6 +316,22 @@ if ((-not $SkipWakeWatcher) -and $wakeEnabled) {
 # every 60 s, which bumps last_heartbeat_utc for this agent's active
 # claims. Operators can opt out via WAGGLE_BRIDGE_HEARTBEAT_ENABLED=0
 # or -SkipHeartbeatJob.
+# B7: mint this session's owner token before anything can claim. The
+# raw token stays in this process's environment and is never written to
+# disk; claims and heartbeats carry only its SHA-256, so another process
+# cannot extend or steal this session's leases.
+. (Join-Path $PSScriptRoot 'ClaimLeaseHeartbeat.ps1')
+if (-not $env:AGENT_BRIDGE_OWNER_TOKEN) {
+    $env:AGENT_BRIDGE_OWNER_TOKEN = New-BridgeOwnerToken
+}
+$sessionOwnerIdentity = Get-BridgeOwnerIdentity -SessionId $RunId
+if ($null -ne $sessionOwnerIdentity) {
+    # Seed the durable heartbeat immediately so a claim taken in the
+    # first seconds of the session is already protected.
+    [void](Write-BridgeSessionHeartbeat -Root $runtimeFull -AgentName $Agent `
+        -Identity $sessionOwnerIdentity)
+}
+
 $heartbeatJobId = ''
 $heartbeatEnabled = $env:WAGGLE_BRIDGE_HEARTBEAT_ENABLED -ne '0'
 if ((-not $SkipHeartbeatJob) -and $heartbeatEnabled) {
@@ -236,14 +341,20 @@ if ((-not $SkipHeartbeatJob) -and $heartbeatEnabled) {
             $heartbeatJobName = "agent-bridge-heartbeat-$Agent"
             Stop-AgentBridgeExistingJob -Name $heartbeatJobName -EnvName 'AGENT_BRIDGE_HEARTBEAT_JOB'
             $job = Start-Job -Name $heartbeatJobName -ScriptBlock {
-                param($scriptPath, $agentArg, $runtimeArg, $roleArg, $agentUuidArg, $capabilitiesArg)
+                param($scriptPath, $agentArg, $runtimeArg, $roleArg, $agentUuidArg, $capabilitiesArg, $sessionArg, $tokenArg)
+                # B7: session id and owner token are passed explicitly.
+                # The job must not depend on whichever environment
+                # variables happen to be inherited, and without both it
+                # cannot extend any lease.
+                $env:AGENT_BRIDGE_OWNER_TOKEN = $tokenArg
                 & $scriptPath `
                     -Agent $agentArg `
                     -RuntimeRoot $runtimeArg `
                     -Role $roleArg `
                     -AgentUuid $agentUuidArg `
-                    -Capabilities $capabilitiesArg
-            } -ArgumentList $heartbeatScript, $Agent, $runtimeFull, $Role, $AgentUuid, (,@($Capabilities))
+                    -Capabilities $capabilitiesArg `
+                    -SessionId $sessionArg
+            } -ArgumentList $heartbeatScript, $Agent, $runtimeFull, $Role, $AgentUuid, (,@($Capabilities)), $RunId, ([string]$env:AGENT_BRIDGE_OWNER_TOKEN)
             $heartbeatJobId = $job.Id
             $env:AGENT_BRIDGE_HEARTBEAT_JOB = [string]$heartbeatJobId
         } catch {
@@ -301,6 +412,7 @@ if (-not $cleanupAlreadyRegistered) {
     git_branch     = $gitBranch
     wake_job_id    = $wakeJobId
     wake_enabled   = $wakeEnabled
+    wake_ready     = $wakeReady
     heartbeat_job_id = $heartbeatJobId
     heartbeat_enabled = $heartbeatEnabled
     note           = 'Dot-source this script so env vars persist in the agent shell.'

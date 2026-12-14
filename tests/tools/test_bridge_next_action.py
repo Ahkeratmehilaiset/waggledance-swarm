@@ -20,6 +20,14 @@ from waggledance.core.bridge_log_reader import BridgeLineReadResult
 from waggledance.core.work_queue import Claim, claim_task
 
 
+@pytest.fixture(autouse=True)
+def _isolate_lane_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Synthetic claim identities must not inherit the invoking live lane."""
+    for key in tuple(os.environ):
+        if key.startswith(("AGENT_BRIDGE_", "WD_BRIDGE_")):
+            monkeypatch.delenv(key, raising=False)
+
+
 def _events_file(path: Path, events: list[dict[str, object]]) -> Path:
     events_path = path / "shared" / "events.jsonl"
     events_path.parent.mkdir(parents=True)
@@ -300,6 +308,202 @@ def test_recommends_answering_latest_unanswered_incoming_request() -> None:
     assert report["stale_incoming_count"] == 0
 
 
+def _restart_bound_request_and_reply() -> tuple[dict[str, object], dict[str, object]]:
+    request = {
+        "ts_utc": "2026-09-27T19:00:00Z",
+        "agent": "codex-lead-1",
+        "agent_uuid": "lead-uuid",
+        "session_id": "lead-session",
+        "run_id": "lead-session",
+        "to": "codex-tools-1",
+        "type": "message",
+        "task_id": "restart-checkpoint",
+        "status": "request_tools_checkpoint_before_restart",
+        "request_id": "restart-request-1",
+        "request_digest": "digest-1",
+        "expected_responders": {
+            "codex-tools-1": {
+                "agent_uuid": "tools-uuid",
+                "session_id": "old-tools-session",
+                "run_id": "old-tools-session",
+            }
+        },
+    }
+    reply = {
+        "ts_utc": "2026-09-27T19:01:00Z",
+        "agent": "codex-tools-1",
+        "agent_uuid": "tools-uuid",
+        "session_id": "old-tools-session",
+        "run_id": "old-tools-session",
+        "to": "codex-lead-1",
+        "type": "message",
+        "task_id": "restart-checkpoint",
+        "status": "ready_for_controlled_replacement",
+        "in_reply_to_request_id": "restart-request-1",
+        "in_reply_to_request_digest": "digest-1",
+        "in_reply_to_requester": {
+            "agent": "codex-lead-1",
+            "agent_uuid": "lead-uuid",
+            "session_id": "lead-session",
+            "run_id": "lead-session",
+        },
+    }
+    return request, reply
+
+
+def test_exact_bound_custom_message_answer_closes_request_after_restart() -> None:
+    request, reply = _restart_bound_request_and_reply()
+
+    report = recommend_next_action(
+        agent="codex-tools-1",
+        events=[request, reply],
+        claims=[],
+        now_utc=datetime(2026, 9, 27, 19, 5, tzinfo=timezone.utc),
+    )
+
+    assert report["open_incoming_count"] == 0
+    assert report["action"] != "answer_incoming"
+
+
+@pytest.mark.parametrize("wrong_field", ["digest", "nonce", "responder"])
+def test_wrong_bound_reply_cannot_consume_restart_request(wrong_field: str) -> None:
+    request, reply = _restart_bound_request_and_reply()
+    if wrong_field == "digest":
+        reply["in_reply_to_request_digest"] = "wrong-digest"
+    elif wrong_field == "nonce":
+        request["nonce"] = "right-nonce"
+        reply["nonce"] = "wrong-nonce"
+    else:
+        reply["session_id"] = "other-tools-session"
+
+    report = recommend_next_action(
+        agent="codex-tools-1",
+        events=[request, reply],
+        claims=[],
+        now_utc=datetime(2026, 9, 27, 19, 5, tzinfo=timezone.utc),
+    )
+
+    assert report["action"] == "answer_incoming"
+    assert report["incoming"]["request_id"] == "restart-request-1"
+
+
+def test_pending_current_request_selected_after_old_bound_reply() -> None:
+    request, reply = _restart_bound_request_and_reply()
+    pending = {
+        "ts_utc": "2026-09-27T19:02:00Z",
+        "agent": "codex-lead-1",
+        "to": "codex-tools-1",
+        "type": "message",
+        "task_id": "current-request",
+        "status": "request",
+        "request_id": "current-request-2",
+    }
+
+    report = recommend_next_action(
+        agent="codex-tools-1",
+        events=[request, reply, pending],
+        claims=[],
+        now_utc=datetime(2026, 9, 27, 19, 5, tzinfo=timezone.utc),
+    )
+
+    assert report["action"] == "answer_incoming"
+    assert report["incoming"]["request_id"] == "current-request-2"
+    assert report["open_incoming_count"] == 1
+
+
+@pytest.mark.parametrize("wrong_requester_run", [False, True])
+def test_cli_requester_run_id_binding_has_exact_control(
+    tmp_path: Path, capsys, wrong_requester_run: bool
+) -> None:
+    """Kill MUTANT_DROP_REQUESTER_RUN_ID in the actual closing consumer."""
+    request, reply = _restart_bound_request_and_reply()
+    if wrong_requester_run:
+        # Everything else, including requester session, digest and responder
+        # identity, still matches. A different requester run cannot close it.
+        reply["in_reply_to_requester"]["run_id"] = "other-lead-run"
+    bridge = tmp_path / ".agent-bridge"
+    events_path = _events_file(bridge, [request, reply])
+
+    exit_code = main(
+        [
+            "--agent", "codex-tools-1",
+            "--bridge-root", str(bridge),
+            "--events", str(events_path),
+            "--now", "2026-09-27T19:05:00Z",
+            "--json",
+        ]
+    )
+
+    assert exit_code == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["decision"] == "bridge_next_action"
+    assert report["ok"] is True
+    if wrong_requester_run:
+        assert report["safe_mode"] == "read-only"
+        assert report["action"] == "answer_incoming"
+        assert report["task_id"] == request["task_id"]
+        assert report["incoming"]["request_id"] == request["request_id"]
+        assert report["open_incoming_count"] == 1
+    else:
+        assert report["safe_mode"] == "write-or-read-only"
+        assert report["action"] != "answer_incoming"
+        assert report["open_incoming_count"] == 0
+
+
+def test_legacy_custom_message_status_is_not_an_answer_without_binding() -> None:
+    request, reply = _restart_bound_request_and_reply()
+    for key in ("request_id", "request_digest", "expected_responders"):
+        request.pop(key)
+    for key in (
+        "in_reply_to_request_id", "in_reply_to_request_digest",
+        "in_reply_to_requester",
+    ):
+        reply.pop(key)
+
+    report = recommend_next_action(
+        agent="codex-tools-1",
+        events=[request, reply],
+        claims=[],
+        now_utc=datetime(2026, 9, 27, 19, 5, tzinfo=timezone.utc),
+    )
+
+    assert report["action"] == "answer_incoming"
+    assert report["task_id"] == "restart-checkpoint"
+
+
+@pytest.mark.parametrize(
+    "status", ["queued", "queue_accepted", "accepted", "pending", "in_progress", "request"]
+)
+def test_exact_bound_queue_notice_is_not_a_completed_answer(status: str) -> None:
+    request, reply = _restart_bound_request_and_reply()
+    reply["status"] = status
+
+    report = recommend_next_action(
+        agent="codex-tools-1",
+        events=[request, reply],
+        claims=[],
+        now_utc=datetime(2026, 9, 27, 19, 5, tzinfo=timezone.utc),
+    )
+
+    assert report["action"] == "answer_incoming"
+    assert report["incoming"]["request_id"] == "restart-request-1"
+
+
+def test_late_actual_answer_closes_after_interim_receipt() -> None:
+    request, reply = _restart_bound_request_and_reply()
+    receipt = dict(reply, status="accepted")
+    reply["ts_utc"] = "2026-09-27T19:02:00Z"
+
+    report = recommend_next_action(
+        agent="codex-tools-1",
+        events=[request, receipt, reply],
+        claims=[],
+        now_utc=datetime(2026, 9, 27, 19, 5, tzinfo=timezone.utc),
+    )
+
+    assert report["open_incoming_count"] == 0
+
+
 def test_open_request_closure_scan_is_indexed(monkeypatch) -> None:
     events: list[dict[str, object]] = []
     for index in range(200):
@@ -571,7 +775,7 @@ def test_same_pr_requester_build_pass_does_not_close_rco_review_request() -> Non
     assert report["open_incoming_count"] == 1
 
 
-def test_same_pr_requester_terminal_close_closes_rco_review_request() -> None:
+def test_same_pr_cross_task_terminal_close_does_not_close_rco_review_request() -> None:
     events = [
         {
             "ts_utc": "2026-06-13T09:00:00Z",
@@ -602,8 +806,8 @@ def test_same_pr_requester_terminal_close_closes_rco_review_request() -> None:
         now_utc=datetime.fromisoformat("2026-06-13T09:02:00+00:00"),
     )
 
-    assert report["action"] == "claim_unblocked_work"
-    assert report["open_incoming_count"] == 0
+    assert report["action"] == "answer_incoming"
+    assert report["open_incoming_count"] == 1
 
 
 @pytest.mark.parametrize(
@@ -1015,7 +1219,7 @@ def test_autonomous_merge_receipt_closes_same_task_incoming_request() -> None:
         },
         {
             "ts_utc": "2026-06-16T00:22:05Z",
-            "agent": "claude-rco-1",
+            "agent": "codex-tools-1",
             "to": "codex-lead-1,codex-tools-1,operator",
             "type": "decision",
             "task_id": "codex-lead-1/wake-delivery-wall-clock-now-20260616",
@@ -1134,8 +1338,11 @@ def test_done_with_domain_status_closes_incoming_request() -> None:
     assert report["stale_incoming_count"] == 0
 
 
-@pytest.mark.parametrize("status", ["acknowledged", "received", "seen"])
-def test_ack_message_statuses_close_incoming_request(status: str) -> None:
+@pytest.mark.parametrize("status", ["acknowledged", "received", "seen", "wake_ack"])
+@pytest.mark.parametrize("event_type", ["message", "done", "decision"])
+def test_ack_statuses_do_not_close_incoming_request(
+    status: str, event_type: str
+) -> None:
     events = [
         {
             "ts_utc": "2026-05-18T10:10:00Z",
@@ -1144,25 +1351,182 @@ def test_ack_message_statuses_close_incoming_request(status: str) -> None:
             "type": "message",
             "task_id": "ack-request",
             "status": "request",
-            "message": "please acknowledge",
+            "message": "please review; receipt is not a completed review",
         },
         {
             "ts_utc": "2026-05-18T10:12:00Z",
             "agent": "codex",
             "to": "claude",
-            "type": "message",
+            "type": event_type,
             "task_id": "ack-request",
             "status": status,
             "message": f"{status} message/request from claude",
         },
     ]
 
-    report = recommend_next_action(agent="codex", events=events, claims=[])
+    report = recommend_next_action(
+        agent="codex", events=events, claims=[],
+        now_utc=datetime(2026, 5, 18, 10, 15, tzinfo=timezone.utc),
+    )
+
+    assert report["action"] == "answer_incoming"
+    assert report["task_id"] == "ack-request"
+    assert report["open_incoming_count"] == 1
+    assert report["stale_incoming_count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("author", "event_type", "status", "closes"),
+    [
+        ("codex-lead-1", "message", "answered_plus_reminder", False),
+        ("codex-lead-1", "test", "pass", False),
+        ("codex-lead-1", "decision", "build_consensus_pass", False),
+        ("codex-lead-1", "message", "received", False),
+        ("codex-lead-1", "message", "closed", True),
+        ("codex-lead-1", "message", "cancelled_no_longer_needed", True),
+        ("codex-lead-1", "decision", "superseded", True),
+        ("codex-lead-1", "done", "closed_current_main_reconciled", True),
+        ("claude-rco-1", "decision", "pass", False),
+        ("claude-rco-1", "message", "closed", False),
+        ("codex-tools-1", "heartbeat", "done", False),
+        ("codex-tools-1", "liveness", "answered", False),
+        ("codex-tools-1", "wake_request", "pass", False),
+        ("codex-tools-1", "message", "answered", True),
+        ("codex-tools-1", "decision", "build_consensus_pass", True),
+    ],
+)
+def test_multi_recipient_request_needs_target_reply_or_requester_closeout(
+    author: str, event_type: str, status: str, closes: bool
+) -> None:
+    task_id = "codex-lead-1/bridge-observability-20260913"
+    events = [
+        {
+            "ts_utc": "2026-09-14T03:45:31Z",
+            "agent": "codex-lead-1",
+            "to": "codex-tools-1,claude-rco-1",
+            "type": "message",
+            "task_id": task_id,
+            "status": "review_requested",
+        },
+        {
+            "ts_utc": "2026-09-14T03:59:50Z",
+            "agent": author,
+            "to": "codex-lead-1,codex-tools-1,claude-rco-1",
+            "type": event_type,
+            "task_id": task_id,
+            "status": status,
+        },
+    ]
+    report = recommend_next_action(
+        agent="codex-tools-1", events=events, claims=[],
+        now_utc=datetime(2026, 9, 14, 4, 0, tzinfo=timezone.utc),
+    )
+
+    assert report["open_incoming_count"] == (0 if closes else 1)
+    assert report["action"] == (
+        "claim_unblocked_work" if closes else "answer_incoming"
+    )
+    if not closes:
+        assert report["task_id"] == task_id
+
+
+def test_target_answer_only_closes_exact_task_after_receipt() -> None:
+    events = [
+        {
+            "ts_utc": "2026-09-14T03:45:31Z",
+            "agent": "codex-lead-1",
+            "to": "codex-tools-1,claude-rco-1",
+            "type": "message",
+            "task_id": task_id,
+            "status": "review_requested",
+        }
+        for task_id in ("canonical-task", "other-task")
+    ]
+    events.extend([
+        {
+            "ts_utc": "2026-09-14T03:59:50Z",
+            "agent": "codex-tools-1",
+            "to": "codex-lead-1",
+            "type": "message",
+            "task_id": "canonical-task",
+            "status": "received",
+        },
+        {
+            "ts_utc": "2026-09-14T04:00:00Z",
+            "agent": "codex-tools-1",
+            "to": "codex-lead-1",
+            "type": "decision",
+            "task_id": "other-task",
+            "status": "build_consensus_pass",
+        },
+    ])
+    report = recommend_next_action(
+        agent="codex-tools-1", events=events, claims=[],
+        now_utc=datetime(2026, 9, 14, 4, 1, tzinfo=timezone.utc),
+    )
+
+    assert report["action"] == "answer_incoming"
+    assert report["task_id"] == "canonical-task"
+    assert report["open_incoming_count"] == 1
+
+    events.append({**events[-1], "task_id": "canonical-task"})
+    report = recommend_next_action(
+        agent="codex-tools-1", events=events, claims=[],
+        now_utc=datetime(2026, 9, 14, 4, 1, tzinfo=timezone.utc),
+    )
 
     assert report["action"] == "claim_unblocked_work"
-    assert report["task_id"] == "next-unclaimed-scout-or-implementation"
     assert report["open_incoming_count"] == 0
-    assert report["stale_incoming_count"] == 0
+
+
+def test_done_request_remains_incoming_work() -> None:
+    report = recommend_next_action(
+        agent="codex-tools-1",
+        events=[{
+            "ts_utc": "2026-09-14T04:00:00Z",
+            "agent": "codex-lead-1",
+            "to": "codex-tools-1",
+            "type": "done",
+            "task_id": "done-request-task",
+            "status": "request",
+        }],
+        claims=[],
+        now_utc=datetime(2026, 9, 14, 4, 1, tzinfo=timezone.utc),
+    )
+
+    assert report["action"] == "answer_incoming"
+    assert report["task_id"] == "done-request-task"
+    assert report["open_incoming_count"] == 1
+
+
+@pytest.mark.parametrize("author", ["codex-lead-1", "codex-tools-1"])
+def test_later_done_request_does_not_close_pending_request(author: str) -> None:
+    events = [
+        {
+            "ts_utc": "2026-09-14T03:45:31Z",
+            "agent": "codex-lead-1",
+            "to": "codex-tools-1",
+            "type": "message",
+            "task_id": "done-request-task",
+            "status": "review_requested",
+        },
+        {
+            "ts_utc": "2026-09-14T04:00:00Z",
+            "agent": author,
+            "to": "codex-tools-1" if author == "codex-lead-1" else "codex-lead-1",
+            "type": "done",
+            "task_id": "done-request-task",
+            "status": "request",
+        },
+    ]
+    report = recommend_next_action(
+        agent="codex-tools-1", events=events, claims=[],
+        now_utc=datetime(2026, 9, 14, 4, 1, tzinfo=timezone.utc),
+    )
+
+    assert report["action"] == "answer_incoming"
+    assert report["task_id"] == "done-request-task"
+    assert report["open_incoming_count"] == (2 if author == "codex-lead-1" else 1)
 
 
 def test_observed_message_status_closes_incoming_handoff() -> None:
@@ -1315,6 +1679,7 @@ def test_requester_retraction_closes_incoming_finding_for_target() -> None:
             "task_id": "fable-5/failover-refuse-path-tests-20260612",
             "status": "rco_finding_withdrawn",
             "message": "withdrawing the prior finding",
+            "payload": {"request_ts_utc": "2026-06-12T05:11:00Z"},
         },
     ]
 
@@ -1724,7 +2089,8 @@ def test_duplicate_non_wake_requests_remain_separate_incoming_rows() -> None:
 
     assert report["action"] == "answer_incoming"
     assert report["open_incoming_count"] == 2
-    assert "open_incoming_event_count" not in report
+    assert report["open_incoming_event_count"] == 2
+    assert report["open_incoming_task_count"] == 1
 
 
 def test_reported_handoff_closes_round_two_request() -> None:
@@ -2501,6 +2867,77 @@ def test_prior_target_self_liveness_does_not_suppress_wake_delivery_escalation(
     assert wake["classification"] == "stalled_wake_delivery"
     assert "last_self_activity_ts_utc" not in wake
     assert wake["safe_next_action"].startswith("restart or verify")
+
+
+@pytest.mark.parametrize("event_agent", ["operator", "claude-rco-1"])
+@pytest.mark.parametrize(
+    "event_type,status",
+    [
+        ("message", "received"),
+        ("message", "seen"),
+        ("message", "acknowledged"),
+        ("message", "ack"),
+        ("message", "wake_ack"),
+        ("done", "received"),
+        ("heartbeat", "closed"),
+        ("liveness", "done"),
+    ],
+)
+def test_wake_delivery_groups_survive_ack_and_infrastructure(
+    event_agent: str, event_type: str, status: str,
+) -> None:
+    wakes = [
+        {
+            "ts_utc": "2026-06-06T10:00:00Z",
+            "agent": "operator",
+            "to": "claude-rco-1",
+            "type": "wake_request",
+            "task_id": task_id,
+            "status": "open",
+        }
+        for task_id in ("rco-needed", "another-review")
+    ]
+    receipt = {
+        "ts_utc": "2026-06-06T10:06:00Z",
+        "agent": event_agent,
+        "type": event_type,
+        "task_id": "rco-needed",
+        "status": status,
+    }
+
+    assert bridge_next_action._unresolved_wake_delivery_groups(
+        [*wakes, receipt]
+    ) == bridge_next_action._unresolved_wake_delivery_groups(wakes)
+
+
+@pytest.mark.parametrize(
+    "event_type,status", [("done", "done"), ("message", "closed"), ("decision", "resolved")],
+)
+def test_wake_delivery_terminal_closeout_still_clears_only_matching_task(
+    event_type: str, status: str,
+) -> None:
+    wakes = [
+        {
+            "ts_utc": "2026-06-06T10:00:00Z",
+            "agent": "operator",
+            "to": "claude-rco-1",
+            "type": "wake_request",
+            "task_id": task_id,
+            "status": "open",
+        }
+        for task_id in ("rco-needed", "another-review")
+    ]
+    terminal = {
+        "ts_utc": "2026-06-06T10:06:00Z",
+        "agent": "operator",
+        "type": event_type,
+        "task_id": "rco-needed",
+        "status": status,
+    }
+
+    groups = bridge_next_action._unresolved_wake_delivery_groups([*wakes, terminal])
+
+    assert set(groups) == {("claude-rco-1", "another-review")}
 
 
 def test_target_activity_clears_wake_delivery_gap() -> None:

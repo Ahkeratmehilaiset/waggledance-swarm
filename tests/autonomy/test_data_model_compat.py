@@ -70,14 +70,24 @@ class TestCaseTrajectoryAutoGrading:
         assert ct.grade() == QualityGrade.GOLD
 
     def test_silver_grade_solver_only(self):
-        """Solver without verifier → SILVER."""
+        """Solver without a verification record → SILVER."""
+        ct = CaseTrajectory(
+            selected_capabilities=[
+                CapabilityContract(capability_id="solver.math", category=CapabilityCategory.SOLVE),
+            ],
+            verifier_result={"conflict": False, "hallucination": False},
+        )
+        assert ct.grade() == QualityGrade.SILVER
+
+    def test_rejected_solver_is_bronze(self):
+        """Solver whose verifier rejected the result → BRONZE (P0.2)."""
         ct = CaseTrajectory(
             selected_capabilities=[
                 CapabilityContract(capability_id="solver.math", category=CapabilityCategory.SOLVE),
             ],
             verifier_result={"passed": False, "conflict": False, "hallucination": False},
         )
-        assert ct.grade() == QualityGrade.SILVER
+        assert ct.grade() == QualityGrade.BRONZE
 
     def test_silver_grade_verifier_only(self):
         """Verifier without solver → SILVER."""

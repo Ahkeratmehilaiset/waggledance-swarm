@@ -14,6 +14,8 @@ class ChatRequest:
     user_id: str | None = None
     session_id: str | None = None
     context_turns: int = 5
+    authorization_scope: str | None = None
+    source_revision: str | None = None
 
 
 @dataclass

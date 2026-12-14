@@ -1,0 +1,3 @@
+services:
+  waggledance:
+    command: ["python", "-m", "waggledance.adapters.cli.start_runtime", "--stub"]

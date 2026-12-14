@@ -62,15 +62,17 @@ class TestVerifierSuccessCriteria:
         )
         assert result.passed is True
 
-    def test_success_false_passes_simple_but_fails_full(self):
-        """verify_simple checks key presence only; full verify checks truthiness."""
+    def test_success_false_fails_simple_and_full(self):
+        """A present success=False is a self-reported failure in both paths."""
         v = Verifier()
-        # verify_simple: key exists → passes (key presence only)
+        # verify_simple: success must be exactly True, presence is not enough
         simple = v.verify_simple(
             {"success": False},
             expected_fields=["success"],
         )
-        assert simple.passed is True  # key "success" exists
+        assert simple.passed is False
+        assert simple.details["first_stop"] == "unsuccessful"
+        assert "success" in simple.success_criteria_failed
 
         # Full verify: checks truthiness → fails
         cap = CapabilityContract(

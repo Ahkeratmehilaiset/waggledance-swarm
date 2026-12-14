@@ -9,10 +9,14 @@
     driver tasks that are running or enabled without proven non-Apply legacy
     arguments. It never enables a scheduled task and emits no synthetic bridge
     events.
+    With -BridgeWorkersOnly (Supervisor OFF), containment is verify-only: it never disables,
+    stops or otherwise changes a scheduled task, and an enabled, running, missing or unreadable
+    merge-driver task refuses before any watcher or Tools reconciliation.
 #>
 [CmdletBinding()]
 param(
     [switch] $Apply,
+    [switch] $BridgeWorkersOnly,
     [string] $ConfigPath = '',
     [string] $LogPath = ''
 )
@@ -36,6 +40,44 @@ function Get-RequiredText {
         throw "supervisor configuration is missing '$Name'"
     }
     return [string]$property.Value
+}
+
+function Get-WdSupervisorToolsConversationPermissions {
+    param([Parameter(Mandatory)] [psobject] $Tools)
+
+    $property = $Tools.PSObject.Properties['conversation_permissions']
+    if ($null -eq $property) {
+        return @{
+            NetworkAccess = $false
+            AdditionalWritableRoots = @()
+        }
+    }
+    $policy = $property.Value
+    if (
+        $null -eq $policy -or
+        $policy -isnot [pscustomobject] -or
+        @($policy.PSObject.Properties.Name | Where-Object {
+                $_ -cnotin @('network_access', 'additional_writable_roots')
+            }).Count -gt 0 -or
+        $null -eq $policy.PSObject.Properties['network_access'] -or
+        $policy.network_access -isnot [bool] -or
+        $null -eq $policy.PSObject.Properties['additional_writable_roots'] -or
+        $policy.additional_writable_roots -isnot [array]
+    ) {
+        throw (
+            'Tools conversation permissions must explicitly contain a boolean ' +
+            'network_access and array additional_writable_roots'
+        )
+    }
+    foreach ($root in @($policy.additional_writable_roots)) {
+        if ($root -isnot [string] -or [string]::IsNullOrWhiteSpace($root)) {
+            throw 'Tools conversation writable roots must be nonempty strings'
+        }
+    }
+    return @{
+        NetworkAccess = [bool]$policy.network_access
+        AdditionalWritableRoots = @($policy.additional_writable_roots)
+    }
 }
 
 function Test-WdSupervisorJsonBooleanTrue {
@@ -159,10 +201,16 @@ function Resolve-WdSupervisorGitApplication {
             -ErrorAction Stop
     }
     else {
-        $command = Get-Command `
+        # An unconfigured lookup must name exactly one application: Git Bash puts
+        # mingw64in ahead of cmd, and joining two sources is not a path.
+        $commands = @(Get-Command `
             -Name 'git.exe' `
             -CommandType Application `
-            -ErrorAction Stop
+            -ErrorAction Stop)
+        if ($commands.Count -ne 1) {
+            throw 'supervisor Git lookup is ambiguous; configure watchers.git_executable'
+        }
+        $command = $commands[0]
         $candidate = [IO.Path]::GetFullPath([string]$command.Source)
     }
     if (
@@ -1136,13 +1184,154 @@ function Test-NamedCommandLineLeafArgument {
     )
 }
 
+function Assert-WdToolsLauncherGeneration {
+    param([object[]] $Processes, [string[]] $AllowedPaths)
+    foreach ($process in $Processes) {
+        if ([string]$process.Name -notmatch '^(?i:powershell|pwsh)\.exe$') { continue }
+        $kind = if ([string]$process.Name -ieq 'powershell.exe') { 'WindowsPowerShell' } else { 'Pwsh' }
+        $invocation = Get-WdPowerShellFileInvocation -CommandLine ([string]$process.CommandLine) -HostKind $kind
+        if ($null -eq $invocation) { continue }
+        $path = [string]$invocation.script_path
+        if ([IO.Path]::GetFileName($path) -ine 'start-wd-tools-consumer.ps1') { continue }
+        # An installed bundle update changes the exact launcher path. A live
+        # older launcher still owns its conversation; never treat it as absent.
+        # Discovery is deliberately conservative and grants no kill authority.
+        if ($path -notin $AllowedPaths) {
+            throw "CONFLICT existing Tools launcher PID $($process.ProcessId) uses another bundle/path ($path); preserve its conversation and perform a controlled handoff before restore"
+        }
+    }
+}
+
+function Get-WdSupervisorIndexedWatchers {
+    param([string]$ContextPath, [string]$ContextSha256, [string[]]$Agents)
+
+    Assert-WdExactWatcherAgentSet -Agents $Agents
+    if ($ContextPath -notmatch '\A[A-Za-z]:[\\/]' -or $ContextSha256 -notmatch '\A[0-9a-f]{64}\z') {
+        throw 'Indexed supervisor wake requires an absolute context path and SHA-256'
+    }
+    $contextFile = Assert-WdSupervisorPathWithoutReparse -Path $ContextPath -ExpectedType Leaf
+    if ((Get-Item -LiteralPath $contextFile).Length -gt 65536) { throw 'Indexed watcher context is too large' }
+    $snapshot = Read-Utf8SupervisorSnapshot -Path $contextFile
+    if ($snapshot.Hash -ine $ContextSha256) { throw 'Indexed watcher context hash mismatch' }
+    $context = ConvertFrom-Json -InputObject $snapshot.Text -ErrorAction Stop
+    if ($context.schema -cne 'wd.supervised-wake.v1' -or
+        $context.fleet_directory -isnot [string] -or $context.fleet_directory -notmatch '\A[A-Za-z]:[\\/]' -or
+        $context.fleet_run_id -isnot [string] -or $context.fleet_run_id.Length -gt 128 -or
+        $context.log_generation -isnot [string] -or $context.log_generation -cnotmatch '\A[0-9a-f]{32}\z' -or
+        $context.lanes -isnot [array] -or $context.lanes.Count -ne $Agents.Count) {
+        throw 'Invalid indexed watcher context'
+    }
+    $fleetDirectory = Assert-WdSupervisorPathWithoutReparse -Path $context.fleet_directory -ExpectedType Directory
+    $fleetPin = $context.PSObject.Properties['fleet_record_sha256']
+    $pinOptions = @{}
+    if ($fleetPin) {
+        if ($fleetPin.Value -isnot [string] -or $fleetPin.Value -notmatch '\A[0-9a-f]{64}\z') { throw 'Invalid fleet record hash' }
+        $pinOptions.ExpectedSha256 = $fleetPin.Value
+    }
+    $fleet = Read-WdWakeFleetJson (Join-Path $fleetDirectory 'wake-fleet.json') 65536 @pinOptions
+    $log = Read-WdWakeFleetJson (Join-Path $fleetDirectory 'wake-log-generation.json') 4096
+    if ($fleet.schema -cne 'wd.wake-fleet.v1' -or $fleet.fleet_run_id -cne $context.fleet_run_id -or
+        [IO.Path]::GetFileName($fleetDirectory) -cne $context.fleet_run_id -or
+        $log.generation -cne $context.log_generation) {
+        throw 'Indexed watcher context does not match the fleet run and log generation'
+    }
+
+    $indexed = @{}
+    $directories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($lane in $context.lanes) {
+        $agent = $lane.agent
+        if ($agent -isnot [string] -or $agent -cnotin $Agents -or $indexed.ContainsKey($agent) -or
+            $lane.lane_directory -isnot [string] -or $lane.lane_directory -notmatch '\A[A-Za-z]:[\\/]' -or
+            $lane.session_generation -isnot [string] -or $lane.session_generation -cnotmatch '\A[a-zA-Z0-9._-]{1,128}\z') {
+            throw 'Invalid or duplicate indexed watcher lane'
+        }
+        $laneDirectory = Assert-WdSupervisorPathWithoutReparse -Path $lane.lane_directory -ExpectedType Directory
+        $registered = @($fleet.lanes | Where-Object { $_.agent -ceq $agent })
+        if ($registered.Count -ne 1 -or $registered[0].folder -ine $laneDirectory -or
+            -not $directories.Add($laneDirectory)) {
+            throw "Indexed watcher lane directory is not unique and registered: $agent"
+        }
+        $nativeMonitorOwner = $false
+        $owner = $registered[0].PSObject.Properties['wake_owner']
+        if ($owner) {
+            if ($owner.Value -isnot [string] -or $owner.Value -cne 'native_monitor' -or
+                -not $fleetPin -or -not $fleet.PSObject.Properties['startup_cursor'] -or
+                $fleet.startup_cursor -isnot [pscustomobject] -or
+                -not $fleet.PSObject.Properties['index_publication'] -or $fleet.index_publication -cne 'wd.wake-index-state.v1' -or
+                $agent -ceq 'codex-tools-1' -or
+                $lane.session_generation -cne $context.fleet_run_id) {
+                throw "Invalid native Monitor reservation for $agent"
+            }
+            $nativeMonitorOwner = $true
+        }
+        $readyPath = Join-Path $fleetDirectory ("watcher-$agent-$($lane.session_generation).ready")
+        $indexed[$agent] = [pscustomobject]@{
+            NativeMonitorOwner = $nativeMonitorOwner
+            Arguments = @('-WakeFleetDirectory', $fleetDirectory, '-WakeLaneDirectory', $laneDirectory,
+                '-WakeFleetRunId', $context.fleet_run_id, '-WakeLogGeneration', $context.log_generation,
+                '-WakeSessionGeneration', $lane.session_generation, '-ReadyPath', $readyPath)
+            LaneDirectory = $laneDirectory
+            FleetRunId = $context.fleet_run_id
+            ReadyPath = $readyPath
+        }
+        if ($fleetPin) { $indexed[$agent].Arguments += @('-WakeFleetRecordSha256', $fleetPin.Value) }
+    }
+    return $indexed
+}
+
+function Test-WdSupervisorIndexedWatcherReady {
+    param([int]$ProcessId, [string]$Agent, [Parameter(Mandatory)]$Indexed)
+
+    $process = $null
+    try {
+        $leasePath = Assert-WdSupervisorPathWithoutReparse -Path (Join-Path $Indexed.LaneDirectory 'wake-waiter-lease.json') -ExpectedType Leaf
+        $lockPath = Assert-WdSupervisorPathWithoutReparse -Path (Join-Path $Indexed.LaneDirectory 'wake-waiter.lock') -ExpectedType Leaf
+        $readyPath = Assert-WdSupervisorPathWithoutReparse -Path $Indexed.ReadyPath -ExpectedType Leaf
+        $read = Read-WdWakeWaiterLease -LeasePath $leasePath -Agent $Agent
+        if ($read.status -cne 'ok' -or $read.lease.pid -ne $ProcessId -or
+            $read.lease.fleet_run_id -cne $Indexed.FleetRunId -or $read.lease.state -cne 'waiting' -or
+            (Test-WdWakeWaiterLock -LockPath $lockPath) -cne 'held' -or
+            (Test-WdWakeLockOwnerIsLease -Owner (Read-WdWakeWaiterLockOwner -LockPath $lockPath) -Lease $read.lease -ToleranceSeconds 0) -cne 'match' -or
+            (Get-Item -LiteralPath $readyPath).Length -gt 128) {
+            return $false
+        }
+        $ready = ConvertTo-WdWakeGuardUtc ([IO.File]::ReadAllText($readyPath))
+        if ($null -eq $ready -or $ready -le $read.lease.waiter_started_utc -or $ready -gt [datetime]::UtcNow) {
+            return $false
+        }
+        $process = Get-Process -Id $ProcessId -ErrorAction Stop
+        return (-not $process.HasExited -and $process.StartTime.ToUniversalTime() -eq $read.lease.process_start_utc)
+    } catch { return $false }
+    finally { if ($null -ne $process) { $process.Dispose() } }
+}
+
+function Start-WdSupervisorWatcherProcess {
+    param([string]$HostPath, [string]$ScriptPath, [string]$Agent, [string]$RuntimeRoot, [string]$BundleRoot, $Indexed)
+
+    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath,
+        '-Agent', $Agent, '-RuntimeRoot', $RuntimeRoot)
+    $launch = @{HostPath = $HostPath; ArgumentList = $arguments; Name = "watcher:$Agent"}
+    if ($null -ne $Indexed) {
+        if (Get-Item -LiteralPath $Indexed.ReadyPath -Force -ErrorAction SilentlyContinue) {
+            [void](Assert-WdSupervisorPathWithoutReparse -Path $Indexed.ReadyPath -ExpectedType Leaf)
+        }
+        $launch.ArgumentList += $Indexed.Arguments
+        $launch.EnvironmentOverrides = @{
+            WD_BRIDGE_BUNDLE_ROOT = $BundleRoot
+            WD_BRIDGE_PYTHON_WRAPPER = Join-Path $BundleRoot 'Invoke-WdBridgePython.ps1'
+        }
+    }
+    Invoke-WithChildIdentity $Agent $RuntimeRoot { Start-OutOfTaskJobPowerShell @launch }
+}
+
 function Test-WdCanonicalWatcherProcess {
     param(
         [Parameter(Mandatory)] $Process,
         [Parameter(Mandatory)] [string] $ExpectedExecutable,
         [Parameter(Mandatory)] [string] $ScriptPath,
         [Parameter(Mandatory)] [string] $Agent,
-        [Parameter(Mandatory)] [string] $RuntimeRoot
+        [Parameter(Mandatory)] [string] $RuntimeRoot,
+        $Indexed
     )
 
     try {
@@ -1174,7 +1363,12 @@ function Test-WdCanonicalWatcherProcess {
         -HostKind $hostKind
     if ($null -eq $invocation) { return $false }
     $arguments = @($invocation.arguments)
-    if ($arguments.Count -ne 10) { return $false }
+    $extra = @()
+    if ($null -ne $Indexed) { $extra = $Indexed.Arguments }
+    if ($arguments.Count -ne (10 + $extra.Count)) { return $false }
+    for ($i = 0; $i -lt $extra.Count; $i++) {
+        if ([string]$arguments[10 + $i] -cne [string]$extra[$i]) { return $false }
+    }
     return (
         [string]$arguments[1] -ceq '-NoProfile' -and
         [string]$arguments[2] -ceq '-ExecutionPolicy' -and
@@ -1383,22 +1577,73 @@ function Test-WdWatcherPostReconcileState {
 function Assert-WdExactWatcherAgentSet {
     param([Parameter(Mandatory)] [string[]] $Agents)
 
-    $expected = @(
-        'codex-lead-1',
+    # Native Lead's hash-pinned session owns its watcher even when this
+    # supervisor is OFF. Never add a second producer for that conversation.
+    $recognizedRcos = @('claude-rco-1', 'claude-rco-2', 'claude-rco-3')
+    # Recognition alone never enrolls a native session. The deployed fleet
+    # still provisions four supervised lanes; a fifth needs a separately
+    # approved consistent fleet/native registration and watcher configuration.
+    $runtimeWatcherAgents = @(
         'codex-tools-1',
         'claude-rco-1',
         'claude-rco-2',
         'fable-5'
     )
+    $recognizedWatchers = @('codex-tools-1', 'fable-5') + $recognizedRcos
+    if (@($Agents | Where-Object { $_ -cnotin $recognizedWatchers }).Count -ne 0) {
+        throw 'supervisor watcher configuration contains an unrecognized identity'
+    }
+    if ($Agents -ccontains 'claude-rco-3') {
+        throw 'claude-rco-3 is recognized but not provisioned as a supervised fleet lane; HOLD'
+    }
     if (
-        $Agents.Count -ne $expected.Count -or
+        $Agents.Count -ne $runtimeWatcherAgents.Count -or
         @(Compare-Object `
-            -ReferenceObject $expected `
+            -ReferenceObject $runtimeWatcherAgents `
             -DifferenceObject $Agents `
             -CaseSensitive).Count -ne 0
     ) {
-        throw 'supervisor watcher identities are not the exact five-lane set'
+        throw 'supervisor watcher identities are not the exact four supervised lanes; native Lead owns its producer'
     }
+}
+
+function Get-WdRetiredLeadWatcherDisposition {
+    param(
+        [ValidateRange(0,1000)][int]$AllCount,
+        [ValidateRange(0,1000)][int]$ExactCount,
+        [ValidateRange(0,1000)][int]$ReplaceableCount,
+        [bool]$ConflictMarkerExists,
+        [bool]$NewGenerationProducerVerified = $false
+    )
+    # Never adopt or retire an opaque, duplicate or persistently conflicted
+    # process. The caller independently verifies PID, creation time and paths.
+    if ($ConflictMarkerExists) { return 'conflict' }
+    if ($AllCount -eq 0 -and $ExactCount -eq 0 -and $ReplaceableCount -eq 0) {
+        return 'absent'
+    }
+    if ($AllCount -eq 1 -and ($ExactCount + $ReplaceableCount) -eq 1) {
+        # A canary-first install does not relaunch Lead, so this watcher may be
+        # its only producer: retire it only once a new-generation native Lead
+        # session producer is verified, otherwise keep it.
+        if ($NewGenerationProducerVerified) { return 'retire' }
+        return 'keep'
+    }
+    return 'conflict'
+}
+
+function Get-WdLeadWatcherPostReconcileResult {
+    param(
+        [Parameter(Mandatory)][ValidateSet('absent','keep','retire')][string]$Disposition,
+        [ValidateRange(0,1000)][int]$RemainingCount
+    )
+    # A kept watcher must still be the one external producer; a retired or
+    # absent one must be gone. Anything else is a conflict, never a success.
+    if ($Disposition -ceq 'keep') {
+        if ($RemainingCount -eq 1) { return 'kept' }
+        return 'conflict'
+    }
+    if ($RemainingCount -eq 0) { return 'retired' }
+    return 'conflict'
 }
 
 function Invoke-WdWatcherFleetPlan {
@@ -1421,7 +1666,7 @@ function Invoke-WdWatcherFleetPlan {
     }
     foreach ($plan in $Plans) {
         $action = [string]$plan.action
-        if ($action -notin @('current', 'launch', 'replace')) {
+        if ($action -notin @('current', 'launch', 'replace', 'retire')) {
             throw "unsupported watcher reconciliation action: $action"
         }
         if ($action -ceq 'current') { continue }
@@ -1429,9 +1674,10 @@ function Invoke-WdWatcherFleetPlan {
             $null = & $ReportAction $plan
             continue
         }
-        if ($action -ceq 'replace') {
+        if ($action -cin @('replace','retire')) {
             $null = & $StopAction $plan
         }
+        if ($action -ceq 'retire') { continue }
         $null = & $LaunchAction $plan
     }
     return $true
@@ -1465,6 +1711,71 @@ function ConvertTo-SupervisorUtc {
     return $parsed.ToUniversalTime()
 }
 
+function Test-ToolsConversationNativeProcess {
+    param(
+        [Parameter(Mandatory)] $OwnerProcess,
+        [Parameter(Mandatory)] $Record
+    )
+
+    try {
+        $nativePidProperty = $Record.PSObject.Properties['native_pid']
+        $nativeParentProperty = $Record.PSObject.Properties['native_parent_pid']
+        if (
+            $null -eq $nativePidProperty -or
+            $nativePidProperty.Value -isnot [int] -or
+            $null -eq $nativeParentProperty -or
+            $nativeParentProperty.Value -isnot [int]
+        ) {
+            return $false
+        }
+        $nativePid = [int]$nativePidProperty.Value
+        $ownerPid = [int]$OwnerProcess.ProcessId
+        if (
+            $nativePid -le 0 -or
+            $nativePid -eq $ownerPid -or
+            [int]$nativeParentProperty.Value -ne $ownerPid
+        ) {
+            return $false
+        }
+        $nativeMatches = @(
+            Get-CimInstance `
+                -ClassName Win32_Process `
+                -ErrorAction Stop | Where-Object { [int]$_.ProcessId -eq $nativePid }
+        )
+        if ($nativeMatches.Count -ne 1) { return $false }
+        $native = $nativeMatches[0]
+        $expectedExecutable = [IO.Path]::GetFullPath(
+            [string]$Record.codex_command
+        )
+        $actualExecutable = [IO.Path]::GetFullPath(
+            [string]$native.ExecutablePath
+        )
+        if (
+            [int]$native.ParentProcessId -ne $ownerPid -or
+            [string]$native.Name -cne 'codex.exe' -or
+            -not $actualExecutable.Equals(
+                $expectedExecutable,
+                [StringComparison]::OrdinalIgnoreCase
+            )
+        ) {
+            return $false
+        }
+        $ownerStarted = ConvertTo-SupervisorUtc $OwnerProcess.CreationDate
+        $nativeStarted = ConvertTo-SupervisorUtc $native.CreationDate
+        $recordedNativeStarted = ConvertTo-SupervisorUtc `
+            $Record.native_process_start_utc
+        return (
+            $nativeStarted -ge $ownerStarted.AddSeconds(-1) -and
+            [Math]::Abs((
+                    $recordedNativeStarted - $nativeStarted
+                ).TotalSeconds) -le 1
+        )
+    }
+    catch {
+        return $false
+    }
+}
+
 function Test-ToolsWrapperReadiness {
     param(
         [Parameter(Mandatory)] $Process,
@@ -1481,6 +1792,20 @@ function Test-ToolsWrapperReadiness {
         }
         $record = Get-Content -LiteralPath $ReadinessPath -Raw -Encoding UTF8 |
             ConvertFrom-Json -ErrorAction Stop
+        $surfaceProperty = $Tools.PSObject.Properties['conversation_surface']
+        $conversationSurface = if ($null -eq $surfaceProperty) {
+            'none'
+        } else {
+            [string]$surfaceProperty.Value
+        }
+        if ($conversationSurface -cnotin @('none', 'local_window', 'native_terminal')) {
+            return $false
+        }
+        $expectedSchema = if ($conversationSurface -ceq 'native_terminal') { 'wd.tools-consumer-ready.v3' } elseif ($conversationSurface -ceq 'local_window') {
+            'wd.tools-consumer-ready.v2'
+        } else {
+            'wd.tools-consumer-ready.v1'
+        }
         $expectedCodex = [IO.Path]::GetFullPath(
             [string]$Validation.codex_command
         )
@@ -1511,7 +1836,7 @@ function Test-ToolsWrapperReadiness {
             [string]$record.head -ceq [string]$Tools.expected_head
         }
         if (
-            [string]$record.schema -cne 'wd.tools-consumer-ready.v1' -or
+            [string]$record.schema -cne $expectedSchema -or
             [string]$record.generation -cne $Generation -or
             [int]$record.pid -ne [int]$Process.ProcessId -or
             -not $pinValid -or
@@ -1559,12 +1884,211 @@ function Test-ToolsWrapperReadiness {
         $recordCreated = ConvertTo-SupervisorUtc $record.process_start_utc
         $readyAt = ConvertTo-SupervisorUtc $record.ready_at_utc
         $canaryAt = ConvertTo-SupervisorUtc $record.append_canary_event_utc
-        return (
+        $commonTimestampsValid = (
             [Math]::Abs(($recordCreated - $processCreated).TotalSeconds) -le 1 -and
             $readyAt -ge $recordCreated -and
             $canaryAt -ge $recordCreated.AddSeconds(-5) -and
             $canaryAt -le $readyAt
         )
+        if (-not $commonTimestampsValid) { return $false }
+        if ($conversationSurface -ceq 'none') {
+            return $true
+        }
+        if ($conversationSurface -ceq 'native_terminal') {
+            if ($record.status -cne 'terminal_ready' -or $record.readiness_scope -cne 'native_cli_only' -or
+                $record.conversation_surface -cne 'native_terminal' -or $record.agent -cne 'codex-tools-1' -or
+                $record.task_completion_verified -isnot [bool] -or $record.task_completion_verified -or
+                [string]$record.thread_id -cnotmatch '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$') { return $false }
+            return (Test-ToolsConversationNativeProcess -OwnerProcess $Process -Record $record)
+        }
+
+        $pidProperty = $record.PSObject.Properties['pid']
+        $transportProperty = $record.PSObject.Properties['transport_ready']
+        $checkpointProperty = $record.PSObject.Properties[
+            'native_checkpoint_verified'
+        ]
+        $taskCompletionProperty = $record.PSObject.Properties[
+            'task_completion_verified'
+        ]
+        $networkProperty = $record.PSObject.Properties[
+            'conversation_network_access'
+        ]
+        $validationNetworkProperty = $Validation.PSObject.Properties[
+            'conversation_network_access'
+        ]
+        if (
+            $null -eq $pidProperty -or
+            $pidProperty.Value -isnot [int] -or
+            $null -eq $transportProperty -or
+            $transportProperty.Value -isnot [bool] -or
+            -not [bool]$transportProperty.Value -or
+            $null -eq $checkpointProperty -or
+            $checkpointProperty.Value -isnot [bool] -or
+            $null -eq $taskCompletionProperty -or
+            $taskCompletionProperty.Value -isnot [bool] -or
+            [bool]$taskCompletionProperty.Value -or
+            $null -eq $networkProperty -or
+            $networkProperty.Value -isnot [bool] -or
+            $null -eq $validationNetworkProperty -or
+            $validationNetworkProperty.Value -isnot [bool] -or
+            [bool]$networkProperty.Value -ne
+                [bool]$validationNetworkProperty.Value -or
+            [string]$record.status -cne 'transport_ready' -or
+            [string]$record.readiness_scope -cne 'ui_transport_only' -or
+            [string]$record.conversation_surface -cne 'local_window' -or
+            [string]$record.agent -cne [string]$Tools.agent -or
+            [string]$record.thread_id -cnotmatch '^[A-Za-z0-9._:-]{1,256}$' -or
+            [string]$record.transport_ready_at_utc -cne
+                [string]$record.ready_at_utc
+        ) {
+            return $false
+        }
+        $recordRoots = @($record.conversation_additional_writable_roots)
+        $validationRoots = @(
+            $Validation.conversation_additional_writable_roots
+        )
+        if (
+            $recordRoots.Count -ne $validationRoots.Count -or
+            @(Compare-Object `
+                -ReferenceObject $validationRoots `
+                -DifferenceObject $recordRoots `
+                -CaseSensitive).Count -ne 0
+        ) {
+            return $false
+        }
+        foreach ($conversationCodeName in @(
+                'Invoke-WdLaneTurnLoop.ps1',
+                'Show-WdOperatorConversation.ps1',
+                'Invoke-WdCodexConversationLoop.ps1'
+            )) {
+            $recordHash = $record.conversation_code_sha256.PSObject.Properties[
+                $conversationCodeName
+            ]
+            $validationHash = $Validation.conversation_code_sha256.PSObject.Properties[
+                $conversationCodeName
+            ]
+            if (
+                $null -eq $recordHash -or
+                $null -eq $validationHash -or
+                [string]$recordHash.Value -cnotmatch '^[0-9A-F]{64}$' -or
+                [string]$recordHash.Value -cne [string]$validationHash.Value
+            ) {
+                return $false
+            }
+        }
+        $transportAt = ConvertTo-SupervisorUtc $record.transport_ready_at_utc
+        $nativeStarted = ConvertTo-SupervisorUtc `
+            $record.native_process_start_utc
+        if (
+            $transportAt -lt $recordCreated -or
+            $nativeStarted -lt $recordCreated.AddSeconds(-1) -or
+            $nativeStarted -gt $transportAt -or
+            -not (Test-ToolsConversationNativeProcess `
+                -OwnerProcess $Process `
+                -Record $record)
+        ) {
+            return $false
+        }
+
+        $lastTurnAtText = [string]$record.last_turn_finalized_at_utc
+        $lastCheckpointAtText = [string]$record.last_checkpoint_verified_at_utc
+        if ([string]::IsNullOrWhiteSpace($lastTurnAtText)) {
+            if (
+                [bool]$checkpointProperty.Value -or
+                -not [string]::IsNullOrWhiteSpace([string]$record.last_turn_id) -or
+                -not [string]::IsNullOrWhiteSpace(
+                    [string]$record.last_native_turn_id
+                ) -or
+                -not [string]::IsNullOrWhiteSpace(
+                    [string]$record.last_native_status
+                ) -or
+                -not [string]::IsNullOrWhiteSpace(
+                    [string]$record.last_turn_disposition
+                )
+            ) {
+                return $false
+            }
+        }
+        else {
+            $lastTurnAt = ConvertTo-SupervisorUtc $lastTurnAtText
+            if (
+                $lastTurnAt -lt $transportAt -or
+                $lastTurnAt -gt [DateTimeOffset]::UtcNow.AddSeconds(5) -or
+                [string]$record.last_turn_id -cnotmatch
+                    '^turn-[0-9a-f]{32}$' -or
+                [string]$record.last_native_turn_id -cnotmatch
+                    '^[A-Za-z0-9._:-]{1,256}$' -or
+                [string]$record.last_native_status -cnotmatch
+                    '^[A-Za-z][A-Za-z0-9._:-]{0,63}$' -or
+                [string]::IsNullOrWhiteSpace(
+                    [string]$record.last_turn_disposition
+                ) -or
+                ([string]$record.last_turn_disposition).Length -gt 1024 -or
+                ([string]$record.last_turn_disposition).IndexOfAny(
+                    [char[]]@("`r", "`n", [char]0)
+                ) -ge 0
+            ) {
+                return $false
+            }
+            if (
+                [bool]$checkpointProperty.Value -and
+                (
+                    [string]$record.last_native_status -cne 'completed' -or
+                    [string]$record.last_turn_disposition -cnotin
+                        @('completed', 'blocked', 'idle')
+                )
+            ) {
+                return $false
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($lastCheckpointAtText)) {
+            if (
+                [bool]$checkpointProperty.Value -or
+                -not [string]::IsNullOrWhiteSpace(
+                    [string]$record.last_checkpoint_turn_id
+                ) -or
+                -not [string]::IsNullOrWhiteSpace(
+                    [string]$record.last_checkpoint_native_turn_id
+                ) -or
+                -not [string]::IsNullOrWhiteSpace(
+                    [string]$record.last_checkpoint_disposition
+                )
+            ) {
+                return $false
+            }
+        }
+        else {
+            $lastCheckpointAt = ConvertTo-SupervisorUtc $lastCheckpointAtText
+            if (
+                [string]::IsNullOrWhiteSpace($lastTurnAtText) -or
+                $lastCheckpointAt -lt $transportAt -or
+                $lastCheckpointAt -gt $lastTurnAt -or
+                $lastCheckpointAt -gt [DateTimeOffset]::UtcNow.AddSeconds(5) -or
+                [string]$record.last_checkpoint_turn_id -cnotmatch
+                    '^turn-[0-9a-f]{32}$' -or
+                [string]$record.last_checkpoint_native_turn_id -cnotmatch
+                    '^[A-Za-z0-9._:-]{1,256}$' -or
+                [string]$record.last_checkpoint_disposition -cnotin
+                    @('completed', 'blocked', 'idle')
+            ) {
+                return $false
+            }
+            if (
+                [bool]$checkpointProperty.Value -and
+                (
+                    [string]$record.last_checkpoint_turn_id -cne
+                        [string]$record.last_turn_id -or
+                    [string]$record.last_checkpoint_native_turn_id -cne
+                        [string]$record.last_native_turn_id -or
+                    [string]$record.last_checkpoint_disposition -cne
+                        [string]$record.last_turn_disposition -or
+                    [Math]::Abs(($lastCheckpointAt - $lastTurnAt).TotalSeconds) -gt 1
+                )
+            ) {
+                return $false
+            }
+        }
+        return $true
     }
     catch {
         return $false
@@ -1584,10 +2108,45 @@ function Test-ToolsReadinessTargetsProcess {
         }
         $record = Get-Content -LiteralPath $ReadinessPath -Raw -Encoding UTF8 |
             ConvertFrom-Json -ErrorAction Stop
-        return (
-            [int]$record.pid -eq [int]$Process.ProcessId -and
-            [string]$record.generation -ceq $Generation
-        )
+        # A PID alone can be reused: the record must also name this process's
+        # start time, with the same 2 s tolerance as Test-ToolsReadinessOwnerGone.
+        # A missing or unreadable time on either side throws and proves nothing.
+        if ([int]$record.pid -ne [int]$Process.ProcessId -or
+            [string]$record.generation -cne $Generation) {
+            return $false
+        }
+        $recordedStart = ConvertTo-SupervisorUtc $record.process_start_utc
+        $processStart = ConvertTo-SupervisorUtc $Process.CreationDate
+        return [Math]::Abs(($processStart - $recordedStart).TotalSeconds) -le 2
+    }
+    catch {
+        return $false
+    }
+}
+
+function Test-ToolsReadinessOwnerGone {
+    # True only when the readiness record names a wrapper that is provably no
+    # longer running: its PID is absent, or the PID was reused by a process with
+    # a different creation time. A missing or unreadable record proves nothing.
+    param(
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Processes,
+        [Parameter(Mandatory)] [string] $ReadinessPath
+    )
+
+    try {
+        if (-not (Test-Path -LiteralPath $ReadinessPath -PathType Leaf)) {
+            return $false
+        }
+        $record = Get-Content -LiteralPath $ReadinessPath -Raw -Encoding UTF8 |
+            ConvertFrom-Json -ErrorAction Stop
+        $recordedPid = [int]$record.pid
+        if ($recordedPid -le 0) { return $false }
+        $recordedStart = ConvertTo-SupervisorUtc $record.process_start_utc
+        $live = @($Processes | Where-Object { [int]$_.ProcessId -eq $recordedPid })
+        if ($live.Count -eq 0) { return $true }
+        if ($live.Count -ne 1) { return $false }
+        $liveStart = ConvertTo-SupervisorUtc $live[0].CreationDate
+        return [Math]::Abs(($liveStart - $recordedStart).TotalSeconds) -gt 2
     }
     catch {
         return $false
@@ -1734,13 +2293,28 @@ function Start-OutOfTaskJobPowerShell {
     param(
         [Parameter(Mandatory)] [string] $HostPath,
         [Parameter(Mandatory)] [string[]] $ArgumentList,
-        [Parameter(Mandatory)] [string] $Name
+        [Parameter(Mandatory)] [string] $Name,
+        [switch] $VisibleTerminal,
+        [hashtable] $EnvironmentOverrides = @{}
     )
 
     # A direct Start-Process child remains in Task Scheduler's job and can be
     # terminated as soon as this short supervisor action exits. WMI creates the
     # long-lived headless consumer outside that job while retaining the same
     # interactive user token and session.
+    if ($VisibleTerminal) {
+        $terminal = @(Get-Command wt.exe -CommandType Application -ErrorAction Stop)[0].Source
+        $terminalArguments = @('-w','new','new-tab','--title','codex-tools-1', $HostPath) + $ArgumentList
+        $terminalLine = @($terminalArguments | ForEach-Object { ConvertTo-WindowsCommandLineArgument $_ }) -join ' '
+        # WMI cannot activate the WindowsApps wt.exe execution alias directly.
+        # A short native PowerShell process outside the scheduler job activates
+        # Terminal. Encode a script made only from single-quoted literals; no
+        # prompt text, path or argument is interpreted as PowerShell code.
+        $bootstrap = "Start-Process -WindowStyle Normal -FilePath '" + $terminal.Replace("'", "''") +
+            "' -ArgumentList '" + $terminalLine.Replace("'", "''") + "'"
+        $ArgumentList = @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',
+            [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootstrap)))
+    }
     $commandParts = New-Object 'System.Collections.Generic.List[string]'
     $commandParts.Add((ConvertTo-WindowsCommandLineArgument $HostPath))
     foreach ($argument in $ArgumentList) {
@@ -1749,6 +2323,9 @@ function Start-OutOfTaskJobPowerShell {
     $commandLine = $commandParts -join ' '
     $environment = New-Object 'System.Collections.Generic.List[string]'
     $processEnvironment = [Environment]::GetEnvironmentVariables('Process')
+    foreach ($name in $EnvironmentOverrides.Keys) {
+        $processEnvironment[$name] = $EnvironmentOverrides[$name]
+    }
     foreach ($environmentKey in @($processEnvironment.Keys | Sort-Object)) {
         $environmentName = [string]$environmentKey
         $environmentValue = [string]$processEnvironment[$environmentKey]
@@ -1768,7 +2345,7 @@ function Start-OutOfTaskJobPowerShell {
                 0x08000000 -bor  # CREATE_NO_WINDOW
                 0x00000400       # CREATE_UNICODE_ENVIRONMENT
             )
-            ShowWindow = [uint16]0  # SW_HIDE
+            ShowWindow = [uint16]0
             EnvironmentVariables = [string[]]$environment.ToArray()
         } `
         -ClientOnly `
@@ -2247,6 +2824,18 @@ function Invoke-TaskContainment {
     )
 
     $task = Get-OptionalScheduledTask -TaskName $TaskName
+    if ($BridgeWorkersOnly) {
+        # Supervisor OFF, Bridge workers only: verify the HOLD and never mutate a task. Anything but
+        # a visible, disabled, not-running task refuses here, BEFORE any watcher or Tools reconcile.
+        if ($null -eq $task) {
+            throw "BridgeWorkersOnly: scheduled task '$TaskName' is not observable as this user; the $Reason cannot be proven"
+        }
+        if ([bool]$task.Settings.Enabled -or [string]$task.State -eq 'Running') {
+            throw "BridgeWorkersOnly: scheduled task '$TaskName' is enabled or running; refusing without Disable or Stop ($Reason)"
+        }
+        $actions.Add("HOLD verified $TaskName disabled/not-running ($Reason)")
+        return
+    }
     if ($null -eq $task) {
         $actions.Add("WARN scheduled task '$TaskName' not found for $Reason")
         return
@@ -2306,6 +2895,9 @@ function Invoke-WdReconciliationUnderDriverHold {
     Invoke-TaskContainment $standingTaskName 'deliberate standing-driver HOLD'
 
     $legacyTask = Get-OptionalScheduledTask -TaskName $legacyTaskName
+    if ($BridgeWorkersOnly -and $null -eq $legacyTask) {
+        throw "BridgeWorkersOnly: scheduled task '$legacyTaskName' is not observable as this user; legacy verification cannot be proven"
+    }
     if ($null -eq $legacyTask) {
         $actions.Add(
             "WARN scheduled task '$legacyTaskName' not found for legacy verification"
@@ -2420,8 +3012,24 @@ $configuredToolsLauncher = ''
 $toolsConfig = ''
 $toolsConflictPath = ''
 $toolsPowerShellHost = ''
+$toolsConversationSurface = 'none'
+$toolsConversationPermissions = @{
+    NetworkAccess = $false
+    AdditionalWritableRoots = @()
+}
 if ($toolsEnabled) {
     $toolsAgent = Get-RequiredText $tools 'agent'
+    $toolsConversationSurfaceProperty = $tools.PSObject.Properties[
+        'conversation_surface'
+    ]
+    if ($null -ne $toolsConversationSurfaceProperty) {
+        $toolsConversationSurface = [string]$toolsConversationSurfaceProperty.Value
+    }
+    if ($toolsConversationSurface -cnotin @('none', 'local_window', 'native_terminal')) {
+        throw "unsupported Tools conversation_surface '$toolsConversationSurface'"
+    }
+    $toolsConversationPermissions =
+        Get-WdSupervisorToolsConversationPermissions -Tools $tools
     $toolsExpectedHead = (Get-RequiredText $tools 'expected_head').ToLowerInvariant()
     if ($toolsExpectedHead -cnotmatch '^[0-9a-f]{40}$') {
         throw 'tools expected_head must be a full lowercase Git commit'
@@ -2433,12 +3041,27 @@ if ($toolsEnabled) {
     $toolsModel = Get-RequiredText $tools 'model'
     $toolsReasoningEffort = Get-RequiredText $tools 'reasoning_effort'
     if (
-        $toolsModel -cne 'gpt-5.6-terra' -or
-        $toolsReasoningEffort -cnotin @('low', 'medium', 'high', 'xhigh', 'max')
+        $toolsModel -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}$' -or
+        $toolsReasoningEffort -cnotin @('native', 'low', 'medium', 'high', 'xhigh', 'max') -or
+        (($toolsModel -ceq 'native') -ne ($toolsReasoningEffort -ceq 'native')) -or
+        ($toolsModel -ceq 'native' -and $toolsConversationSurface -cne 'native_terminal')
     ) {
         throw 'Tools model or reasoning effort is unsupported'
     }
-    $toolsGeneration = Resolve-OwnBundleGeneration -ScriptRoot $PSScriptRoot
+    if (
+        $toolsConversationSurface -ceq 'local_window' -and
+        (
+            $toolsAgent -cne 'codex-tools-1' -or
+            $toolsReasoningEffort -cne 'high' -or
+            (Get-RequiredText $tools 'sandbox') -cne 'workspace-write' -or
+            (Get-RequiredText $tools 'approval_policy') -cne 'never'
+        )
+    ) {
+        throw 'Tools local conversation differs from its pinned lane posture'
+    }
+    $toolsGeneration = Resolve-OwnBundleGeneration `
+        -ScriptRoot $PSScriptRoot `
+        -GitExecutable (Get-RequiredText $configuration.watchers 'git_executable')
     $configuredToolsLauncher = [IO.Path]::GetFullPath(
         (Get-RequiredText $tools 'launcher_script')
     )
@@ -2508,6 +3131,49 @@ if ($toolsEnabled) {
         [string]$toolsValidation.branch -ceq [string]$tools.expected_branch -and
         [string]$toolsValidation.head -ceq $toolsExpectedHead
     }
+    $expectedConversationRoots = @(
+        $toolsConversationPermissions.AdditionalWritableRoots |
+            ForEach-Object { [IO.Path]::GetFullPath([string]$_).TrimEnd('\') }
+    )
+    $validatedConversationRoots = @(
+        $toolsValidation.conversation_additional_writable_roots |
+            ForEach-Object { [string]$_ }
+    )
+    $validationNetworkProperty = $toolsValidation.PSObject.Properties[
+        'conversation_network_access'
+    ]
+    $toolsConversationPermissionsValid = (
+        $null -ne $validationNetworkProperty -and
+        $validationNetworkProperty.Value -is [bool] -and
+        [bool]$validationNetworkProperty.Value -eq
+            [bool]$toolsConversationPermissions.NetworkAccess -and
+        $expectedConversationRoots.Count -eq $validatedConversationRoots.Count -and
+        @($expectedConversationRoots | Where-Object {
+                $_ -cnotin $validatedConversationRoots
+            }).Count -eq 0 -and
+        @($validatedConversationRoots | Where-Object {
+                $_ -cnotin $expectedConversationRoots
+            }).Count -eq 0
+    )
+    $toolsConversationHashesValid = $true
+    if ($toolsConversationSurface -ceq 'local_window') {
+        foreach ($conversationCodeName in @(
+                'Invoke-WdLaneTurnLoop.ps1',
+                'Show-WdOperatorConversation.ps1',
+                'Invoke-WdCodexConversationLoop.ps1'
+            )) {
+            $hashProperty =
+                $toolsValidation.conversation_code_sha256.PSObject.Properties[
+                    $conversationCodeName
+                ]
+            if (
+                $null -eq $hashProperty -or
+                [string]$hashProperty.Value -cnotmatch '^[0-9A-F]{64}$'
+            ) {
+                $toolsConversationHashesValid = $false
+            }
+        }
+    }
     if (
         -not (Test-WdSupervisorJsonBooleanTrue `
             -Object $toolsValidation `
@@ -2517,6 +3183,10 @@ if ($toolsEnabled) {
         [string]$toolsValidation.resume_policy -cne $toolsResumePolicy -or
         [string]$toolsValidation.model -cne $toolsModel -or
         [string]$toolsValidation.reasoning_effort -cne $toolsReasoningEffort -or
+        [string]$toolsValidation.conversation_surface -cne
+            $toolsConversationSurface -or
+        -not $toolsConversationPermissionsValid -or
+        -not $toolsConversationHashesValid -or
         [string]$toolsValidation.target_state_id -cne 'wd-swarm-target-state-v1' -or
         -not ([string]$toolsValidation.readiness_path).Equals(
             $readinessPath,
@@ -2616,8 +3286,7 @@ if (-not $watcherScript.StartsWith(
 }
 $watcherAgents = @(
     @($configuration.watchers.agents) |
-        ForEach-Object { [string]$_ } |
-        Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+        ForEach-Object { [string]$_ }
 )
 if ($watcherAgents.Count -eq 0) {
     throw 'supervisor watcher agent list must not be empty'
@@ -2670,7 +3339,10 @@ else {
     )
     $expectedWatcherDependencies = @(
         $watcherReaderRelative,
-        $watcherLogReaderRelative
+        $watcherLogReaderRelative,
+        'tools-bootstrap\.agent-bridge\bin\BridgeTelemetry.ps1',
+        'tools-bootstrap\.agent-bridge\bin\BridgeEventClassifier.ps1',
+        'tools-bootstrap\.agent-bridge\bin\BridgeRequestContract.ps1'
     )
     if (
         $watcherDependencies.Count -ne $expectedWatcherDependencies.Count -or
@@ -2692,6 +3364,8 @@ else {
             -Path $watcherDependencyPath -ExpectedType Leaf)
     }
     foreach ($watcherDependency in $watcherDependencies) {
+        $dependencyPath=Resolve-SupervisorDependencyPath -RelativePath $watcherDependency -SourceRoot $dependencyRoot -SourceMode $sourceRehearsal
+        [void](Assert-WdSupervisorPathWithoutReparse -Path $dependencyPath -ExpectedType Leaf)
         Assert-SupervisorBundleFileIntegrity -RelativePath $watcherDependency
     }
     $watcherBundleParent = [IO.Path]::GetFullPath(
@@ -2711,6 +3385,20 @@ else {
 
     if ($null -eq $configuration.driver_containment) {
         throw 'supervisor configuration has no driver_containment object'
+    }
+    $indexedWatchers = @{}
+    if ($env:WD_SUPERVISED_WAKE_CONTEXT_PATH -or $env:WD_SUPERVISED_WAKE_CONTEXT_SHA256) {
+        if (-not $BridgeWorkersOnly -or $sourceRehearsal) {
+            throw 'Indexed supervisor wake requires the deployed Limited bootstrap'
+        }
+        foreach ($relative in 'Invoke-WdBridgePython.ps1', 'tools-bootstrap/tools/wd_wake_guard.ps1',
+            'tools-bootstrap/tools/wd_wake_waiter_lease.ps1') {
+            Assert-SupervisorBundleFileIntegrity -RelativePath $relative
+        }
+        . (Join-Path $PSScriptRoot 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1')
+        $indexedWatchers = Get-WdSupervisorIndexedWatchers `
+            -ContextPath $env:WD_SUPERVISED_WAKE_CONTEXT_PATH `
+            -ContextSha256 $env:WD_SUPERVISED_WAKE_CONTEXT_SHA256 -Agents $watcherAgents
     }
     $driver = $configuration.driver_containment
     Invoke-WdReconciliationUnderDriverHold `
@@ -2733,7 +3421,12 @@ else {
                     }
             )
             $watcherPlans = [Collections.Generic.List[object]]::new()
-            foreach ($agent in $watcherAgents) {
+            # Inspect the removed externally supervised Lead producer too.
+            # Session-owned Start-Job workers do not have the canonical -File
+            # invocation and are never adopted or stopped by this plan.
+            $watcherPlanAgents=@($watcherAgents)+@('codex-lead-1')
+            $leadWatcherDisposition = 'absent'
+            foreach ($agent in $watcherPlanAgents) {
                 if ($agent -cnotmatch '^[a-z][a-z0-9_-]{1,32}$') {
                     throw "invalid configured watcher identity: $agent"
                 }
@@ -2743,6 +3436,12 @@ else {
                         'Watch-Bridge.ps1' `
                         $agent
                 )
+                if ($indexedWatchers.ContainsKey($agent) -and $indexedWatchers[$agent].NativeMonitorOwner) {
+                    if ($allAgentWatchers.Count -or (Test-Path -LiteralPath (Join-Path $watcherConflictRoot "$agent.json"))) {
+                        throw "Cannot hand $agent to native Monitor while a supervisor watcher or conflict marker exists"
+                    }
+                    continue
+                }
                 $exactAgentWatchers = @(
                     $allAgentWatchers |
                         Where-Object {
@@ -2751,13 +3450,13 @@ else {
                                 -ExpectedExecutable $powerShellHost `
                                 -ScriptPath $watcherScript `
                                 -Agent $agent `
-                                -RuntimeRoot $runtimeRoot
+                                -RuntimeRoot $runtimeRoot -Indexed $indexedWatchers[$agent]
                         }
                 )
                 $replaceableAgentWatchers = @(
                     $allAgentWatchers |
                         Where-Object {
-                            Test-WdReplaceableStaleWatcherProcess `
+                            -not $indexedWatchers.ContainsKey($agent) -and (Test-WdReplaceableStaleWatcherProcess `
                                 -Process $_ `
                                 -ExpectedExecutable $powerShellHost `
                                 -CurrentScriptPath $watcherScript `
@@ -2765,7 +3464,7 @@ else {
                                 -RuntimeRoot $runtimeRoot `
                                 -BundleParent $watcherBundleParent `
                                 -SourceRepositoryRoot $watcherSourceRepository `
-                                -GitExecutable $watcherGitExecutable
+                                -GitExecutable $watcherGitExecutable)
                         }
                 )
                 $watcherConflictPath = Join-Path `
@@ -2777,7 +3476,38 @@ else {
                     -ExactCount $exactAgentWatchers.Count `
                     -ReplaceableCount $replaceableAgentWatchers.Count `
                     -ConflictMarkerExists $watcherConflictMarkerExists
+                if ($agent -ceq 'codex-lead-1') {
+                    # This supervisor has no certified read of the native Lead
+                    # session producer, so it never claims one: a sole external
+                    # Lead watcher is kept (PR1856 R1).
+                    $watcherDisposition = Get-WdRetiredLeadWatcherDisposition `
+                        -AllCount $allAgentWatchers.Count `
+                        -ExactCount $exactAgentWatchers.Count `
+                        -ReplaceableCount $replaceableAgentWatchers.Count `
+                        -ConflictMarkerExists $watcherConflictMarkerExists `
+                        -NewGenerationProducerVerified $false
+                    $leadWatcherDisposition = $watcherDisposition
+                    if ($watcherDisposition -ceq 'absent') { continue }
+                    if ($watcherDisposition -ceq 'keep') {
+                        $watcherPlans.Add([pscustomobject]@{
+                            agent = $agent
+                            action = 'current'
+                            process = $allAgentWatchers[0]
+                        })
+                        $actions.Add(
+                            "KEPT external supervised Lead watcher pid=$([int]$allAgentWatchers[0].ProcessId): " +
+                            'new-generation native Lead session producer not verified'
+                        )
+                        continue
+                    }
+                }
                 if ($watcherDisposition -ceq 'current') {
+                    if (-not $Apply -and $indexedWatchers.ContainsKey($agent) -and
+                        -not (Test-WdSupervisorIndexedWatcherReady -ProcessId $exactAgentWatchers[0].ProcessId `
+                            -Agent $agent -Indexed $indexedWatchers[$agent])) {
+                        $watcherConflictMessages.Add("watcher:$agent indexed readiness unavailable")
+                        continue
+                    }
                     $watcherPlans.Add([pscustomobject]@{
                         agent = $agent
                         action = 'current'
@@ -2793,8 +3523,8 @@ else {
                     })
                     continue
                 }
-                if ($watcherDisposition -ceq 'replace') {
-                    $replacementProcess = $replaceableAgentWatchers[0]
+                if ($watcherDisposition -cin @('replace','retire')) {
+                    $replacementProcess = $allAgentWatchers[0]
                     $replacementHostKind = if (
                         [string]$replacementProcess.Name -ieq 'powershell.exe'
                     ) {
@@ -2812,17 +3542,19 @@ else {
                     $replacementRelative = $replacementScriptFull.Substring(
                         $replacementPrefix.Length
                     )
-                    if ($replacementRelative -cnotmatch (
+                    $staleGeneration=$watcherTargetGeneration
+                    if ($exactAgentWatchers.Count -eq 0 -and $replacementRelative -cnotmatch (
                             '^(?<generation>[0-9a-f]{40})\\tools-bootstrap\\' +
                             '\.agent-bridge\\bin\\Watch-Bridge\.ps1$'
                         )) {
                         throw 'replaceable watcher lost its generation binding'
                     }
+                    if ($exactAgentWatchers.Count -eq 0) { $staleGeneration=[string]$Matches['generation'] }
                     $watcherPlans.Add([pscustomobject]@{
                         agent = $agent
-                        action = 'replace'
+                        action = $watcherDisposition
                         process = $replacementProcess
-                        stale_generation = [string]$Matches['generation']
+                        stale_generation = $staleGeneration
                         conflict_path = $watcherConflictPath
                     })
                     continue
@@ -2854,7 +3586,7 @@ else {
                 -PrepareAction {
                     param([object[]] $plans)
                     foreach ($plan in @($plans | Where-Object {
-                                [string]$_.action -ceq 'replace'
+                                [string]$_.action -cin @('replace','retire')
                             })) {
                         New-WdWatcherReplacementMarker `
                             -Path ([string]$plan.conflict_path) `
@@ -2873,7 +3605,9 @@ else {
                 } `
                 -ReportAction {
                     param($plan)
-                    if ([string]$plan.action -ceq 'replace') {
+                    if ([string]$plan.action -ceq 'retire') {
+                        $actions.Add("WOULD-RETIRE supervised watcher:$($plan.agent) pid=$([int]$plan.process.ProcessId)")
+                    } elseif ([string]$plan.action -ceq 'replace') {
                         $actions.Add(
                             "WOULD-REPLACE stale-generation watcher:$($plan.agent) " +
                             "pid=$([int]$plan.process.ProcessId)"
@@ -2896,30 +3630,21 @@ else {
                 } `
                 -LaunchAction {
                     param($plan)
-                    $watcherArguments = @(
-                        '-NoProfile',
-                        '-ExecutionPolicy', 'Bypass',
-                        '-File', $watcherScript,
-                        '-Agent', ([string]$plan.agent),
-                        '-RuntimeRoot', $runtimeRoot
-                    )
                     Assert-SupervisorBundleFileIntegrity `
                         -RelativePath $watcherRelative
                     foreach ($watcherDependency in $watcherDependencies) {
                         Assert-SupervisorBundleFileIntegrity `
                             -RelativePath $watcherDependency
                     }
-                    Invoke-WithChildIdentity ([string]$plan.agent) $runtimeRoot {
-                        Start-OutOfTaskJobPowerShell `
-                            $powerShellHost `
-                            $watcherArguments `
-                            "watcher:$($plan.agent)"
-                    }
+                    Start-WdSupervisorWatcherProcess -HostPath $powerShellHost -ScriptPath $watcherScript `
+                        -Agent $plan.agent -RuntimeRoot $runtimeRoot -BundleRoot $PSScriptRoot `
+                        -Indexed $indexedWatchers[$plan.agent]
                 }
             if (-not $watcherPlanExecuted) {
                 return
             }
             if ($Apply) {
+                $watcherStartup = [Diagnostics.Stopwatch]::StartNew()
                 Start-Sleep -Milliseconds 500
                 $verifiedWatcherProcesses = @(
                     Get-CimInstance Win32_Process -ErrorAction Stop |
@@ -2930,13 +3655,19 @@ else {
                             )
                         }
                 )
-                foreach ($agent in $watcherAgents) {
+                foreach ($agent in $watcherPlanAgents) {
                     $allVerifiedAgentWatchers = @(
                         Get-AgentCommandProcesses `
                             $verifiedWatcherProcesses `
                             'Watch-Bridge.ps1' `
                             $agent
                     )
+                    if ($indexedWatchers.ContainsKey($agent) -and $indexedWatchers[$agent].NativeMonitorOwner) {
+                        if ($allVerifiedAgentWatchers.Count -or (Test-Path -LiteralPath (Join-Path $watcherConflictRoot "$agent.json"))) {
+                            throw "Supervisor watcher conflict after native Monitor handoff for $agent"
+                        }
+                        continue
+                    }
                     $exactVerifiedAgentWatchers = @(
                         $allVerifiedAgentWatchers |
                             Where-Object {
@@ -2945,9 +3676,25 @@ else {
                                     -ExpectedExecutable $powerShellHost `
                                     -ScriptPath $watcherScript `
                                     -Agent $agent `
-                                    -RuntimeRoot $runtimeRoot
+                                    -RuntimeRoot $runtimeRoot -Indexed $indexedWatchers[$agent]
                             }
                     )
+                    if ($agent -ceq 'codex-lead-1') {
+                        $leadPostResult = Get-WdLeadWatcherPostReconcileResult `
+                            -Disposition $leadWatcherDisposition `
+                            -RemainingCount $allVerifiedAgentWatchers.Count
+                        if ($leadPostResult -ceq 'kept') {
+                            $actions.Add('VERIFIED external supervised Lead watcher kept; session producer not certified')
+                        } elseif ($leadPostResult -ceq 'retired') {
+                            $actions.Add('VERIFIED no external supervised Lead watcher; session producer not certified')
+                        } else {
+                            $watcherConflictMessages.Add(
+                                "supervised Lead watcher count=$($allVerifiedAgentWatchers.Count) " +
+                                "after $leadWatcherDisposition"
+                            )
+                        }
+                        continue
+                    }
                     if (-not (Test-WdWatcherPostReconcileState `
                             -AllCount $allVerifiedAgentWatchers.Count `
                             -ExactCount $exactVerifiedAgentWatchers.Count)) {
@@ -2961,6 +3708,22 @@ else {
                             "$($allVerifiedAgentWatchers.Count) exact=" +
                             "$($exactVerifiedAgentWatchers.Count) pids=$ids"
                         )
+                    }
+                    elseif ($indexedWatchers.ContainsKey($agent)) {
+                        $watcherPid = [int]$exactVerifiedAgentWatchers[0].ProcessId
+                        $ready = $false
+                        do {
+                            $ready = Test-WdSupervisorIndexedWatcherReady -ProcessId $watcherPid `
+                                -Agent $agent -Indexed $indexedWatchers[$agent]
+                            if (-not $ready -and $watcherStartup.ElapsedMilliseconds -lt 10000) {
+                                Start-Sleep -Milliseconds 50
+                            }
+                        } while (-not $ready -and $watcherStartup.ElapsedMilliseconds -lt 10000)
+                        if ($ready) {
+                            $actions.Add("VERIFIED indexed watcher:$agent pid=$watcherPid")
+                        } else {
+                            $watcherConflictMessages.Add("watcher:$agent pid=$watcherPid indexed readiness unavailable")
+                        }
                     }
                     else {
                         $actions.Add(
@@ -2994,13 +3757,26 @@ if ($toolsEnabled -and -not $watcherReconciliationBlocked) {
     $toolsReconciled = Invoke-WdToolsReconcileLocked `
         -RuntimeRoot $runtimeRoot `
         -Action {
-    $toolsProcesses = @(
+    $toolsProcessSnapshot = @(
         Get-CimInstance Win32_Process -ErrorAction Stop |
-            Where-Object {
-                $_.ProcessId -ne $selfPid -and
-                -not [string]::IsNullOrWhiteSpace([string]$_.CommandLine)
-            }
+            Where-Object { $_.ProcessId -ne $selfPid }
     )
+    # An unreadable host is not evidence that the Tools wrapper is absent.
+    # Keep these candidates before filtering readable command lines; never
+    # launch or replace a wrapper while ownership cannot be established.
+    $opaqueToolsHosts = @(
+        $toolsProcessSnapshot | Where-Object {
+            [string]$_.Name -match '^(?i:powershell|pwsh)\.exe$' -and
+            [string]::IsNullOrWhiteSpace([string]$_.CommandLine)
+        }
+    )
+    $toolsProcesses = @(
+        $toolsProcessSnapshot | Where-Object {
+            -not [string]::IsNullOrWhiteSpace([string]$_.CommandLine)
+        }
+    )
+    Assert-WdToolsLauncherGeneration -Processes $toolsProcesses `
+        -AllowedPaths @($toolsLauncher, $configuredToolsLauncher)
     $wrapperProcesses = @(
         $toolsProcesses |
             Where-Object {
@@ -3117,13 +3893,68 @@ if ($toolsEnabled -and -not $watcherReconciliationBlocked) {
     )
     $toolsArguments = @(
         '-NoProfile',
+        '-STA',
         '-ExecutionPolicy', 'Bypass',
         '-File', $toolsLauncher,
         '-ConfigPath', $toolsConfig,
         '-Generation', $toolsGeneration
     )
 
-    if ($readyWrapperProcesses.Count -eq 1 -and
+    # Elevated shells are unreadable from this Limited task, so on an operator
+    # desktop that runs elevated terminals several opaque hosts are normal. An
+    # opaque host still blocks, except in three provable cases: the readiness
+    # record names exactly one of them (the wrapper is alive but unreadable),
+    # the recorded wrapper is gone and nothing readable claims the role, or one
+    # readable native-terminal wrapper is ready and holds the role (below). A
+    # duplicate that is still starting unseen is refused before native launch
+    # by the wrapper's .wd-turn-codex-tools-1.lock and cold-start owner pointer.
+    $opaqueReadinessTargets = @(
+        $opaqueToolsHosts | Where-Object {
+            Test-ToolsReadinessTargetsProcess -Process $_ `
+                -Generation $toolsGeneration -ReadinessPath $readinessPath
+        }
+    )
+    # The ready case: one readable, exact native-terminal wrapper whose readiness
+    # is bound to its own PID, start time and generation, with no legacy
+    # consumer and no opaque host named by that record. That wrapper acquired
+    # the lifetime lock before writing readiness and holds it until it exits,
+    # so an unseen duplicate fails at the lock before native launch. Nothing is
+    # launched, stopped or replaced in this state; opaque ownership stays
+    # unverified and is reported, not treated as a conflict. Without this, the
+    # elevated -Auto restore, which is itself opaque here, can never pass its
+    # scheduled-path health proof.
+    $healthyNativeWrapper = (
+        $toolsConversationSurface -ceq 'native_terminal' -and
+        $readyWrapperProcesses.Count -eq 1 -and
+        $exactWrapperProcesses.Count -eq 1 -and
+        $wrapperProcesses.Count -eq 1 -and
+        $legacyConsumers.Count -eq 0 -and
+        $opaqueReadinessTargets.Count -eq 0
+    )
+    $opaqueHostsBlock = $opaqueToolsHosts.Count -gt 0 -and -not $healthyNativeWrapper -and -not (
+        $toolsConversationSurface -ceq 'native_terminal' -and
+        $opaqueReadinessTargets.Count -eq 0 -and
+        $wrapperProcesses.Count -eq 0 -and $legacyConsumers.Count -eq 0 -and
+        (Test-ToolsReadinessOwnerGone -Processes $toolsProcessSnapshot `
+            -ReadinessPath $readinessPath)
+    )
+    if ($opaqueToolsHosts.Count -gt 0 -and -not $opaqueHostsBlock) {
+        if ($healthyNativeWrapper) {
+            $actions.Add("UNVERIFIED $($opaqueToolsHosts.Count) unreadable host(s) beside ready consumer-loop:${toolsAgent} pid=$([int]$readyWrapperProcesses[0].ProcessId); no process changes")
+        } else {
+            $actions.Add("IGNORED $($opaqueToolsHosts.Count) unreadable host(s) for consumer-loop:${toolsAgent}: recorded wrapper is gone")
+        }
+    }
+
+    if ($opaqueHostsBlock) {
+        if ($opaqueReadinessTargets.Count -eq 1 -and
+            $wrapperProcesses.Count -eq 0 -and $legacyConsumers.Count -eq 0) {
+            $actions.Add("UNVERIFIABLE consumer-loop:$toolsAgent unreadable host command line; no process changes")
+        } else {
+            $actions.Add("CONFLICT consumer-loop:$toolsAgent unreadable host ownership; no process changes")
+        }
+    }
+    elseif ($readyWrapperProcesses.Count -eq 1 -and
         $exactWrapperProcesses.Count -eq 1 -and
         $wrapperProcesses.Count -eq 1 -and
         $legacyConsumers.Count -eq 0) {
@@ -3145,6 +3976,9 @@ if ($toolsEnabled -and -not $watcherReconciliationBlocked) {
         ) -and
         $legacyConsumers.Count -eq 0) {
         $staleProcess = $wrapperProcesses[0]
+        if ($toolsConversationSurface -ceq 'native_terminal') {
+            throw "CONFLICT native Tools requires a controlled handoff of existing PID $($staleProcess.ProcessId); refusing to kill its conversation"
+        }
         $replacementReason = if ($expiredWrapperProcesses.Count -eq 1) {
             'expired-startup'
         } else {
@@ -3197,7 +4031,8 @@ if ($toolsEnabled -and -not $watcherReconciliationBlocked) {
         Start-OutOfTaskJobPowerShell `
             $toolsPowerShellHost `
             $toolsArguments `
-            'consumer-loop:codex-tools-1'
+            'consumer-loop:codex-tools-1' `
+            -VisibleTerminal:($toolsConversationSurface -ceq 'native_terminal')
     }
         }
     if (-not $toolsReconciled) {

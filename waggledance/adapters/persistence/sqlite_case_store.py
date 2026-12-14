@@ -100,8 +100,6 @@ class SQLiteCaseStore:
 
         # Extract verifier info
         vr = case_dict.get("verifier_result") or {}
-        # Fail closed: only the literal True is indexed as a verifier pass.
-        v_passed = int(vr.get("passed") is True)
         v_conf = vr.get("confidence", 0.0)
 
         # Snapshot IDs
@@ -112,6 +110,7 @@ class SQLiteCaseStore:
 
         now = time.time()
         data_json = json.dumps(case_dict)
+        v_passed = stored_pass(data_json, case=True)
 
         with self._lock:
             self._conn.execute(

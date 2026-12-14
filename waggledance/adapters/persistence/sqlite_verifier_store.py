@@ -83,8 +83,8 @@ class SQLiteVerifierStore:
             result_id (auto-generated UUID)
         """
         result_id = uuid.uuid4().hex[:12]
-        # Fail closed: only the literal True is indexed as a pass.
-        passed = int(result_dict.get("passed") is True)
+        data_json = json.dumps(result_dict)
+        passed = stored_pass(data_json)
         confidence = result_dict.get("confidence", 0.0)
         residual = result_dict.get("residual_improvement", 0.0)
         conflict = 1 if result_dict.get("conflict", False) else 0
@@ -100,7 +100,7 @@ class SQLiteVerifierStore:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (result_id, action_id, capability_id, trajectory_id,
                  passed, confidence, residual, conflict, hallucination,
-                 json.dumps(result_dict), now)
+                 data_json, now)
             )
             self._conn.commit()
 

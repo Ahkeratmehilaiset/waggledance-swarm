@@ -753,3 +753,25 @@ def test_mixed_verifier_flags_survive_reopen_without_rewriting_history(tmp_path)
     finally:
         results.close()
         cases.close()
+
+
+@pytest.mark.parametrize("meta,expected", [
+    ({"valid": 1}, 1), ({"score": float("nan")}, 0), ({1: 2, "1": 3}, 0),
+])
+def test_new_verdict_indexes_match_serialized_evidence(meta, expected):
+    verdict = {"passed": True, "meta": meta}
+    cases = SQLiteCaseStore(db_path=":memory:")
+    results = SQLiteVerifierStore(db_path=":memory:")
+    try:
+        cases.save_case({"trajectory_id": "test", "verifier_result": verdict}, intent="solve")
+        results.save_result(verdict, action_id="test")
+        flags = (
+            cases._conn.execute("SELECT verifier_passed FROM case_trajectories").fetchone()[0],
+            results._conn.execute("SELECT passed FROM verifier_results").fetchone()[0],
+        )
+        assert flags == (expected, expected)
+        assert cases.list_cases()[0]["verifier_passed"] is bool(expected)
+        assert results.list_results()[0]["passed"] is bool(expected)
+    finally:
+        cases.close()
+        results.close()

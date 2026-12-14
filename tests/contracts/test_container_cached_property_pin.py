@@ -69,6 +69,8 @@ PINNED_CACHED_PROPERTIES: frozenset[str] = frozenset(
         "chat_service",
         "learning_service",
         "readiness_service",
+        # Both runtime and night pipeline must share the same per-container path.
+        "_night_procedures_path",
         "night_pipeline",
         # Resource + lifecycle management
         "elastic_scaler",

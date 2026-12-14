@@ -15,13 +15,14 @@ import sqlite3
 import threading
 import time
 from typing import Any, Dict, List, Optional
+from .profile_learning import ProfileLearningMixin
 
 from ._verifier_pass import stored_pass
 
 logger = logging.getLogger(__name__)
 
 
-class SQLiteCaseStore:
+class SQLiteCaseStore(ProfileLearningMixin):
     """Persistent store for CaseTrajectory objects.
 
     Stores the full case trajectory as JSON with indexed summary columns
@@ -39,6 +40,7 @@ class SQLiteCaseStore:
             "case_pass", 1, lambda data: stored_pass(data, case=True), deterministic=True
         )
         self._create_tables()
+        self._initialize_learning_receipts()
 
     def _create_tables(self) -> None:
         self._conn.executescript("""

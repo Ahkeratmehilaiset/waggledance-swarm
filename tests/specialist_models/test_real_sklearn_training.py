@@ -43,7 +43,11 @@ def _make_case(
                 category=CapabilityCategory.SOLVE,
             ),
         ],
-        verifier_result={"passed": verifier_passed, "confidence": 0.8},
+        # A solver positive is training data only when independently confirmed.
+        verifier_result={
+            "passed": verifier_passed, "confidence": 0.8,
+            **({"independent_check": "confirmed"} if verifier_passed else {}),
+        },
         world_snapshot_before=WorldSnapshot(
             residuals=residuals or {"entity.metric": 0.5},
         ),
@@ -53,13 +57,22 @@ def _make_case(
     return case
 
 
-def _make_diverse_cases(n: int = 20) -> list[CaseTrajectory]:
-    """Create diverse cases covering multiple goal types, capabilities, grades, profiles."""
+def _make_diverse_cases(n: int = 20, positives_only: bool = False) -> list[CaseTrajectory]:
+    """Create diverse cases covering multiple goal types, capabilities, grades, profiles.
+
+    Every verdict agrees with its grade: GOLD and SILVER are verified
+    positives, BRONZE is a rejected negative. Trainer admission sets aside a
+    positive grade next to a rejected verdict, so such a mix would not be
+    training data. ``positives_only`` replaces the negative row with a
+    verified positive, for models whose target is the selected capability.
+    """
+    negative = (GoalType.PROTECT, "solve.constraints", QualityGrade.BRONZE, "FACTORY", False, {"weight": 4.1})
+    positive = (GoalType.PROTECT, "solve.constraints", QualityGrade.GOLD, "FACTORY", True, {"weight": 4.1})
     combos = [
         (GoalType.OBSERVE, "solve.math", QualityGrade.GOLD, "APIARY", True, {"temp": 0.3}),
-        (GoalType.DIAGNOSE, "solve.symbolic", QualityGrade.SILVER, "HOME", False, {"humidity": 1.7}),
-        (GoalType.PROTECT, "solve.constraints", QualityGrade.BRONZE, "FACTORY", True, {"weight": 4.1}),
-        (GoalType.OPTIMIZE, "optimize.schedule", QualityGrade.GOLD, "GADGET", False, {"latency": 0.9}),
+        (GoalType.DIAGNOSE, "solve.symbolic", QualityGrade.SILVER, "HOME", True, {"humidity": 1.7}),
+        positive if positives_only else negative,
+        (GoalType.OPTIMIZE, "optimize.schedule", QualityGrade.GOLD, "GADGET", True, {"latency": 0.9}),
         (GoalType.PLAN, "retrieve.hot_cache", QualityGrade.SILVER, "APIARY", True, {"load": 0.5}),
     ]
     cases = []
@@ -72,7 +85,7 @@ def _make_diverse_cases(n: int = 20) -> list[CaseTrajectory]:
 class TestRouteClassifierReal:
     def test_route_classifier_real_training(self):
         trainer = SpecialistTrainer(min_samples=3)
-        cases = _make_diverse_cases(20)
+        cases = _make_diverse_cases(20, positives_only=True)
         result = trainer.train_from_cases("route_classifier", cases)
         assert result.status == "completed"
         assert result.accuracy > 0

@@ -140,8 +140,10 @@ class TestRunLearningCycleIngestion:
         runtime.case_store = store
 
         pipeline = MagicMock()
+        pipeline._profile = "HOME"
         result_mock = MagicMock()
         result_mock.success = True
+        result_mock.errors = []
         result_mock.cases_built = 0
         result_mock.legacy_converted = 0
         result_mock.models_trained = 0
@@ -191,9 +193,10 @@ class TestRunLearningCycleIngestion:
         svc, store, pipeline = service_with_store
         store.save_case(self._make_case("t1"), intent="chat")
 
-        assert store.get_watermark() == 0.0
+        assert store.pending_count_profile("HOME") == 1
         svc.run_learning_cycle()
-        assert store.get_watermark() > 0.0
+        assert store.pending_count_profile("HOME") == 0
+        assert store.get_watermark() == 0.0
 
     def test_repeated_trigger_no_reprocess(self, service_with_store):
         """Second trigger should find 0 pending cases."""
@@ -215,7 +218,7 @@ class TestRunLearningCycleIngestion:
         svc, store, pipeline = service_with_store
         store.save_case(self._make_case("t1"), intent="chat")
 
-        explicit = [CaseTrajectory(trajectory_id="explicit1")]
+        explicit = [CaseTrajectory(trajectory_id="explicit1", profile="HOME")]
         svc.run_learning_cycle(day_cases=explicit)
 
         call_args = pipeline.run_cycle.call_args
@@ -238,10 +241,12 @@ class TestLearningScheduler:
         runtime.case_store = store
 
         pipeline = MagicMock()
+        pipeline._profile = "HOME"
         pipeline.is_running = False
         pipeline._history = []
         result_mock = MagicMock()
         result_mock.success = True
+        result_mock.errors = []
         result_mock.cases_built = 0
         result_mock.legacy_converted = 0
         result_mock.models_trained = 0

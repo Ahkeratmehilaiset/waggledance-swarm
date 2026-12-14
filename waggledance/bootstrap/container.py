@@ -879,10 +879,19 @@ class Container:
         )
 
     @cached_property
+    def _night_procedures_path(self):
+        if self._stub or self._settings.db_path == ":memory:":
+            return None
+        return str(Path(self._settings.db_path).with_name("night_procedures.db"))
+
+    @cached_property
     def night_pipeline(self):
         """NightLearningPipeline from core learning."""
         from waggledance.core.learning.night_learning_pipeline import NightLearningPipeline
-        return NightLearningPipeline(profile=self._settings.get_profile())
+        return NightLearningPipeline(
+            profile=self._settings.get_profile(),
+            procedural_persist_path=self._night_procedures_path,
+        )
 
     # --- Infrastructure (HW detection, throttle, OOM guard) ---
 
@@ -936,6 +945,7 @@ class Container:
             profile=profile,
             resource_kernel=resource_kernel,
             runtime_receipt_sink=self.runtime_receipt_sink,
+            night_procedures_path=self._night_procedures_path,
         )
         lifecycle = AutonomyLifecycle(
             primary=self._settings.runtime_primary,

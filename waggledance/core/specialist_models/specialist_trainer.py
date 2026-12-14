@@ -61,6 +61,94 @@ SPECIALIST_MODELS = [
 ]
 
 MODELS_DIR = Path("data/models")
+
+# Models whose training target is the selected capability itself. Every row
+# they fit teaches "this selection was right", so they admit only cases with
+# a positive, evidence-backed grade and a complete capability chain.
+SELECTION_TARGET_MODELS = frozenset({
+    "route_classifier",
+    "capability_selector",
+    "intent_disambiguator",
+})
+
+# Reasons a case is set aside before training (see ``admission_reason``).
+REASON_NOT_A_CASE = "not_a_case"
+REASON_REJECTED_POSITIVE = "positive_grade_with_rejected_verdict"
+REASON_UNCHECKED_GOLD = "unchecked_gold"
+REASON_UNCHECKED_SILVER = "unchecked_silver"
+REASON_NO_INDEPENDENT_CHECK = "independent_check_unavailable"
+REASON_NOT_POSITIVE = "not_a_positive_outcome"
+REASON_INCOMPLETE_CHAIN = "incomplete_capability_chain"
+
+_POSITIVE_GRADES = (QualityGrade.GOLD, QualityGrade.SILVER)
+_SOLVER_CATEGORIES = (CapabilityCategory.SOLVE, CapabilityCategory.DETECT)
+
+# Status the runtime stores on a saved case when a solver result passed the
+# field checks only (``runtime.NO_INDEPENDENT_CHECK``; a test pins the two
+# together). Such a result is not verified.
+INDEPENDENT_CHECK_UNAVAILABLE = "not_available"
+
+
+def _is_capability_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _complete_chain(chain: Any) -> bool:
+    """True for a non-empty chain whose every member is a usable id."""
+    return (isinstance(chain, (list, tuple)) and len(chain) > 0
+            and all(_is_capability_id(c) for c in chain))
+
+
+def admission_reason(model_id: str, case: Any) -> Optional[str]:
+    """Why ``case`` must not train ``model_id``; ``None`` when it may.
+
+    One rule for every entry point (direct call, batch, night pipeline),
+    applied before features are counted against ``min_samples``. It reads
+    the case and never changes it: the grade stays as stored.
+
+    For every model:
+      * a GOLD or SILVER grade next to a verifier verdict that is present
+        and not the literal ``True`` contradicts itself;
+      * GOLD or SILVER without the literal ``True`` verdict is unchecked,
+        with or without a solver capability in the chain;
+      * GOLD or SILVER from a solver capability whose stored
+        ``independent_check`` is ``not_available`` passed field checks
+        only and is not verified. A case without that key (stored before
+        the status existed) is judged by its verdict alone.
+
+    For models whose target is the selected capability, additionally:
+      * the grade must be GOLD or SILVER;
+      * the chain must be non-empty and every id a non-blank string. A
+        later id is never moved up to stand in for a missing first one.
+    """
+    if not isinstance(case, CaseTrajectory):
+        return REASON_NOT_A_CASE
+    grade = case.quality_grade
+    verdict = case.verifier_result if isinstance(case.verifier_result, dict) else {}
+    passed = verdict.get("passed") is True
+    rejected = "passed" in verdict and not passed
+    capabilities = case.selected_capabilities or []
+    has_solver = any(
+        getattr(c, "category", None) in _SOLVER_CATEGORIES for c in capabilities
+    )
+
+    if grade in _POSITIVE_GRADES and rejected:
+        return REASON_REJECTED_POSITIVE
+    if grade is QualityGrade.GOLD and not passed:
+        return REASON_UNCHECKED_GOLD
+    if grade is QualityGrade.SILVER and not passed:
+        return REASON_UNCHECKED_SILVER
+    if (grade in _POSITIVE_GRADES and has_solver
+            and verdict.get("independent_check") == INDEPENDENT_CHECK_UNAVAILABLE):
+        return REASON_NO_INDEPENDENT_CHECK
+
+    if model_id in SELECTION_TARGET_MODELS:
+        if grade not in _POSITIVE_GRADES:
+            return REASON_NOT_POSITIVE
+        if not _complete_chain(
+                [getattr(c, "capability_id", None) for c in capabilities]):
+            return REASON_INCOMPLETE_CHAIN
+    return None
 SAFE_MODEL_ID = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
@@ -82,6 +170,9 @@ class TrainingResult:
     duration_s: float = 0.0
     status: str = "completed"
     error: str = ""
+    # Cases set aside by admission before the threshold, and why.
+    excluded_samples: int = 0
+    exclusion_reasons: Dict[str, int] = field(default_factory=dict)
 
 
 class SpecialistTrainer:
@@ -120,8 +211,15 @@ class SpecialistTrainer:
         """
         t0 = time.time()
 
+        # 0. Admission: one rule for every caller, before the threshold
+        admitted, reasons = self._admit_cases(model_id, cases)
+        excluded = sum(reasons.values())
+        if excluded:
+            log.info("Admission set aside %d of %d cases for %s: %s",
+                     excluded, excluded + len(admitted), model_id, reasons)
+
         # 1. Extract training features
-        features = self._extract_features(model_id, cases)
+        features = self._extract_features(model_id, admitted)
         if len(features) < self._min_samples:
             log.info("Skipped %s: %d features < %d min_samples",
                      model_id, len(features), self._min_samples)
@@ -130,6 +228,8 @@ class SpecialistTrainer:
                 training_samples=len(features),
                 status="skipped",
                 error=f"Insufficient samples: {len(features)} < {self._min_samples}",
+                excluded_samples=excluded,
+                exclusion_reasons=reasons,
             )
 
         # 2. Train (real sklearn, simulated fallback)
@@ -150,6 +250,8 @@ class SpecialistTrainer:
             accuracy=accuracy,
             training_samples=len(features),
             duration_s=round(time.time() - t0, 3),
+            excluded_samples=excluded,
+            exclusion_reasons=reasons,
         )
         self._training_history.append(result)
 
@@ -273,6 +375,40 @@ class SpecialistTrainer:
             return X[:split_idx], X[split_idx:], y[:split_idx], y[split_idx:]
         return X[:split_idx], X[split_idx:], y[:split_idx], y[split_idx:]
 
+    @staticmethod
+    def _admit_cases(
+        model_id: str, cases: List[CaseTrajectory],
+    ) -> Tuple[List[CaseTrajectory], Dict[str, int]]:
+        """Split ``cases`` into those admitted for ``model_id`` and the
+        per-reason count of those set aside. Order is preserved."""
+        admitted: List[CaseTrajectory] = []
+        reasons: Dict[str, int] = {}
+        for case in cases or []:
+            reason = admission_reason(model_id, case)
+            if reason is None:
+                admitted.append(case)
+            else:
+                reasons[reason] = reasons.get(reason, 0) + 1
+        return admitted, reasons
+
+    @staticmethod
+    def _selection_pairs(
+        features: List[Dict[str, Any]], chain_key: str, text_of,
+    ) -> Tuple[List[str], List[str]]:
+        """Build (inputs, targets) for a model that predicts the primary
+        capability. A row is kept or dropped as a whole, so an input always
+        stays with its own target; a row whose chain is empty or holds a
+        blank id is dropped, never repaired from a later id."""
+        inputs: List[str] = []
+        targets: List[str] = []
+        for f in features:
+            chain = f.get(chain_key)
+            if not _complete_chain(chain):
+                continue
+            inputs.append(text_of(f))
+            targets.append(chain[0])
+        return inputs, targets
+
     def _extract_features(
         self, model_id: str, cases: List[CaseTrajectory],
     ) -> List[Dict[str, Any]]:
@@ -313,7 +449,8 @@ class SpecialistTrainer:
         elif model_id == "verifier_prior":
             return {
                 "capabilities": [c.capability_id for c in case.selected_capabilities],
-                "verifier_passed": case.verifier_result.get("passed", False),
+                # Literal True only, the same rule as CaseTrajectory.grade().
+                "verifier_passed": case.verifier_result.get("passed") is True,
                 "grade": case.quality_grade.value,
             }
         elif model_id == "intent_disambiguator":
@@ -441,18 +578,11 @@ class SpecialistTrainer:
         from sklearn.linear_model import LogisticRegression
         from sklearn.model_selection import cross_val_score
 
-        # Build X (text) and y (target capability)
-        texts = []
-        labels = []
-        for f in features:
-            goal_type = f.get("goal_type", "")
-            caps = f.get("capabilities", [])
-            profile = f.get("profile", "")
-            if not caps:
-                continue
-            # Feature text: combine goal_type + profile
-            texts.append(f"{goal_type} {profile}")
-            labels.append(caps[0])  # primary capability
+        # Build X (text: goal_type + profile) and y (primary capability)
+        texts, labels = self._selection_pairs(
+            features, "capabilities",
+            lambda f: f"{f.get('goal_type', '')} {f.get('profile', '')}",
+        )
 
         if len(texts) < self._min_samples:
             return 0.0
@@ -487,10 +617,9 @@ class SpecialistTrainer:
         from sklearn.linear_model import LogisticRegression
         from sklearn.model_selection import cross_val_score
 
-        goal_types = [f.get("goal_type", "") for f in features]
-        labels = [f["chain"][0] if f.get("chain") else "" for f in features]
-        labels = [l for l in labels if l]
-        goal_types = goal_types[:len(labels)]
+        goal_types, labels = self._selection_pairs(
+            features, "chain", lambda f: f.get("goal_type", ""),
+        )
 
         if len(labels) < self._min_samples:
             return 0.0
@@ -663,7 +792,7 @@ class SpecialistTrainer:
         for f in features:
             caps = f.get("capabilities", [])
             cap_texts.append(caps[0] if caps else "")
-            labels.append(1 if f.get("verifier_passed") else 0)
+            labels.append(1 if f.get("verifier_passed") is True else 0)
 
         if len(labels) < self._min_samples:
             return 0.0
@@ -734,15 +863,11 @@ class SpecialistTrainer:
         from sklearn.linear_model import LogisticRegression
         from sklearn.pipeline import Pipeline
 
-        texts, labels = [], []
-        for f in features:
-            caps = f.get("capabilities", [])
-            if not caps:
-                continue
-            desc = f.get("goal_desc", "") or f.get("goal_type", "")
-            profile = f.get("profile", "")
-            texts.append(f"{desc} {profile}")
-            labels.append(caps[0])
+        texts, labels = self._selection_pairs(
+            features, "capabilities",
+            lambda f: (f"{f.get('goal_desc', '') or f.get('goal_type', '')} "
+                       f"{f.get('profile', '')}"),
+        )
 
         if len(texts) < self._min_samples:
             return 0.0, None

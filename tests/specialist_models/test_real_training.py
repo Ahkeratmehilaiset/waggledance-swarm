@@ -28,7 +28,12 @@ def _make_case(goal_type: GoalType, capability_id: str,
                 category=CapabilityCategory.SOLVE,
             ),
         ],
-        verifier_result={"passed": grade == QualityGrade.GOLD, "confidence": 0.8},
+        # GOLD and SILVER are verified positives; trainer admission sets
+        # aside a positive grade next to a rejected verdict.
+        verifier_result={
+            "passed": grade in (QualityGrade.GOLD, QualityGrade.SILVER),
+            "confidence": 0.8,
+        },
         world_snapshot_before=WorldSnapshot(residuals={"entity.metric": 0.5}),
         profile=profile,
     )

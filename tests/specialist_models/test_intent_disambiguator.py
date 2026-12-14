@@ -30,7 +30,9 @@ def _diverse_cases(n=50):
     combos = [
         (GoalType.OBSERVE, "solve.math", QualityGrade.GOLD, "APIARY"),
         (GoalType.DIAGNOSE, "solve.symbolic", QualityGrade.SILVER, "HOME"),
-        (GoalType.PROTECT, "solve.constraints", QualityGrade.BRONZE, "FACTORY"),
+        # Verified positive like the rest: this model's target is the
+        # selected capability, so trainer admission takes positives only.
+        (GoalType.PROTECT, "solve.constraints", QualityGrade.GOLD, "FACTORY"),
         (GoalType.OPTIMIZE, "optimize.schedule", QualityGrade.GOLD, "GADGET"),
         (GoalType.PLAN, "retrieve.hot_cache", QualityGrade.SILVER, "APIARY"),
     ]

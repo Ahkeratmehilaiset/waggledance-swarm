@@ -277,3 +277,22 @@ def test_runtime_receipt_sink_returns_path_free_verifier_error_summaries(
     assert "/tmp/private" not in public_text
     assert "query" not in public_text
     assert "DO_NOT_LEAK" not in public_text
+
+
+def test_runtime_receipt_sink_never_reaccepts_rejected_bundle(tmp_path, monkeypatch):
+    import tools.verify_magma_receipt as verifier
+
+    container = Container(
+        settings=_settings_with_runtime_receipts(
+            {"enabled": True, "out_dir": str(tmp_path / "receipts")}
+        ),
+        stub=True,
+    )
+    for status in ("false", 1, None):
+        report = {"ok": status, "receipt_count": 1, "errors": []}
+        monkeypatch.setattr(verifier, "verify_manifest", lambda path: report)
+        result = container.runtime_receipt_sink(_summary_payload())
+        assert result["receipt_count"] == 0
+        assert result["verifier_report"]["ok"] is False
+        assert result["verifier_report"]["receipt_count"] == 1
+        assert result["verifier_report"]["errors"][0].startswith("verifier_error:")

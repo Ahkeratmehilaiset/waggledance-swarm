@@ -1602,7 +1602,10 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
         if (& $quotaPath @quotaParams -CheckOnly) {
             $port = Get-WdWorkerLanePorts -Override @{}
             $terminal = [string](& $port.ResolveApplication 'wt.exe')
-            if (!$terminal) { throw 'Windows Terminal was not found' }
+            if (!$terminal) {
+                Write-Warning 'Quota cockpit was not opened: Windows Terminal was not found.'
+                return
+            }
             $quotaArgs = @(
                 '-w', 'wd-quota', 'new-tab', '--title', 'WD Quota', '--suppressApplicationTitle',
                 '-d', $wdBridgeBundleRoot, $elevationHost, '-NoProfile', '-File', $quotaPath,

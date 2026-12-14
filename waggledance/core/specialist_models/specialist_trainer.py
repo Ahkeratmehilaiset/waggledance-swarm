@@ -83,6 +83,17 @@ REASON_INCOMPLETE_CHAIN = "incomplete_capability_chain"
 
 _POSITIVE_GRADES = (QualityGrade.GOLD, QualityGrade.SILVER)
 _SOLVER_CATEGORIES = (CapabilityCategory.SOLVE, CapabilityCategory.DETECT)
+# A stored case that lost its category is restored as RETRIEVE
+# (``CaseTrajectory.from_stored_dict``), so the id is read as well.
+_SOLVER_ID_PREFIXES = ("solve.", "detect.")
+
+
+def _is_solver_capability(capability: Any) -> bool:
+    if getattr(capability, "category", None) in _SOLVER_CATEGORIES:
+        return True
+    capability_id = getattr(capability, "capability_id", None)
+    return (isinstance(capability_id, str)
+            and capability_id.strip().lower().startswith(_SOLVER_ID_PREFIXES))
 
 # Independent check statuses the runtime stores on a saved case. A test pins
 # them to ``runtime.NO_INDEPENDENT_CHECK`` and ``independent_check.CONFIRMED``.
@@ -125,14 +136,19 @@ def admission_reason(model_id: str, case: Any) -> Optional[str]:
         and not the literal ``True`` contradicts itself;
       * GOLD or SILVER without the literal ``True`` verdict is unchecked,
         with or without a solver capability in the chain;
-      * GOLD or SILVER from a solver capability is verified only when its
-        stored ``independent_check`` is exactly ``confirmed``, or it
+      * every GOLD, and a SILVER from a solver capability, is verified only
+        when its stored ``independent_check`` is exactly ``confirmed``, or it
         carries mission steps that each passed and each record
         ``confirmed``. ``not_available`` means field checks only. Anything
         else (key missing, null, unknown text: a row stored before the
         status existed, when a field-only pass was recorded as ``passed``)
         is the weaker evidence and is set aside as
         ``legacy_unchecked_solver``: counted, never silently dropped.
+        GOLD is graded only from a solver result, so a GOLD whose restored
+        categories no longer name a solver is inconsistent evidence, not a
+        non-solver case. For SILVER a capability counts as a solver by
+        category or by a ``solve.`` / ``detect.`` id, because a category
+        lost in storage is restored as RETRIEVE.
 
     For models whose target is the selected capability, additionally:
       * the grade must be GOLD or SILVER;
@@ -146,9 +162,7 @@ def admission_reason(model_id: str, case: Any) -> Optional[str]:
     passed = verdict.get("passed") is True
     rejected = "passed" in verdict and not passed
     capabilities = case.selected_capabilities or []
-    has_solver = any(
-        getattr(c, "category", None) in _SOLVER_CATEGORIES for c in capabilities
-    )
+    has_solver = any(_is_solver_capability(c) for c in capabilities)
 
     if grade in _POSITIVE_GRADES and rejected:
         return REASON_REJECTED_POSITIVE
@@ -156,7 +170,7 @@ def admission_reason(model_id: str, case: Any) -> Optional[str]:
         return REASON_UNCHECKED_GOLD
     if grade is QualityGrade.SILVER and not passed:
         return REASON_UNCHECKED_SILVER
-    if grade in _POSITIVE_GRADES and has_solver:
+    if grade is QualityGrade.GOLD or (grade is QualityGrade.SILVER and has_solver):
         status = verdict.get("independent_check")
         if status == INDEPENDENT_CHECK_UNAVAILABLE:
             return REASON_NO_INDEPENDENT_CHECK

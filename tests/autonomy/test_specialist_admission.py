@@ -300,6 +300,106 @@ def test_only_the_confirmed_status_verifies_a_solver_positive(status):
     assert trainer_module.admission_reason("route_classifier", case) ==         "legacy_unchecked_solver"
 
 
+def _restored(stored_capability: dict, grade: str,
+              verifier_result: dict) -> CaseTrajectory:
+    return CaseTrajectory.from_stored_dict({
+        "selected_capabilities": [stored_capability],
+        "quality_grade": grade,
+        "verifier_result": verifier_result,
+        "goal": {"type": "observe", "description": "restored row"},
+    })
+
+
+@pytest.mark.parametrize("model_id", SPECIALIST_MODELS)
+@pytest.mark.parametrize("grade", ["gold", "silver"])
+@pytest.mark.parametrize("stored_capability", [
+    {"capability_id": "solve.symbolic"},                       # category missing
+    {"capability_id": "solve.symbolic", "category": "nope"},   # category unknown
+    {"capability_id": "detect.anomaly"},
+    {"capability_id": " Solve.Math ", "category": "retrieve"},
+])
+def test_restored_row_without_a_usable_category_is_still_a_solver_row(
+        model_id, grade, stored_capability):
+    """``from_stored_dict`` restores a missing or unknown category as
+    RETRIEVE; that must not let an unconfirmed solver positive through."""
+    case = _restored(stored_capability, grade, {"passed": True})
+    assert case.selected_capabilities[0].category is CapabilityCategory.RETRIEVE
+
+    assert trainer_module.admission_reason(model_id, case) ==         "legacy_unchecked_solver"
+
+
+@pytest.mark.parametrize("model_id", SPECIALIST_MODELS)
+def test_gold_needs_confirmation_whatever_its_restored_category_says(model_id):
+    """GOLD is only ever graded from a solver result."""
+    case = _restored({"capability_id": "retrieve.docs", "category": "retrieve"},
+                     "gold", {"passed": True})
+
+    assert trainer_module.admission_reason(model_id, case) ==         "legacy_unchecked_solver"
+
+
+@pytest.mark.parametrize("stored_capability", [
+    {"capability_id": "solve.symbolic"},
+    {"capability_id": "solve.symbolic", "category": "nope"},
+    {"capability_id": "retrieve.docs", "category": "retrieve"},
+])
+def test_restored_gold_that_is_confirmed_is_admitted(stored_capability):
+    case = _restored(stored_capability, "gold",
+                     {"passed": True, "independent_check": "confirmed"})
+
+    assert trainer_module.admission_reason("route_classifier", case) is None
+
+
+def test_restored_non_solver_silver_with_a_verdict_is_still_admitted():
+    case = _restored({"capability_id": "retrieve.docs", "category": "retrieve"},
+                     "silver", {"passed": True})
+
+    assert trainer_module.admission_reason("route_classifier", case) is None
+
+
+@pytest.mark.parametrize("grade", ["gold", "silver"])
+@pytest.mark.parametrize("chain", [
+    [{"capability_id": "retrieve.docs", "category": "retrieve"},
+     {"capability_id": "solve.symbolic"}],
+    [{"capability_id": "solve.math"},
+     {"capability_id": "explain.llm", "category": "explain"}],
+    [{"capability_id": "retrieve.docs", "category": "retrieve"},
+     {"capability_id": "detect.anomaly", "category": "nope"}],
+])
+def test_restored_mixed_chain_with_one_solver_id_needs_confirmation(grade, chain):
+    case = CaseTrajectory.from_stored_dict({
+        "selected_capabilities": chain, "quality_grade": grade,
+        "verifier_result": {"passed": True},
+    })
+
+    assert trainer_module.admission_reason("capability_selector", case) ==         "legacy_unchecked_solver"
+
+    case.verifier_result["independent_check"] = "confirmed"
+    assert trainer_module.admission_reason("capability_selector", case) is None
+
+
+def test_restored_rows_train_only_when_confirmed(trainer):
+    """Cold path: stored dicts, restored, then trained. Three confirmed
+    rows train; the same rows without the status do not."""
+    def stored(capability_id: str, confirmed: bool) -> dict:
+        verdict = {"passed": True}
+        if confirmed:
+            verdict["independent_check"] = "confirmed"
+        return {"selected_capabilities": [{"capability_id": capability_id}],
+                "quality_grade": "gold", "verifier_result": verdict,
+                "goal": {"type": "observe", "description": capability_id}}
+
+    ids = ["solve.math", "solve.symbolic", "solve.math"]
+    confirmed = [CaseTrajectory.from_stored_dict(stored(i, True)) for i in ids]
+    legacy = [CaseTrajectory.from_stored_dict(stored(i, False)) for i in ids]
+
+    trained = trainer.train_from_cases("capability_selector", confirmed)
+    refused = trainer.train_from_cases("capability_selector", legacy)
+
+    assert trained.status == "completed" and trained.training_samples == 3
+    assert refused.status == "skipped"
+    assert refused.exclusion_reasons == {"legacy_unchecked_solver": 3}
+
+
 def test_fresh_confirmed_solve_math_case_is_admitted():
     case = _case(QualityGrade.GOLD, chain=["solve.math"], verifier_result={
         "passed": True, "independent_check": "confirmed"})

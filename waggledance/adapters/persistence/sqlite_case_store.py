@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
+from ._verifier_pass import stored_pass
+
 logger = logging.getLogger(__name__)
 
 
@@ -33,6 +35,9 @@ class SQLiteCaseStore:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.create_function(
+            "case_pass", 1, lambda data: stored_pass(data, case=True), deterministic=True
+        )
         self._create_tables()
 
     def _create_tables(self) -> None:
@@ -95,7 +100,6 @@ class SQLiteCaseStore:
 
         # Extract verifier info
         vr = case_dict.get("verifier_result") or {}
-        v_passed = 1 if vr.get("passed", False) else 0
         v_conf = vr.get("confidence", 0.0)
 
         # Snapshot IDs
@@ -106,6 +110,7 @@ class SQLiteCaseStore:
 
         now = time.time()
         data_json = json.dumps(case_dict)
+        v_passed = stored_pass(data_json, case=True)
 
         with self._lock:
             self._conn.execute(
@@ -144,7 +149,7 @@ class SQLiteCaseStore:
         Returns summary dicts (without full data payload) for efficiency.
         """
         query = ("SELECT trajectory_id, intent, goal_type, quality_grade, "
-                 "profile, capability_chain, verifier_passed, "
+                 "profile, capability_chain, case_pass(data), "
                  "verifier_confidence, elapsed_ms, created_at "
                  "FROM case_trajectories WHERE 1=1")
         params: list = []

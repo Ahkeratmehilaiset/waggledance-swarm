@@ -16,6 +16,8 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
+from ._verifier_pass import stored_pass
+
 logger = logging.getLogger(__name__)
 
 
@@ -33,7 +35,10 @@ class SQLiteVerifierStore:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.create_function("verified_pass", 1, stored_pass, deterministic=True)
         self._create_tables()
+        self._stats_version = None
+        self._counts = (0, 0, 0, 0)
 
     def _create_tables(self) -> None:
         self._conn.executescript("""
@@ -80,7 +85,8 @@ class SQLiteVerifierStore:
             result_id (auto-generated UUID)
         """
         result_id = uuid.uuid4().hex[:12]
-        passed = 1 if result_dict.get("passed", False) else 0
+        data_json = json.dumps(result_dict)
+        passed = stored_pass(data_json)
         confidence = result_dict.get("confidence", 0.0)
         residual = result_dict.get("residual_improvement", 0.0)
         conflict = 1 if result_dict.get("conflict", False) else 0
@@ -88,6 +94,7 @@ class SQLiteVerifierStore:
         now = time.time()
 
         with self._lock:
+            previous_changes = self._conn.total_changes
             self._conn.execute(
                 "INSERT INTO verifier_results "
                 "(result_id, action_id, capability_id, trajectory_id, "
@@ -96,9 +103,18 @@ class SQLiteVerifierStore:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (result_id, action_id, capability_id, trajectory_id,
                  passed, confidence, residual, conflict, hallucination,
-                 json.dumps(result_dict), now)
+                 data_json, now)
             )
             self._conn.commit()
+            # Advance a warm aggregate only for our single committed insert.
+            # Keep its old data_version so concurrent external writes invalidate it.
+            if (self._stats_version is not None
+                    and self._stats_version[1] == previous_changes
+                    and self._conn.total_changes == previous_changes + 1):
+                total, ok, conflicts, hallucinations = self._counts
+                self._counts = (total + 1, ok + passed, conflicts + conflict,
+                                hallucinations + hallucination)
+                self._stats_version = (self._stats_version[0], previous_changes + 1)
 
         return result_id
 
@@ -164,12 +180,12 @@ class SQLiteVerifierStore:
         Returns summary dicts for efficiency.
         """
         query = ("SELECT result_id, action_id, capability_id, trajectory_id, "
-                 "passed, confidence, residual_improvement, conflict, "
+                 "verified_pass(data), confidence, residual_improvement, conflict, "
                  "hallucination, created_at "
                  "FROM verifier_results WHERE 1=1")
         params: list = []
         if passed is not None:
-            query += " AND passed = ?"
+            query += " AND verified_pass(data) = ?"
             params.append(1 if passed else 0)
         if capability_id:
             query += " AND capability_id = ?"
@@ -196,12 +212,12 @@ class SQLiteVerifierStore:
 
     def pass_rate(self, capability_id: Optional[str] = None) -> float:
         """Compute pass rate, optionally per capability."""
-        query = "SELECT COUNT(*), SUM(passed) FROM verifier_results"
-        params: list = []
-        if capability_id:
-            query += " WHERE capability_id = ?"
-            params.append(capability_id)
-        row = self._conn.execute(query, params).fetchone()
+        if not capability_id:
+            return self.stats()["pass_rate"]
+        row = self._conn.execute(
+            "SELECT COUNT(*), SUM(verified_pass(data)) FROM verifier_results "
+            "WHERE capability_id = ?", (capability_id,)
+        ).fetchone()
         total, passed = row[0], row[1] or 0
         return passed / total if total > 0 else 0.0
 
@@ -236,22 +252,20 @@ class SQLiteVerifierStore:
         self.close()
 
     def stats(self) -> Dict[str, Any]:
-        row = self._conn.execute(
-            "SELECT COUNT(*) FROM verifier_results"
-        ).fetchone()
-        total = row[0] if row else 0
-        row = self._conn.execute(
-            "SELECT COUNT(*) FROM verifier_results WHERE passed = 1"
-        ).fetchone()
-        passed = row[0] if row else 0
-        row = self._conn.execute(
-            "SELECT COUNT(*) FROM verifier_results WHERE conflict = 1"
-        ).fetchone()
-        conflicts = row[0] if row else 0
-        row = self._conn.execute(
-            "SELECT COUNT(*) FROM verifier_results WHERE hallucination = 1"
-        ).fetchone()
-        hallucinations = row[0] if row else 0
+        with self._lock:
+            # data_version tracks other connections, total_changes our own.
+            # Sample before SELECT: a racing commit can only cause a refresh.
+            version = (self._conn.execute("PRAGMA data_version").fetchone()[0],
+                       self._conn.total_changes)
+            if self._stats_version != version or self._conn.in_transaction:
+                self._counts = self._conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(verified_pass(data)), 0), "
+                    "COUNT(CASE WHEN conflict = 1 THEN 1 END), "
+                    "COUNT(CASE WHEN hallucination = 1 THEN 1 END) "
+                    "FROM verifier_results"
+                ).fetchone()
+                self._stats_version = None if self._conn.in_transaction else version
+            total, passed, conflicts, hallucinations = self._counts
         return {
             "total": total,
             "passed": passed,

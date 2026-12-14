@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import re
 import threading
 
 import pytest
@@ -17,14 +18,64 @@ from waggledance.core.magma.chat_served_receipt import build_chat_served_summary
 from waggledance.core.storage.control_plane import ControlPlaneDB
 
 
+_UNSET = object()
+
+
+class _TrustedCacheContext:
+    """Synthetic service-owned cache context (stands in for a trust store).
+
+    ``__call__`` is the ``cache_context_resolver``: it returns a fresh copy of
+    the current trusted context, or ``override`` when a test sets one.
+    ``request`` builds a ChatRequest whose hints match the context exactly.
+    """
+
+    def __init__(self, events=None, **context):
+        self.context = {
+            "profile": "HOME",
+            "authorization_scope": "scope:home",
+            "source_revision": "rev-1",
+            "user_id": "user-1",
+            **context,
+        }
+        self.events = events if events is not None else []
+        self.override = _UNSET
+
+    def __call__(self, req):
+        self.events.append("resolve")
+        if self.override is not _UNSET:
+            return self.override
+        return dict(self.context)
+
+    def request(self, query, **hints):
+        fields = {"language": "en", **self.context, **hints}
+        return ChatRequest(query=query, **fields)
+
+
+def _cache_value(svc, req, response, confidence=0.9):
+    """Hot-cache value in the service's own format for ``req``."""
+    entry = svc.hot_cache_entry(
+        req, response, confidence=confidence, origin_source="llm", route_type="llm"
+    )
+    assert entry is not None
+    return entry[1]
+
+
 @pytest.fixture
-def chat_service(mock_orchestrator, mock_memory_service, mock_hot_cache, mock_config):
+def trusted_cache_context():
+    return _TrustedCacheContext()
+
+
+@pytest.fixture
+def chat_service(
+    mock_orchestrator, mock_memory_service, mock_hot_cache, mock_config, trusted_cache_context
+):
     return ChatService(
         orchestrator=mock_orchestrator,
         memory_service=mock_memory_service,
         hot_cache=mock_hot_cache,
         routing_policy_fn=select_route,
         config=mock_config,
+        cache_context_resolver=trusted_cache_context,
     )
 
 
@@ -79,29 +130,27 @@ def _assert_chat_served_emitted(
 
 
 class TestChatService:
-    def test_hot_cache_hit_returns_cached(self, chat_service, mock_hot_cache):
+    def test_hot_cache_hit_returns_cached(
+        self, chat_service, mock_hot_cache, trusted_cache_context
+    ):
         async def _run():
-            mock_hot_cache.get.return_value = "Cached answer"
-            req = ChatRequest(
-                query="What is varroa?",
-                authorization_scope="scope:home",
-                source_revision="rev-1",
-            )
+            req = trusted_cache_context.request("What is varroa?")
+            mock_hot_cache.get.return_value = _cache_value(chat_service, req, "Cached answer")
             result = await chat_service.handle(req)
             assert result.cached is True
             assert result.source == "hotcache"
             assert result.response == "Cached answer"
+            assert result.confidence == 0.9
         asyncio.run(_run())
 
-    def test_hot_cache_hit_includes_route_stage_trace(self, chat_service, mock_hot_cache):
+    def test_hot_cache_hit_includes_route_stage_trace(
+        self, chat_service, mock_hot_cache, trusted_cache_context
+    ):
         async def _run():
             raw_query = "What is varroa private-token-123?"
-            mock_hot_cache.get.return_value = "Cached answer"
-            result = await chat_service.handle(ChatRequest(
-                query=raw_query,
-                authorization_scope="scope:home",
-                source_revision="rev-1",
-            ))
+            req = trusted_cache_context.request(raw_query)
+            mock_hot_cache.get.return_value = _cache_value(chat_service, req, "Cached answer")
+            result = await chat_service.handle(req)
 
             assert [event["stage"] for event in result.route_stage_trace] == [
                 "language_detection",
@@ -235,7 +284,7 @@ class TestChatService:
     ):
         async def _run():
             emitter = _RecordingChatServedEmitter()
-            mock_hot_cache.get.return_value = "Cached answer"
+            trusted = _TrustedCacheContext()
             svc = ChatService(
                 orchestrator=mock_orchestrator,
                 memory_service=mock_memory_service,
@@ -243,13 +292,12 @@ class TestChatService:
                 routing_policy_fn=select_route,
                 config=mock_config,
                 chat_served_emitter=emitter,
+                cache_context_resolver=trusted,
             )
+            req = trusted.request("What is varroa?")
+            mock_hot_cache.get.return_value = _cache_value(svc, req, "Cached answer")
 
-            result = await svc.handle(ChatRequest(
-                query="What is varroa?",
-                authorization_scope="scope:home",
-                source_revision="rev-1",
-            ))
+            result = await svc.handle(req)
 
             assert result.response == "Cached answer"
             _assert_chat_served_emitted(
@@ -958,13 +1006,11 @@ class TestChatService:
                     "trace": {"cell_count": 7, "answered": True},
                 }
 
+        trusted = _TrustedCacheContext()
+
         async def _stages(svc, query, *, verified_cache=False):
             req = (
-                ChatRequest(
-                    query=query,
-                    authorization_scope="scope:home",
-                    source_revision="rev-1",
-                )
+                trusted.request(query, language="auto")
                 if verified_cache
                 else ChatRequest(query=query)
             )
@@ -973,13 +1019,18 @@ class TestChatService:
 
         async def _run():
             # cache-hit path (shortest)
-            mock_hot_cache.get.return_value = "Cached answer"
             cache_svc = ChatService(
                 orchestrator=mock_orchestrator,
                 memory_service=mock_memory_service,
                 hot_cache=mock_hot_cache,
                 routing_policy_fn=select_route,
                 config=mock_config,
+                cache_context_resolver=trusted,
+            )
+            mock_hot_cache.get.return_value = _cache_value(
+                cache_svc,
+                trusted.request("What is varroa?", language="auto"),
+                "Cached answer",
             )
             cache_stages = await _stages(cache_svc, "What is varroa?", verified_cache=True)
             mock_hot_cache.get.return_value = None
@@ -1147,17 +1198,15 @@ class TestChatService:
             assert result.round_table is True
         asyncio.run(_run())
 
-    def test_high_confidence_result_cached(self, chat_service, mock_hot_cache, mock_orchestrator):
+    def test_high_confidence_result_cached(
+        self, chat_service, mock_hot_cache, mock_orchestrator, trusted_cache_context
+    ):
         async def _run():
             mock_orchestrator.handle_task.return_value = AgentResult(
                 agent_id="a1", response="answer", confidence=0.95,
                 latency_ms=50, source="llm",
             )
-            req = ChatRequest(
-                query="same question",
-                authorization_scope="scope:home",
-                source_revision="rev-1",
-            )
+            req = trusted_cache_context.request("same question")
             await chat_service.handle(req)
             await chat_service.handle(req)
             # Second call reaches frequency threshold and writes under verified key
@@ -1368,34 +1417,64 @@ class TestChatService:
 
 
 class TestContextSafeHotCache:
-    """P0.3 regression tests: context-bound, fail-closed ChatService hot cache."""
+    """P0.3: hot cache bound to a service-owned trusted context.
+
+    The service resolves the context itself (``cache_context_resolver``);
+    request fields are hints that must equal it exactly. The binding is
+    re-resolved before a hit is used and before a value is written, values
+    are a versioned envelope (original confidence and origin), and anything
+    untrusted, incomplete, stale or malformed bypasses or misses.
+    """
 
     @staticmethod
-    def _make_backing_cache():
+    def _make_backing_cache(events=None):
         store: dict[str, str] = {}
         cache = MagicMock()
-        cache.get.side_effect = lambda k: store.get(k)
-        cache.set.side_effect = lambda k, v, ttl=3600: store.__setitem__(k, v)
+
+        def _get(key):
+            if events is not None:
+                events.append("get")
+            return store.get(key)
+
+        def _set(key, value, ttl=3600):
+            if events is not None:
+                events.append("set")
+            store[key] = value
+
+        cache.get.side_effect = _get
+        cache.set.side_effect = _set
         return cache, store
 
-    def test_c00_positive_control_warm_hit_same_verified_context(
-        self, mock_memory_service, mock_config
-    ):
-        """C00: Identical verified (profile, authorization_scope, source_revision) hits cache."""
-        cache, store = self._make_backing_cache()
-        reads = []
-        orch = MagicMock()
+    @staticmethod
+    def _zeta_world(mock_memory_service, mock_config, *, resolver=True):
+        """Synthetic Zeta source in the shape of the Tools r6 chat case."""
+        events: list[str] = []
+        trusted = _TrustedCacheContext(events=events)
+        cache, store = TestContextSafeHotCache._make_backing_cache(events)
+        reads: list[tuple[str, str]] = []
+
+        def _answer(query):
+            ctx = trusted.context
+            if ctx["profile"] == "FACTORY":
+                return "17"
+            if query == "Zeta MA":
+                return "19"
+            if ctx["source_revision"] == "rev-2":
+                return "11"
+            return "7"
 
         async def _handle_task(task, route):
+            events.append("source")
             reads.append((task.profile, task.query))
             return AgentResult(
                 agent_id="a1",
-                response="7",
-                confidence=0.95,
-                latency_ms=10.0,
+                response=_answer(task.query),
+                confidence=0.99,
+                latency_ms=1.0,
                 source="llm",
             )
 
+        orch = MagicMock()
         orch.handle_task = AsyncMock(side_effect=_handle_task)
         svc = ChatService(
             orchestrator=orch,
@@ -1403,243 +1482,306 @@ class TestContextSafeHotCache:
             hot_cache=cache,
             routing_policy_fn=select_route,
             config=mock_config,
+            **({"cache_context_resolver": trusted} if resolver else {}),
         )
+        return svc, trusted, events, store, reads
 
-        async def _run():
-            req = ChatRequest(
-                query="What is the active count?",
-                profile="HOME",
-                authorization_scope="scope:home:read",
-                source_revision="rev-1",
-                user_id="user-1",
-            )
-            r1 = await svc.handle(req)
-            r2 = await svc.handle(req)
-            r3 = await svc.handle(req)
-            return r1, r2, r3
+    @staticmethod
+    def _handle(svc, req):
+        return asyncio.run(svc.handle(req))
 
-        r1, r2, r3 = asyncio.run(_run())
-        assert r1.cached is False and r1.response == "7"
-        assert r2.cached is False and r2.response == "7"
-        assert r3.cached is True and r3.source == "hotcache" and r3.response == "7"
-        assert len(reads) == 2
-        assert len(store) == 1
-        assert r3.route_stage_trace[1] == {
-            "stage": "hot_cache",
-            "hit": True,
-            "bypassed": False,
+    def _prime(self, svc, trusted, events, query="Zeta sample"):
+        cold = self._handle(svc, trusted.request(query))
+        prime = self._handle(svc, trusted.request(query))
+        assert events == [
+            "resolve", "get", "source",
+            "resolve", "get", "source", "resolve", "set",
+        ]
+        events.clear()
+        return cold, prime
+
+    def test_resolver_parameter_is_keyword_only_with_none_default(self):
+        import inspect
+
+        param = inspect.signature(ChatService).parameters["cache_context_resolver"]
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY
+        assert param.default is None
+
+    def test_no_resolver_bypasses_cache_completely(
+        self, mock_memory_service, mock_config
+    ):
+        svc, trusted, events, store, _ = self._zeta_world(
+            mock_memory_service, mock_config, resolver=False
+        )
+        for _ in range(3):
+            result = self._handle(svc, trusted.request("Zeta sample"))
+            assert result.cached is False and result.response == "7"
+        assert events == ["source", "source", "source"]
+        assert store == {} and svc._query_frequency == {}
+        assert result.route_stage_trace[1] == {
+            "stage": "hot_cache", "hit": False, "bypassed": True,
         }
 
-    def test_c01_cross_profile_isolation_home_never_leaks_to_factory(
+    def test_c00_verified_hit_same_zeta_sample(self, mock_memory_service, mock_config):
+        """C00 positive control: same trusted context and same Zeta sample hit."""
+        svc, trusted, events, store, reads = self._zeta_world(
+            mock_memory_service, mock_config
+        )
+        cold, prime = self._prime(svc, trusted, events)
+        hit = self._handle(svc, trusted.request("Zeta sample"))
+
+        assert cold.cached is False and cold.response == "7"
+        assert prime.cached is False and prime.response == "7"
+        assert hit.cached is True and hit.source == "hotcache"
+        assert hit.response == "7"  # the answer only, never the envelope
+        assert events == ["resolve", "get", "resolve"]
+        assert len(reads) == 2
+        # Original finite confidence, never upgraded (no 1.0).
+        assert math.isfinite(hit.confidence)
+        assert hit.confidence == 0.99
+        assert hit.confidence <= min(cold.confidence, prime.confidence)
+        assert hit.route_stage_trace[1] == {
+            "stage": "hot_cache", "hit": True, "bypassed": False,
+        }
+        ((key, value),) = store.items()
+        assert re.fullmatch(r"v3:[0-9a-f]{64}", key)
+        entry = json.loads(value)
+        assert entry == {
+            "format": "wd.chat_hot_cache.v3",
+            "key": key,
+            "response": "7",
+            "confidence": 0.99,
+            "origin_source": "llm",
+            "route_type": entry["route_type"],
+        }
+        for private in ("Zeta", "HOME", "scope:home", "rev-1", "user-1"):
+            assert private not in key
+
+    def test_c01_profile_change_reads_fresh_factory_answer(
         self, mock_memory_service, mock_config
     ):
-        """C01: Warm HOME entry ('7') must never leak to FACTORY ('17')."""
-        cache, _ = self._make_backing_cache()
-        reads: dict[str, int] = {"HOME": 0, "FACTORY": 0}
-        orch = MagicMock()
-
-        async def _handle_task(task, route):
-            reads[task.profile] = reads.get(task.profile, 0) + 1
-            ans = "7" if task.profile == "HOME" else "17"
-            return AgentResult(
-                agent_id="a1",
-                response=ans,
-                confidence=0.95,
-                latency_ms=10.0,
-                source="llm",
-            )
-
-        orch.handle_task = AsyncMock(side_effect=_handle_task)
-        svc = ChatService(
-            orchestrator=orch,
-            memory_service=mock_memory_service,
-            hot_cache=cache,
-            routing_policy_fn=select_route,
-            config=mock_config,
+        svc, trusted, events, store, reads = self._zeta_world(
+            mock_memory_service, mock_config
         )
+        self._prime(svc, trusted, events)
+        trusted.context["profile"] = "FACTORY"
+        result = self._handle(svc, trusted.request("Zeta sample"))
+        assert result.cached is False and result.response == "17"
+        assert events == ["resolve", "get", "source"]
+        assert reads[-1] == ("FACTORY", "Zeta sample")
+        assert len(store) == 1
 
-        async def _run():
-            home_req = ChatRequest(
-                query="What is the active count?",
-                profile="HOME",
-                authorization_scope="scope:shared",
-                source_revision="rev-1",
-            )
-            for _ in range(3):
-                r_home = await svc.handle(home_req)
-            fac_req = ChatRequest(
-                query="What is the active count?",
-                profile="FACTORY",
-                authorization_scope="scope:shared",
-                source_revision="rev-1",
-            )
-            r_factory = await svc.handle(fac_req)
-            return r_home, r_factory
-
-        r_home, r_factory = asyncio.run(_run())
-        assert r_home.cached is True and r_home.response == "7"
-        assert r_factory.cached is False
-        assert r_factory.response == "17"
-        assert reads["FACTORY"] == 1
-
-    def test_c02_source_revision_change_forces_fresh_read_even_for_equal_answer(
+    def test_c02_revision_change_reads_fresh_even_for_equal_answer(
         self, mock_memory_service, mock_config
     ):
-        """C02: Advancing source_revision r1 -> r2 must miss cache and perform a fresh read."""
-        cache, store = self._make_backing_cache()
-        fresh_reads = 0
-        orch = MagicMock()
-
-        async def _handle_task(task, route):
-            nonlocal fresh_reads
-            fresh_reads += 1
-            return AgentResult(
-                agent_id="a1",
-                response="7",
-                confidence=0.95,
-                latency_ms=10.0,
-                source="llm",
-            )
-
-        orch.handle_task = AsyncMock(side_effect=_handle_task)
-        svc = ChatService(
-            orchestrator=orch,
-            memory_service=mock_memory_service,
-            hot_cache=cache,
-            routing_policy_fn=select_route,
-            config=mock_config,
+        svc, trusted, events, store, reads = self._zeta_world(
+            mock_memory_service, mock_config
         )
-
-        async def _run():
-            req_r1 = ChatRequest(
-                query="What is the active count?",
-                profile="HOME",
-                authorization_scope="scope:home",
-                source_revision="r1",
-            )
-            for _ in range(3):
-                warm_r1 = await svc.handle(req_r1)
-            reads_before_r2 = fresh_reads
-
-            req_r2 = ChatRequest(
-                query="What is the active count?",
-                profile="HOME",
-                authorization_scope="scope:home",
-                source_revision="r2",
-            )
-            first_r2 = await svc.handle(req_r2)
-            second_r2 = await svc.handle(req_r2)
-            third_r2 = await svc.handle(req_r2)
-            return warm_r1, reads_before_r2, first_r2, second_r2, third_r2
-
-        warm_r1, reads_before_r2, first_r2, second_r2, third_r2 = asyncio.run(_run())
-        assert warm_r1.cached is True
-        assert first_r2.cached is False
-        assert first_r2.response == "7"
-        assert fresh_reads - reads_before_r2 == 2
-        assert second_r2.cached is False
-        assert third_r2.cached is True
-        assert len(store) == 2
-
-    def test_a_only_access_twin_isolates_authorization_scope(
-        self, mock_memory_service, mock_config
-    ):
-        """A-only access twin: same query/profile/revision under scope B never sees scope A."""
-        cache, _ = self._make_backing_cache()
-        current_scope = {"value": "scope:A-only"}
-        orch = MagicMock()
-
-        async def _handle_task(task, route):
-            resp = (
-                "SECRET_A_ONLY_DATA"
-                if current_scope["value"] == "scope:A-only"
-                else "RESTRICTED_PUBLIC_VIEW"
-            )
-            return AgentResult(
-                agent_id="a1",
-                response=resp,
-                confidence=0.95,
-                latency_ms=10.0,
-                source="llm",
-            )
-
-        orch.handle_task = AsyncMock(side_effect=_handle_task)
-        svc = ChatService(
-            orchestrator=orch,
-            memory_service=mock_memory_service,
-            hot_cache=cache,
-            routing_policy_fn=select_route,
-            config=mock_config,
-        )
-
-        async def _run():
-            req_a = ChatRequest(
-                query="Show classified batch status",
-                profile="FACTORY",
-                authorization_scope="scope:A-only",
-                source_revision="rev-42",
-                user_id="principal-a",
-            )
-            for _ in range(3):
-                r_a = await svc.handle(req_a)
-
-            current_scope["value"] = "scope:B-only"
-            req_twin_other_scope = ChatRequest(
-                query="Show classified batch status",
-                profile="FACTORY",
-                authorization_scope="scope:B-only",
-                source_revision="rev-42",
-                user_id="principal-a",
-            )
-            r_b = await svc.handle(req_twin_other_scope)
-
-            req_twin_other_user = ChatRequest(
-                query="Show classified batch status",
-                profile="FACTORY",
-                authorization_scope="scope:A-only",
-                source_revision="rev-42",
-                user_id="principal-b",
-            )
-            r_other_user = await svc.handle(req_twin_other_user)
-            return r_a, r_b, r_other_user
-
-        r_a, r_b, r_other_user = asyncio.run(_run())
-        assert r_a.cached is True and r_a.response == "SECRET_A_ONLY_DATA"
-        assert r_b.cached is False and r_b.response == "RESTRICTED_PUBLIC_VIEW"
-        assert r_other_user.cached is False
-        assert r_other_user.response == "RESTRICTED_PUBLIC_VIEW"
+        self._prime(svc, trusted, events)
+        trusted.context["source_revision"] = "rev-2"
+        first = self._handle(svc, trusted.request("Zeta sample"))
+        assert first.cached is False and first.response == "11"
+        assert events == ["resolve", "get", "source"]
+        events.clear()
+        second = self._handle(svc, trusted.request("Zeta sample"))
+        third = self._handle(svc, trusted.request("Zeta sample"))
+        assert second.cached is False and third.cached is True
+        assert third.response == "11"
+        assert len(store) == 2 and len(reads) == 4
 
     @pytest.mark.parametrize(
-        "kwargs",
+        ("field", "value", "answer"),
         [
-            {"profile": "HOME", "authorization_scope": "scope:home", "source_revision": None},
-            {"profile": "HOME", "authorization_scope": "scope:home", "source_revision": ""},
-            {"profile": "HOME", "authorization_scope": "scope:home", "source_revision": "   "},
-            {"profile": "HOME", "authorization_scope": "scope:home", "source_revision": "unknown"},
-            {"profile": "HOME", "authorization_scope": "scope:home", "source_revision": "latest"},
-            {"profile": "HOME", "authorization_scope": "scope:home", "source_revision": "*"},
-            {"profile": "HOME", "authorization_scope": None, "source_revision": "rev-1"},
-            {"profile": "HOME", "authorization_scope": "", "source_revision": "rev-1"},
-            {"profile": "HOME", "authorization_scope": "unknown", "source_revision": "rev-1"},
-            {"profile": "HOME", "authorization_scope": "unverified", "source_revision": "rev-1"},
-            {"profile": "HOME", "authorization_scope": "*", "source_revision": "rev-1"},
-            {"profile": "HOME", "authorization_scope": "all", "source_revision": "rev-1"},
-            {"profile": "", "authorization_scope": "scope:home", "source_revision": "rev-1"},
-            {"profile": "unknown", "authorization_scope": "scope:home", "source_revision": "rev-1"},
-            {"profile": "HOME", "authorization_scope": "scope:home", "source_revision": "rev-1", "user_id": "   "},
-            {"profile": "HOME", "authorization_scope": "scope:home\ninject", "source_revision": "rev-1"},
+            ("authorization_scope", "scope:other", "7"),
+            ("user_id", "user-2", "7"),
         ],
     )
-    def test_fail_closed_bypasses_read_write_and_frequency_on_unverified_context(
-        self, kwargs, mock_orchestrator, mock_memory_service, mock_config
+    def test_authority_and_identity_change_read_fresh(
+        self, field, value, answer, mock_memory_service, mock_config
     ):
-        """Missing or untrusted context components must fail closed (bypass get, set, frequency)."""
+        svc, trusted, events, store, reads = self._zeta_world(
+            mock_memory_service, mock_config
+        )
+        self._prime(svc, trusted, events)
+        trusted.context[field] = value
+        result = self._handle(svc, trusted.request("Zeta sample"))
+        assert result.cached is False and result.response == answer
+        assert events == ["resolve", "get", "source"]
+        assert len(reads) == 3 and len(store) == 1
+
+    @pytest.mark.parametrize(
+        "hint",
+        [
+            {"source_revision": "rev-1"},  # stale label: trusted moved to rev-2
+            {"source_revision": "rev-2\n"},  # control character, not stripped
+            {"source_revision": " rev-2"},
+            {"source_revision": "REV-2"},
+            {"source_revision": None},
+            {"authorization_scope": None},
+            {"authorization_scope": "scope:home "},
+            {"user_id": None},
+            {"profile": "home"},
+        ],
+    )
+    def test_request_hint_that_differs_from_trusted_context_bypasses(
+        self, hint, mock_memory_service, mock_config
+    ):
+        svc, trusted, events, store, _ = self._zeta_world(
+            mock_memory_service, mock_config
+        )
+        self._prime(svc, trusted, events)
+        trusted.context["source_revision"] = "rev-2"
+        self._prime(svc, trusted, events)  # a valid rev-2 entry exists too
+        stored = dict(store)
+        for _ in range(3):
+            result = self._handle(svc, trusted.request("Zeta sample", **hint))
+            assert result.cached is False
+        assert events == ["resolve", "source"] * 3
+        assert store == stored
+
+    @pytest.mark.parametrize(
+        "bad_context",
+        [
+            None,
+            "rev-1",
+            ["HOME", "scope:home", "rev-1", "user-1"],
+            {"profile": "HOME", "authorization_scope": "scope:home", "source_revision": "rev-1"},
+            {
+                "profile": "HOME", "authorization_scope": "scope:home",
+                "source_revision": "rev-1", "user_id": "user-1", "extra": "x",
+            },
+            {"profile": "HOME", "authorization_scope": "scope:home", "source_revision": False, "user_id": "user-1"},
+            {"profile": "HOME", "authorization_scope": "scope:home", "source_revision": "", "user_id": "user-1"},
+            {"profile": "HOME", "authorization_scope": "scope:home", "source_revision": "rev-1\n", "user_id": "user-1"},
+            {"profile": "HOME", "authorization_scope": "*", "source_revision": "rev-1", "user_id": "user-1"},
+            {"profile": "HOME", "authorization_scope": "scope:home", "source_revision": "latest", "user_id": "user-1"},
+            {"profile": "HOME", "authorization_scope": "scope:home", "source_revision": "rev-1", "user_id": None},
+            {"profile": "unknown", "authorization_scope": "scope:home", "source_revision": "rev-1", "user_id": "user-1"},
+        ],
+    )
+    def test_missing_or_malformed_trusted_context_bypasses(
+        self, bad_context, mock_memory_service, mock_config
+    ):
+        svc, trusted, events, store, _ = self._zeta_world(
+            mock_memory_service, mock_config
+        )
+        self._prime(svc, trusted, events)
+        stored = dict(store)
+        hint = trusted.request("Zeta sample")
+        trusted.override = bad_context
+        for _ in range(3):
+            assert self._handle(svc, hint).cached is False
+        assert events == ["resolve", "source"] * 3
+        assert store == stored
+
+    def test_failing_resolver_bypasses(self, mock_memory_service, mock_config):
+        svc, trusted, events, store, _ = self._zeta_world(
+            mock_memory_service, mock_config
+        )
+        self._prime(svc, trusted, events)
+
+        def _boom(req):
+            events.append("resolve")
+            raise RuntimeError("trust store offline")
+
+        svc._cache_context_resolver = _boom
+        result = self._handle(svc, trusted.request("Zeta sample"))
+        assert result.cached is False and result.response == "7"
+        assert events == ["resolve", "source"]
+
+    def test_context_change_between_read_and_use_drops_hit_and_write(
+        self, mock_memory_service, mock_config
+    ):
+        """Stale use: the source moves on after get; the hit is not served."""
+        svc, trusted, events, store, reads = self._zeta_world(
+            mock_memory_service, mock_config
+        )
+        self._prime(svc, trusted, events)
+        get = svc._hot_cache.get.side_effect
+
+        def _get_then_source_moves(key):
+            value = get(key)
+            trusted.context["source_revision"] = "rev-2"
+            return value
+
+        svc._hot_cache.get.side_effect = _get_then_source_moves
+        result = self._handle(svc, trusted.request("Zeta sample"))
+        assert result.cached is False and result.response == "11"
+        assert events == ["resolve", "get", "resolve", "source"]
+        assert len(reads) == 3 and len(store) == 1
+        assert result.route_stage_trace[1] == {
+            "stage": "hot_cache", "hit": False, "bypassed": True,
+        }
+
+    def test_context_change_during_source_read_skips_write(
+        self, mock_memory_service, mock_config
+    ):
+        """Stale write: the source moves on while the answer is computed."""
+        svc, trusted, events, store, _ = self._zeta_world(
+            mock_memory_service, mock_config
+        )
+        self._handle(svc, trusted.request("Zeta sample"))
+        req = trusted.request("Zeta sample")
+        handle_task = svc._orchestrator.handle_task.side_effect
+
+        async def _source_moves(task, route):
+            result = await handle_task(task, route)
+            trusted.context["source_revision"] = "rev-2"
+            return result
+
+        svc._orchestrator.handle_task.side_effect = _source_moves
+        events.clear()
+        result = self._handle(svc, req)
+        assert result.cached is False and result.response == "7"
+        assert events == ["resolve", "get", "source", "resolve"]
+        assert store == {}
+
+    def test_case_padding_and_language_stay_distinct(
+        self, mock_memory_service, mock_config
+    ):
+        """mA vs MA, a padded upper-case control and languages never collide."""
+        svc, trusted, events, store, reads = self._zeta_world(
+            mock_memory_service, mock_config
+        )
+        self._prime(svc, trusted, events, query="Zeta mA")
+        assert self._handle(svc, trusted.request("Zeta mA")).cached is True
+
+        unit = self._handle(svc, trusted.request("Zeta MA"))
+        assert unit.cached is False and unit.response == "19"
+        padded = self._handle(svc, trusted.request("  ZETA MA  "))
+        assert padded.cached is False
+        other_language = self._handle(svc, trusted.request("Zeta mA", language="fi"))
+        assert other_language.cached is False
+        assert len(store) == 1 and len(reads) == 5
+
+    @pytest.mark.parametrize(
+        "bad_value",
+        [
+            "",
+            "   ",
+            "Cached answer",  # legacy plain value
+            "{not json",
+            123,
+            {"unexpected": "dict"},
+            "WRONG_KEY",
+            "EXTRA_FIELD",
+            "MISSING_FIELD",
+            "OLD_FORMAT",
+            "CONFIDENCE_ONE_POINT_FIVE",
+            "CONFIDENCE_NAN",
+            "CONFIDENCE_BOOL",
+            "EMPTY_RESPONSE",
+        ],
+    )
+    def test_invalid_cached_value_is_a_miss_and_never_echoed(
+        self, bad_value, mock_orchestrator, mock_memory_service, mock_config
+    ):
+        trusted = _TrustedCacheContext()
         cache = MagicMock()
-        cache.get.return_value = "POISONED_CACHE_VALUE"
         mock_orchestrator.handle_task.return_value = AgentResult(
             agent_id="a1",
-            response="fresh answer",
-            confidence=0.95,
+            response="fresh fallback",
+            confidence=0.9,
             latency_ms=10.0,
             source="llm",
         )
@@ -1649,40 +1791,120 @@ class TestContextSafeHotCache:
             hot_cache=cache,
             routing_policy_fn=select_route,
             config=mock_config,
+            cache_context_resolver=trusted,
         )
+        req = trusted.request("What is varroa?")
+        key, valid = svc.hot_cache_entry(
+            req, "SECRET-CACHED-TEXT", confidence=0.9, origin_source="llm", route_type="llm"
+        )
+        entry = json.loads(valid)
+        mutated = {
+            "WRONG_KEY": {**entry, "key": "v3:" + "0" * 64},
+            "EXTRA_FIELD": {**entry, "note": "x"},
+            "MISSING_FIELD": {k: v for k, v in entry.items() if k != "origin_source"},
+            "OLD_FORMAT": {**entry, "format": "wd.chat_hot_cache.v2"},
+            "CONFIDENCE_ONE_POINT_FIVE": {**entry, "confidence": 1.5},
+            "CONFIDENCE_BOOL": {**entry, "confidence": True},
+            "EMPTY_RESPONSE": {**entry, "response": " "},
+        }
+        if isinstance(bad_value, str) and bad_value in mutated:
+            bad_value = json.dumps(mutated[bad_value])
+        elif bad_value == "CONFIDENCE_NAN":
+            bad_value = valid.replace('"confidence":0.9', '"confidence":NaN')
+            assert "NaN" in bad_value
+        cache.get.return_value = bad_value
 
-        async def _run():
-            req = ChatRequest(query="What is varroa?", **kwargs)
-            r1 = await svc.handle(req)
-            r2 = await svc.handle(req)
-            return r1, r2
-
-        r1, r2 = asyncio.run(_run())
-        assert r1.cached is False and r1.response == "fresh answer"
-        assert r2.cached is False and r2.response == "fresh answer"
-        assert cache.get.call_count == 0
-        assert cache.set.call_count == 0
-        assert svc._query_frequency == {}
-        assert r1.route_stage_trace[1] == {
-            "stage": "hot_cache",
-            "hit": False,
-            "bypassed": True,
+        result = asyncio.run(svc.handle(req))
+        cache.get.assert_called_once_with(key)
+        assert result.cached is False
+        assert result.response == "fresh fallback"
+        assert "SECRET-CACHED-TEXT" not in json.dumps(result.route_stage_trace)
+        assert result.route_stage_trace[1] == {
+            "stage": "hot_cache", "hit": False, "bypassed": False,
         }
 
-    def test_case_sensitive_arguments_and_language_stay_distinct(
+    def test_hit_keeps_stored_confidence(self, mock_memory_service, mock_config):
+        trusted = _TrustedCacheContext()
+        cache = MagicMock()
+        svc = ChatService(
+            orchestrator=MagicMock(),
+            memory_service=mock_memory_service,
+            hot_cache=cache,
+            routing_policy_fn=select_route,
+            config=mock_config,
+            cache_context_resolver=trusted,
+        )
+        req = trusted.request("What is varroa?")
+        _, cache.get.return_value = svc.hot_cache_entry(
+            req, "stored", confidence=0.81, origin_source="llm", route_type="llm"
+        )
+        result = asyncio.run(svc.handle(req))
+        assert result.cached is True
+        assert result.response == "stored"
+        assert result.confidence == 0.81
+
+    def test_entry_cannot_be_built_for_untrusted_or_unscoreable_values(
         self, mock_memory_service, mock_config
     ):
-        """Case-sensitive tokens (mA vs MA) and distinct languages must not collide."""
-        cache, store = self._make_backing_cache()
+        trusted = _TrustedCacheContext()
+        svc = ChatService(
+            orchestrator=MagicMock(),
+            memory_service=mock_memory_service,
+            hot_cache=MagicMock(),
+            routing_policy_fn=select_route,
+            config=mock_config,
+            cache_context_resolver=trusted,
+        )
+        good = trusted.request("q")
+        for confidence in (float("nan"), float("inf"), -0.1, 1.01, True, "0.9", None):
+            assert svc.hot_cache_entry(
+                good, "a", confidence=confidence, origin_source="llm", route_type="llm"
+            ) is None
+        assert svc.hot_cache_entry(
+            trusted.request("q", source_revision="rev-9"),
+            "a", confidence=0.9, origin_source="llm", route_type="llm",
+        ) is None
+
+    def test_http_request_without_verified_context_bypasses(
+        self, mock_memory_service, mock_config
+    ):
+        from waggledance.adapters.http.routes.chat import ChatHttpRequest
+
+        svc, trusted, events, store, _ = self._zeta_world(
+            mock_memory_service, mock_config
+        )
+        self._prime(svc, trusted, events)
+        stored = dict(store)
+        dto = ChatHttpRequest(
+            query="Zeta sample", language="en", profile="HOME", user_id="user-1"
+        ).to_dto()
+        for _ in range(3):
+            result = self._handle(svc, dto)
+            assert result.cached is False and result.response == "7"
+        assert events == ["resolve", "source"] * 3
+        assert store == stored
+
+    def test_scope_and_user_twins_never_share_entries(
+        self, mock_memory_service, mock_config
+    ):
+        """A-only access twin: scope B or another user never sees scope A."""
+        trusted = _TrustedCacheContext(
+            profile="FACTORY", authorization_scope="scope:A-only",
+            source_revision="rev-42", user_id="principal-a",
+        )
+        cache, _ = self._make_backing_cache()
         orch = MagicMock()
 
         async def _handle_task(task, route):
+            resp = (
+                "A_ONLY_DATA"
+                if trusted.context["authorization_scope"] == "scope:A-only"
+                and trusted.context["user_id"] == "principal-a"
+                else "RESTRICTED_VIEW"
+            )
             return AgentResult(
-                agent_id="a1",
-                response=f"{task.language}:{task.query}",
-                confidence=0.95,
-                latency_ms=5.0,
-                source="llm",
+                agent_id="a1", response=resp, confidence=0.95,
+                latency_ms=10.0, source="llm",
             )
 
         orch.handle_task = AsyncMock(side_effect=_handle_task)
@@ -1692,49 +1914,27 @@ class TestContextSafeHotCache:
             hot_cache=cache,
             routing_policy_fn=select_route,
             config=mock_config,
+            cache_context_resolver=trusted,
         )
+        query = "Show classified batch status"
+        for _ in range(3):
+            r_a = self._handle(svc, trusted.request(query))
+        trusted.context["authorization_scope"] = "scope:B-only"
+        r_b = self._handle(svc, trusted.request(query))
+        trusted.context["authorization_scope"] = "scope:A-only"
+        trusted.context["user_id"] = "principal-b"
+        r_other_user = self._handle(svc, trusted.request(query))
+        assert r_a.cached is True and r_a.response == "A_ONLY_DATA"
+        assert r_b.cached is False and r_b.response == "RESTRICTED_VIEW"
+        assert r_other_user.cached is False
+        assert r_other_user.response == "RESTRICTED_VIEW"
 
-        async def _run():
-            req_ma = ChatRequest(
-                query="measure 5 mA load",
-                language="en",
-                profile="FACTORY",
-                authorization_scope="scope:lab",
-                source_revision="rev-1",
-            )
-            req_mega = ChatRequest(
-                query="measure 5 MA load",
-                language="en",
-                profile="FACTORY",
-                authorization_scope="scope:lab",
-                source_revision="rev-1",
-            )
-            req_fi = ChatRequest(
-                query="measure 5 mA load",
-                language="fi",
-                profile="FACTORY",
-                authorization_scope="scope:lab",
-                source_revision="rev-1",
-            )
-            for _ in range(3):
-                r_ma = await svc.handle(req_ma)
-            r_mega = await svc.handle(req_mega)
-            r_fi = await svc.handle(req_fi)
-            return r_ma, r_mega, r_fi
-
-        r_ma, r_mega, r_fi = asyncio.run(_run())
-        assert r_ma.cached is True and r_ma.response == "en:measure 5 mA load"
-        assert r_mega.cached is False and r_mega.response == "en:measure 5 MA load"
-        assert r_fi.cached is False and r_fi.response == "fi:measure 5 mA load"
-        assert len(store) == 1
-
-    def test_all_write_sites_use_single_verified_key_and_hide_raw_query(
+    def test_all_write_sites_use_one_verified_key_and_hide_raw_query(
         self, mock_orchestrator, mock_memory_service, mock_config
     ):
-        """Solver, hybrid retrieval, and orchestrator write sites share one v2:<sha256> key."""
-        import re
-
+        """Solver, hybrid retrieval and orchestrator writes share one v3 key form."""
         cache, store = self._make_backing_cache()
+        trusted = _TrustedCacheContext()
         mock_orchestrator.handle_task.return_value = AgentResult(
             agent_id="a1",
             response="llm answer",
@@ -1759,138 +1959,60 @@ class TestContextSafeHotCache:
             routing_policy_fn=select_route,
             config=mock_config,
             hybrid_retrieval=hybrid,
+            cache_context_resolver=trusted,
         )
         svc._hybrid_observer = MagicMock()
         svc._hybrid_observer.record_candidate = AsyncMock()
-
-        async def _run():
-            # 1) Solver write site
-            solver_req = ChatRequest(
-                query="what is 2 + 2?",
-                profile="HOME",
-                authorization_scope="scope:solver",
-                source_revision="rev-s1",
-            )
-            await svc.handle(solver_req)
-            await svc.handle(solver_req)
-            solver_hit = await svc.handle(solver_req)
-
-            # 2) Hybrid authoritative write site
-            hybrid_req = ChatRequest(
-                query="statistics summary SECRET_HYBRID_TOKEN",
-                profile="HOME",
-                authorization_scope="scope:hybrid",
-                source_revision="rev-h1",
-            )
-            await svc.handle(hybrid_req)
-            await svc.handle(hybrid_req)
-            hybrid_hit = await svc.handle(hybrid_req)
-
-            # 3) Orchestrator write site (hybrid disabled on second service)
-            llm_svc = ChatService(
-                orchestrator=mock_orchestrator,
-                memory_service=mock_memory_service,
-                hot_cache=cache,
-                routing_policy_fn=select_route,
-                config=mock_config,
-            )
-            llm_req = ChatRequest(
-                query="explain beekeeping SECRET_LLM_TOKEN",
-                profile="FACTORY",
-                authorization_scope="scope:llm",
-                source_revision="rev-l1",
-            )
-            await llm_svc.handle(llm_req)
-            await llm_svc.handle(llm_req)
-            llm_hit = await llm_svc.handle(llm_req)
-
-            # Direct unverified _try_hybrid_retrieval call must fail closed (no write)
-            writes_before_direct = cache.set.call_count
-            await svc._try_hybrid_retrieval("direct query", "stats", "en", "legacy_key", 0.0, "HOME")
-            writes_after_direct = cache.set.call_count
-
-            return (
-                solver_req,
-                solver_hit,
-                hybrid_req,
-                hybrid_hit,
-                llm_req,
-                llm_hit,
-                writes_before_direct,
-                writes_after_direct,
-            )
-
-        (
-            solver_req,
-            solver_hit,
-            hybrid_req,
-            hybrid_hit,
-            llm_req,
-            llm_hit,
-            writes_before_direct,
-            writes_after_direct,
-        ) = asyncio.run(_run())
-
-        assert solver_hit.cached is True
-        assert hybrid_hit.cached is True
-        assert llm_hit.cached is True
-        assert writes_after_direct == writes_before_direct
-        assert len(store) == 3
-
-        key_pattern = re.compile(r"^v2:[0-9a-f]{64}$")
-        for key in store:
-            assert key_pattern.fullmatch(key), key
-            for secret in (
-                "SECRET_HYBRID_TOKEN",
-                "SECRET_LLM_TOKEN",
-                "scope:solver",
-                "rev-s1",
-                "FACTORY",
-            ):
-                assert secret not in key
-
-        expected_keys = {
-            ChatService._resolve_verified_cache_binding(solver_req, "en").key,
-            ChatService._resolve_verified_cache_binding(hybrid_req, "en").key,
-            ChatService._resolve_verified_cache_binding(llm_req, "en").key,
-        }
-        assert set(store.keys()) == expected_keys
-
-    @pytest.mark.parametrize("bad_value", ["", "   ", 123, {"unexpected": "dict"}])
-    def test_invalid_cached_payload_fails_closed(
-        self, bad_value, mock_orchestrator, mock_memory_service, mock_config
-    ):
-        """Empty or non-string cached payloads must not be served as hot-cache hits."""
-        cache = MagicMock()
-        cache.get.return_value = bad_value
-        mock_orchestrator.handle_task.return_value = AgentResult(
-            agent_id="a1",
-            response="fresh fallback",
-            confidence=0.9,
-            latency_ms=10.0,
-            source="llm",
-        )
-        svc = ChatService(
+        llm_svc = ChatService(
             orchestrator=mock_orchestrator,
             memory_service=mock_memory_service,
             hot_cache=cache,
             routing_policy_fn=select_route,
             config=mock_config,
+            cache_context_resolver=trusted,
         )
 
         async def _run():
-            return await svc.handle(ChatRequest(
-                query="What is varroa?",
-                profile="HOME",
-                authorization_scope="scope:home",
-                source_revision="rev-1",
-            ))
+            hits = {}
+            for name, service, query, revision in (
+                ("solver", svc, "what is 2 + 2?", "rev-s1"),
+                ("hybrid", svc, "statistics summary SECRET_HYBRID_TOKEN", "rev-h1"),
+                ("llm", llm_svc, "explain beekeeping SECRET_LLM_TOKEN", "rev-l1"),
+            ):
+                trusted.context["source_revision"] = revision
+                req = trusted.request(query)
+                await service.handle(req)
+                await service.handle(req)
+                hits[name] = (req, await service.handle(req))
 
-        result = asyncio.run(_run())
-        assert result.cached is False
-        assert result.response == "fresh fallback"
-        assert result.route_stage_trace[1] == {
-            "stage": "hot_cache",
-            "hit": False,
-            "bypassed": False,
+            # A direct call without a request and binding never writes.
+            writes_before = cache.set.call_count
+            await svc._try_hybrid_retrieval(
+                "direct query", "stats", "en", "legacy_key", 0.0, "HOME"
+            )
+            return hits, writes_before, cache.set.call_count
+
+        hits, writes_before, writes_after = asyncio.run(_run())
+        for _, result in hits.values():
+            assert result.cached is True
+        assert hits["solver"][1].confidence == 0.95
+        assert hits["hybrid"][1].confidence == 0.93
+        assert hits["llm"][1].confidence == 0.95
+        assert writes_after == writes_before
+        assert len(store) == 3
+
+        origins = set()
+        for key, value in store.items():
+            assert re.fullmatch(r"v3:[0-9a-f]{64}", key), key
+            entry = json.loads(value)
+            assert entry["key"] == key
+            origins.add((entry["origin_source"], entry["route_type"]))
+            for private in (
+                "SECRET_HYBRID_TOKEN", "SECRET_LLM_TOKEN", "scope:home", "rev-s1", "HOME",
+            ):
+                assert private not in key
+        assert origins == {
+            ("solver", "solver"),
+            ("local_faiss", "hybrid_retrieval"),
+            ("llm", "llm"),
         }

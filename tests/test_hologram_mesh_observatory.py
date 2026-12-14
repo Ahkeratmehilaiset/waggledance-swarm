@@ -341,9 +341,14 @@ class TestCacheAwareTrace:
         mem = MagicMock()
         mem.retrieve_context = MagicMock(return_value=[])
         cache = MagicMock()
-        cache.get.return_value = "cached answer"
         config = MagicMock()
         config.get.return_value = False
+        context = {
+            "profile": "HOME",
+            "authorization_scope": "scope:home",
+            "source_revision": "rev-1",
+            "user_id": "user-1",
+        }
 
         svc = ChatService(
             orchestrator=orch,
@@ -351,13 +356,12 @@ class TestCacheAwareTrace:
             hot_cache=cache,
             routing_policy_fn=None,
             config=config,
+            cache_context_resolver=lambda _req: dict(context),
         )
 
-        req = ChatRequest(
-            query="hello",
-            language="en",
-            authorization_scope="scope:home",
-            source_revision="rev-1",
+        req = ChatRequest(query="hello", language="en", **context)
+        _, cache.get.return_value = svc.hot_cache_entry(
+            req, "cached answer", confidence=0.9, origin_source="llm", route_type="llm"
         )
         result = asyncio.run(svc.handle(req))
         assert result.source == "hotcache"

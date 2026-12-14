@@ -7,11 +7,14 @@ authentication, and error handling.
 All tests run in stub mode (no Ollama, no ChromaDB).
 """
 
+import asyncio
+import contextlib
 import unittest
 
 from starlette.testclient import TestClient
 
 from waggledance.adapters.config.settings_loader import WaggleSettings
+from waggledance.application.dto.chat_dto import ChatRequest
 from waggledance.bootstrap.container import Container
 
 
@@ -96,53 +99,71 @@ class TestChatRouting(_BaseScenario):
 
 
 class TestCacheScenarios(_BaseScenario):
-    """HotCache behaviour — fail-closed unbound HTTP bypass + trusted context caching.
+    """HotCache behaviour: unverified HTTP bypass + trusted-context caching.
 
-    HTTP /api/chat currently carries no server-verified authorization_scope or
-    source_revision, so ChatService fails closed by bypassing HotCache on raw
-    HTTP calls. Positive warm-hit and normalization coverage uses an isolated
-    trusted ChatRequest context directly against the container's ChatService.
+    HTTP /api/chat carries no service-verified cache context and the stub
+    container wires no ``cache_context_resolver``, so every HTTP call bypasses
+    the HotCache. Positive warm-hit coverage installs a synthetic trusted
+    resolver on the shared container's ChatService for one test (restored
+    afterwards) and sends requests whose hints match it exactly.
+
+    Difference from the v2 base: the old key was ``query.strip().lower()``,
+    so padded or case-variant queries shared an entry. Keys now preserve the
+    query text exactly (no case folding, no stripping) and the profile hint
+    must equal the trusted profile, so those variants are separate misses.
     """
 
-    def test_repeated_time_query_auto_cached(self):
-        """Unbound HTTP bypasses cache; isolated trusted context auto-caches on 3rd call."""
-        import asyncio
-        from waggledance.application.dto.chat_dto import ChatRequest
-
-        q = "Paljonko kello on nyt?"
-        # 1. Actual unbound HTTP path must fail closed (bypass hot cache)
-        for _ in range(3):
-            http_resp = self._chat(q)
-            self.assertEqual(http_resp.status_code, 200)
-            self.assertFalse(http_resp.json()["cached"])
-            self.assertEqual(http_resp.json()["source"], "llm")
-
-        # 2. Isolated trusted context warms on calls 1-2 and hits on call 3
+    @contextlib.contextmanager
+    def _trusted_cache(self, revision):
         svc = self.container.chat_service
-        trusted_req = ChatRequest(
-            query=q,
-            profile="HOME",
-            authorization_scope="scope:home",
-            source_revision="rev-1",
-        )
+        context = {
+            "profile": "HOME",
+            "authorization_scope": "scope:home",
+            "source_revision": revision,
+            "user_id": "user-1",
+        }
+        previous = svc._cache_context_resolver
+        svc._cache_context_resolver = lambda _req: dict(context)
+        try:
+            yield svc, context
+        finally:
+            svc._cache_context_resolver = previous
 
-        async def _run_trusted():
-            r1 = await svc.handle(trusted_req)
-            r2 = await svc.handle(trusted_req)
-            r3 = await svc.handle(trusted_req)
-            return r1, r2, r3
+    def _assert_http_bypass(self, query):
+        resp = self._chat(query)
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.json()["cached"])
+        self.assertEqual(resp.json()["source"], "llm")
 
-        r1, r2, r3 = asyncio.run(_run_trusted())
-        self.assertFalse(r1.cached)
-        self.assertFalse(r2.cached)
-        self.assertTrue(r3.cached)
-        self.assertEqual(r3.source, "hotcache")
+    def test_repeated_time_query_auto_cached(self):
+        """Unverified HTTP bypasses cache; a trusted context auto-caches on the 3rd call."""
+        q = "Paljonko kello on nyt?"
+        # 1. The unverified HTTP path never reads or writes the hot cache.
+        for _ in range(3):
+            self._assert_http_bypass(q)
 
-        # 3. Unbound HTTP for the exact same query still bypasses the warmed entry
-        http_after = self._chat(q)
-        self.assertEqual(http_after.status_code, 200)
-        self.assertFalse(http_after.json()["cached"])
-        self.assertEqual(http_after.json()["source"], "llm")
+        # 2. Trusted context warms on calls 1-2 and hits on call 3.
+        with self._trusted_cache("rev-time-1") as (svc, context):
+            trusted_req = ChatRequest(query=q, **context)
+
+            async def _run_trusted():
+                r1 = await svc.handle(trusted_req)
+                r2 = await svc.handle(trusted_req)
+                r3 = await svc.handle(trusted_req)
+                return r1, r2, r3
+
+            r1, r2, r3 = asyncio.run(_run_trusted())
+            self.assertFalse(r1.cached)
+            self.assertFalse(r2.cached)
+            self.assertTrue(r3.cached)
+            self.assertEqual(r3.source, "hotcache")
+            # A hit keeps the original confidence (never upgraded to 1.0).
+            self.assertEqual(r3.confidence, r2.confidence)
+            self.assertLess(r3.confidence, 1.0)
+
+            # 3. HTTP for the same query still bypasses the warmed entry,
+            # even while a resolver is installed (its request has no hints).
+            self._assert_http_bypass(q)
 
     def test_different_queries_no_cache(self):
         """Two distinct queries → neither is cached."""
@@ -151,55 +172,37 @@ class TestCacheScenarios(_BaseScenario):
         self.assertFalse(r1.json()["cached"])
         self.assertFalse(r2.json()["cached"])
 
-    def test_cache_key_normalization_and_case_sensitivity(self):
-        """Trusted keys normalize whitespace/profile case, preserve query case, and isolate unbound HTTP."""
-        import asyncio
-        from waggledance.application.dto.chat_dto import ChatRequest
-
-        svc = self.container.chat_service
+    def test_cache_key_preserves_case_padding_and_profile(self):
+        """Exact trusted key: padded, upper-case and profile-case variants miss."""
         q_lower = "what is the time right now?"
-        q_padded = "  what is the time right now?  "
-        q_mixed = "What Is The Time Right Now?"
+        with self._trusted_cache("rev-norm-1") as (svc, context):
 
-        async def _run():
-            req_base = ChatRequest(
-                query=q_lower,
-                profile="HOME",
-                authorization_scope="scope:home",
-                source_revision="rev-norm-1",
-            )
-            await svc.handle(req_base)  # freq=1
-            await svc.handle(req_base)  # freq=2 → cached
+            async def _run():
+                req_base = ChatRequest(query=q_lower, **context)
+                await svc.handle(req_base)  # freq=1
+                await svc.handle(req_base)  # freq=2 → cached
+                hit = await svc.handle(req_base)
 
-            # Normalized whitespace + profile casing hits the same verified entry
-            req_norm = ChatRequest(
-                query=q_padded,
-                profile="home",
-                authorization_scope="scope:home",
-                source_revision="rev-norm-1",
-            )
-            hit_norm = await svc.handle(req_norm)
+                padded_upper = await svc.handle(ChatRequest(
+                    query="  WHAT IS THE TIME RIGHT NOW?  ", **context
+                ))
+                mixed = await svc.handle(ChatRequest(
+                    query="What Is The Time Right Now?", **context
+                ))
+                profile_case = await svc.handle(ChatRequest(
+                    query=q_lower, **{**context, "profile": "home"}
+                ))
+                return hit, padded_upper, mixed, profile_case
 
-            # Query casing is preserved (e.g. mA vs MA) → distinct key, no cross-hit
-            req_mixed = ChatRequest(
-                query=q_mixed,
-                profile="HOME",
-                authorization_scope="scope:home",
-                source_revision="rev-norm-1",
-            )
-            miss_mixed = await svc.handle(req_mixed)
-            return hit_norm, miss_mixed
+            hit, padded_upper, mixed, profile_case = asyncio.run(_run())
+            self.assertTrue(hit.cached)
+            self.assertEqual(hit.source, "hotcache")
+            self.assertFalse(padded_upper.cached)
+            self.assertFalse(mixed.cached)
+            self.assertFalse(profile_case.cached)
 
-        hit_norm, miss_mixed = asyncio.run(_run())
-        self.assertTrue(hit_norm.cached)
-        self.assertEqual(hit_norm.source, "hotcache")
-        self.assertFalse(miss_mixed.cached)
-
-        # Unbound HTTP still bypasses even after trusted cache warm
-        resp_http = self._chat(q_lower)
-        self.assertEqual(resp_http.status_code, 200)
-        self.assertFalse(resp_http.json()["cached"])
-        self.assertEqual(resp_http.json()["source"], "llm")
+            # Unverified HTTP still bypasses after the trusted warm-up.
+            self._assert_http_bypass(q_lower)
 
 
 # ── 3. Memory Round-trip ─────────────────────────────────────────

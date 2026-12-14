@@ -16,6 +16,8 @@ units of the autonomy runtime:
 
 from __future__ import annotations
 
+import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -167,6 +169,109 @@ class Goal:
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
         }
+
+    @classmethod
+    def from_stored_dict(cls, d: Optional[Dict[str, Any]]) -> Optional["Goal"]:
+        """Rebuild a Goal from ``to_dict`` output; ``None`` for no goal.
+
+        Unknown enum values fall back to the defaults (with a warning that
+        names the field and the stored type, never the value) and
+        unparsable timestamps to "now", so an old or partial record still
+        loads. The commitment flags fail closed: only a stored JSON ``true``
+        restores ``carry_forward`` or ``promise_to_user``; ``"false"``,
+        ``1`` or any other value restores ``False``.
+
+        Text fields are kept only when stored as strings; any other value
+        (number, boolean, object, array) restores the field default with a
+        warning that names the field and the type, never the value. Downstream
+        readers such as procedural memory slice ``description``, so a
+        non-text value must not survive the reload. ``priority`` keeps only
+        an integer and ``motive_valence`` only a finite number.
+        """
+        if not isinstance(d, dict):
+            return None
+        log = logging.getLogger("waggledance.domain.autonomy")
+
+        def _enum(name, enum_cls, default):
+            value = d.get(name)
+            try:
+                return enum_cls(value)
+            except (ValueError, TypeError):
+                # name the field and the stored type, never the stored value
+                log.warning(
+                    "Goal.from_stored_dict: unknown %s in %s (stored %s), using %s",
+                    enum_cls.__name__, name, type(value).__name__, default.value,
+                )
+                return default
+
+        def _invalid(name, value) -> None:
+            log.warning(
+                "Goal.from_stored_dict: %s is %s, not the stored type; "
+                "using the default", name, type(value).__name__,
+            )
+
+        def _text(name) -> str:
+            value = d.get(name)
+            if value is None or isinstance(value, str):
+                return value or ""
+            _invalid(name, value)
+            return ""
+
+        def _optional_text(name) -> Optional[str]:
+            value = d.get(name)
+            if value is None or isinstance(value, str):
+                return value
+            _invalid(name, value)
+            return None
+
+        def _priority() -> int:
+            value = d.get("priority", 50)
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+            _invalid("priority", value)
+            return 50
+
+        def _valence() -> float:
+            value = d.get("motive_valence", 0.0)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                try:
+                    # A JSON integer beyond the float range (10**309)
+                    # overflows here; treat it like any non-finite value.
+                    number = float(value)
+                except OverflowError:
+                    number = math.inf
+                if math.isfinite(number):
+                    return number
+            _invalid("motive_valence", value)
+            return 0.0
+
+        def _time(value) -> Optional[datetime]:
+            if isinstance(value, str) and value:
+                try:
+                    return datetime.fromisoformat(value)
+                except ValueError:
+                    return None
+            return None
+
+        goal = cls(
+            goal_id=_text("goal_id") or _uuid(),
+            type=_enum("type", GoalType, GoalType.OBSERVE),
+            description=_text("description"),
+            priority=_priority(),
+            status=_enum("status", GoalStatus, GoalStatus.PROPOSED),
+            source=_text("source"),
+            profile=_text("profile"),
+            parent_goal_id=_optional_text("parent_goal_id"),
+            carry_forward=d.get("carry_forward") is True,
+            promise_to_user=d.get("promise_to_user") is True,
+            blocked_reason=_text("blocked_reason"),
+            resume_after=_time(d.get("resume_after")),
+            active_motive_id=_text("active_motive_id"),
+            motive_valence=_valence(),
+        )
+        goal.created_at = _time(d.get("created_at")) or goal.created_at
+        goal.updated_at = _time(d.get("updated_at")) or goal.updated_at
+        return goal
 
 
 @dataclass(slots=True)
@@ -425,19 +530,29 @@ class CaseTrajectory:
 
         Gold: solver + verifier confirmed, residual reduction > 50%
         Silver: capability chain OK, partial verification
-        Bronze: LLM-only or unverified
+        Bronze: LLM-only or unverified, or a verifier rejection
         Quarantine: conflicting signals or hallucination flag
+
+        A ``passed`` value that is present and not exactly ``True`` is an
+        explicit rejection: a rejected solver attempt is not partial
+        verification, so it grades BRONZE, never SILVER. Quarantine still
+        takes precedence over every other grade.
         """
         has_solver = any(
             c.category in (CapabilityCategory.SOLVE, CapabilityCategory.DETECT)
             for c in self.selected_capabilities
         )
-        verifier_pass = self.verifier_result.get("passed", False)
+        verifier_pass = self.verifier_result.get("passed") is True
+        verifier_rejected = (
+            "passed" in self.verifier_result and not verifier_pass
+        )
         has_conflict = self.verifier_result.get("conflict", False)
         has_hallucination = self.verifier_result.get("hallucination", False)
 
         if has_conflict or has_hallucination:
             self.quality_grade = QualityGrade.QUARANTINE
+        elif verifier_rejected:
+            self.quality_grade = QualityGrade.BRONZE
         elif has_solver and verifier_pass:
             self.quality_grade = QualityGrade.GOLD
         elif has_solver or verifier_pass:
@@ -507,6 +622,7 @@ class CaseTrajectory:
 
         return cls(
             trajectory_id=d.get("trajectory_id", _uuid()),
+            goal=Goal.from_stored_dict(d.get("goal")),
             quality_grade=grade,
             selected_capabilities=caps,
             verifier_result=d.get("verifier_result") or {},

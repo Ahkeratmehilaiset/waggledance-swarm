@@ -74,8 +74,10 @@ def _case(
 
 
 def _gold(chain: Optional[List[str]] = None, **kwargs) -> CaseTrajectory:
+    """A solver GOLD as the runtime stores it today: independently confirmed."""
     return _case(QualityGrade.GOLD, chain=chain,
-                 verifier_result={"passed": True, "confidence": 0.9}, **kwargs)
+                 verifier_result={"passed": True, "confidence": 0.9,
+                                  "independent_check": "confirmed"}, **kwargs)
 
 
 def _unchecked_silver() -> CaseTrajectory:
@@ -261,10 +263,87 @@ def test_solver_result_without_independent_check_is_not_verified(
     assert field_checks_only.quality_grade is grade
 
 
-def test_independent_check_status_matches_the_runtime_constant():
+def test_independent_check_statuses_match_the_runtime_constants():
     from waggledance.core.autonomy.runtime import NO_INDEPENDENT_CHECK
+    from waggledance.core.reasoning.independent_check import CONFIRMED
 
     assert trainer_module.INDEPENDENT_CHECK_UNAVAILABLE == NO_INDEPENDENT_CHECK
+    assert trainer_module.INDEPENDENT_CHECK_CONFIRMED == CONFIRMED
+
+
+@pytest.mark.parametrize("model_id", SPECIALIST_MODELS)
+@pytest.mark.parametrize("grade", [QualityGrade.GOLD, QualityGrade.SILVER])
+def test_legacy_solver_pass_without_independent_check_is_set_aside(
+        trainer, model_id, grade):
+    """A row stored before the status existed: top grade, solve.symbolic,
+    ``passed`` True and no ``independent_check``. Field-only passes were
+    recorded exactly like this, so the row is not a verified positive."""
+    legacy = _case(grade, chain=["solve.symbolic"],
+                   verifier_result={"passed": True})
+    cases = [_gold(["solve.math"]), _gold(["solve.symbolic"]), legacy]
+
+    assert trainer_module.admission_reason(model_id, legacy) ==         "legacy_unchecked_solver"
+
+    result = trainer.train_from_cases(model_id, cases)
+
+    assert result.status == "skipped"
+    assert result.excluded_samples == 1  # counted, not silently dropped
+    assert result.exclusion_reasons == {"legacy_unchecked_solver": 1}
+    assert legacy.quality_grade is grade
+
+
+@pytest.mark.parametrize("status", ["", "unknown", "mismatch", None, True])
+def test_only_the_confirmed_status_verifies_a_solver_positive(status):
+    case = _case(QualityGrade.GOLD, verifier_result={
+        "passed": True, "independent_check": status})
+
+    assert trainer_module.admission_reason("route_classifier", case) ==         "legacy_unchecked_solver"
+
+
+def test_fresh_confirmed_solve_math_case_is_admitted():
+    case = _case(QualityGrade.GOLD, chain=["solve.math"], verifier_result={
+        "passed": True, "independent_check": "confirmed"})
+
+    for model_id in SPECIALIST_MODELS:
+        assert trainer_module.admission_reason(model_id, case) is None
+
+
+def test_mission_case_with_every_step_confirmed_is_admitted():
+    case = _case(QualityGrade.GOLD, chain=["solve.math", "solve.symbolic"],
+                 verifier_result={"passed": True, "mission_steps": [
+                     {"capability_id": "solve.math", "status": "passed",
+                      "independent_check": "confirmed"},
+                     {"capability_id": "solve.symbolic", "status": "passed",
+                      "independent_check": "confirmed"},
+                 ]})
+
+    assert trainer_module.admission_reason("capability_selector", case) is None
+
+
+@pytest.mark.parametrize("steps", [
+    [],
+    # passed, but no record of an independent check on the step
+    [{"capability_id": "solve.math", "status": "passed"}],
+    [{"capability_id": "solve.math", "status": "passed",
+      "independent_check": "confirmed"},
+     {"capability_id": "solve.symbolic", "status": "passed"}],
+    [{"capability_id": "solve.math", "status": "passed",
+      "independent_check": "not_available"}],
+    [{"capability_id": "solve.math", "status": "passed",
+      "independent_check": "confirmed"},
+     {"capability_id": "solve.symbolic", "status": "unverified",
+      "independent_check": "confirmed"}],
+    [{"capability_id": "solve.math", "status": "rejected",
+      "independent_check": "confirmed"}],
+    [{"capability_id": "solve.math"}],
+    ["passed"],
+    "passed",
+])
+def test_mission_case_with_any_step_not_confirmed_is_set_aside(steps):
+    case = _case(QualityGrade.GOLD, verifier_result={
+        "passed": True, "mission_steps": steps})
+
+    assert trainer_module.admission_reason("capability_selector", case) ==         "legacy_unchecked_solver"
 
 
 @pytest.mark.parametrize("model_id", SELECTION_TARGET_MODELS)

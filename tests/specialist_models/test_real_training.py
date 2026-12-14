@@ -30,9 +30,11 @@ def _make_case(goal_type: GoalType, capability_id: str,
         ],
         # GOLD and SILVER are verified positives; trainer admission sets
         # aside a positive grade next to a rejected verdict.
+        # A solver positive is training data only when independently confirmed.
         verifier_result={
             "passed": grade in (QualityGrade.GOLD, QualityGrade.SILVER),
             "confidence": 0.8,
+            "independent_check": "confirmed",
         },
         world_snapshot_before=WorldSnapshot(residuals={"entity.metric": 0.5}),
         profile=profile,

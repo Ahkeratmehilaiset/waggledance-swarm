@@ -18,7 +18,9 @@ def _make_case(goal_type, cap_id, grade=QualityGrade.GOLD, profile="TEST"):
         selected_capabilities=[
             CapabilityContract(capability_id=cap_id, category=CapabilityCategory.SOLVE),
         ],
-        verifier_result={"passed": True, "confidence": 0.8},
+        # A solver positive is training data only when independently confirmed.
+        verifier_result={"passed": True, "confidence": 0.8,
+                         "independent_check": "confirmed"},
         world_snapshot_before=WorldSnapshot(residuals={"m": 0.5}),
         profile=profile,
     )

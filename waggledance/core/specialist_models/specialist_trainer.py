@@ -77,16 +77,30 @@ REASON_REJECTED_POSITIVE = "positive_grade_with_rejected_verdict"
 REASON_UNCHECKED_GOLD = "unchecked_gold"
 REASON_UNCHECKED_SILVER = "unchecked_silver"
 REASON_NO_INDEPENDENT_CHECK = "independent_check_unavailable"
+REASON_LEGACY_UNCHECKED_SOLVER = "legacy_unchecked_solver"
 REASON_NOT_POSITIVE = "not_a_positive_outcome"
 REASON_INCOMPLETE_CHAIN = "incomplete_capability_chain"
 
 _POSITIVE_GRADES = (QualityGrade.GOLD, QualityGrade.SILVER)
 _SOLVER_CATEGORIES = (CapabilityCategory.SOLVE, CapabilityCategory.DETECT)
 
-# Status the runtime stores on a saved case when a solver result passed the
-# field checks only (``runtime.NO_INDEPENDENT_CHECK``; a test pins the two
-# together). Such a result is not verified.
+# Independent check statuses the runtime stores on a saved case. A test pins
+# them to ``runtime.NO_INDEPENDENT_CHECK`` and ``independent_check.CONFIRMED``.
+# ``not_available``: the solver result passed the field checks only.
 INDEPENDENT_CHECK_UNAVAILABLE = "not_available"
+INDEPENDENT_CHECK_CONFIRMED = "confirmed"
+
+
+def _mission_steps_all_confirmed(verdict: Dict[str, Any]) -> bool:
+    """True when the case carries mission step evidence and every step both
+    passed and records its own ``independent_check`` as ``confirmed``. A
+    step without that record is not taken on trust."""
+    steps = verdict.get("mission_steps")
+    return (isinstance(steps, list) and len(steps) > 0
+            and all(isinstance(s, dict)
+                    and s.get("status") == "passed"
+                    and s.get("independent_check") == INDEPENDENT_CHECK_CONFIRMED
+                    for s in steps))
 
 
 def _is_capability_id(value: Any) -> bool:
@@ -111,10 +125,14 @@ def admission_reason(model_id: str, case: Any) -> Optional[str]:
         and not the literal ``True`` contradicts itself;
       * GOLD or SILVER without the literal ``True`` verdict is unchecked,
         with or without a solver capability in the chain;
-      * GOLD or SILVER from a solver capability whose stored
-        ``independent_check`` is ``not_available`` passed field checks
-        only and is not verified. A case without that key (stored before
-        the status existed) is judged by its verdict alone.
+      * GOLD or SILVER from a solver capability is verified only when its
+        stored ``independent_check`` is exactly ``confirmed``, or it
+        carries mission steps that each passed and each record
+        ``confirmed``. ``not_available`` means field checks only. Anything
+        else (key missing, null, unknown text: a row stored before the
+        status existed, when a field-only pass was recorded as ``passed``)
+        is the weaker evidence and is set aside as
+        ``legacy_unchecked_solver``: counted, never silently dropped.
 
     For models whose target is the selected capability, additionally:
       * the grade must be GOLD or SILVER;
@@ -138,9 +156,13 @@ def admission_reason(model_id: str, case: Any) -> Optional[str]:
         return REASON_UNCHECKED_GOLD
     if grade is QualityGrade.SILVER and not passed:
         return REASON_UNCHECKED_SILVER
-    if (grade in _POSITIVE_GRADES and has_solver
-            and verdict.get("independent_check") == INDEPENDENT_CHECK_UNAVAILABLE):
-        return REASON_NO_INDEPENDENT_CHECK
+    if grade in _POSITIVE_GRADES and has_solver:
+        status = verdict.get("independent_check")
+        if status == INDEPENDENT_CHECK_UNAVAILABLE:
+            return REASON_NO_INDEPENDENT_CHECK
+        if (status != INDEPENDENT_CHECK_CONFIRMED
+                and not _mission_steps_all_confirmed(verdict)):
+            return REASON_LEGACY_UNCHECKED_SOLVER
 
     if model_id in SELECTION_TARGET_MODELS:
         if grade not in _POSITIVE_GRADES:

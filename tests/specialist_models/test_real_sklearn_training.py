@@ -43,7 +43,11 @@ def _make_case(
                 category=CapabilityCategory.SOLVE,
             ),
         ],
-        verifier_result={"passed": verifier_passed, "confidence": 0.8},
+        # A solver positive is training data only when independently confirmed.
+        verifier_result={
+            "passed": verifier_passed, "confidence": 0.8,
+            **({"independent_check": "confirmed"} if verifier_passed else {}),
+        },
         world_snapshot_before=WorldSnapshot(
             residuals=residuals or {"entity.metric": 0.5},
         ),

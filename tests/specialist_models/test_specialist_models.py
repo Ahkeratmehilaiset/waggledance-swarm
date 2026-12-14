@@ -31,7 +31,9 @@ def _gold_case(idx: int = 0) -> CaseTrajectory:
                 category=CapabilityCategory.SOLVE,
             ),
         ],
-        verifier_result={"passed": True},
+        # Independently confirmed: trainer admission sets aside a solver positive without it.
+        verifier_result={"passed": True,
+                         "independent_check": "confirmed"},
         quality_grade=QualityGrade.GOLD,
     )
 

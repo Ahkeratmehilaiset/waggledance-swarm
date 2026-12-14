@@ -17,7 +17,9 @@ def _make_case(max_residual, grade=QualityGrade.GOLD):
         selected_capabilities=[
             CapabilityContract(capability_id="detect.health", category=CapabilityCategory.DETECT),
         ],
-        verifier_result={"passed": True, "confidence": 0.8},
+        # Independently confirmed: trainer admission sets aside a solver positive without it.
+        verifier_result={"passed": True, "confidence": 0.8,
+                         "independent_check": "confirmed"},
         world_snapshot_before=WorldSnapshot(residuals=residuals),
         profile="TEST",
     )

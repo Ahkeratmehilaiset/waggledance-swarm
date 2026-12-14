@@ -16,20 +16,9 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
+from ._verifier_pass import stored_pass
+
 logger = logging.getLogger(__name__)
-
-
-def _literal_true_flag(value: object) -> int:
-    """Return ``1`` only for the literal ``True``; every other value is ``0``.
-
-    The indexed pass column feeds the pass/fail query, pass-rate and stats
-    surfaces, so it must not be derived from Python truthiness: a verifier
-    payload carrying ``"false"``, ``1`` or a non-empty container would
-    otherwise be indexed as a pass. Identity comparison also guarantees that
-    no ``__bool__`` is ever invoked on the stored value. Mirrors the
-    literal-True rule of ``CaseTrajectory.grade()``.
-    """
-    return 1 if value is True else 0
 
 
 class SQLiteCaseStore:
@@ -46,6 +35,9 @@ class SQLiteCaseStore:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.create_function(
+            "case_pass", 1, lambda data: stored_pass(data, case=True), deterministic=True
+        )
         self._create_tables()
 
     def _create_tables(self) -> None:
@@ -109,7 +101,7 @@ class SQLiteCaseStore:
         # Extract verifier info
         vr = case_dict.get("verifier_result") or {}
         # Fail closed: only the literal True is indexed as a verifier pass.
-        v_passed = _literal_true_flag(vr.get("passed"))
+        v_passed = int(vr.get("passed") is True)
         v_conf = vr.get("confidence", 0.0)
 
         # Snapshot IDs
@@ -158,7 +150,7 @@ class SQLiteCaseStore:
         Returns summary dicts (without full data payload) for efficiency.
         """
         query = ("SELECT trajectory_id, intent, goal_type, quality_grade, "
-                 "profile, capability_chain, verifier_passed, "
+                 "profile, capability_chain, case_pass(data), "
                  "verifier_confidence, elapsed_ms, created_at "
                  "FROM case_trajectories WHERE 1=1")
         params: list = []

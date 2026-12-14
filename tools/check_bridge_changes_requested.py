@@ -61,13 +61,21 @@ from tools.bridge_event_taxonomy import (  # noqa: E402
     BLOCK_BY_TYPE as _TAXONOMY_BLOCK_BY_TYPE,
     RCO_GATED_TYPES as _TAXONOMY_RCO_GATED_TYPES,
 )
+from tools.bridge_accepted_queue_preflight import (  # noqa: E402
+    check_accepted_queue_complete,
+)
 
 # Recognized RCO set per CLAUDE.md Rule 9a / the bridge-consensus contract. Defined
 # locally (NOT imported) because ``tools.check_rco_pass_present`` imports THIS module
 # -> importing it back would be a circular import. The canonical source is
 # ``check_rco_pass_present.DEFAULT_RCO_AGENTS``; a drift-guard test asserts the two
 # stay equal (test-time import, no cycle).
-_RECOGNIZED_RCOS = frozenset({"claude-rco-1", "claude-rco-2"})
+_RECOGNIZED_RCOS = frozenset({"claude-rco-1", "claude-rco-2", "claude-rco-3"})
+
+from tools.bridge_rco_enrollment import (  # noqa: E402
+    load_rco_enrollment_context,
+    rco_event_enrollment_matches,
+)
 INFORMATIONAL_FINDING_STATUSES = frozenset(
     {"info", "informational", "fyi", "note", "advisory"}
 )
@@ -87,6 +95,7 @@ BLOCKING_EVENT_TYPES = frozenset(
     {"decision", "rco_review", "finding", "blocked", "test"}
 )
 CLEAR_EVENT_TYPES = frozenset({"decision", "rco_review", "finding", "done", "test"})
+RCO_RETRACTION_EVENT_TYPES = frozenset({"decision", "rco_review"})
 BLOCKING_CLEAR_TOKENS = frozenset({"clear", "cleared"})
 BLOCKING_RESOLUTION_TOKENS = frozenset(
     {"clear", "cleared", "resolved", "retracted", "withdrawn"}
@@ -195,11 +204,13 @@ APPROVAL_STATUSES = frozenset(
         # pass/block ONLY; the merge PATH is set by charter (allowlist =
         # autonomous-ok; denylist/off-allowlist = operator-sign), never by an RCO
         # status variant. RCOs post plain rco_pass and convey operator-merge in
-        # the message. Dropping it here is the retirement signal; behaviour stays
-        # safe either way -- _is_approval_status's generic {rco,pass} token
-        # fallback still treats a stray variant as a block-clearing approval, and
-        # check_rco_pass_present intentionally does NOT recognize it as a
-        # qualifying pass, so a stray variant fails toward STUCK, never open.
+        # the message. Dropping it here is the retirement signal. A stray variant
+        # never opens a merge: as a recognized RCO's decision/rco_review it is
+        # that RCO's block (_is_rco_decision_block_status, Cause-B); from any
+        # other peer, _is_approval_status's generic {rco,pass} token fallback
+        # still reads it as a block-clearing approval; and check_rco_pass_present
+        # intentionally does NOT recognize it as a qualifying pass, so the RCO
+        # slot fails toward STUCK, never open.
         "build_consensus_pass",
         "approved",
         "approved_ci_green",
@@ -207,6 +218,79 @@ APPROVAL_STATUSES = frozenset(
     }
 )
 DONE_APPROVAL_STATUSES = frozenset({"approved_ci_green"})
+# Cause-B C1/C2 (operator directive 2026-10-04). Approval detection falls back
+# to tokens ({rco, pass} / approved / acknowledged), so a negated or withheld
+# pass such as ``rco_pass_withheld``, ``not_approved`` or
+# ``rco_pass_retracted_ci_failure_confirmed`` read as an APPROVAL and replaced a
+# recognized RCO's own standing veto (C1). A recognized RCO's later decision
+# that holds or vetoes (``hold``, ``veto_maintained_*``, ``do_not_merge``) has
+# no block word and was ignored, so its earlier pass stood (C2).
+#
+# A recognized RCO's decision/rco_review is therefore read by an exact
+# allowlist (``_is_rco_decision_block_status``): an exact approval or an exact
+# clear keeps its meaning, an exact tooling record status stays a no-op, and
+# anything else is that RCO's block. A token rule
+# was tried first and rejected because word bags cannot see negation scope:
+# ``veto_not_retracted`` read as resolved and ``rco_pass_not_withheld`` as
+# withheld (Grok advisory review, 2026-10-04). For other peers, a non-exact
+# approval that carries a negation or withholding token is no longer an
+# approval. Fail closed: an unclear RCO status costs a hold that an exact
+# ``rco_pass`` clears; it never opens a merge.
+APPROVAL_DISQUALIFYING_TOKENS = frozenset(
+    {
+        "arent",
+        "cannot",
+        "cant",
+        "declined",
+        "denied",
+        "disapproved",
+        "dont",
+        "fail",
+        "failed",
+        "failing",
+        "fails",
+        "held",
+        "hold",
+        "holding",
+        "holds",
+        "invalid",
+        "invalidated",
+        "isnt",
+        "never",
+        "no",
+        "non",
+        "not",
+        "refused",
+        "rejected",
+        "rescinded",
+        "retracted",
+        "revoked",
+        "superseded",
+        "unapproved",
+        "veto",
+        "vetoed",
+        "vetoes",
+        "vetoing",
+        "withdrawn",
+        "withheld",
+        "withhold",
+        "withholding",
+        "withholds",
+        "without",
+        "wont",
+    }
+)
+# Exact record statuses that bridge tooling posts as ``decision`` events after
+# a merge or an operator action (merge receipt, post-merge RCO close). They are
+# not review verdicts, so they neither block nor clear (unchanged behaviour).
+RCO_NEUTRAL_RECORD_STATUSES = frozenset(
+    {
+        "autonomous_merge_receipt",
+        "merged_operator_authorized",
+        "operator_authorized",
+        "rco_closed_postmerge",
+    }
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -271,6 +355,40 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     bridge_root = resolve_bridge_root(args.bridge_root)
     events_path = bridge_root / "shared" / "events.jsonl"
+    queue_preflight = check_accepted_queue_complete(
+        bridge_root=bridge_root,
+        events_path=events_path,
+    )
+    if not (
+        queue_preflight.get("ok") is True
+        and queue_preflight.get("complete") is True
+    ):
+        valid_but_incomplete = queue_preflight.get("ok") is True
+        result = {
+            "ok": valid_but_incomplete,
+            "clear_to_merge": False,
+            "decision": (
+                "accepted_queue_incomplete"
+                if valid_but_incomplete
+                else "accepted_queue_preflight_failed"
+            ),
+            "error": "; ".join(
+                str(error) for error in queue_preflight.get("errors", [])
+            ),
+            "latest_blocking_event": None,
+            "accepted_queue_preflight": queue_preflight,
+        }
+        if args.json:
+            print(json.dumps(result, sort_keys=True))
+        else:
+            print(
+                "BLOCKED: accepted bridge queue is not fully visible in "
+                "canonical history",
+                file=sys.stderr,
+            )
+            for error in queue_preflight.get("errors", []):
+                print(str(error), file=sys.stderr)
+        return 3 if valid_but_incomplete else 2
     if not events_path.exists():
         result = {
             "ok": False,
@@ -303,6 +421,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         author_agent=args.author_agent,
         pr_number=args.pr_number,
     )
+    result["accepted_queue_preflight"] = queue_preflight
     if args.json:
         print(json.dumps(result, sort_keys=True))
     else:
@@ -380,6 +499,7 @@ def check_bridge_clear_to_merge(
             "error": str(exc),
         }
     peer_signals: dict[str, tuple[int, str, Mapping[str, Any]]] = {}
+    enrollment_context = load_rco_enrollment_context()
     ignored_identity_mismatch_events: list[dict[str, Any]] = []
     unverified_rco_block_events: list[dict[str, Any]] = []
     ignored_author_events: list[dict[str, Any]] = []
@@ -430,7 +550,10 @@ def check_bridge_clear_to_merge(
                         and not _is_informational_finding_status(status)
                     )
                 )
-            ) or _is_blocking_status(status, event_type=event_type)
+            ) or _is_blocking_status(status, event_type=event_type) or (
+                event_type in RCO_RETRACTION_EVENT_TYPES
+                and _is_rco_decision_block_status(status)
+            )
             if agent in recognized_rco_agent_set and block_shaped:
                 summary = _summarize_event(event)
                 if summary is not None:
@@ -450,26 +573,14 @@ def check_bridge_clear_to_merge(
         # bridge conversation often includes diagnostic status strings with
         # "block"/"clear" words and must not become a phantom merge stop.
         # Approvals stay type-restricted.
-        if _is_clear_status(status):
-            if event_type in CLEAR_EVENT_TYPES:
-                if author_event:
-                    peer_signals[agent] = (index, "clear", event)
-                    continue
-                existing = peer_signals.get(agent)
-                if existing is None or existing[1] != "approval":
-                    peer_signals[agent] = (index, "clear", event)
-            continue
-        # Cause-B fix (#1387 latch-bypass): a recognized-RCO ``finding`` (and any
-        # ``blocked``-type event) is a veto BY TYPE -- it latches regardless of its
-        # free-text status. The #1387 vector was a recognized-RCO finding whose
-        # status carried a "content_pass" token (no block-vocab), so the
-        # status-string classifier below silently failed open and the PR
-        # auto-merged past a live RCO veto. Authority here is the event TYPE +
-        # RCO identity per the single-source P2/D5 taxonomy
-        # (``BLOCK_BY_TYPE`` / ``RCO_GATED_TYPES``), never the status string. An
-        # explicit clear/retraction status is handled above (so an RCO can still
-        # retract via a clear); the standing veto is otherwise cleared only by a
-        # later ``decision`` rco_pass from the SAME RCO (latest-signal-wins below).
+        #
+        # Cause-B ordering invariant: classify authoritative veto TYPES before
+        # interpreting any free-text clear/retraction vocabulary. Otherwise a
+        # mistokened recognized-RCO finding such as
+        # ``status=changes_requested_retracted`` clears itself before the
+        # type-based latch below can see it. A recognized RCO retracts via a
+        # later verified ``decision``/``rco_review`` signal, never by changing
+        # the status text on the veto-typed finding itself.
         if event_type in _TAXONOMY_BLOCK_BY_TYPE and (
             event_type not in _TAXONOMY_RCO_GATED_TYPES
             or agent in _RECOGNIZED_RCOS
@@ -480,8 +591,54 @@ def check_bridge_clear_to_merge(
         ):
             peer_signals[agent] = (index, "block", event)
             continue
+        # Enrollment gates positive authority only. Never drop a veto because
+        # the new role has not yet been provisioned, or let an unenrolled pass
+        # or clear erase the same identity's existing block.
+        if (
+            agent == "claude-rco-3"
+            and (_is_clear_status(status) or _is_approval_status(status))
+            and not rco_event_enrollment_matches(event, context=enrollment_context)
+        ):
+            continue
+        if _is_clear_status(status):
+            # ``recognized_rco_agent_set`` is the union of the canonical
+            # ``_RECOGNIZED_RCOS`` and any caller-provided extensions (built
+            # above); an empty or partial extension can never remove a
+            # canonical RCO from this retraction restriction.
+            clear_event_types = (
+                RCO_RETRACTION_EVENT_TYPES
+                if agent in recognized_rco_agent_set
+                else CLEAR_EVENT_TYPES
+            )
+            if event_type in clear_event_types:
+                if author_event:
+                    peer_signals[agent] = (index, "clear", event)
+                    continue
+                existing = peer_signals.get(agent)
+                if existing is None or existing[1] != "approval":
+                    peer_signals[agent] = (index, "clear", event)
+            continue
         if _is_blocking_status(status, event_type=event_type):
             peer_signals[agent] = (index, "block", event)
+            continue
+        # Cause-B C1/C2: a recognized RCO's decision/review that is not an exact
+        # approval or clear is that RCO's block. It must neither read as an
+        # approval that replaces its own veto nor be ignored after its pass.
+        if (
+            agent in recognized_rco_agent_set
+            and event_type in RCO_RETRACTION_EVENT_TYPES
+            and _is_rco_decision_block_status(status)
+        ):
+            peer_signals[agent] = (index, "block", event)
+            continue
+        # A recognized RCO's standing veto can be retracted only by a later
+        # verified decision/review event. Operational ``done``/``test`` events
+        # may still carry block-shaped statuses (handled above), but must never
+        # overwrite an RCO block with clear/approval vocabulary.
+        if (
+            agent in recognized_rco_agent_set
+            and event_type not in RCO_RETRACTION_EVENT_TYPES
+        ):
             continue
         if event_type == "done" and status not in DONE_APPROVAL_STATUSES:
             continue
@@ -702,11 +859,37 @@ def _is_approval_status(status: str) -> bool:
     if status in APPROVAL_STATUSES:
         return True
     tokens = _status_tokens(status)
+    if tokens & APPROVAL_DISQUALIFYING_TOKENS:
+        return False
     return (
         {"rco", "pass"}.issubset(tokens)
         or "approved" in tokens
         or "acknowledged" in tokens
     )
+
+
+def _is_rco_decision_block_status(status: str) -> bool:
+    """Exact allowlist for a recognized RCO's decision/rco_review status.
+
+    Only an exact approval status and an exact clear/retraction status keep
+    their meaning, and the exact record statuses that tooling posts after a
+    merge stay no-ops. Every other status (a negated or withheld pass, a hold,
+    a veto, free text, an empty status) is that RCO's block.
+
+    This only classifies; each caller keeps its own reset rule. In this peer
+    gate a later verified exact clear or exact approval from the same RCO
+    lifts the block, and a clear records no approval.
+    ``verify_bridge_consensus`` also drops the block on that clear. The
+    exact-head RCO slot (``check_rco_pass_present``) is stricter: a clear
+    never re-issues approval there, so after the block the same RCO needs a
+    fresh exact-head ``rco_pass``.
+    """
+    normalized = re.sub(r"[^a-z0-9]+", "_", status.lower()).strip("_")
+    if normalized in APPROVAL_STATUSES:
+        return False
+    if normalized in RCO_NEUTRAL_RECORD_STATUSES:
+        return False
+    return not _is_clear_status(normalized)
 
 
 def _summarize_event(event: Mapping[str, Any] | None) -> dict[str, Any] | None:

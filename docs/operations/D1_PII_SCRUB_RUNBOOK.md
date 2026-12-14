@@ -1,14 +1,17 @@
 # D1 PII scrub runbook — git history cleanup for H43/H44
 
-**Audience**: operator executing the force-push. This document is
-deliberately a runbook, not a code path — the destructive step is
-operator-only per CLAUDE.md rule 9 (Claude may not force-push to main
-without explicit confirmation at execution time).
+**Audience**: operator executing the force-push. The destructive step
+stays a manual runbook step, not a code path. The force-push is outside
+CLAUDE.md Rules 6 and 9 (Rule 6: PR-only, no direct push to main;
+Rule 9: never force-push), so agents never run it; only the operator
+runs Step 3. The safe, reversible steps (detect, plan, dry-run on a
+throwaway clone) are automated by `tools/d1_pii_scrub.py` (#559):
+`python tools/d1_pii_scrub.py detect`, `plan` or `dry-run`.
 
 **Authored**: 2026-05-11 as part of audit fix D1 (H43 + H44). PR-K.
 
 **Status**: NOT YET EXECUTED. Run only after all open audit-fix PRs
-land in `main` (currently #237–#248 + Codex's PRs). Force-push
+land in `main` (check with `gh pr list`; see Prerequisite 1). Force-push
 orphans every clone, so we want a single coordinated cutover with
 nothing in flight.
 
@@ -49,9 +52,10 @@ filter the history.
    (or only PRs the operator explicitly plans to abandon). The
    force-push will rewrite every commit SHA in `main`, breaking any
    PR that branched off the old `main`.
-2. **Codex paused.** Send a bridge `message` to Codex requesting they
-   commit + push all in-flight worktrees and pause until the cutover
-   completes. The 50+ worktrees in `git worktree list` will all
+2. **All lanes paused.** Send a bridge `message` to every lane
+   (`codex-lead-1`, `codex-tools-1`, `claude-rco-1`, `claude-rco-2`,
+   `fable-5`) requesting they commit + push all in-flight worktrees and
+   pause until the cutover completes. The 50+ worktrees in `git worktree list` will all
    become orphaned at force-push time.
 3. **`git filter-repo` installed.** Test with:
    ```bash
@@ -68,8 +72,8 @@ filter the history.
 5. **Operator on Anthropic-billed shell.** This is the operator's
    force-push; Claude can prepare and run filter-repo in a test
    clone, but the final `git push --force-with-lease` is operator-
-   keyed per CLAUDE.md rule 9 caveat (force-push needs explicit
-   per-call authorization).
+   only: it is outside CLAUDE.md Rules 6 and 9, and agents never
+   force-push.
 
 ---
 
@@ -118,7 +122,7 @@ If anything in Step 1 fails (test breakage, residual matches),
 ## Step 2 — Backup, then scrub the live repo
 
 ```powershell
-# Working directory: C:\Python\project2-master (the live repo)
+# Working directory: C:\Python\project2 (the canonical repo, CLAUDE.md Rule 1)
 
 # 1. Tag the current HEAD as a recovery point on the LOCAL repo
 git tag pre-d1-archive HEAD
@@ -186,7 +190,7 @@ if ($local -eq $remote) { "match: $local" } else { "MISMATCH local=$local remote
 
 # 3. Verify the configs/settings.yaml on origin/main shows redacted values
 gh api repos/Ahkeratmehilaiset/waggledance-swarm/contents/configs/settings.yaml `
-    --jq '.content' | %% { [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) } | Select-String "y_tunnus|owner|business_name"
+    --jq '.content' | % { [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) } | Select-String "y_tunnus|owner|business_name"
 # Expected: REDACTED_* placeholders, no raw PII
 ```
 
@@ -197,8 +201,8 @@ gh api repos/Ahkeratmehilaiset/waggledance-swarm/contents/configs/settings.yaml 
 Announce on the bridge (Claude can do this on behalf of operator):
 
 ```yaml
-type: announcement
-to: claude,codex,operator
+type: message
+to: codex-lead-1,codex-tools-1,claude-rco-1,claude-rco-2,fable-5,operator
 severity: high
 message: |
   D1 PII scrub force-pushed to main at <NEW_SHA>.
@@ -211,14 +215,20 @@ message: |
   origin branch `pre-d1-archive` for 48 hours.
 ```
 
-Codex worktrees specifically:
+Lane worktrees specifically: they are the `git worktree list` entries
+of `C:\Python\project2` (the lane worktrees named in
+`ops/windows/reboot/wd-fleet.json` live under
+`C:\Python\waggledance-agent-worktrees\`, and one lane works in
+`C:\Python\project2` itself). Coordinate with the lane that owns each
+worktree first; reset it only after that lane has confirmed its work is
+pushed:
 ```powershell
-# For each worktree under C:\tmp\wd-*:
-foreach ($wt in (Get-ChildItem -Path C:\tmp\wd-* -Directory)) {
-    cd $wt.FullName
-    git fetch origin
-    git reset --hard origin/main  # or operator-specified branch
-}
+cd C:\Python\project2
+git worktree list
+# Then, for each worktree whose lane has confirmed:
+#   cd <worktree path>
+#   git fetch origin
+#   git reset --hard origin/main  # or operator-specified branch
 ```
 
 ---
@@ -267,14 +277,14 @@ HEAD-only PR.
 ## Status checklist (operator fills in)
 
 - [ ] All open PRs merged or explicitly abandoned
-- [ ] Codex paused via bridge message
+- [ ] All lanes paused via bridge message
 - [ ] `git filter-repo` installed and tested with `--version`
 - [ ] Backup mirror created at `C:\backups\waggledance_pre_d1_*`
 - [ ] Step 1 dry-run on test clone — clean
 - [ ] Step 2 local scrub — verified zero residual matches
 - [ ] Step 3 force-push --force-with-lease — succeeded
 - [ ] Step 4 verification — origin/main matches local HEAD
-- [ ] Step 5 bridge announcement sent + Codex worktrees resynced
+- [ ] Step 5 bridge message sent + lane worktrees resynced
 - [ ] (After 48h) backup branch `pre-d1-archive` removed from origin
 
 ---

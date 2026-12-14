@@ -704,3 +704,52 @@ class TestSQLiteCaseStoreLiteralVerifierPass:
         }
         assert flags == {"i-true": True, "i-none": False,
                          "i-missing": False, "i-false": False}
+
+
+def test_mixed_verifier_flags_survive_reopen_without_rewriting_history(tmp_path):
+    db = str(tmp_path / "legacy.db")
+    cases = SQLiteCaseStore(db)
+    results = SQLiteVerifierStore(db)
+    for i, value in enumerate((True, "false", 1, False, None, [], {}, "true")):
+        name = f"a{i}"
+        results.save_result({"passed": value}, action_id=name, capability_id="old")
+        cases.save_case({"trajectory_id": name, "verifier_result": {"passed": value}})
+    # Simulate the old positive index, including ambiguous/corrupt legacy payloads.
+    with results._conn as conn:
+        conn.execute("UPDATE verifier_results SET passed=1")
+        conn.execute("UPDATE verifier_results SET data=? WHERE action_id='a5'",
+                     ('{"passed":true,"passed":false}',))
+        conn.execute("UPDATE verifier_results SET data=? WHERE action_id='a6'",
+                     ('{"passed":false,"passed":true}',))
+        conn.execute("UPDATE verifier_results SET data='{' WHERE action_id='a7'")
+    with cases._conn as conn:
+        conn.execute("UPDATE case_trajectories SET verifier_passed=1")
+        conn.execute("UPDATE case_trajectories SET data=? WHERE trajectory_id='a7'",
+                     ('{"verifier_result":{},"verifier_result":{"passed":true}}',))
+    old = results._conn.execute("SELECT * FROM verifier_results ORDER BY action_id").fetchall()
+    old_cases = cases._conn.execute("SELECT * FROM case_trajectories ORDER BY trajectory_id").fetchall()
+    cases.close()
+    results.close()
+    cases = SQLiteCaseStore(db)
+    results = SQLiteVerifierStore(db)
+    try:
+        for i, value in enumerate((True, "false")):
+            name = f"b{i}"
+            results.save_result({"passed": value}, action_id=name, capability_id="new")
+            cases.save_case({"trajectory_id": name, "verifier_result": {"passed": value}})
+        assert {r["action_id"] for r in results.list_results(passed=True)} == {"a0", "b0"}
+        assert {r["trajectory_id"] for r in cases.list_cases() if r["verifier_passed"]} == {"a0", "b0"}
+        assert len(results.list_results(passed=False)) == 8
+        assert results.list_results(capability_id="old", passed=True, limit=1)[0]["action_id"] == "a0"
+        assert results.pass_rate("old") == 1 / 8
+        assert results.pass_rate() == results.stats()["pass_rate"] == 0.2
+        assert results.stats()["failed"] == 8
+        assert results._conn.execute(
+            "SELECT * FROM verifier_results WHERE capability_id='old' ORDER BY action_id"
+        ).fetchall() == old
+        assert cases._conn.execute(
+            "SELECT * FROM case_trajectories WHERE trajectory_id LIKE 'a%' ORDER BY trajectory_id"
+        ).fetchall() == old_cases
+    finally:
+        results.close()
+        cases.close()

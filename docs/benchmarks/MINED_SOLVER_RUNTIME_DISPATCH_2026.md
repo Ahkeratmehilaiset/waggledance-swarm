@@ -4,6 +4,7 @@
 **Date:** 2026-05-05
 **Branch:** `phase18c/mined-solver-runtime-dispatch`
 **Anchor:** `v3.10.2-mined-solver-dispatch-alpha` candidate (PRERELEASE only). v3.8.0 remains GitHub Latest.
+**Release-line note:** release-line statements are as of 2026-05-05; the current release is in CHANGELOG.md.
 
 This document publishes the runtime dispatch integration for Phase 18B mined low-risk solver specs. It is an **engineering** record. It does not assert WaggleDance is faster, smarter, or otherwise superior to any external system. It records that mined six-family allowlisted specs are now registered into the real `ControlPlaneDB` and served through the real `LowRiskSolverDispatcher` capability lookup path.
 

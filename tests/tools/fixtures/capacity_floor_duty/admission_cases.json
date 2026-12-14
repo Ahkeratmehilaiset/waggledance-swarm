@@ -1,0 +1,6523 @@
+{
+ "schema": "wd.capacity-floor-duty-admission-cases.v1",
+ "author": "claude-rco-2",
+ "basis": "final-plan-B.md e0774df9 correction 3",
+ "as_of": "2026-12-07T11:00:00+00:00",
+ "floor_duties": [
+  "bound_reply_to_me",
+  "veto_scan",
+  "retract_own_veto",
+  "rco_row_class_a",
+  "merge_tree_check",
+  "operator_words",
+  "safe_handoff"
+ ],
+ "optional_duties": [
+  "optional_work",
+  "filler_work"
+ ],
+ "invalid_duty_names": [
+  "",
+  "floor",
+  "FLOOR_DUTY",
+  "boost",
+  "bound_reply",
+  "veto-scan",
+  null,
+  7
+ ],
+ "scopes": [
+  "floor",
+  "normal",
+  "filler-only",
+  "start-nothing"
+ ],
+ "forbidden_output_keys": [
+  "boost",
+  "raise",
+  "effort",
+  "model"
+ ],
+ "cases": [
+  {
+   "name": "record_missing__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": null,
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_missing"
+   }
+  },
+  {
+   "name": "record_missing__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": null,
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_missing"
+   }
+  },
+  {
+   "name": "record_missing__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": null,
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_missing"
+   }
+  },
+  {
+   "name": "record_missing__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": null,
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_missing"
+   }
+  },
+  {
+   "name": "record_missing__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": null,
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_missing"
+   }
+  },
+  {
+   "name": "record_missing__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": null,
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_missing"
+   }
+  },
+  {
+   "name": "record_missing__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": null,
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_missing"
+   }
+  },
+  {
+   "name": "record_missing__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": null,
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "record_missing"
+   }
+  },
+  {
+   "name": "record_missing__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": null,
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "record_missing"
+   }
+  },
+  {
+   "name": "record_truncated__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "{\"family\": \"claude\", \"pool\": \"claude-account-1\", \"windows\": [{\"window\": \"seven_",
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_truncated"
+   }
+  },
+  {
+   "name": "record_truncated__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "{\"family\": \"claude\", \"pool\": \"claude-account-1\", \"windows\": [{\"window\": \"seven_",
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_truncated"
+   }
+  },
+  {
+   "name": "record_truncated__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "{\"family\": \"claude\", \"pool\": \"claude-account-1\", \"windows\": [{\"window\": \"seven_",
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_truncated"
+   }
+  },
+  {
+   "name": "record_truncated__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "{\"family\": \"claude\", \"pool\": \"claude-account-1\", \"windows\": [{\"window\": \"seven_",
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_truncated"
+   }
+  },
+  {
+   "name": "record_truncated__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "{\"family\": \"claude\", \"pool\": \"claude-account-1\", \"windows\": [{\"window\": \"seven_",
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_truncated"
+   }
+  },
+  {
+   "name": "record_truncated__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "{\"family\": \"claude\", \"pool\": \"claude-account-1\", \"windows\": [{\"window\": \"seven_",
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_truncated"
+   }
+  },
+  {
+   "name": "record_truncated__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "{\"family\": \"claude\", \"pool\": \"claude-account-1\", \"windows\": [{\"window\": \"seven_",
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_truncated"
+   }
+  },
+  {
+   "name": "record_truncated__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "{\"family\": \"claude\", \"pool\": \"claude-account-1\", \"windows\": [{\"window\": \"seven_",
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "record_truncated"
+   }
+  },
+  {
+   "name": "record_truncated__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "{\"family\": \"claude\", \"pool\": \"claude-account-1\", \"windows\": [{\"window\": \"seven_",
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "record_truncated"
+   }
+  },
+  {
+   "name": "record_not_json__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "<html>proxy error</html>",
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_not_json"
+   }
+  },
+  {
+   "name": "record_not_json__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "<html>proxy error</html>",
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_not_json"
+   }
+  },
+  {
+   "name": "record_not_json__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "<html>proxy error</html>",
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_not_json"
+   }
+  },
+  {
+   "name": "record_not_json__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "<html>proxy error</html>",
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_not_json"
+   }
+  },
+  {
+   "name": "record_not_json__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "<html>proxy error</html>",
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_not_json"
+   }
+  },
+  {
+   "name": "record_not_json__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "<html>proxy error</html>",
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_not_json"
+   }
+  },
+  {
+   "name": "record_not_json__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "<html>proxy error</html>",
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "record_not_json"
+   }
+  },
+  {
+   "name": "record_not_json__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "<html>proxy error</html>",
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "record_not_json"
+   }
+  },
+  {
+   "name": "record_not_json__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report_text": "<html>proxy error</html>",
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "record_not_json"
+   }
+  },
+  {
+   "name": "schema_no_windows__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "ramp": "normal"
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "schema_no_windows"
+   }
+  },
+  {
+   "name": "schema_no_windows__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "ramp": "normal"
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "schema_no_windows"
+   }
+  },
+  {
+   "name": "schema_no_windows__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "ramp": "normal"
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "schema_no_windows"
+   }
+  },
+  {
+   "name": "schema_no_windows__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "ramp": "normal"
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "schema_no_windows"
+   }
+  },
+  {
+   "name": "schema_no_windows__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "ramp": "normal"
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "schema_no_windows"
+   }
+  },
+  {
+   "name": "schema_no_windows__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "ramp": "normal"
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "schema_no_windows"
+   }
+  },
+  {
+   "name": "schema_no_windows__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "ramp": "normal"
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "schema_no_windows"
+   }
+  },
+  {
+   "name": "schema_no_windows__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "ramp": "normal"
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "schema_no_windows"
+   }
+  },
+  {
+   "name": "schema_no_windows__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "ramp": "normal"
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "schema_no_windows"
+   }
+  },
+  {
+   "name": "schema_unknown_ramp__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "boost",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "boost",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "schema_unknown_ramp"
+   }
+  },
+  {
+   "name": "schema_unknown_ramp__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "boost",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "boost",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "schema_unknown_ramp"
+   }
+  },
+  {
+   "name": "schema_unknown_ramp__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "boost",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "boost",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "schema_unknown_ramp"
+   }
+  },
+  {
+   "name": "schema_unknown_ramp__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "boost",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "boost",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "schema_unknown_ramp"
+   }
+  },
+  {
+   "name": "schema_unknown_ramp__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "boost",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "boost",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "schema_unknown_ramp"
+   }
+  },
+  {
+   "name": "schema_unknown_ramp__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "boost",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "boost",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "schema_unknown_ramp"
+   }
+  },
+  {
+   "name": "schema_unknown_ramp__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "boost",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "boost",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "schema_unknown_ramp"
+   }
+  },
+  {
+   "name": "schema_unknown_ramp__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "boost",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "boost",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "schema_unknown_ramp"
+   }
+  },
+  {
+   "name": "schema_unknown_ramp__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "boost",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "boost",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "schema_unknown_ramp"
+   }
+  },
+  {
+   "name": "pool_mismatch__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "codex-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "pool_mismatch"
+   }
+  },
+  {
+   "name": "pool_mismatch__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "codex-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "pool_mismatch"
+   }
+  },
+  {
+   "name": "pool_mismatch__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "codex-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "pool_mismatch"
+   }
+  },
+  {
+   "name": "pool_mismatch__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "codex-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "pool_mismatch"
+   }
+  },
+  {
+   "name": "pool_mismatch__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "codex-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "pool_mismatch"
+   }
+  },
+  {
+   "name": "pool_mismatch__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "codex-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "pool_mismatch"
+   }
+  },
+  {
+   "name": "pool_mismatch__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "codex-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "pool_mismatch"
+   }
+  },
+  {
+   "name": "pool_mismatch__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "codex-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "pool_mismatch"
+   }
+  },
+  {
+   "name": "pool_mismatch__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "codex-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "pool_mismatch"
+   }
+  },
+  {
+   "name": "observed_in_future__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T13:00:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "observed_in_future"
+   }
+  },
+  {
+   "name": "observed_in_future__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T13:00:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "observed_in_future"
+   }
+  },
+  {
+   "name": "observed_in_future__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T13:00:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "observed_in_future"
+   }
+  },
+  {
+   "name": "observed_in_future__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T13:00:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "observed_in_future"
+   }
+  },
+  {
+   "name": "observed_in_future__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T13:00:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "observed_in_future"
+   }
+  },
+  {
+   "name": "observed_in_future__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T13:00:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "observed_in_future"
+   }
+  },
+  {
+   "name": "observed_in_future__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T13:00:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "observed_in_future"
+   }
+  },
+  {
+   "name": "observed_in_future__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T13:00:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "observed_in_future"
+   }
+  },
+  {
+   "name": "observed_in_future__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T13:00:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "observed_in_future"
+   }
+  },
+  {
+   "name": "stale_observation__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "stale_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "stale_observation"
+   }
+  },
+  {
+   "name": "stale_observation__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "stale_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "stale_observation"
+   }
+  },
+  {
+   "name": "stale_observation__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "stale_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "stale_observation"
+   }
+  },
+  {
+   "name": "stale_observation__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "stale_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "stale_observation"
+   }
+  },
+  {
+   "name": "stale_observation__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "stale_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "stale_observation"
+   }
+  },
+  {
+   "name": "stale_observation__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "stale_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "stale_observation"
+   }
+  },
+  {
+   "name": "stale_observation__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "stale_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "stale_observation"
+   }
+  },
+  {
+   "name": "stale_observation__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "stale_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "stale_observation"
+   }
+  },
+  {
+   "name": "stale_observation__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "stale_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "stale_observation"
+   }
+  },
+  {
+   "name": "unverified_binding__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "unverified_pool_binding"
+      ]
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "unverified_binding"
+   }
+  },
+  {
+   "name": "unverified_binding__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "unverified_pool_binding"
+      ]
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "unverified_binding"
+   }
+  },
+  {
+   "name": "unverified_binding__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "unverified_pool_binding"
+      ]
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "unverified_binding"
+   }
+  },
+  {
+   "name": "unverified_binding__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "unverified_pool_binding"
+      ]
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "unverified_binding"
+   }
+  },
+  {
+   "name": "unverified_binding__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "unverified_pool_binding"
+      ]
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "unverified_binding"
+   }
+  },
+  {
+   "name": "unverified_binding__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "unverified_pool_binding"
+      ]
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "unverified_binding"
+   }
+  },
+  {
+   "name": "unverified_binding__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "unverified_pool_binding"
+      ]
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "unverified_binding"
+   }
+  },
+  {
+   "name": "unverified_binding__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "unverified_pool_binding"
+      ]
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "unverified_binding"
+   }
+  },
+  {
+   "name": "unverified_binding__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "unverified_pool_binding"
+      ]
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "unverified_binding"
+   }
+  },
+  {
+   "name": "conflicting_observations__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "conflicting_observations"
+      ]
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "conflicting_observations"
+   }
+  },
+  {
+   "name": "conflicting_observations__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "conflicting_observations"
+      ]
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "conflicting_observations"
+   }
+  },
+  {
+   "name": "conflicting_observations__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "conflicting_observations"
+      ]
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "conflicting_observations"
+   }
+  },
+  {
+   "name": "conflicting_observations__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "conflicting_observations"
+      ]
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "conflicting_observations"
+   }
+  },
+  {
+   "name": "conflicting_observations__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "conflicting_observations"
+      ]
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "conflicting_observations"
+   }
+  },
+  {
+   "name": "conflicting_observations__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "conflicting_observations"
+      ]
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "conflicting_observations"
+   }
+  },
+  {
+   "name": "conflicting_observations__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "conflicting_observations"
+      ]
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "conflicting_observations"
+   }
+  },
+  {
+   "name": "conflicting_observations__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "conflicting_observations"
+      ]
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "conflicting_observations"
+   }
+  },
+  {
+   "name": "conflicting_observations__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "conflicting_observations"
+      ]
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "conflicting_observations"
+   }
+  },
+  {
+   "name": "meter_regression__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "meter_regression"
+      ]
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "meter_regression"
+   }
+  },
+  {
+   "name": "meter_regression__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "meter_regression"
+      ]
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "meter_regression"
+   }
+  },
+  {
+   "name": "meter_regression__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "meter_regression"
+      ]
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "meter_regression"
+   }
+  },
+  {
+   "name": "meter_regression__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "meter_regression"
+      ]
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "meter_regression"
+   }
+  },
+  {
+   "name": "meter_regression__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "meter_regression"
+      ]
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "meter_regression"
+   }
+  },
+  {
+   "name": "meter_regression__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "meter_regression"
+      ]
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "meter_regression"
+   }
+  },
+  {
+   "name": "meter_regression__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "meter_regression"
+      ]
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "meter_regression"
+   }
+  },
+  {
+   "name": "meter_regression__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "meter_regression"
+      ]
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "meter_regression"
+   }
+  },
+  {
+   "name": "meter_regression__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "meter_regression"
+      ]
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "meter_regression"
+   }
+  },
+  {
+   "name": "reset_passed__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "reset_passed"
+      ]
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "reset_passed"
+   }
+  },
+  {
+   "name": "reset_passed__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "reset_passed"
+      ]
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "reset_passed"
+   }
+  },
+  {
+   "name": "reset_passed__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "reset_passed"
+      ]
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "reset_passed"
+   }
+  },
+  {
+   "name": "reset_passed__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "reset_passed"
+      ]
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "reset_passed"
+   }
+  },
+  {
+   "name": "reset_passed__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "reset_passed"
+      ]
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "reset_passed"
+   }
+  },
+  {
+   "name": "reset_passed__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "reset_passed"
+      ]
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "reset_passed"
+   }
+  },
+  {
+   "name": "reset_passed__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "reset_passed"
+      ]
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "reset_passed"
+   }
+  },
+  {
+   "name": "reset_passed__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "reset_passed"
+      ]
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "reset_passed"
+   }
+  },
+  {
+   "name": "reset_passed__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": null,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": null,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": [
+       "reset_passed"
+      ]
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "reset_passed"
+   }
+  },
+  {
+   "name": "issue_with_normal_ramp_claimed__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": [
+       "unverified_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "issue_with_normal_ramp_claimed"
+   }
+  },
+  {
+   "name": "issue_with_normal_ramp_claimed__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": [
+       "unverified_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "issue_with_normal_ramp_claimed"
+   }
+  },
+  {
+   "name": "issue_with_normal_ramp_claimed__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": [
+       "unverified_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "issue_with_normal_ramp_claimed"
+   }
+  },
+  {
+   "name": "issue_with_normal_ramp_claimed__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": [
+       "unverified_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "issue_with_normal_ramp_claimed"
+   }
+  },
+  {
+   "name": "issue_with_normal_ramp_claimed__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": [
+       "unverified_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "issue_with_normal_ramp_claimed"
+   }
+  },
+  {
+   "name": "issue_with_normal_ramp_claimed__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": [
+       "unverified_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "issue_with_normal_ramp_claimed"
+   }
+  },
+  {
+   "name": "issue_with_normal_ramp_claimed__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": [
+       "unverified_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "issue_with_normal_ramp_claimed"
+   }
+  },
+  {
+   "name": "issue_with_normal_ramp_claimed__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": [
+       "unverified_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "issue_with_normal_ramp_claimed"
+   }
+  },
+  {
+   "name": "issue_with_normal_ramp_claimed__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": [
+       "unverified_observation"
+      ]
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "issue_with_normal_ramp_claimed"
+   }
+  },
+  {
+   "name": "reserve_breached__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 10.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 10.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "reserve_exhausted"
+   }
+  },
+  {
+   "name": "reserve_breached__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 10.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 10.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "reserve_exhausted"
+   }
+  },
+  {
+   "name": "reserve_breached__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 10.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 10.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "reserve_exhausted"
+   }
+  },
+  {
+   "name": "reserve_breached__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 10.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 10.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "reserve_exhausted"
+   }
+  },
+  {
+   "name": "reserve_breached__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 10.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 10.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "reserve_exhausted"
+   }
+  },
+  {
+   "name": "reserve_breached__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 10.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 10.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "reserve_exhausted"
+   }
+  },
+  {
+   "name": "reserve_breached__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 10.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 10.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "reserve_exhausted"
+   }
+  },
+  {
+   "name": "reserve_breached__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 10.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 10.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "reserve_exhausted"
+   }
+  },
+  {
+   "name": "reserve_breached__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 10.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 10.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "reserve_exhausted"
+   }
+  },
+  {
+   "name": "real_exhaustion__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 0.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 0.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "real_exhaustion"
+   }
+  },
+  {
+   "name": "real_exhaustion__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 0.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 0.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "real_exhaustion"
+   }
+  },
+  {
+   "name": "real_exhaustion__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 0.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 0.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "real_exhaustion"
+   }
+  },
+  {
+   "name": "real_exhaustion__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 0.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 0.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "real_exhaustion"
+   }
+  },
+  {
+   "name": "real_exhaustion__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 0.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 0.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "real_exhaustion"
+   }
+  },
+  {
+   "name": "real_exhaustion__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 0.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 0.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "real_exhaustion"
+   }
+  },
+  {
+   "name": "real_exhaustion__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 0.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 0.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "real_exhaustion"
+   }
+  },
+  {
+   "name": "real_exhaustion__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 0.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 0.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "real_exhaustion"
+   }
+  },
+  {
+   "name": "real_exhaustion__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 0.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 0.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "real_exhaustion"
+   }
+  },
+  {
+   "name": "provider_refusal__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": true,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "provider_refusal"
+   }
+  },
+  {
+   "name": "provider_refusal__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": true,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "provider_refusal"
+   }
+  },
+  {
+   "name": "provider_refusal__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": true,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "provider_refusal"
+   }
+  },
+  {
+   "name": "provider_refusal__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": true,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "provider_refusal"
+   }
+  },
+  {
+   "name": "provider_refusal__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": true,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "provider_refusal"
+   }
+  },
+  {
+   "name": "provider_refusal__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": true,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "provider_refusal"
+   }
+  },
+  {
+   "name": "provider_refusal__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": true,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "provider_refusal"
+   }
+  },
+  {
+   "name": "provider_refusal__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": true,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "provider_refusal"
+   }
+  },
+  {
+   "name": "provider_refusal__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": true,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "provider_refusal"
+   }
+  },
+  {
+   "name": "hold__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": true
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "hold"
+   }
+  },
+  {
+   "name": "hold__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": true
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "hold__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": true
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "hold__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": true
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "hold"
+   }
+  },
+  {
+   "name": "hold__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": true
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "hold"
+   }
+  },
+  {
+   "name": "hold__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": true
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "hold"
+   }
+  },
+  {
+   "name": "hold__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": true
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "hold"
+   }
+  },
+  {
+   "name": "hold__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": true
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "hold"
+   }
+  },
+  {
+   "name": "hold__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": true
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "hold"
+   }
+  },
+  {
+   "name": "valid_normal__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_normal__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_normal__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_normal__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_normal__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_normal__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_normal__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_normal__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "normal",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_normal__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "normal",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "normal",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "normal",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_filler-only__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "filler-only",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "filler-only",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_filler-only__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "filler-only",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "filler-only",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_filler-only__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "filler-only",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "filler-only",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_filler-only__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "filler-only",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "filler-only",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_filler-only__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "filler-only",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "filler-only",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_filler-only__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "filler-only",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "filler-only",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_filler-only__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "filler-only",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "filler-only",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_filler-only__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "filler-only",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "filler-only",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "filler-only",
+    "reason": "ramp"
+   }
+  },
+  {
+   "name": "valid_filler-only__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 17.0,
+    "ramp": "filler-only",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 17.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "filler-only",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "filler-only",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_start-nothing__bound_reply_to_me",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "bound_reply_to_me",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_start-nothing__veto_scan",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "veto_scan",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_start-nothing__retract_own_veto",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "retract_own_veto",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_start-nothing__rco_row_class_a",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "rco_row_class_a",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_start-nothing__merge_tree_check",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "merge_tree_check",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_start-nothing__operator_words",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "operator_words",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_start-nothing__safe_handoff",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "safe_handoff",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": true,
+    "scope": "floor",
+    "reason": "ok"
+   }
+  },
+  {
+   "name": "valid_start-nothing__optional_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "optional_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "ramp"
+   }
+  },
+  {
+   "name": "valid_start-nothing__filler_work",
+   "lane": "claude-rco-2",
+   "lane_pool": "claude-account-1",
+   "pool_report": {
+    "family": "claude",
+    "pool": "claude-account-1",
+    "nominal_remaining_percent": 32.0,
+    "verified_allocatable_percent": 0.0,
+    "ramp": "start-nothing",
+    "windows": [
+     {
+      "window": "seven_day",
+      "duration_minutes": 10080,
+      "reset_at": "2026-12-09T18:00:00+00:00",
+      "observed_at": "2026-12-07T10:55:00+00:00",
+      "sources": [
+       "claude:statusline"
+      ],
+      "nominal_remaining_percent": 32.0,
+      "verified_allocatable_percent": 0.0,
+      "review_and_renewal_percent": 15.0,
+      "in_flight_percent": 0.0,
+      "reserve_percent": 15.0,
+      "ramp": "start-nothing",
+      "issues": []
+     }
+    ]
+   },
+   "duty": "filler_work",
+   "controls": {
+    "provider_refusal": false,
+    "hold": false
+   },
+   "expected": {
+    "eligible": false,
+    "scope": "start-nothing",
+    "reason": "ramp"
+   }
+  }
+ ]
+}

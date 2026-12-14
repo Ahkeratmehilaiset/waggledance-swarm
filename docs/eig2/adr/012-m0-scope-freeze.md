@@ -6,6 +6,8 @@ Peer reviewer: Codex (signed 2026-05-11)
 Date: 2026-05-11
 R-rule: R12 (Claude addition to the R10–R19 binding rule-set, agreed in bridge thread `eig2-m0-ownership-split-2026-05-11`)
 
+Status note (v3.14.0, 2026-11-28): the '(planned, PR3)' test listed below was not created; PR3 (#269) merged without it.
+
 ## Context
 
 EIG2_AUTONOMOUS_COMPLETE_v1.1 proposes adding approximately 20 new modules under `waggledance/core/{reasoning,magma,autonomy_growth,safety,benchmarks}`. Each new module is a new source of runtime regression risk. The audit-fix series (28 H-findings, 25 PRs) just stabilized the existing hot path with measured cost (~1 week of coordinated multi-agent work).

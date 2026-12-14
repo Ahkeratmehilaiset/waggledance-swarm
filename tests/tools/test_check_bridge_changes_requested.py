@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools" / "check_bridge_changes_requested.py"
@@ -18,6 +20,7 @@ from tools.check_bridge_changes_requested import (  # noqa: E402
     check_bridge_clear_to_merge,
     _read_events,
 )
+import tools.check_bridge_changes_requested as bridge_check_tool  # noqa: E402
 import waggledance.core.bridge_identity_registry as identity_registry_module  # noqa: E402
 
 AGENT_UUIDS = {
@@ -81,6 +84,21 @@ def test_clear_when_no_peer_signal_for_task() -> None:
     assert result["latest_blocking_event"] is None
 
 
+@pytest.mark.parametrize("status", ["cleared", "rco_pass"])
+def test_unenrolled_third_rco_positive_never_retracts_its_veto(status):
+    def third(type_, status_, ts):
+        return _event(ts, "claude-rco-3", type_, status_) | {
+            "agent_uuid": "3c7f49d1-5ac4-4ca3-8ff5-6c97c07bcd50",
+        }
+    result = check_bridge_clear_to_merge(
+        events=[third("finding", "info", "2026-10-21T10:00:00Z"),
+                third("decision", status, "2026-10-21T10:01:00Z")],
+        task_id="T", merging_agent="codex-lead-1",
+    )
+    assert result["clear_to_merge"] is False
+    assert result["latest_blocking_event"]["agent"] == "claude-rco-3"
+
+
 def test_missing_default_identity_registry_refuses_peer_gate(
     monkeypatch,
     tmp_path: Path,
@@ -115,6 +133,38 @@ def test_blocked_when_peer_changes_requested_is_latest() -> None:
     assert result["clear_to_merge"] is False
     assert result["latest_blocking_event"]["agent"] == "codex"
     assert result["latest_blocking_event"]["status"] == "changes_requested"
+
+
+def test_triage_disposition_cannot_clear_changes_requested_veto() -> None:
+    events = [
+        _event(
+            "2026-08-26T10:00:00Z",
+            "claude-rco-1",
+            "decision",
+            "changes_requested",
+        ),
+        _event(
+            "2026-08-26T10:01:00Z",
+            "codex-lead-1",
+            "triage_disposition",
+            "recorded",
+        ),
+    ]
+    events[1]["payload"] = {
+        "disposition": "ack_dispatch",
+        "target_event_id": "event:1",
+    }
+
+    result = check_bridge_clear_to_merge(
+        events=events,
+        task_id="T",
+        merging_agent="fable-5",
+    )
+
+    assert result["clear_to_merge"] is False
+    assert result["latest_blocking_event"]["status"] == "changes_requested"
+    assert "triage_disposition" not in bridge_check_tool.CLEAR_EVENT_TYPES
+    assert "triage_disposition" not in bridge_check_tool.BLOCKING_EVENT_TYPES
 
 
 def test_recognized_rco_uuid_mismatch_block_latches_fail_closed() -> None:
@@ -329,6 +379,231 @@ def test_non_author_rco_signal_still_blocks_when_author_agent_supplied() -> None
     assert result["clear_to_merge"] is False
     assert result["latest_blocking_event"]["agent"] == "claude-rco-1"
     assert result["latest_blocking_event"]["type"] == "finding"
+
+
+def test_recognized_rco_veto_type_latches_before_clear_text() -> None:
+    for agent in ["claude-rco-1", "claude-rco-2"]:
+        for event_type in ["finding", "blocked"]:
+            for status in [
+                "changes_requested_retracted",
+                "changes_requested_resolved",
+                "changes_requested_cleared",
+            ]:
+                result = check_bridge_clear_to_merge(
+                    events=[
+                        _event(
+                            "2026-08-26T07:00:00Z",
+                            agent,
+                            event_type,
+                            status,
+                        )
+                    ],
+                    task_id="T",
+                    merging_agent="codex-lead-1",
+                )
+
+                assert result["clear_to_merge"] is False
+                assert result["latest_blocking_event"]["agent"] == agent
+                assert result["latest_blocking_event"]["type"] == event_type
+                assert result["latest_blocking_event"]["status"] == status
+
+
+def test_non_rco_finding_with_clear_text_does_not_phantom_block() -> None:
+    for status in [
+        "changes_requested_retracted",
+        "changes_requested_resolved",
+        "changes_requested_cleared",
+    ]:
+        result = check_bridge_clear_to_merge(
+            events=[_event("2026-08-26T07:00:00Z", "fable-5", "finding", status)],
+            task_id="T",
+            merging_agent="codex-lead-1",
+        )
+
+        assert result["clear_to_merge"] is True
+        assert result["latest_blocking_event"] is None
+
+
+def test_verified_rco_retraction_can_clear_type_latched_finding() -> None:
+    for event_type, status in [
+        ("decision", "changes_requested_resolved"),
+        ("rco_review", "rco_pass"),
+    ]:
+        result = check_bridge_clear_to_merge(
+            events=[
+                _event(
+                    "2026-08-26T07:00:00Z",
+                    "claude-rco-1",
+                    "finding",
+                    "changes_requested_retracted",
+                ),
+                _event(
+                    "2026-08-26T07:01:00Z",
+                    "claude-rco-1",
+                    event_type,
+                    status,
+                ),
+            ],
+            task_id="T",
+            merging_agent="codex-lead-1",
+        )
+
+        assert result["clear_to_merge"] is True
+        assert result["latest_blocking_event"] is None
+
+
+def test_other_rco_pass_cannot_clear_type_latched_finding() -> None:
+    result = check_bridge_clear_to_merge(
+        events=[
+            _event(
+                "2026-08-26T07:00:00Z",
+                "claude-rco-1",
+                "finding",
+                "changes_requested_retracted",
+            ),
+            _event(
+                "2026-08-26T07:01:00Z",
+                "claude-rco-2",
+                "rco_review",
+                "rco_pass",
+            ),
+        ],
+        task_id="T",
+        merging_agent="codex-lead-1",
+    )
+
+    assert result["clear_to_merge"] is False
+    assert result["latest_blocking_event"]["agent"] == "claude-rco-1"
+
+
+def test_rco_operational_event_cannot_clear_type_latched_finding() -> None:
+    for event_type, status in [
+        ("test", "changes_requested_resolved"),
+        ("done", "approved_ci_green"),
+    ]:
+        result = check_bridge_clear_to_merge(
+            events=[
+                _event(
+                    "2026-08-26T07:00:00Z",
+                    "claude-rco-1",
+                    "finding",
+                    "hold",
+                ),
+                _event(
+                    "2026-08-26T07:01:00Z",
+                    "claude-rco-1",
+                    event_type,
+                    status,
+                ),
+            ],
+            task_id="T",
+            merging_agent="codex-lead-1",
+        )
+
+        assert result["clear_to_merge"] is False
+        assert result["latest_blocking_event"]["agent"] == "claude-rco-1"
+        assert result["latest_blocking_event"]["type"] == "finding"
+
+
+def test_empty_rco_extension_cannot_drop_canonical_retraction_restriction() -> None:
+    for event_type, status in [
+        ("test", "changes_requested_resolved"),
+        ("done", "approved_ci_green"),
+    ]:
+        result = check_bridge_clear_to_merge(
+            events=[
+                _event(
+                    "2026-08-26T07:00:00Z",
+                    "claude-rco-1",
+                    "finding",
+                    "hold",
+                ),
+                _event(
+                    "2026-08-26T07:01:00Z",
+                    "claude-rco-1",
+                    event_type,
+                    status,
+                ),
+            ],
+            task_id="T",
+            merging_agent="codex-lead-1",
+            recognized_rco_agents=(),
+        )
+
+        assert result["clear_to_merge"] is False
+        assert result["latest_blocking_event"]["agent"] == "claude-rco-1"
+
+
+def test_non_rco_operational_event_preserves_existing_clear_semantics() -> None:
+    for event_type, status in [
+        ("test", "changes_requested_resolved"),
+        ("done", "approved_ci_green"),
+    ]:
+        result = check_bridge_clear_to_merge(
+            events=[
+                _event(
+                    "2026-08-26T07:00:00Z",
+                    "codex-tools-1",
+                    "decision",
+                    "changes_requested",
+                ),
+                _event(
+                    "2026-08-26T07:01:00Z",
+                    "codex-tools-1",
+                    event_type,
+                    status,
+                ),
+            ],
+            task_id="T",
+            merging_agent="codex-lead-1",
+        )
+
+        assert result["clear_to_merge"] is True
+        assert result["latest_blocking_event"] is None
+
+
+def test_rco_test_event_with_blocking_status_still_blocks() -> None:
+    for status in ["changes_requested", "rco_block"]:
+        result = check_bridge_clear_to_merge(
+            events=[
+                _event(
+                    "2026-08-26T07:00:00Z",
+                    "claude-rco-1",
+                    "test",
+                    status,
+                )
+            ],
+            task_id="T",
+            merging_agent="codex-lead-1",
+        )
+
+        assert result["clear_to_merge"] is False
+        assert result["latest_blocking_event"]["status"] == status
+
+
+def test_rco_decision_pass_can_clear_type_latched_finding() -> None:
+    result = check_bridge_clear_to_merge(
+        events=[
+            _event(
+                "2026-08-26T07:00:00Z",
+                "claude-rco-1",
+                "finding",
+                "hold",
+            ),
+            _event(
+                "2026-08-26T07:01:00Z",
+                "claude-rco-1",
+                "decision",
+                "rco_pass",
+            ),
+        ],
+        task_id="T",
+        merging_agent="codex-lead-1",
+    )
+
+    assert result["clear_to_merge"] is True
+    assert result["latest_blocking_event"] is None
+    assert result["latest_approval_event"]["status"] == "rco_pass"
 
 
 def test_cleared_when_peer_approves_after_earlier_block() -> None:
@@ -1562,6 +1837,82 @@ def test_cli_smoke_returns_exit_0_when_clear(tmp_path: Path) -> None:
     assert payload["clear_to_merge"] is True
 
 
+def test_cli_refuses_valid_but_unresolved_accepted_queue(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    bridge_root = _seed_bridge(
+        tmp_path,
+        [_event("2026-05-21T10:00:00Z", "claude", "handoff", "rco_requested")],
+    )
+    monkeypatch.setattr(
+        bridge_check_tool,
+        "check_accepted_queue_complete",
+        lambda **kwargs: {
+            "ok": True,
+            "complete": False,
+            "decision": "accepted_queue_incomplete",
+            "errors": [],
+            "unresolved": [
+                {"status": "dry_run", "sha256": "a" * 64}
+            ],
+        },
+    )
+
+    exit_code = bridge_check_tool.main(
+        [
+            "--task-id",
+            "T",
+            "--from-agent",
+            "claude",
+            "--bridge-root",
+            str(bridge_root),
+            "--json",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 3
+    assert payload["clear_to_merge"] is False
+    assert payload["decision"] == "accepted_queue_incomplete"
+
+
+def test_cli_fails_closed_when_accepted_queue_preflight_is_invalid(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    bridge_root = _seed_bridge(tmp_path, [])
+    monkeypatch.setattr(
+        bridge_check_tool,
+        "check_accepted_queue_complete",
+        lambda **kwargs: {
+            "ok": False,
+            "complete": False,
+            "decision": "accepted_queue_receipt_invalid",
+            "errors": ["invalid receipt"],
+        },
+    )
+
+    exit_code = bridge_check_tool.main(
+        [
+            "--task-id",
+            "T",
+            "--from-agent",
+            "claude",
+            "--bridge-root",
+            str(bridge_root),
+            "--json",
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 2
+    assert payload["clear_to_merge"] is False
+    assert payload["decision"] == "accepted_queue_preflight_failed"
+
+
 def test_cli_accepts_utf8_bom_events_file(tmp_path: Path) -> None:
     bridge_root = _seed_bridge(
         tmp_path,
@@ -1791,3 +2142,381 @@ def test_block_is_type_agnostic_fail_closed() -> None:
     )
     assert result["clear_to_merge"] is False
     assert result["latest_blocking_event"]["agent"] == "claude-rco-1"
+
+
+# Cause-B C1/C2 (operator directive 2026-10-04). Approval detection is token
+# based, so a negated or withheld pass read as an approval that replaced the
+# same RCO's veto (C1), and a later RCO decision that holds or vetoes was
+# ignored after its pass (C2).
+CAUSE_B_NEGATED_PASS_STATUSES = [
+    "rco_pass_withheld",
+    "rco_pass_denied",
+    "rco_pass_not_granted",
+    "not_approved",
+    "rco_not_pass",
+    "approved_not",
+    "rco_pass_retracted_ci_failure_confirmed",
+]
+CAUSE_B_WITHHOLDING_DECISION_STATUSES = [
+    "hold",
+    "veto",
+    "veto_maintained_current_disposition",
+    "do_not_merge",
+    "rejected",
+    "content_pass_formal_withheld",
+    # Word-bag traps from the Grok advisory review: a resolution word under a
+    # negation must not read as resolved.
+    "hold_not_released",
+    "veto_not_retracted",
+    "veto_never_lifted",
+]
+
+
+def test_rco_negated_pass_cannot_clear_own_type_latched_veto() -> None:
+    for vetoing, other in [
+        ("claude-rco-1", "claude-rco-2"),
+        ("claude-rco-2", "claude-rco-1"),
+    ]:
+        for event_type in ["decision", "rco_review"]:
+            for status in CAUSE_B_NEGATED_PASS_STATUSES:
+                result = check_bridge_clear_to_merge(
+                    events=[
+                        _event("2026-10-04T12:00:00Z", vetoing, "finding", "hold"),
+                        _event("2026-10-04T12:01:00Z", other, "decision", "rco_pass"),
+                        _event("2026-10-04T12:02:00Z", vetoing, event_type, status),
+                    ],
+                    task_id="T",
+                    merging_agent="codex-lead-1",
+                )
+
+                assert result["clear_to_merge"] is False, (vetoing, event_type, status)
+                assert result["latest_blocking_event"]["agent"] == vetoing
+                assert result["latest_blocking_event"]["status"] == status
+
+
+def test_rco_withholding_decision_after_own_pass_blocks() -> None:
+    for agent in ["claude-rco-1", "claude-rco-2"]:
+        for status in (
+            CAUSE_B_WITHHOLDING_DECISION_STATUSES + CAUSE_B_NEGATED_PASS_STATUSES
+        ):
+            result = check_bridge_clear_to_merge(
+                events=[
+                    _event("2026-10-04T12:00:00Z", agent, "decision", "rco_pass"),
+                    _event("2026-10-04T12:01:00Z", agent, "decision", status),
+                ],
+                task_id="T",
+                merging_agent="codex-lead-1",
+            )
+
+            assert result["clear_to_merge"] is False, (agent, status)
+            assert result["latest_blocking_event"]["agent"] == agent
+            assert result["latest_blocking_event"]["status"] == status
+
+
+def test_rco_withholding_decision_outranks_other_rco_pass() -> None:
+    result = check_bridge_clear_to_merge(
+        events=[
+            _event("2026-10-04T12:00:00Z", "claude-rco-1", "decision", "hold"),
+            _event("2026-10-04T12:01:00Z", "claude-rco-2", "decision", "rco_pass"),
+        ],
+        task_id="T",
+        merging_agent="codex-lead-1",
+    )
+
+    assert result["clear_to_merge"] is False
+    assert result["latest_blocking_event"]["agent"] == "claude-rco-1"
+
+
+def test_rco_decision_exact_allowlist_after_pass() -> None:
+    # Exact clears keep the RCO's pass. Every other decision status, including
+    # resolved-sounding or positive-sounding free text, is that RCO's block
+    # until the same RCO posts an exact rco_pass again.
+    for status in [
+        "changes_requested_retracted",
+        "changes_requested_resolved",
+        "changes_requested_cleared",
+        "rco_pass_pending_ci",
+    ]:
+        result = check_bridge_clear_to_merge(
+            events=[
+                _event("2026-10-04T12:00:00Z", "claude-rco-1", "decision", "rco_pass"),
+                _event("2026-10-04T12:01:00Z", "claude-rco-1", "decision", status),
+            ],
+            task_id="T",
+            merging_agent="codex-lead-1",
+        )
+
+        assert result["clear_to_merge"] is True, status
+
+    for status in [
+        "veto_retracted_nonce_witness_dual_complete",
+        "hold_released",
+        "nonce_witness_complete_verified",
+        "source_review_clean_d910049e",
+        "answered",
+        "rco_pass_not_withheld",
+        "rco_pass_hold_released",
+        "",
+    ]:
+        events = [
+            _event("2026-10-04T12:00:00Z", "claude-rco-1", "decision", "rco_pass"),
+            _event("2026-10-04T12:01:00Z", "claude-rco-1", "decision", status),
+        ]
+        result = check_bridge_clear_to_merge(
+            events=events, task_id="T", merging_agent="codex-lead-1"
+        )
+
+        assert result["clear_to_merge"] is False, status
+        assert result["latest_blocking_event"]["status"] == status
+
+        result = check_bridge_clear_to_merge(
+            events=[
+                *events,
+                _event("2026-10-04T12:02:00Z", "claude-rco-1", "decision", "rco_pass"),
+            ],
+            task_id="T",
+            merging_agent="codex-lead-1",
+        )
+
+        assert result["clear_to_merge"] is True, status
+        assert result["latest_approval_event"]["status"] == "rco_pass"
+
+
+def test_rco_neutral_record_status_neither_blocks_nor_clears() -> None:
+    # Merge receipts and post-merge closes are tooling records, not verdicts:
+    # a pass stays a pass and a veto stays a veto.
+    for status in [
+        "autonomous_merge_receipt",
+        "merged_operator_authorized",
+        "operator_authorized",
+        "rco_closed_postmerge",
+    ]:
+        result = check_bridge_clear_to_merge(
+            events=[
+                _event("2026-10-04T12:00:00Z", "claude-rco-1", "decision", "rco_pass"),
+                _event("2026-10-04T12:01:00Z", "claude-rco-1", "decision", status),
+            ],
+            task_id="T",
+            merging_agent="codex-lead-1",
+        )
+
+        assert result["clear_to_merge"] is True, status
+
+        result = check_bridge_clear_to_merge(
+            events=[
+                _event("2026-10-04T12:00:00Z", "claude-rco-1", "finding", "hold"),
+                _event("2026-10-04T12:01:00Z", "claude-rco-1", "decision", status),
+            ],
+            task_id="T",
+            merging_agent="codex-lead-1",
+        )
+
+        assert result["clear_to_merge"] is False, status
+        assert result["latest_blocking_event"]["status"] == "hold"
+
+
+def test_negated_approval_cannot_clear_build_peer_block() -> None:
+    for status in ["not_approved", "approved_not", "rco_not_pass", "acknowledged_not"]:
+        result = check_bridge_clear_to_merge(
+            events=[
+                _event(
+                    "2026-10-04T12:00:00Z",
+                    "codex-tools-1",
+                    "decision",
+                    "changes_requested",
+                ),
+                _event("2026-10-04T12:01:00Z", "codex-tools-1", "decision", status),
+            ],
+            task_id="T",
+            merging_agent="codex-lead-1",
+        )
+
+        assert result["clear_to_merge"] is False, status
+        assert result["latest_blocking_event"]["status"] == "changes_requested"
+
+
+def test_unverified_rco_withholding_decision_latches_fail_closed() -> None:
+    result = check_bridge_clear_to_merge(
+        events=[
+            _event("2026-10-04T12:00:00Z", "claude-rco-1", "decision", "rco_pass"),
+            _event(
+                "2026-10-04T12:01:00Z",
+                "claude-rco-1",
+                "decision",
+                "rco_pass_withheld",
+            )
+            | {"agent_uuid": AGENT_UUIDS["fable-5"]},
+        ],
+        task_id="T",
+        merging_agent="codex-lead-1",
+    )
+
+    assert result["clear_to_merge"] is False
+    assert result["unverified_rco_block_events"][0]["status"] == "rco_pass_withheld"
+    assert result["unverified_rco_block_events"][0][
+        "unverified_veto_fail_closed"
+    ] is True
+
+
+# Cause-B sequence and neutral-record controls (operator T2, 2026-10-04). The
+# exact allowlist changes only which RCO statuses are blocks; these pin the
+# unchanged peer-gate reset rule: a later verified exact clear or exact pass
+# from the SAME RCO lifts its block, and a clear records no approval. The
+# exact-head RCO slot is stricter (see test_check_rco_pass_present.py).
+CAUSE_B_RCO_PAIRS = [
+    ("claude-rco-1", "claude-rco-2"),
+    ("claude-rco-2", "claude-rco-1"),
+]
+CAUSE_B_RCO_BLOCKS = [
+    ("finding", "hold"),
+    ("decision", "hold"),
+    ("decision", "rco_pass_withheld"),
+    ("rco_review", "veto"),
+]
+CAUSE_B_EXACT_CLEARS = ["changes_requested_retracted", "changes_requested_resolved"]
+CAUSE_B_NEUTRAL_RECORD_STATUSES = [
+    "autonomous_merge_receipt",
+    "merged_operator_authorized",
+    "operator_authorized",
+    "rco_closed_postmerge",
+]
+
+
+def test_rco_pass_block_then_same_rco_exact_clear_lifts_peer_block() -> None:
+    for agent, _other in CAUSE_B_RCO_PAIRS:
+        for block_type, block_status in CAUSE_B_RCO_BLOCKS:
+            for clear_type in ["decision", "rco_review"]:
+                for clear_status in CAUSE_B_EXACT_CLEARS:
+                    case = (agent, block_type, block_status, clear_type, clear_status)
+                    result = check_bridge_clear_to_merge(
+                        events=[
+                            _event("2026-10-04T12:00:00Z", agent, "decision", "rco_pass"),
+                            _event("2026-10-04T12:01:00Z", agent, block_type, block_status),
+                            _event("2026-10-04T12:02:00Z", agent, clear_type, clear_status),
+                        ],
+                        task_id="T",
+                        merging_agent="codex-lead-1",
+                    )
+
+                    assert result["clear_to_merge"] is True, case
+                    assert result["latest_blocking_event"] is None, case
+                    # The clear lifts the block but is not an approval.
+                    assert result["latest_approval_event"] is None, case
+
+
+def test_rco_block_survives_clear_or_pass_that_is_not_same_verified_rco() -> None:
+    for agent, other in CAUSE_B_RCO_PAIRS:
+        same_rco_clear = _event(
+            "2026-10-04T12:02:00Z", agent, "decision", "changes_requested_retracted"
+        )
+        missing_uuid_clear = dict(same_rco_clear)
+        del missing_uuid_clear["agent_uuid"]
+        attempts = {
+            "other_rco_clear": _event(
+                "2026-10-04T12:02:00Z", other, "decision", "changes_requested_retracted"
+            ),
+            "other_rco_pass": _event(
+                "2026-10-04T12:02:00Z", other, "decision", "rco_pass"
+            ),
+            "wrong_uuid_clear": same_rco_clear | {"agent_uuid": AGENT_UUIDS[other]},
+            "missing_uuid_clear": missing_uuid_clear,
+            "other_task_clear": _event(
+                "2026-10-04T12:02:00Z",
+                agent,
+                "decision",
+                "changes_requested_retracted",
+                task_id="OTHER",
+            ),
+            "operational_done_clear": _event(
+                "2026-10-04T12:02:00Z", agent, "done", "changes_requested_retracted"
+            ),
+        }
+        for name, attempt in attempts.items():
+            result = check_bridge_clear_to_merge(
+                events=[
+                    _event("2026-10-04T12:00:00Z", agent, "decision", "rco_pass"),
+                    _event("2026-10-04T12:01:00Z", agent, "decision", "hold"),
+                    attempt,
+                ],
+                task_id="T",
+                merging_agent="codex-lead-1",
+            )
+
+            assert result["clear_to_merge"] is False, (agent, name)
+            assert result["latest_blocking_event"]["agent"] == agent, (agent, name)
+            assert result["latest_blocking_event"]["status"] == "hold", (agent, name)
+
+
+def test_rco_neutral_record_matrix_in_peer_gate() -> None:
+    # Each exact tooling record status, from either RCO as decision or
+    # rco_review, before or after that RCO's pass or block, changes nothing.
+    for agent, _other in CAUSE_B_RCO_PAIRS:
+        for event_type in ["decision", "rco_review"]:
+            for status in CAUSE_B_NEUTRAL_RECORD_STATUSES:
+                passed = _event("2026-10-04T12:01:00Z", agent, "decision", "rco_pass")
+                blocked = _event("2026-10-04T12:01:00Z", agent, "decision", "hold")
+                before = _event("2026-10-04T12:00:00Z", agent, event_type, status)
+                after = _event("2026-10-04T12:02:00Z", agent, event_type, status)
+                for position, events, expect_clear in [
+                    ("before_pass", [before, passed], True),
+                    ("after_pass", [passed, after], True),
+                    ("before_block", [before, blocked], False),
+                    ("after_block", [blocked, after], False),
+                ]:
+                    case = (agent, event_type, status, position)
+                    result = check_bridge_clear_to_merge(
+                        events=events, task_id="T", merging_agent="codex-lead-1"
+                    )
+
+                    assert result["clear_to_merge"] is expect_clear, case
+                    if expect_clear:
+                        assert result["latest_approval_event"]["status"] == "rco_pass", case
+                    else:
+                        assert result["latest_blocking_event"]["status"] == "hold", case
+
+
+@pytest.mark.parametrize("agent", ["claude-rco-1", "claude-rco-2"])
+@pytest.mark.parametrize("event_type", ["decision", "rco_review"])
+@pytest.mark.parametrize("status", ["superseded", "cancelled"])
+@pytest.mark.parametrize("previous_status", ["rco_pass", "hold"])
+def test_rco_closeout_status_blocks_until_same_rco_exact_pass(
+    agent: str, event_type: str, status: str, previous_status: str,
+) -> None:
+    # MUTANT_RCO_CLOSEOUT_NEUTRAL / MUTANT_RCO_CLOSEOUT_CLEARS_VETO:
+    # current unknown RCO decisions are blocks, not administrative clears.
+    closeout = _event("2026-10-13T02:00:01Z", agent, event_type, status)
+    events = [_event("2026-10-13T02:00:00Z", agent, "decision", previous_status), closeout]
+    # Exact accepted control: only the same verified RCO's later exact pass.
+    passed = check_bridge_clear_to_merge(
+        events=[*events, _event("2026-10-13T02:00:02Z", agent, "decision", "rco_pass")],
+        task_id="T", merging_agent="codex-lead-1",
+    )
+    assert passed["clear_to_merge"] is True
+    assert passed["latest_blocking_event"] is None
+    assert passed["latest_approval_event"]["agent"] == agent
+    assert passed["latest_approval_event"]["status"] == "rco_pass"
+    blocked = check_bridge_clear_to_merge(events=events, task_id="T", merging_agent="codex-lead-1")
+    assert blocked["clear_to_merge"] is False
+    assert blocked["latest_blocking_event"]["agent"] == agent
+    assert blocked["latest_blocking_event"]["status"] == status
+
+
+@pytest.mark.parametrize("agent", ["claude-rco-1", "claude-rco-2"])
+@pytest.mark.parametrize("status", ["superseded", "cancelled"])
+def test_non_rco_closeout_cannot_clear_a_real_rco_veto(agent: str, status: str) -> None:
+    # MUTANT_ADMIN_CLOSEOUT_DROPS_RCO_VETO: a peer's closeout cannot retire
+    # another RCO's finding. This does not grant typed closeout semantics.
+    events = [
+        _event("2026-10-13T02:00:00Z", agent, "finding", "hold"),
+        _event("2026-10-13T02:00:01Z", "codex-tools-1", "decision", status),
+    ]
+    passed = check_bridge_clear_to_merge(
+        events=[*events, _event("2026-10-13T02:00:02Z", agent, "decision", "rco_pass")],
+        task_id="T", merging_agent="codex-lead-1",
+    )
+    assert passed["clear_to_merge"] is True
+    assert passed["latest_blocking_event"] is None
+    blocked = check_bridge_clear_to_merge(events=events, task_id="T", merging_agent="codex-lead-1")
+    assert blocked["clear_to_merge"] is False
+    assert blocked["latest_blocking_event"]["agent"] == agent
+    assert blocked["latest_blocking_event"]["status"] == "hold"

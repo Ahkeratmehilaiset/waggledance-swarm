@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" width="960" height="430" role="img" aria-labelledby="t d" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">One request through the swarm in eight steps</title>
+  <desc id="d">Eight boxes around one band. Top row, left to right: 1 Native screens, 2 Bridge, 3 Brainstorm, 4 Worktrees. Bottom row, right to left: 5 Review, 6 Merge gate, 7 Mind, 8 Continuity. The band in the middle is the Bridge log: it records requests, claims, objections and approvals by lane, and Mind reads eligible records. An arrow leads from step 8 back to step 1: the next request.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#80e5ff"/></marker>
+  </defs>
+  <rect width="960" height="430" rx="10" fill="#0e151d"/>
+  <text x="480" y="34" text-anchor="middle" font-size="17" font-weight="600" fill="#e8eef4">One request through the swarm</text>
+
+  <g fill="#14232e" stroke="#35495b" stroke-width="1.5">
+    <rect x="20" y="58" width="205" height="92" rx="8"/><rect x="250" y="58" width="205" height="92" rx="8"/>
+    <rect x="480" y="58" width="205" height="92" rx="8"/><rect x="710" y="58" width="205" height="92" rx="8"/>
+    <rect x="20" y="288" width="205" height="92" rx="8"/><rect x="250" y="288" width="205" height="92" rx="8"/>
+    <rect x="480" y="288" width="205" height="92" rx="8"/><rect x="710" y="288" width="205" height="92" rx="8"/>
+  </g>
+
+  <rect x="80" y="194" width="780" height="50" rx="8" fill="#0b2a33" stroke="#80e5ff" stroke-width="1.5"/>
+  <text x="470" y="216" text-anchor="middle" font-size="14" font-weight="600" fill="#80e5ff">Bridge: one local log, only added to</text>
+  <text x="470" y="234" text-anchor="middle" font-size="12" fill="#a9bacb">records requests, claims, objections and approvals by lane; Mind reads eligible records</text>
+
+  <g stroke="#35495b" stroke-width="1.5" stroke-dasharray="3 4">
+    <path d="M122 150V194M352 150V194M582 150V194M812 150V194M122 244V288M352 244V288M582 244V288M812 244V288"/>
+  </g>
+
+  <g stroke="#80e5ff" stroke-width="2" fill="none" marker-end="url(#a)">
+    <path d="M225 104H248"/><path d="M455 104H478"/><path d="M685 104H708"/>
+    <path d="M915 104H938V334H917"/>
+    <path d="M710 334H687"/><path d="M480 334H457"/><path d="M250 334H227"/>
+  </g>
+  <path d="M40 288V152" stroke="#80e5ff" stroke-width="2" stroke-dasharray="6 5" fill="none" marker-end="url(#a)"/>
+  <text x="52" y="270" font-size="11" fill="#a9bacb">the next request</text>
+
+  <g font-size="14" font-weight="600" fill="#e8eef4">
+    <text x="34" y="82">1  Native screens</text><text x="264" y="82">2  Bridge</text>
+    <text x="494" y="82">3  Brainstorm</text><text x="724" y="82">4  Worktrees</text>
+    <text x="724" y="312">5  Review</text><text x="494" y="312">6  Merge gate</text>
+    <text x="264" y="312">7  Mind</text><text x="34" y="312">8  Continuity</text>
+  </g>
+  <g font-size="12" fill="#a9bacb">
+    <text x="34" y="104">You give a task in any</text><text x="34" y="121">open agent window.</text>
+    <text x="264" y="104">A request names the lanes</text><text x="264" y="121">that must answer.</text>
+    <text x="494" y="104">Rounds end in one plan.</text><text x="494" y="121">Nothing is built before go.</text>
+    <text x="724" y="104">One branch per lane.</text><text x="724" y="121">Files are claimed first.</text>
+    <text x="724" y="334">Another vendor reads it.</text><text x="724" y="351">Objections stay on record.</text>
+    <text x="494" y="334">Approvals and green CI</text><text x="494" y="351">at one exact commit.</text>
+    <text x="264" y="334">Local memory of the log.</text><text x="264" y="351">Advises, never decides.</text>
+    <text x="34" y="334">A lane picks up its thread</text><text x="34" y="351">after a restart or a limit.</text>
+  </g>
+  <text x="480" y="412" text-anchor="middle" font-size="11" fill="#a9bacb">Each lane runs in its vendor's own program. No wrapper, gateway or proxy sits between a program and its model.</text>
+</svg>

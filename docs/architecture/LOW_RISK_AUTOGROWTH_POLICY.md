@@ -79,7 +79,7 @@ If any invariant fails, the candidate is **rejected** and a `promotion_decisions
 A rollback may be triggered by:
 
 * a downstream consumer reporting a regression — recorded as a `promotion_decisions` row with `decision='rollback'` and `rollback_reason`;
-* an operator command (`tools/wd_autonomy_deactivate.py --solver-name X`) — same row shape;
+* an operator-requested rollback through `AutoPromotionEngine.rollback(solver_name, rollback_reason)`, which records the same decision and reason. See the [rollback regression test](../../tests/autonomy_growth/test_auto_promotion_engine.py).
 * an automatic deactivation if shadow agreement drops below the policy minimum on subsequent shadow runs.
 
 A rollback is a single transaction:

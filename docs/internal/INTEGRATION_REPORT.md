@@ -1,5 +1,7 @@
 # OpenClaw v1.4 — Runtime × Tietopohja Yhteensopivuusraportti
 
+> Historical (OpenClaw v1.4, about 2026-03-02). Describes the pre-WaggleDance runtime; do not run the install steps.
+
 ## Tilanne
 
 Runtime-moottori (whisper_protocol.zip, 3551 riviä, 10 tiedostoa) on rakennettu **7 hardkoodatulle agentille**. Tietopohja (openclaw_v14_FINAL.zip) sisältää **50 validoitua YAML-agenttia** joiden päätösmetriiikat, vuosikellot ja vikatilat ovat valmiita. Nämä kaksi järjestelmää eivät tällä hetkellä puhu toisilleen.

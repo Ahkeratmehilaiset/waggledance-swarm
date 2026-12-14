@@ -64,7 +64,9 @@ def _silver_case(desc: str = "silver test") -> CaseTrajectory:
         selected_capabilities=[
             CapabilityContract("solve.pattern", category=CapabilityCategory.SOLVE),
         ],
-        verifier_result={"passed": False},
+        # No verification record: a solver attempt the verifier rejected
+        # grades BRONZE since P0.2, so SILVER needs an absent "passed".
+        verifier_result={},
         profile="TEST",
     )
     case.grade()

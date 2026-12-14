@@ -1,5 +1,7 @@
 PHASE 1 PROMPT FOR CLAUDE CODE
 ================================
+Historical prompt (Phase 1, v0.1.0, early March 2026). Do not execute. 'CLAUDE.md' means the project's old spec of that time (later version: docs/internal/MASTER_SPEC_CONDENSED_v0.7.0.md); never replace the root CLAUDE.md.
+
 Copy-paste this into Claude Code after replacing CLAUDE.md.
 
 ---

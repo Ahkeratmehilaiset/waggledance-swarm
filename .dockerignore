@@ -15,6 +15,10 @@ __pycache__
 .venv
 venv
 
+# Local audit and agent bridge state are outside the product image.
+.codex-audit/
+.agent-bridge/
+
 # Runtime data (rebuilt inside container)
 data/
 logs/
@@ -28,7 +32,7 @@ micro_models/
 *.pt
 *.onnx
 
-# Node (dashboard built in stage 1, source not needed in stage 2)
+# Node artifacts from archived dashboard tooling
 node_modules
 dashboard/node_modules
 dashboard/dist

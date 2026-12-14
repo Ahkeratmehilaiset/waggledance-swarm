@@ -3,7 +3,7 @@
 
 ## TÄMÄ TIEDOSTO ON PAKOLLINEN OSA JÄRJESTELMÄÄ
 Jokaisen agentin core.yaml TULEE noudattaa näitä sääntöjä.
-Validointiskripti `tools/validate.py` tarkistaa automaattisesti.
+Validointiskripti `tools/validate.py` tarkistaa osan säännöistä (ks. kohta 8).
 
 ---
 
@@ -14,9 +14,9 @@ Jokaisen agentin YAML:ssä ON OLTAVA:
 | Osio | Minimiarvo | Validointi |
 |------|-----------|-----------|
 | `DECISION_METRICS_AND_THRESHOLDS` | ≥ 5 metriikkaa | Automaattinen |
-| → joista `action`-kentällisiä | ≥ 3 kpl | Automaattinen |
-| → joissa **numeerinen arvo** | ≥ 3 kpl | Automaattinen |
-| `SEASONAL_RULES` | 4 kautta (kevät/kesä/syksy/talvi) | Automaattinen |
+| → joista `action`-kentällisiä | ≥ 3 kpl | Automaattinen (tools/validate_strict.py) |
+| → joissa **numeerinen arvo** | ≥ 3 kpl | Automaattinen (tools/validate_strict.py) |
+| `SEASONAL_RULES` | 4 kautta (kevät/kesä/syksy/talvi) | Automaattinen (tools/validate_strict.py): vähintään 4 merkintää. Nimet ja neljän eri vuodenajan kattavuus tarkistetaan käsin. |
 | → joissa **spesifinen toimenpide** | ≥ 2 kautta | Manuaalinen |
 | `FAILURE_MODES` | ≥ 2 vikatilannetta | Automaattinen |
 | → joissa detection + action | Pakollinen | Automaattinen |
@@ -178,12 +178,11 @@ sources:
 | Tarkistus | Hylkäysraja |
 |-----------|------------|
 | Metriikat | < 5 |
-| Action-kentälliset metriikat | < 3 |
-| Numeerisia arvoja sisältävät metriikat | < 3 |
-| Kausikohtaiset säännöt | < 4 |
+| Kausikohtaiset säännöt | < 2 |
 | Vikatilanteet | < 2 |
 | Eval-kysymykset | < 30 |
-| Lähdetiedosto olemassa | Puuttuu |
+
+Action- ja numeroarvot, vähintään 4 kausimerkintää ja sources.yaml tarkistaa tools/validate_strict.py (validate.py kaatuu, jos sources.yaml puuttuu).
 
 ---
 

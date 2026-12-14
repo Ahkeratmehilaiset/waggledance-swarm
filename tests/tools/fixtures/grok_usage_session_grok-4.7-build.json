@@ -1,0 +1,10 @@
+{
+  "sessionId": "01a24f34-1a37-7ba2-849a-f93ec6d712b2",
+  "updatedAt": "2026-12-07T10:52:57.113181800+00:00",
+  "session": {
+    "totalTokens": 21883530,
+    "turnCount": 24,
+    "primaryModelId": "grok-4.7-build",
+    "costUsdTicks": 169165560000
+  }
+}

@@ -25,6 +25,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from waggledance.core.bridge_event_schema import KNOWN_ACK_STATUSES  # noqa: E402
+from waggledance.core.bridge_workflow import worker_class  # noqa: E402
+from waggledance.core.bridge_request_contract import (  # noqa: E402
+    field as correlation_field, reply_matches_request, request_is_bound, request_key, request_content,
+    reply_follows_request, terminal_status_negated,
+)
 from waggledance.core.bridge_identity_registry import (  # noqa: E402
     load_bridge_identity_registry,
 )
@@ -76,6 +81,7 @@ _LEGACY_BARE_CR_EVENT_FINGERPRINTS = (
 )
 REQUEST_TYPES = {
     "message",
+    "done",
     "finding",
     "handoff",
     "wake_request",
@@ -118,6 +124,7 @@ CLOSED_REQUEST_STATUSES = frozenset(
         "changes_requested_resolved",
         "changes_requested_withdrawn",
         "closed",
+        "deferred_with_reason",
         "done",
         "finding_retracted",
         "finding_withdrawn",
@@ -176,6 +183,17 @@ DEFAULT_PRODUCTION_IDLE_WARN_MINUTES = 12.0
 DEFAULT_WAKE_DELIVERY_MIN_AGE_MINUTES = 12.0
 DEFAULT_WAKE_DELIVERY_MIN_REPEATS = 2
 DEFAULT_WAKE_DELIVERY_MAX_AGE_HOURS = 12.0
+# When the requested row tail does not fit the reader's byte budget, the
+# window may shrink only if its timestamps prove it still reaches back past
+# every age window this tool decides on, plus this allowance for clock skew
+# between writers. A window that cannot prove that fails closed.
+HISTORY_COVERAGE_SKEW_HOURS = 24.0
+# The window's start time is the newest timestamp among its first rows, so
+# one late-appended old row (a spool restore) cannot make the window look
+# older than it is.
+HISTORY_COVERAGE_PROBE_ROWS = 1000
+# Never shrink below this many rows.
+HISTORY_MIN_FALLBACK_ROWS = 1000
 DEFAULT_WAKE_DELIVERY_SELF_LIVENESS_WINDOW_MINUTES = 40.0
 BRIDGE_FOLLOW_NUDGE_TASK_PREFIX = "bridge-follow-nudge-"
 WAKE_FILE_FRESHNESS_TOLERANCE_SECONDS = 2.0
@@ -191,8 +209,7 @@ PRODUCTION_LIVENESS_SUPPRESSION_FILENAME = "production_liveness_suppression.json
 TASK_CLOSURE_KEY_PREFIX = "task:"
 EMPTY_TASK_CLOSURE_KEY_PREFIX = "empty-task:"
 PR_CLOSURE_KEY_PREFIX = "pr:"
-PR_REQUESTER_TERMINAL_AGENT_PREFIX = "requester-terminal:"
-TERMINAL_RECEIPT_AGENT_KEY = "terminal-receipt"
+REQUESTER_TERMINAL_AGENT_PREFIX = "requester-terminal:"
 
 
 class BridgeNextActionError(ValueError):
@@ -280,7 +297,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         bridge_root = resolve_bridge_root(args.bridge_root)
         events_path = args.events or (bridge_root / "shared" / "events.jsonl")
-        events = read_events(events_path, tail=args.tail)
+        coverage_now = datetime.now(timezone.utc)
+        if args.now:
+            coverage_now = _parse_utc(args.now) or coverage_now
+        events, history_window = read_events_covering(
+            events_path,
+            tail=args.tail,
+            covers_since=_required_history_start(
+                coverage_now,
+                open_request_max_age_hours=args.open_request_max_age_hours,
+                stale_report_max_age_hours=args.stale_report_max_age_hours,
+            ),
+        )
         claims = list_claims(bridge_root=bridge_root)
         now_utc = datetime.now(timezone.utc)
         if args.now:
@@ -316,6 +344,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 production_liveness_suppressed_agents
             ),
         )
+        if history_window["mode"] != "row_tail":
+            report["history_window"] = history_window
     except (BridgeNextActionError, WorkQueueError) as exc:
         if isinstance(exc, BridgeNextActionError):
             report = exc.report
@@ -345,24 +375,121 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def read_events(path: Path, *, tail: int = 50000) -> list[dict[str, Any]]:
     """Read selected JSONL rows, skipping ASCII blanks/null; fail closed otherwise."""
-    generation_path = path.with_name("events.generation.json")
-    snapshot = read_bridge_log_tail_lines(
-        path,
-        tail_rows=tail if tail > 0 else MAX_MAX_ROWS,
-        max_bytes=MAX_MAX_BYTES,
-        generation_path=generation_path,
+    events, _window = read_events_covering(path, tail=tail, covers_since=None)
+    return events
+
+
+def _required_history_start(
+    now_utc: datetime,
+    *,
+    open_request_max_age_hours: float | None,
+    stale_report_max_age_hours: float | None,
+) -> datetime | None:
+    """Oldest instant any age window of this tool can still act on."""
+
+    ages = [
+        hours
+        for hours in (open_request_max_age_hours, stale_report_max_age_hours)
+        if hours is not None and math.isfinite(hours) and hours > 0
+    ]
+    if not ages:
+        # An unbounded age window needs unbounded history: never shrink.
+        return None
+    return now_utc - timedelta(hours=max(ages) + HISTORY_COVERAGE_SKEW_HOURS)
+
+
+def _snapshot_unavailable(reason: str) -> BridgeNextActionError:
+    return BridgeNextActionError(
+        {
+            "ok": False,
+            "decision": "bridge_next_action_error",
+            "errors": [f"bridge event snapshot unavailable: {reason}"],
+        }
     )
+
+
+def read_events_covering(
+    path: Path,
+    *,
+    tail: int = 50000,
+    covers_since: datetime | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Read the row tail, or a smaller window proven to cover the required time.
+
+    The requested row count is only a proxy for enough history. When those
+    rows exceed the reader's byte budget, halve the row count and accept the
+    smaller window only if its start time is at or before covers_since.
+    Anything else fails closed exactly as before, so a window that cannot
+    prove it is sufficient never produces a recommendation.
+    """
+
+    requested = tail if tail > 0 else MAX_MAX_ROWS
+    rows = requested
+    while True:
+        snapshot = _read_tail_snapshot(path, rows)
+        if (
+            snapshot.status is BridgeReadStatus.BLOCKED
+            and snapshot.reason == "tail_exceeds_max_bytes"
+            and covers_since is not None
+            and rows // 2 >= HISTORY_MIN_FALLBACK_ROWS
+        ):
+            rows //= 2
+            continue
+        break
     if snapshot.status is BridgeReadStatus.IDLE and snapshot.reason == "log_missing":
-        return []
+        return [], {"mode": "row_tail", "requested_rows": requested}
     if snapshot.status not in {BridgeReadStatus.OK, BridgeReadStatus.IDLE}:
-        raise BridgeNextActionError(
-            {
-                "ok": False,
-                "decision": "bridge_next_action_error",
-                "errors": [f"bridge event snapshot unavailable: {snapshot.reason}"],
-            }
+        raise _snapshot_unavailable(snapshot.reason)
+    events = _parse_selected_rows(snapshot.lines)
+    if rows == requested:
+        return events, {"mode": "row_tail", "requested_rows": requested}
+    assert covers_since is not None
+    window_start = _window_start_time(events)
+    if window_start is None or window_start > covers_since:
+        started = (
+            _format_utc(window_start)
+            if window_start is not None
+            else "at an unknown time"
         )
-    lines = list(snapshot.lines)
+        raise _snapshot_unavailable(
+            "tail_exceeds_max_bytes; byte-bounded window of "
+            f"{len(snapshot.lines)} rows starts {started}, "
+            f"after the required {_format_utc(covers_since)}"
+        )
+    return events, {
+        "mode": "time_covered",
+        "requested_rows": requested,
+        "selected_rows": len(snapshot.lines),
+        "window_start_utc": _format_utc(window_start),
+        "required_start_utc": _format_utc(covers_since),
+    }
+
+
+def _read_tail_snapshot(path: Path, rows: int) -> Any:
+    return read_bridge_log_tail_lines(
+        path,
+        tail_rows=rows,
+        max_bytes=MAX_MAX_BYTES,
+        generation_path=path.with_name("events.generation.json"),
+    )
+
+
+def _window_start_time(events: Sequence[Mapping[str, Any]]) -> datetime | None:
+    """Newest parseable timestamp among the window's first rows."""
+
+    probe = [
+        parsed
+        for parsed in (
+            _parse_utc(_event_ts(event))
+            for event in events[:HISTORY_COVERAGE_PROBE_ROWS]
+        )
+        if parsed is not None
+    ]
+    return max(probe) if probe else None
+
+
+def _parse_selected_rows(selected: Sequence[str]) -> list[dict[str, Any]]:
+    lines = list(selected)
     events: list[dict[str, Any]] = []
     for selected_row, raw in enumerate(lines, start=1):
         ascii_trimmed = raw.strip(" \t\r")
@@ -638,6 +765,7 @@ def recommend_next_action(
             archived_stale_open_requests=archived_stale_open_requests,
             foreign_write_claims=foreign_write_claims,
             production_liveness=production_liveness,
+            now_utc=effective_now,
             request=request,
         )
     if own_claims:
@@ -657,6 +785,7 @@ def recommend_next_action(
             archived_stale_open_requests=archived_stale_open_requests,
             foreign_write_claims=foreign_write_claims,
             production_liveness=production_liveness,
+            now_utc=effective_now,
         )
     if suppression_reason is not None:
         report = _report(
@@ -674,6 +803,7 @@ def recommend_next_action(
             archived_stale_open_requests=archived_stale_open_requests,
             foreign_write_claims=foreign_write_claims,
             production_liveness=production_liveness,
+            now_utc=effective_now,
         )
         report["suppression_reason"] = suppression_reason
         _assert_no_private_markers(report)
@@ -705,6 +835,7 @@ def recommend_next_action(
             archived_stale_open_requests=archived_stale_open_requests,
             foreign_write_claims=foreign_write_claims,
             production_liveness=production_liveness,
+            now_utc=effective_now,
             request=request,
         )
     wake_delivery_escalation = _wake_delivery_escalation_from_liveness(
@@ -734,6 +865,7 @@ def recommend_next_action(
             archived_stale_open_requests=archived_stale_open_requests,
             foreign_write_claims=foreign_write_claims,
             production_liveness=production_liveness,
+            now_utc=effective_now,
         )
     if foreign_write_claims:
         claim = foreign_write_claims[0]
@@ -753,6 +885,7 @@ def recommend_next_action(
             archived_stale_open_requests=archived_stale_open_requests,
             foreign_write_claims=foreign_write_claims,
             production_liveness=production_liveness,
+            now_utc=effective_now,
         )
     return _report(
         agent=agent,
@@ -769,6 +902,7 @@ def recommend_next_action(
         archived_stale_open_requests=archived_stale_open_requests,
         foreign_write_claims=foreign_write_claims,
         production_liveness=production_liveness,
+            now_utc=effective_now,
     )
 
 
@@ -785,8 +919,12 @@ def _open_requests_for_agent(
         if _is_request_like(event) and _addressed_to(event, agent)
     ]
     open_requests: list[Mapping[str, Any]] = []
+    # Repeated legacy wake rows are revisions of the same pending notification.
+    # Select the latest revision BEFORE applying closures (late v1 cannot erase v2).
+    request_events = requests
+    requests = _deduplicate_repeated_wake_requests(requests, agent=agent)
     for request in requests:
-        if _is_direct_rco_pass_block_request(agent=agent, event=request):
+        if _is_direct_rco_pass_block_request(agent=agent, event=request) and not request_is_bound(request):
             answered = _direct_rco_pass_block_request_closed(
                 request=request,
                 agent=agent,
@@ -798,24 +936,42 @@ def _open_requests_for_agent(
                 agent=agent,
                 closure_index=closure_index,
             )
-        if not answered and _idle_protocol_progressed_by_index(
+        if not answered and not request_is_bound(request) and _idle_protocol_progressed_by_index(
             request,
             idle_progress_index,
         ):
             answered = True
         if not answered:
             open_requests.append(request)
-    return open_requests
+    open_ids = {id(request) for request in open_requests}
+    open_wakes = {request_key(request, agent) for request in open_requests
+                  if _event_type(request) == "wake_request" or correlation_field(request, "request_id")}
+    return [request for request in request_events if id(request) in open_ids or (
+        (_event_type(request) == "wake_request" or correlation_field(request, "request_id"))
+        and request_key(request, agent) in open_wakes)]
 
 
 def _build_request_closure_index(
     events: Sequence[Mapping[str, Any]],
 ) -> dict[str, dict[str, str]]:
     """Return latest answer-like event timestamps by task and closing agent."""
-    closure_index: dict[str, dict[str, str]] = {}
+    closure_index: dict[str, Any] = {
+        "_answers": {}, "_bound_messages": {}, "_versions": {},
+        "_positions": {id(event): position for position, event in enumerate(events)},
+        "_closure_events": {},
+    }
     for event in events:
-        if not _is_answer_like(event):
+        if _is_request_like(event):
+            version_key = (_event_agent(event), _task_id(event))
+            closure_index["_versions"].setdefault(version_key, set()).add(_event_ts(event))
+        answer_like = _is_answer_like(event)
+        if not answer_like and _is_correlated_bound_message(event):
+            closure_index["_bound_messages"].setdefault(
+                _task_id(event), []
+            ).append(event)
+        if not answer_like:
             continue
+        closure_index["_answers"].setdefault(_task_id(event), []).append(event)
         event_agent = _event_agent(event)
         event_ts = _event_ts(event)
         task_id = _task_id(event)
@@ -827,16 +983,15 @@ def _build_request_closure_index(
         if pr_closure_key:
             closure_keys.add(pr_closure_key)
         for closure_key in closure_keys:
+            closers = closure_index["_closure_events"].setdefault(closure_key, {})
+            closers.setdefault(event_agent, []).append(event)
+            if _is_explicit_requester_closure(event):
+                closers.setdefault(_requester_terminal_agent_key(event_agent), []).append(event)
             task_closures = closure_index.setdefault(closure_key, {})
             if event_ts > task_closures.get(event_agent, ""):
                 task_closures[event_agent] = event_ts
-            if _is_same_task_terminal_receipt(event):
-                if event_ts > task_closures.get(TERMINAL_RECEIPT_AGENT_KEY, ""):
-                    task_closures[TERMINAL_RECEIPT_AGENT_KEY] = event_ts
-            if closure_key.startswith(
-                PR_CLOSURE_KEY_PREFIX
-            ) and _is_explicit_terminal_pr_closure(event):
-                terminal_agent = _pr_requester_terminal_agent_key(event_agent)
+            if _is_explicit_requester_closure(event):
+                terminal_agent = _requester_terminal_agent_key(event_agent)
                 if event_ts > task_closures.get(terminal_agent, ""):
                     task_closures[terminal_agent] = event_ts
     return closure_index
@@ -850,6 +1005,32 @@ def _request_closed_by_index(
 ) -> bool:
     task_id = _task_id(request)
     request_ts = _event_ts(request)
+    positions = closure_index.get("_positions", {})
+
+    def follows(answer):
+        return reply_follows_request(request, answer,
+            request_position=positions.get(id(request)), reply_position=positions.get(id(answer)))
+    ambiguous = len(closure_index.get("_versions", {}).get(
+        (_event_agent(request), task_id), ())) > 1
+    control = _is_control_signal(request)
+    if request_is_bound(request) or ambiguous or control:
+        answer_groups = [closure_index.get("_answers", {}).get(task_id, ())]
+        if request_is_bound(request):
+            answer_groups.append(
+                closure_index.get("_bound_messages", {}).get(task_id, ())
+            )
+        return any(
+            reply_matches_request(
+                request, answer, agent,
+                requester_closure=_event_agent(answer) == _event_agent(request)
+                    and _is_explicit_requester_closure(answer),
+                ambiguous_legacy=ambiguous,
+                require_explicit_correlation=control,
+            )
+            for answers in answer_groups
+            for answer in answers
+            if follows(answer) and not _is_interim_bound_status(_event_status(answer))
+        )
     closure_keys = []
     if task_id:
         closure_keys.append(_task_closure_key(task_id))
@@ -861,25 +1042,26 @@ def _request_closed_by_index(
             )
         )
     pr_closure_key = _pr_closure_key_for_event(request)
-    if pr_closure_key:
-        task_closures = closure_index.get(pr_closure_key, {})
+    if pr_closure_key and not task_id:
+        task_closures = closure_index.get("_closure_events", {}).get(pr_closure_key, {})
         if task_closures:
             target_agent = agent.lower()
-            if task_closures.get(target_agent, "") > request_ts:
+            if any(follows(answer) for answer in task_closures.get(target_agent, ())):
                 return True
-            requester_terminal_agent = _pr_requester_terminal_agent_key(
+            requester_terminal_agent = _requester_terminal_agent_key(
                 _event_agent(request)
             )
-            if task_closures.get(requester_terminal_agent, "") > request_ts:
+            if any(follows(answer) for answer in task_closures.get(requester_terminal_agent, ())):
                 return True
     for closure_key in closure_keys:
-        task_closures = closure_index.get(closure_key, {})
+        task_closures = closure_index.get("_closure_events", {}).get(closure_key, {})
         if not task_closures:
             continue
-        if task_closures.get(TERMINAL_RECEIPT_AGENT_KEY, "") > request_ts:
-            return True
-        for closing_agent in {agent.lower(), _event_agent(request)}:
-            if task_closures.get(closing_agent, "") > request_ts:
+        for closing_agent in {
+            agent.lower(),
+            _requester_terminal_agent_key(_event_agent(request)),
+        }:
+            if any(follows(answer) for answer in task_closures.get(closing_agent, ())):
                 return True
     return False
 
@@ -918,23 +1100,35 @@ def _pr_closure_key_for_event(event: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _is_explicit_terminal_pr_closure(event: Mapping[str, Any]) -> bool:
-    return (
-        _event_type(event) == "done"
-        or _event_status(event) in CLOSED_REQUEST_STATUSES
+def _is_explicit_requester_closure(event: Mapping[str, Any]) -> bool:
+    """Separate requester closeouts from receipts, reminders, and review replies."""
+    if _is_ack_or_infrastructure(event):
+        return False
+    event_type = _event_type(event)
+    status = _event_status(event)
+    if event_type not in {"message", "wake_request", "done", "decision", "release"}:
+        return False
+    terminal_statuses = {"closed", "superseded", "cancelled", "canceled", "withdrawn"}
+    if event_type not in {"message", "wake_request"}:
+        terminal_statuses.update(
+            {
+                "done", "merged", "abandoned", "completed", "approved",
+                "autonomous_merge_receipt", "deferred_with_reason",
+            }
+        )
+    if any(
+        status == word or status.startswith(word + "_")
+        for word in terminal_statuses
+    ):
+        return True
+    # Preserve the selector's explicit finding/review retraction vocabulary.
+    return status in CLOSED_REQUEST_STATUSES and _status_has_any(
+        status, ("resolved", "retracted", "withdrawn")
     )
 
 
-def _is_same_task_terminal_receipt(event: Mapping[str, Any]) -> bool:
-    return (
-        _event_type(event) == "decision"
-        and _event_status(event) == "autonomous_merge_receipt"
-        and bool(_task_id(event))
-    )
-
-
-def _pr_requester_terminal_agent_key(agent: str) -> str:
-    return f"{PR_REQUESTER_TERMINAL_AGENT_PREFIX}{agent}"
+def _requester_terminal_agent_key(agent: str) -> str:
+    return f"{REQUESTER_TERMINAL_AGENT_PREFIX}{agent}"
 
 
 def _deduplicate_repeated_wake_requests(
@@ -947,10 +1141,11 @@ def _deduplicate_repeated_wake_requests(
     wake_request_indexes: dict[tuple[str, str, str, str], int] = {}
     target = agent.lower()
     for request in requests:
-        if _event_type(request) != "wake_request":
+        rid = correlation_field(request, "request_id")
+        if _event_type(request) != "wake_request" and not rid:
             deduped.append(request)
             continue
-        key = (
+        key = request_key(request, target) if rid else (
             _event_agent(request),
             _task_id(request),
             _event_status(request),
@@ -961,24 +1156,19 @@ def _deduplicate_repeated_wake_requests(
             wake_request_indexes[key] = len(deduped)
             deduped.append(request)
         else:
-            deduped[index] = request
+            if rid:
+                # Identical-ID retries retain their first durable occurrence.
+                # Reusing an ID for different content is a visible open conflict.
+                previous = deduped[index]
+                if (request_content(previous) != request_content(request) or
+                    correlation_field(previous, "request_digest") != correlation_field(request, "request_digest")):
+                    deduped[index] = dict(previous, request_binding_conflict=True)
+            else:
+                previous = deduped[index]
+                if (_event_ts(previous) != _event_ts(request)
+                        or request_content(previous) != request_content(request)):
+                    deduped[index] = request
     return deduped
-
-
-def _closes_request_for_agent(
-    *,
-    event: Mapping[str, Any],
-    request: Mapping[str, Any],
-    agent: str,
-) -> bool:
-    if _task_id(event) != _task_id(request):
-        return False
-    if _event_ts(event) <= _event_ts(request):
-        return False
-    if not _is_answer_like(event):
-        return False
-    event_agent = _event_agent(event)
-    return event_agent == agent or event_agent == _event_agent(request)
 
 
 def _split_fresh_and_stale_requests(
@@ -1112,8 +1302,11 @@ def _idle_protocol_progressed(
 
 def _build_idle_protocol_progress_index(
     events: Sequence[Mapping[str, Any]],
-) -> dict[str, str]:
-    progress_index: dict[str, str] = {}
+) -> dict[str, Any]:
+    progress_index: dict[str, Any] = {
+        "_positions": {id(event): position for position, event in enumerate(events)},
+        "_events": {},
+    }
     for event in events:
         payload = _payload(event)
         if payload.get("protocol_version") != "idle-protocol.v1":
@@ -1126,14 +1319,14 @@ def _build_idle_protocol_progress_index(
             "rejected_event_id",
         ):
             proposal_id = str(payload.get(field) or "")
-            if proposal_id and event_ts > progress_index.get(proposal_id, ""):
-                progress_index[proposal_id] = event_ts
+            if proposal_id:
+                progress_index["_events"].setdefault(proposal_id, []).append(event)
     return progress_index
 
 
 def _idle_protocol_progressed_by_index(
     request: Mapping[str, Any],
-    progress_index: Mapping[str, str],
+    progress_index: Mapping[str, Any],
 ) -> bool:
     payload = _payload(request)
     if payload.get("protocol_version") != "idle-protocol.v1":
@@ -1141,17 +1334,38 @@ def _idle_protocol_progressed_by_index(
     proposal_id = str(payload.get("proposal_id") or "")
     if not proposal_id:
         return False
-    request_ts = _event_ts(request)
-    return progress_index.get(proposal_id, "") > request_ts
+    positions = progress_index.get("_positions", {})
+    return any(reply_follows_request(request, answer,
+        request_position=positions.get(id(request)), reply_position=positions.get(id(answer)))
+        for answer in progress_index.get("_events", {}).get(proposal_id, ()))
+
+
+def _is_control_signal(event: Mapping[str, Any]) -> bool:
+    """Routing notifications only; this predicate never retracts a gate veto."""
+    status = _event_status(event)
+    return _event_type(event) in {"decision", "finding"} and any(
+        status == value or status.startswith(value + "_")
+        for value in ("changes_requested", "rco_fail", "review_failed", "blocked")
+    )
 
 
 def _is_request_like(event: Mapping[str, Any]) -> bool:
-    if _is_bridge_follow_nudge(event):
+    if (
+        _is_bridge_follow_nudge(event)
+        or _is_ack_or_infrastructure(event)
+        or _is_explicit_requester_closure(event)
+    ):
         return False
     status = _event_status(event)
     if _is_closed_request_status(status):
         return False
     if _is_response_only_status(status):
+        return False
+    if correlation_field(event, "request_id"):
+        return bool(_event_recipients(event))
+    # A response may carry a gate signal without granting a new assignment.
+    # Reply validation and gate enforcement still inspect the original event.
+    if correlation_field(event, "in_reply_to_request_id") is not None:
         return False
     return _event_type(event) in REQUEST_TYPES and _status_has_any(
         status, OPEN_STATUS_FRAGMENTS
@@ -1232,21 +1446,20 @@ def _direct_rco_pass_block_request_closed(
         same_task = bool(request_task_id and _task_id(event) == request_task_id)
         event_pr_key = _pr_closure_key_for_event(event)
         same_pr = bool(request_pr_key and event_pr_key == request_pr_key)
-        if not same_task and not same_pr:
+        # A PR may contain several independent review requests. Its number is
+        # a fallback for unnamed legacy requests, never a named-task wildcard.
+        if not same_task and not (not request_task_id and same_pr):
             continue
         event_agent = _event_agent(event)
         if event_agent == target and _is_substantive_rco_pass_block_response(event):
             return True
-        if event_agent == requester and _is_explicit_terminal_pr_closure(event):
+        if event_agent == requester and _is_explicit_requester_closure(event):
             return True
     return False
 
 
 def _is_substantive_rco_pass_block_response(event: Mapping[str, Any]) -> bool:
-    status_tokens = _status_tokens(_event_status(event))
-    if status_tokens.intersection(KNOWN_ACK_STATUSES) or {"wake", "ack"}.issubset(
-        status_tokens
-    ):
+    if _is_ack_or_infrastructure(event):
         return False
     if _event_type(event) == "finding":
         return True
@@ -1301,14 +1514,50 @@ def _merge_blocking_signal_tokens(event: Mapping[str, Any]) -> set[str]:
     return {token for token in re.split(r"[^a-z0-9]+", text.lower()) if token}
 
 
+def _is_ack_or_infrastructure(event: Mapping[str, Any]) -> bool:
+    return _event_type(event) in {"heartbeat", "liveness", "consumer_tick"} or bool(
+        _status_tokens(_event_status(event)).intersection({*KNOWN_ACK_STATUSES, "ack"})
+    )
+
+
 def _is_answer_like(event: Mapping[str, Any]) -> bool:
+    if _is_ack_or_infrastructure(event):
+        return False
+    if _event_type(event) == "message" and _is_interim_bound_status(
+        _event_status(event)
+    ):
+        return False
     if _event_type(event) == "done":
+        return not terminal_status_negated(_event_status(event)) and not _is_request_like(event)
+    if _is_explicit_requester_closure(event):
         return True
     status = _event_status(event)
     return _event_type(event) in ANSWER_TYPES and (
         status in CLOSED_REQUEST_STATUSES
         or _is_response_only_status(status)
         or _status_has_any(status, ANSWER_STATUS_FRAGMENTS)
+    )
+
+
+def _is_interim_bound_status(status: str) -> bool:
+    return status in {
+        "queued", "queued_for_processing", "queue_accepted", "accepted",
+        "accepted_for_processing", "pending", "started", "in_progress",
+        "processing", "running", "request", "requested", "open",
+        "proposal", "waiting_for_result",
+    }
+
+
+def _is_correlated_bound_message(event: Mapping[str, Any]) -> bool:
+    # A custom result status can be terminal even when it is not in the legacy
+    # status vocabulary. Only the bound-request path uses these candidates;
+    # reply_matches_request still checks the full ID/digest/nonce/identity.
+    return (
+        _event_type(event) == "message"
+        and correlation_field(event, "in_reply_to_request_id") is not None
+        and correlation_field(event, "request_id") is None
+        and not _is_ack_or_infrastructure(event)
+        and not _is_interim_bound_status(_event_status(event))
     )
 
 
@@ -1520,6 +1769,8 @@ def _production_liveness_report(
         event_agent = _event_agent(event)
         if event_agent in PRODUCTION_LIVENESS_IGNORED_AGENTS:
             continue
+        if worker_class(event_agent) != 'active' and event_agent not in suppressed_lookup:
+            continue
         if _event_has_registered_identity_mismatch(event, identity_registry):
             continue
         state = states.setdefault(
@@ -1631,6 +1882,10 @@ def _production_liveness_report(
         report["suppressed_stalled_agents"] = suppressed_stalled
     if wake_delivery:
         report["wake_delivery"] = wake_delivery
+    report["roster"] = {
+        name: worker_class(name) for name in sorted({_event_agent(e) for e in events})
+        if name not in PRODUCTION_LIVENESS_IGNORED_AGENTS
+    }
     return report
 
 
@@ -1829,7 +2084,11 @@ def _unresolved_wake_delivery_groups(
     for event in events:
         event_agent = _event_agent(event)
         event_ts = _event_ts(event)
-        if event_agent and _is_wake_delivery_activity(event):
+        if (
+            event_agent
+            and not _is_ack_or_infrastructure(event)
+            and _is_wake_delivery_activity(event)
+        ):
             _clear_wake_delivery_groups_for_target_activity(
                 groups,
                 event_agent=event_agent,
@@ -2005,6 +2264,8 @@ def _clear_wake_delivery_groups_for_terminal_task(
     groups: dict[tuple[str, str], dict[str, Any]],
     event: Mapping[str, Any],
 ) -> None:
+    if _is_ack_or_infrastructure(event):
+        return
     if _event_type(event) != "done" and _event_status(event) not in CLOSED_REQUEST_STATUSES:
         return
     task_id = _task_id(event)
@@ -2255,6 +2516,7 @@ def _report(
     foreign_write_claims: Sequence[Claim],
     stale_claims: Sequence[Claim],
     production_liveness: Mapping[str, Any],
+    now_utc: datetime,
     request: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     stale_task_ids = _unique_task_ids(stale_open_requests)
@@ -2269,8 +2531,15 @@ def _report(
         "summary": summary,
         "active_claim_count": len(claims),
         "open_incoming_count": len(open_requests),
+        "open_incoming_event_count": open_request_event_count,
+        "open_incoming_task_count": len({_task_id(r) for r in open_requests}),
         "stale_incoming_count": len(stale_task_ids),
         "foreign_write_claim_count": len(foreign_write_claims),
+        "worker_class": worker_class(agent),
+        "oldest_open_request_age_seconds": max((
+            max(0.0, (now_utc - sent).total_seconds())
+            for r in open_requests if (sent := _parse_utc(_event_ts(r))) is not None
+        ), default=None),
     }
     if open_request_event_count != len(open_requests):
         payload["open_incoming_event_count"] = open_request_event_count
@@ -2330,6 +2599,8 @@ def _report(
             "status": _event_status(request),
             "ts_utc": _event_ts(request),
             "message": _message(request),
+            "request_id": correlation_field(request, "request_id"),
+            "request_binding_conflict": bool(request.get("request_binding_conflict")),
         }
         incoming.update(_event_metadata(request, known_agents=known_agents))
         payload["incoming"] = incoming

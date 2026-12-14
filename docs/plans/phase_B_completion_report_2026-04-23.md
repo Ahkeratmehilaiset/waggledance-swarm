@@ -3,6 +3,7 @@
 **Date:** 2026-04-23
 **Plan reference:** `hybrid_retrieval_activation_v3_2026-04-23.md` + v3.1 amendments
 **Verdict:** ✅ **Phase B COMPLETE — 8/8 tools built, tests pass, ready for Phase C**
+**Status note:** the oracle set was created later the same day; see `phase_D_decision_v2_2026-04-23.md`.
 
 ## Deliverables (auto-committed in `d246756` via campaign_auto_commit)
 

@@ -101,8 +101,17 @@ class TestChatCaseRecording:
     ):
         """Hot-cache hits return early without recording a case."""
         async def _run():
-            mock_hot_cache.get.return_value = "Cached answer"
-            req = ChatRequest(query="cached query")
+            context = {
+                "profile": "HOME",
+                "authorization_scope": "scope:home",
+                "source_revision": "rev-1",
+                "user_id": "user-1",
+            }
+            chat_service_with_stores._cache_context_resolver = lambda _req: dict(context)
+            req = ChatRequest(query="cached query", **context)
+            _, mock_hot_cache.get.return_value = chat_service_with_stores.hot_cache_entry(
+                req, "Cached answer", confidence=0.9, origin_source="llm", route_type="llm"
+            )
             result = await chat_service_with_stores.handle(req)
 
             assert result.cached is True

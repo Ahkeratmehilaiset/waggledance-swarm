@@ -16,20 +16,9 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
+from ._verifier_pass import stored_pass
+
 logger = logging.getLogger(__name__)
-
-
-def _literal_true_flag(value: object) -> int:
-    """Return ``1`` only for the literal ``True``; every other value is ``0``.
-
-    The indexed pass column feeds the pass/fail query, pass-rate and stats
-    surfaces, so it must not be derived from Python truthiness: a verifier
-    payload carrying ``"false"``, ``1`` or a non-empty container would
-    otherwise be indexed as a pass. Identity comparison also guarantees that
-    no ``__bool__`` is ever invoked on the stored value. Mirrors the
-    literal-True rule of ``CaseTrajectory.grade()``.
-    """
-    return 1 if value is True else 0
 
 
 class SQLiteVerifierStore:
@@ -46,6 +35,7 @@ class SQLiteVerifierStore:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.create_function("verified_pass", 1, stored_pass, deterministic=True)
         self._create_tables()
 
     def _create_tables(self) -> None:
@@ -94,7 +84,7 @@ class SQLiteVerifierStore:
         """
         result_id = uuid.uuid4().hex[:12]
         # Fail closed: only the literal True is indexed as a pass.
-        passed = _literal_true_flag(result_dict.get("passed"))
+        passed = int(result_dict.get("passed") is True)
         confidence = result_dict.get("confidence", 0.0)
         residual = result_dict.get("residual_improvement", 0.0)
         conflict = 1 if result_dict.get("conflict", False) else 0
@@ -178,12 +168,12 @@ class SQLiteVerifierStore:
         Returns summary dicts for efficiency.
         """
         query = ("SELECT result_id, action_id, capability_id, trajectory_id, "
-                 "passed, confidence, residual_improvement, conflict, "
+                 "verified_pass(data), confidence, residual_improvement, conflict, "
                  "hallucination, created_at "
                  "FROM verifier_results WHERE 1=1")
         params: list = []
         if passed is not None:
-            query += " AND passed = ?"
+            query += " AND verified_pass(data) = ?"
             params.append(1 if passed else 0)
         if capability_id:
             query += " AND capability_id = ?"
@@ -210,7 +200,7 @@ class SQLiteVerifierStore:
 
     def pass_rate(self, capability_id: Optional[str] = None) -> float:
         """Compute pass rate, optionally per capability."""
-        query = "SELECT COUNT(*), SUM(passed) FROM verifier_results"
+        query = "SELECT COUNT(*), SUM(verified_pass(data)) FROM verifier_results"
         params: list = []
         if capability_id:
             query += " WHERE capability_id = ?"
@@ -255,7 +245,7 @@ class SQLiteVerifierStore:
         ).fetchone()
         total = row[0] if row else 0
         row = self._conn.execute(
-            "SELECT COUNT(*) FROM verifier_results WHERE passed = 1"
+            "SELECT COUNT(*) FROM verifier_results WHERE verified_pass(data) = 1"
         ).fetchone()
         passed = row[0] if row else 0
         row = self._conn.execute(

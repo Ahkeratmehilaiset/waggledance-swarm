@@ -1,0 +1,16 @@
+{
+  "dataset_id": "synthetic-harbour-drill",
+  "cutoff_utc": "2026-01-10T12:00:00Z",
+  "sources": [
+    {"key": "window", "ts_utc": "2026-01-10T09:00:00Z", "agent": "planning", "task_id": "harbour-drill", "text": "The harbour inspection starts at noon."},
+    {"key": "reason", "ts_utc": "2026-01-10T09:02:00Z", "agent": "planning", "task_id": "harbour-drill", "text": "The inspection moved to noon so the tide gauge could finish calibrating."},
+    {"key": "unrelated", "ts_utc": "2026-01-10T11:58:00Z", "agent": "planning", "task_id": "harbour-drill", "text": "The inspection checklist has been printed."},
+    {"key": "restricted", "ts_utc": "2026-01-10T11:59:00Z", "agent": "workshop", "task_id": "workshop-drill", "text": "The workshop inspection starts at four."},
+    {"key": "future", "ts_utc": "2026-01-10T12:01:00Z", "agent": "planning", "task_id": "harbour-drill", "text": "The crew has arrived at the harbour."}
+  ],
+  "cases": [
+    {"id": "q1", "language": "en", "need": "state", "question": "When does the harbour inspection start?", "answer": "Noon", "eligible_sources": ["window", "reason"]},
+    {"id": "q2", "language": "fi", "need": "recall", "question": "Miksi satamatarkastuksen ajankohtaa muutettiin?", "answer": "Vuorovesimittarin kalibroinnin vuoksi", "eligible_sources": ["reason"]},
+    {"id": "q3", "language": "fi", "need": "recall", "question": "Kuka allekirjoitti satamatarkastuksen pöytäkirjan?", "answer": null, "eligible_sources": []}
+  ]
+}

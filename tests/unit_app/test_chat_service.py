@@ -1823,6 +1823,86 @@ class TestContextSafeHotCache:
             "stage": "hot_cache", "hit": False, "bypassed": False,
         }
 
+    @pytest.mark.parametrize(
+        "huge", [10**309, -(10**309), 10**400], ids=["1e309", "-1e309", "1e400"]
+    )
+    def test_huge_integer_confidence_in_cached_value_is_a_miss(
+        self, huge, mock_orchestrator, mock_memory_service, mock_config
+    ):
+        """An integer too large for float is rejected, not converted (no crash)."""
+        trusted = _TrustedCacheContext()
+        cache = MagicMock()
+        mock_orchestrator.handle_task.return_value = AgentResult(
+            agent_id="a1", response="fresh fallback", confidence=0.9,
+            latency_ms=10.0, source="llm",
+        )
+        svc = ChatService(
+            orchestrator=mock_orchestrator,
+            memory_service=mock_memory_service,
+            hot_cache=cache,
+            routing_policy_fn=select_route,
+            config=mock_config,
+            cache_context_resolver=trusted,
+        )
+        req = trusted.request("What is varroa?")
+        key, valid = svc.hot_cache_entry(
+            req, "SECRET-CACHED-TEXT", confidence=0.9, origin_source="llm", route_type="llm"
+        )
+        # A real JSON integer literal, as a malformed or hostile store would hold it.
+        raw = valid.replace('"confidence":0.9', '"confidence":' + str(huge))
+        assert json.loads(raw)["confidence"] == huge
+        cache.get.return_value = raw
+
+        result = asyncio.run(svc.handle(req))
+        cache.get.assert_called_once_with(key)
+        assert result.cached is False
+        assert result.response == "fresh fallback"
+        assert result.confidence == 0.9
+
+    @pytest.mark.parametrize(
+        "huge", [10**309, -(10**309), 10**400], ids=["1e309", "-1e309", "1e400"]
+    )
+    def test_huge_integer_confidence_cannot_be_seeded(
+        self, huge, mock_memory_service, mock_config
+    ):
+        trusted = _TrustedCacheContext()
+        svc = ChatService(
+            orchestrator=MagicMock(),
+            memory_service=mock_memory_service,
+            hot_cache=MagicMock(),
+            routing_policy_fn=select_route,
+            config=mock_config,
+            cache_context_resolver=trusted,
+        )
+        assert svc.hot_cache_entry(
+            trusted.request("q"), "a", confidence=huge, origin_source="llm", route_type="llm"
+        ) is None
+
+    @pytest.mark.parametrize("confidence", [0, 1, 0.0, 1.0, 0.81])
+    def test_boundary_confidences_round_trip_exactly(
+        self, confidence, mock_memory_service, mock_config
+    ):
+        """Exact 0 and 1 stay valid; a valid original 1.0 is kept, not inflated."""
+        trusted = _TrustedCacheContext()
+        cache = MagicMock()
+        svc = ChatService(
+            orchestrator=MagicMock(),
+            memory_service=mock_memory_service,
+            hot_cache=cache,
+            routing_policy_fn=select_route,
+            config=mock_config,
+            cache_context_resolver=trusted,
+        )
+        req = trusted.request("What is varroa?")
+        entry = svc.hot_cache_entry(
+            req, "stored", confidence=confidence, origin_source="llm", route_type="llm"
+        )
+        assert entry is not None
+        cache.get.return_value = entry[1]
+        result = asyncio.run(svc.handle(req))
+        assert result.cached is True
+        assert result.confidence == float(confidence)
+
     def test_hit_keeps_stored_confidence(self, mock_memory_service, mock_config):
         trusted = _TrustedCacheContext()
         cache = MagicMock()

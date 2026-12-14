@@ -207,10 +207,18 @@ def _build_cache_binding(
 
 
 def _cacheable_confidence(value: object) -> float | None:
+    """A confidence in [0, 1] as float, else None (never raises).
+
+    The range is checked before ``float()``: a JSON integer such as 10**309
+    is out of range and must not reach a conversion that overflows. NaN
+    fails the range check; exact 0 and 1 stay valid.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
+    if not 0 <= value <= 1:
+        return None
     number = float(value)
-    if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+    if not math.isfinite(number):
         return None
     return number
 

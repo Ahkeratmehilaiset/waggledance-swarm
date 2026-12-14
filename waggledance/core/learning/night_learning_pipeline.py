@@ -35,6 +35,10 @@ from waggledance.core.learning.case_builder import CaseTrajectoryBuilder
 from waggledance.core.learning.legacy_converter import LegacyConverter, LegacyRecord
 from waggledance.core.learning.morning_report import MorningReport, MorningReportBuilder
 from waggledance.core.learning.procedural_memory import ProceduralMemory
+from waggledance.core.learning.profile_procedural import (
+    ProfileProceduralError,
+    ProfileProceduralStore,
+)
 from waggledance.core.learning.quality_gate import QualityGate
 from waggledance.core.specialist_models.specialist_trainer import SpecialistTrainer
 
@@ -104,6 +108,12 @@ class NightLearningPipeline:
     Usage:
         pipeline = NightLearningPipeline(profile="HOME")
         result = pipeline.run_cycle(day_cases=cases, legacy_records=records)
+
+        durable = NightLearningPipeline(
+            profile="HOME",
+            procedural_persist_path="night-procedures.db",
+        )
+        learned = durable.read_learned_procedures()
     """
 
     def __init__(
@@ -115,12 +125,18 @@ class NightLearningPipeline:
         procedural_memory: Optional[ProceduralMemory] = None,
         legacy_converter: Optional[LegacyConverter] = None,
         report_builder: Optional[MorningReportBuilder] = None,
+        procedural_persist_path: Optional[str] = None,
     ):
         self._profile = profile
         self._case_builder = case_builder or CaseTrajectoryBuilder(profile=profile)
         self._quality_gate = quality_gate or QualityGate()
         self._trainer = specialist_trainer or SpecialistTrainer()
         self._procedural = procedural_memory or ProceduralMemory()
+        self._profile_store = (
+            ProfileProceduralStore(procedural_persist_path)
+            if procedural_persist_path is not None
+            else None
+        )
         self._converter = legacy_converter or LegacyConverter(profile=profile)
         self._report_builder = report_builder or MorningReportBuilder(profile=profile)
 
@@ -252,6 +268,17 @@ class NightLearningPipeline:
             result.errors.append(f"Specialist training: {e}")
             log.warning("Specialist training failed: %s", e)
 
+    def read_learned_procedures(self) -> List[dict]:
+        """Cold read of this profile's visible procedures.
+
+        Requires ``procedural_persist_path``. Conflicted chains are absent.
+        """
+        if self._profile_store is None:
+            raise ProfileProceduralError(
+                "procedural_persist_path is required for a cold read"
+            )
+        return self._profile_store.visible_procedures(self._profile)
+
     def _update_procedural(
         self,
         cases: List[CaseTrajectory],
@@ -259,12 +286,58 @@ class NightLearningPipeline:
     ):
         """Phase 5: Update procedural memory from gold/quarantine cases."""
         for case in cases:
+            if self._profile_store is not None:
+                self._observe_profile_store(case, result)
+                continue
             proc = self._procedural.learn_from_case(case)
             if proc:
                 if proc.is_anti_pattern:
                     result.anti_patterns_learned += 1
                 else:
                     result.procedures_learned += 1
+
+    def _observe_profile_store(
+        self,
+        case: CaseTrajectory,
+        result: NightLearningResult,
+    ):
+        """Record one case into the profile store, or fail that case closed."""
+        if case.quality_grade not in (QualityGrade.GOLD, QualityGrade.QUARANTINE):
+            return
+        if not case.profile:
+            result.errors.append(
+                f"profile store refused {case.trajectory_id}: profile is missing"
+            )
+            return
+        if case.profile != self._profile:
+            result.errors.append(
+                f"profile store refused {case.trajectory_id}: "
+                f"case profile {case.profile} is not pipeline profile {self._profile}"
+            )
+            return
+        chain = tuple(
+            capability.capability_id for capability in case.selected_capabilities
+        )
+        goal_type = case.goal.type.value if case.goal else ""
+        try:
+            record = self._profile_store.observe(
+                profile=case.profile,
+                goal_type=goal_type,
+                capability_chain=chain,
+                trajectory_id=case.trajectory_id,
+                positive=case.quality_grade == QualityGrade.GOLD,
+            )
+        except ProfileProceduralError as exc:
+            result.errors.append(
+                f"profile store refused {case.trajectory_id}: {exc}"
+            )
+            return
+        if not record.inserted or record.conflicted:
+            return
+        if record.fail_count and not record.success_count:
+            result.anti_patterns_learned += 1
+        elif record.success_count and not record.fail_count:
+            result.procedures_learned += 1
 
     def _generate_report(
         self,

@@ -152,6 +152,7 @@ class AutonomyRuntime:
         enable_persistence: bool = True,
         enable_hex_canary_mirror: bool = False,
         runtime_receipt_sink: Optional[Callable[[dict[str, Any]], Any]] = None,
+        night_procedures_path: Optional[str] = "data/night_procedures.db",
     ):
         self.profile = profile
         self.runtime_receipt_sink = runtime_receipt_sink
@@ -328,6 +329,7 @@ class AutonomyRuntime:
             self.capsule.domain if self.capsule else "none",
         )
 
+        self._night_procedures_path = night_procedures_path if enable_persistence else None
         self._night_pipeline = None  # lazy-initialized on first night learning run
 
         # Prediction Error Ledger + Capability Confidence
@@ -1489,6 +1491,7 @@ class AutonomyRuntime:
         if self._night_pipeline is None:
             self._night_pipeline = NightLearningPipeline(
                 profile=self.profile,
+                procedural_persist_path=self._night_procedures_path,
                 case_builder=self.case_builder,
             )
 

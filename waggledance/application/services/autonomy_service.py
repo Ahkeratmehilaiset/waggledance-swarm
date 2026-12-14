@@ -37,6 +37,119 @@ from waggledance.core.autonomy_growth.upstream_structured_request_extractor impo
 
 log = logging.getLogger("waggledance.application.autonomy_service")
 
+_BAD_PROFILES = frozenset({"*", "all", "any", "none", "null", "unknown"})
+_CANARY_OUTCOMES = frozenset({"promoted", "rolled_back"})
+
+
+def _valid_profile(val: Any) -> bool:
+    return (
+        isinstance(val, str)
+        and bool(val)
+        and val == val.strip()
+        and "\x00" not in val
+        and val.lower() not in _BAD_PROFILES
+    )
+
+
+def _resolve_learning_profile(service: Any) -> tuple[Optional[str], Optional[str]]:
+    pipe_p = getattr(getattr(service, "_night_pipeline", None), "_profile", None)
+    if not _valid_profile(pipe_p):
+        return None, f"Invalid or unscoped pipeline profile: {pipe_p!r}"
+    if hasattr(service, "_profile"):
+        svc_p = service._profile
+        if not _valid_profile(svc_p):
+            return None, f"Invalid service profile: {svc_p!r}"
+        if svc_p != pipe_p:
+            return None, f"Profile mismatch: service={svc_p!r} != pipeline={pipe_p!r}"
+    rt_p = getattr(getattr(service, "_runtime", None), "profile", None)
+    if isinstance(rt_p, str):
+        if not _valid_profile(rt_p):
+            return None, f"Invalid runtime profile: {rt_p!r}"
+        if rt_p != pipe_p:
+            return None, f"Profile mismatch: runtime={rt_p!r} != pipeline={pipe_p!r}"
+    return pipe_p, None
+
+
+def _check_case_profile(item: Any, expected: str, *, as_dict: bool) -> Optional[str]:
+    if as_dict:
+        if not isinstance(item, dict):
+            return f"Expected dict case row, got {type(item).__name__}"
+        prof, goal = item.get("profile"), item.get("goal")
+        if goal is not None and not isinstance(goal, dict):
+            return f"Invalid goal payload: {type(goal).__name__}"
+    else:
+        prof, goal = getattr(item, "profile", None), getattr(item, "goal", None)
+    if not _valid_profile(prof) or prof != expected:
+        return f"Unscoped or cross-profile case: {prof!r} != {expected!r}"
+    if goal is not None:
+        gp = goal.get("profile") if isinstance(goal, dict) else getattr(goal, "profile", None)
+        if gp is not None and gp != "" and (not _valid_profile(gp) or gp != expected):
+            return f"Invalid or cross-profile goal: {gp!r} != {expected!r}"
+    return None
+
+
+def _check_legacy_records(records: Any, expected: str) -> Optional[str]:
+    if not isinstance(records, (list, tuple)):
+        return f"legacy_records must be a list or tuple, got {type(records).__name__}"
+    for rec in records:
+        rp = rec.get("profile") if isinstance(rec, dict) else getattr(rec, "profile", None)
+        if rp is not None and (not _valid_profile(rp) or rp != expected):
+            return f"Cross-profile legacy_record: {rp!r} != {expected!r}"
+        meta = rec.get("metadata") if isinstance(rec, dict) else getattr(rec, "metadata", None)
+        if isinstance(meta, dict) and "profile" in meta:
+            mp = meta["profile"]
+            if not _valid_profile(mp) or mp != expected:
+                return f"Cross-profile legacy_record metadata: {mp!r} != {expected!r}"
+    return None
+
+
+def _pending_count_profile(case_store: Any, profile: str) -> Optional[int]:
+    fn = getattr(case_store, "pending_count_profile", None)
+    if not callable(fn):
+        return None
+    try:
+        val = fn(profile)
+    except Exception:
+        return None
+    return val if type(val) is int and val >= 0 else None
+
+
+def _fail_learning(
+    service: Any,
+    reason: str,
+    *,
+    payload: Optional[Dict[str, Any]] = None,
+    acked: Optional[bool] = None,
+) -> Dict[str, Any]:
+    service._error_count = getattr(service, "_error_count", 0) + 1
+    out = dict(payload) if isinstance(payload, dict) else {}
+    errs = list(out["errors"]) if isinstance(out.get("errors"), (list, tuple)) else []
+    if reason not in errs:
+        errs.append(reason)
+    out.update({"success": False, "error": reason, "errors": errs})
+    if acked is not None:
+        out["acknowledged"] = acked
+    return out
+
+
+def _emit_learning_metrics(metrics: Any, result: Any) -> Optional[str]:
+    try:
+        canaries = getattr(result, "canary_results", None)
+        if isinstance(canaries, dict):
+            for mid, outcome in canaries.items():
+                if isinstance(mid, str) and mid and outcome in _CANARY_OUTCOMES:
+                    metrics.record_specialist_prediction(mid, correct=(outcome == "promoted"))
+        counts = [
+            (name, getattr(result, f"{name}_count", 0))
+            for name in ("gold", "silver", "bronze", "quarantine")
+        ]
+        if all(type(c) is int and c >= 0 for _, c in counts) and sum(c for _, c in counts) > 0:
+            for name, c in counts:
+                metrics.record_case_grade(name, count=c)
+    except Exception as exc:
+        return str(exc)
+    return None
+
 
 class AutonomyService:
     """
@@ -191,22 +304,26 @@ class AutonomyService:
         if case_store is None:
             return
 
-        pending = case_store.pending_count()
-        if pending < self._learning_min_pending:
+        profile, profile_err = _resolve_learning_profile(self)
+        if profile_err or profile is None:
+            log.warning("Learning scheduler skipped: %s", profile_err)
+            return
+
+        pending = _pending_count_profile(case_store, profile)
+        if pending is None or pending < self._learning_min_pending:
             return
 
         elapsed = time.time() - self._last_auto_trigger_time
         if elapsed < self._learning_scheduler_interval:
             return
 
-        log.info(
-            "Learning scheduler: %d pending cases, triggering cycle",
-            pending,
-        )
-        self._last_auto_trigger_time = time.time()
+        log.info("Learning scheduler (%s): %d pending cases, triggering cycle", profile, pending)
         result = self.run_learning_cycle()
+        if result.get("success") is True:
+            self._last_auto_trigger_time = time.time()
         log.info(
-            "Learning scheduler cycle result: cases_built=%s, models_trained=%s",
+            "Learning scheduler cycle result: success=%s, cases_built=%s, models_trained=%s",
+            result.get("success", False),
             result.get("cases_built", 0),
             result.get("models_trained", 0),
         )
@@ -517,79 +634,85 @@ class AutonomyService:
         day_cases: Optional[List] = None,
         legacy_records: Optional[List] = None,
     ) -> Dict[str, Any]:
-        """Run a night learning cycle through the hexagonal pipeline.
-
-        If day_cases is not provided, loads pending (unprocessed) cases
-        from the case_store using the learning watermark. After a
-        successful cycle, advances the watermark so those cases are not
-        reprocessed.
-
-        Emits specialist accuracy metrics (Priority 2) from canary results.
-        """
+        """Run a profile-scoped night learning cycle with fail-closed guards."""
         if self._night_pipeline is None:
-            return {"error": "Night learning pipeline not configured"}
+            return {"success": False, "error": "Night learning pipeline not configured"}
 
-        # Auto-load pending cases from store when none provided
+        profile, profile_err = _resolve_learning_profile(self)
+        if profile_err or profile is None:
+            return _fail_learning(self, profile_err or "Invalid learning profile")
+
+        explicit_input = (day_cases is not None) or (legacy_records is not None)
+        if day_cases is not None:
+            if not isinstance(day_cases, (list, tuple)):
+                return _fail_learning(self, f"day_cases must be a list or tuple, got {type(day_cases).__name__}")
+            for c in day_cases:
+                if err := _check_case_profile(c, profile, as_dict=isinstance(c, dict)):
+                    return _fail_learning(self, err)
+        if legacy_records is not None:
+            if err := _check_legacy_records(legacy_records, profile):
+                return _fail_learning(self, err)
+
         case_store = getattr(self._runtime, "case_store", None)
-        watermark_before = 0.0
-        if day_cases is None and case_store is not None:
+        pending_rows: List[Dict[str, Any]] = []
+        loaded_from_store = False
+
+        if not explicit_input and case_store is not None:
+            fetch_fn = getattr(case_store, "fetch_pending_profile", None)
+            ack_fn = getattr(case_store, "acknowledge_profile", None)
+            if not (callable(fetch_fn) and callable(ack_fn)):
+                return _fail_learning(self, "Case store lacks profile-scoped learning methods")
             try:
-                from waggledance.core.domain.autonomy import CaseTrajectory
-                pending_dicts = case_store.fetch_pending(limit=5000)
-                if pending_dicts:
-                    day_cases = [
-                        CaseTrajectory.from_stored_dict(d)
-                        for d in pending_dicts
-                    ]
-                    watermark_before = max(
-                        d.get("_stored_at", 0.0) for d in pending_dicts
-                    )
-                    log.info(
-                        "Loaded %d pending cases from store (watermark %.1f)",
-                        len(day_cases), watermark_before,
-                    )
-            except Exception as e:
-                log.warning("Failed to load pending cases: %s", e)
+                raw_rows = fetch_fn(profile, limit=5000)
+            except Exception as exc:
+                return _fail_learning(self, f"Failed to load pending cases for {profile}: {exc}")
+            if not isinstance(raw_rows, (list, tuple)):
+                return _fail_learning(self, f"fetch_pending_profile returned {type(raw_rows).__name__}")
+            pending_rows = list(raw_rows)
+            for row in pending_rows:
+                if err := _check_case_profile(row, profile, as_dict=True):
+                    return _fail_learning(self, err)
+            if pending_rows:
+                try:
+                    from waggledance.core.domain.autonomy import CaseTrajectory
+                    day_cases = [CaseTrajectory.from_stored_dict(dict(r)) for r in pending_rows]
+                except Exception as exc:
+                    return _fail_learning(self, f"Failed to deserialize pending cases: {exc}")
+                loaded_from_store = True
 
         try:
-            result = self._night_pipeline.run_cycle(
-                day_cases=day_cases,
-                legacy_records=legacy_records,
-            )
+            result = self._night_pipeline.run_cycle(day_cases=day_cases, legacy_records=legacy_records)
+            payload = result.to_dict()
+            if not isinstance(payload, dict):
+                raise TypeError(f"to_dict() returned {type(payload).__name__}")
+        except Exception as exc:
+            log.error("Learning cycle failed: %s", exc)
+            return _fail_learning(self, str(exc), acked=False if loaded_from_store else None)
 
-            # Priority 2: Emit specialist accuracy from canary evaluations
-            if self._metrics and result.canary_results:
-                for model_id, outcome in result.canary_results.items():
-                    self._metrics.record_specialist_prediction(
-                        model_id, correct=(outcome == "promoted"),
-                    )
+        raw_errors = getattr(result, "errors", None)
+        has_errors = isinstance(raw_errors, (list, tuple)) and len(raw_errors) > 0
+        if getattr(result, "success", False) is not True or has_errors or payload.get("success", True) is not True:
+            reason = "; ".join(str(e) for e in raw_errors) if has_errors else "Learning cycle did not succeed"
+            return _fail_learning(self, reason, payload=payload, acked=False if loaded_from_store else None)
 
-            # Emit night learning gold rate
-            if self._metrics:
-                total_graded = result.gold_count + result.silver_count + \
-                    result.bronze_count + result.quarantine_count
-                if total_graded > 0:
-                    self._metrics.record_case_grade("gold", count=result.gold_count)
-                    self._metrics.record_case_grade("silver", count=result.silver_count)
-                    self._metrics.record_case_grade("bronze", count=result.bronze_count)
-                    self._metrics.record_case_grade(
-                        "quarantine", count=result.quarantine_count,
-                    )
+        out = dict(payload)
+        if loaded_from_store and pending_rows and case_store is not None:
+            try:
+                acked = case_store.acknowledge_profile(profile, pending_rows)
+                if type(acked) is not int or acked != len(pending_rows):
+                    raise RuntimeError(f"acknowledge_profile returned {acked!r}, expected {len(pending_rows)}")
+            except Exception as exc:
+                log.error("Failed to acknowledge cases for %s: %s", profile, exc)
+                return _fail_learning(self, f"Failed to acknowledge cases: {exc}", payload=out, acked=False)
+            out["acknowledged"] = True
 
-            # Advance watermark after successful cycle
-            if watermark_before > 0 and case_store is not None and result.success:
-                try:
-                    case_store.set_watermark(watermark_before)
-                    log.info("Advanced learning watermark to %.1f", watermark_before)
-                except Exception as e:
-                    log.warning("Failed to advance watermark: %s", e)
+        if metrics := getattr(self, "_metrics", None):
+            if m_err := _emit_learning_metrics(metrics, result):
+                log.warning("Failed to emit learning KPI metrics for %s: %s", profile, m_err)
+                out["metrics_error"] = m_err
 
-            return result.to_dict()
-
-        except Exception as e:
-            self._error_count += 1
-            log.error("Learning cycle failed: %s", e)
-            return {"error": str(e)}
+        out["success"] = True
+        return out
 
     def get_learning_status(self) -> Dict[str, Any]:
         """Get night learning pipeline status."""
@@ -597,14 +720,16 @@ class AutonomyService:
             return {"configured": False}
         last = self._night_pipeline.last_result()
 
-        # Include pending case count for observability
-        pending = 0
         case_store = getattr(self._runtime, "case_store", None)
-        if case_store is not None:
-            try:
-                pending = case_store.pending_count()
-            except Exception:
-                pass
+        if case_store is None:
+            pending: Optional[int] = 0
+        else:
+            profile, profile_err = _resolve_learning_profile(self)
+            pending = (
+                _pending_count_profile(case_store, profile)
+                if profile is not None and not profile_err
+                else None
+            )
 
         return {
             "configured": True,

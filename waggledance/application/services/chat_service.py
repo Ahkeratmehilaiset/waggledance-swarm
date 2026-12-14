@@ -6,11 +6,14 @@ All memory access goes through MemoryService.retrieve_context().
 
 import asyncio
 import hashlib
+import json
 import logging
+import math
 import re
 import time
 import uuid
-from dataclasses import replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 
 from waggledance.application.dto.chat_dto import ChatRequest, ChatResult
 from waggledance.core.domain.task import TaskRequest
@@ -88,6 +91,214 @@ _CHAT_SERVED_KNOWN_PROFILES = frozenset({"GADGET", "COTTAGE", "HOME", "FACTORY"}
 _DEFAULT_CHAT_SERVED_RECEIPT_OUT_DIR = "data/runtime/chat_served_receipts"
 _DEFAULT_CHAT_CLAIM_WINDOW_ID = "chat_served_runtime_window"
 
+# Hot-cache keys and values (P0.3). A key is bound to a context that the
+# service resolves itself through ``cache_context_resolver``; request fields
+# are only hints that must match that trusted context exactly. Values are a
+# versioned JSON envelope that carries the original confidence and origin, so
+# a cache hit never upgrades confidence and never serves raw metadata.
+_CACHE_KEY_VERSION = "v3"
+_CACHE_VALUE_FORMAT = "wd.chat_hot_cache.v3"
+_CACHE_VALUE_KEYS = frozenset({
+    "format", "key", "response", "confidence", "origin_source", "route_type",
+})
+CACHE_CONTEXT_FIELDS = ("profile", "authorization_scope", "source_revision", "user_id")
+_UNTRUSTED_CACHE_BINDING_TOKENS = frozenset({
+    "unknown",
+    "unverified",
+    "none",
+    "null",
+    "*",
+    "any",
+    "all",
+})
+_UNTRUSTED_SOURCE_REVISION_TOKENS = _UNTRUSTED_CACHE_BINDING_TOKENS | frozenset({
+    "latest",
+})
+
+
+@dataclass(frozen=True)
+class _VerifiedCacheBinding:
+    """Trusted context bound to a single canonical hot-cache key."""
+
+    key: str
+    profile: str
+    authorization_scope: str
+    source_revision: str
+    user_id: str
+    language: str
+    query: str
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def _clean_context_token(
+    value: object,
+    *,
+    untrusted_tokens: frozenset[str] = _UNTRUSTED_CACHE_BINDING_TOKENS,
+) -> str | None:
+    """The token itself when it is a clean, specific string, else None.
+
+    Nothing is stripped or case-folded: ``"r1\\n"`` or ``" r1"`` is not
+    ``"r1"``, so a padded or control-character variant can never alias a
+    trusted value; it fails closed instead.
+    """
+    if not isinstance(value, str) or not value or value != value.strip():
+        return None
+    if _has_control_chars(value) or value.lower() in untrusted_tokens:
+        return None
+    return value
+
+
+def _clean_cache_context(context: object) -> dict[str, str] | None:
+    """Validated trusted context (exactly the four fields) or None."""
+    if not isinstance(context, Mapping) or set(context) != set(CACHE_CONTEXT_FIELDS):
+        return None
+    cleaned: dict[str, str] = {}
+    for name in CACHE_CONTEXT_FIELDS:
+        token = _clean_context_token(
+            context[name],
+            untrusted_tokens=(
+                _UNTRUSTED_SOURCE_REVISION_TOKENS
+                if name == "source_revision"
+                else _UNTRUSTED_CACHE_BINDING_TOKENS
+            ),
+        )
+        if token is None:
+            return None
+        cleaned[name] = token
+    return cleaned
+
+
+def _build_cache_binding(
+    context: Mapping[str, str], language: object, query: object,
+) -> _VerifiedCacheBinding | None:
+    """Key for a validated context, language and the exact query text."""
+    lang = _clean_context_token(language)
+    if lang is None:
+        return None
+    # The query is case- and whitespace-preserving: no folding, no stripping.
+    if not isinstance(query, str) or not query.strip():
+        return None
+    payload = json.dumps(
+        [
+            _CACHE_KEY_VERSION,
+            context["profile"],
+            context["authorization_scope"],
+            context["source_revision"],
+            context["user_id"],
+            lang,
+            query,
+        ],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return _VerifiedCacheBinding(
+        key=f"{_CACHE_KEY_VERSION}:{digest}",
+        profile=context["profile"],
+        authorization_scope=context["authorization_scope"],
+        source_revision=context["source_revision"],
+        user_id=context["user_id"],
+        language=lang,
+        query=query,
+    )
+
+
+def _cacheable_confidence(value: object) -> float | None:
+    """A confidence in [0, 1] as float, else None (never raises).
+
+    The range is checked before ``float()``: a JSON integer such as 10**309
+    is out of range and must not reach a conversion that overflows. NaN
+    fails the range check; exact 0 and 1 stay valid.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not 0 <= value <= 1:
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _encode_cache_entry(
+    binding: _VerifiedCacheBinding,
+    response: object,
+    confidence: object,
+    origin_source: object,
+    route_type: object,
+) -> str | None:
+    """Versioned cache value, or None when any part cannot be verified later."""
+    number = _cacheable_confidence(confidence)
+    if (
+        number is None
+        or not isinstance(response, str) or not response.strip()
+        or not isinstance(origin_source, str) or not origin_source
+        or not isinstance(route_type, str) or not route_type
+    ):
+        return None
+    return json.dumps(
+        {
+            "format": _CACHE_VALUE_FORMAT,
+            "key": binding.key,
+            "response": response,
+            "confidence": number,
+            "origin_source": origin_source,
+            "route_type": route_type,
+        },
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
+def _reject_repeated_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """``object_pairs_hook``: a repeated decoded key makes the value invalid.
+
+    The plain parser keeps the last copy, so ``{"response": "a", ...,
+    "response": "b"}`` (or an escaped ``"\u0063onfidence"``) would smuggle
+    a second value past the checks below; it is rejected instead.
+    """
+    entry: dict[str, object] = {}
+    for name, value in pairs:
+        if name in entry:
+            raise ValueError("repeated key in cached value")
+        entry[name] = value
+    return entry
+
+
+def _decode_cache_entry(
+    binding: _VerifiedCacheBinding, raw: object,
+) -> dict[str, object] | None:
+    """The entry when ``raw`` is exactly a valid value for ``binding``.
+
+    Anything else (a legacy plain string, broken JSON, missing or extra
+    fields, a repeated key, another key, a non-finite or out-of-range
+    confidence) is a miss: it is never served and never echoed.
+    """
+    if not isinstance(raw, str):
+        return None
+    try:
+        entry = json.loads(raw, object_pairs_hook=_reject_repeated_keys)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(entry, dict) or set(entry) != _CACHE_VALUE_KEYS:
+        return None
+    if entry["format"] != _CACHE_VALUE_FORMAT or entry["key"] != binding.key:
+        return None
+    response = entry["response"]
+    if not isinstance(response, str) or not response.strip():
+        return None
+    if _cacheable_confidence(entry["confidence"]) is None:
+        return None
+    if not isinstance(entry["origin_source"], str) or not entry["origin_source"]:
+        return None
+    if not isinstance(entry["route_type"], str) or not entry["route_type"]:
+        return None
+    return entry
+
 
 def _config_bool(value) -> bool:
     if isinstance(value, bool):
@@ -118,8 +329,14 @@ class ChatService:
         control_plane_db: object | None = None,
         runtime_gap_detector: object | None = None,
         chat_served_emitter: object | None = None,
+        *,
+        cache_context_resolver: Callable[[ChatRequest], object] | None = None,
     ) -> None:
         self._orchestrator = orchestrator
+        # P0.3: service-owned trusted cache context. ``resolver(req)`` returns
+        # the independent context (profile, authorization_scope,
+        # source_revision, user_id). Without it the hot cache is bypassed.
+        self._cache_context_resolver = cache_context_resolver
         self._memory_service = memory_service
         self._hot_cache = hot_cache
         self._routing_policy_fn = routing_policy_fn
@@ -176,22 +393,40 @@ class ChatService:
             detected_language=trace_language,
         )
 
-        cache_key = req.query.strip().lower()
-        cached = self._hot_cache.get(cache_key)
-        record_route_stage("hot_cache", hit=cached is not None)
-        if cached is not None:
+        # Bind the cache to the trusted context before any read (bypass when
+        # it is missing, incomplete or disagrees with the request), and check
+        # it again before using a hit; a changed context drops the binding,
+        # so the request is answered fresh and nothing is written.
+        cache_binding = self._trusted_cache_binding(req, language)
+        cached_entry: dict[str, object] | None = None
+        if cache_binding is not None:
+            cached_entry = _decode_cache_entry(
+                cache_binding, self._hot_cache.get(cache_binding.key)
+            )
+            if cached_entry is not None and not self._cache_binding_current(
+                req, language, cache_binding
+            ):
+                cached_entry = None
+                cache_binding = None
+        cache_key = cache_binding.key if cache_binding is not None else None
+        cache_hit = cached_entry is not None
+        record_route_stage("hot_cache", hit=cache_hit, bypassed=cache_key is None)
+        if cache_hit:
+            assert cached_entry is not None
+            cached = str(cached_entry["response"])
+            cached_confidence = float(cached_entry["confidence"])
             elapsed = (time.monotonic() - start) * 1000
-            self._record_telemetry("hotcache", 1.0, elapsed, True, req.query)
+            self._record_telemetry("hotcache", cached_confidence, elapsed, True, req.query)
             self._emit_served(
                 query=req.query, response=cached, source="hotcache", route_type="hotcache",
-                confidence=1.0, latency_ms=elapsed, cached=True, round_table=False,
+                confidence=cached_confidence, latency_ms=elapsed, cached=True, round_table=False,
                 agent_id=None, language=language, profile=req.profile,
                 route_stage_trace=route_stage_trace)
             return ChatResult(
                 response=cached,
                 language=language,
                 source="hotcache",
-                confidence=1.0,
+                confidence=cached_confidence,
                 latency_ms=elapsed,
                 agent_id=None,
                 round_table=False,
@@ -219,9 +454,10 @@ class ChatService:
             memory_score=memory_score,
         )
 
-        self._query_frequency[cache_key] = (
-            self._query_frequency.get(cache_key, 0) + 1
-        )
+        if cache_key is not None:
+            self._query_frequency[cache_key] = (
+                self._query_frequency.get(cache_key, 0) + 1
+            )
 
         mm_enabled = bool(self._config.get("advanced_learning.micro_model_enabled", False))
         mm_hit = False
@@ -258,8 +494,10 @@ class ChatService:
             )
             if solver_result is not None:
                 elapsed = (time.monotonic() - start) * 1000
-                if should_cache_result_simple(solver_result, self._query_frequency.get(cache_key, 0)):
-                    self._hot_cache.set(cache_key, solver_result, ttl=3600)
+                self._store_hot_cache_if_verified(
+                    req, language, cache_binding, solver_result,
+                    confidence=0.95, origin_source="solver", route_type="solver",
+                )
                 self._record_telemetry("solver", 0.95, elapsed, True, req.query)
                 await self._record_case(req.query, solver_result, 0.95,
                                         "solver", "solver", elapsed)
@@ -293,7 +531,7 @@ class ChatService:
         if self._hybrid_retrieval and self._hybrid_retrieval.enabled:
             hybrid_trace = await self._try_hybrid_retrieval(
                 req.query, features.solver_intent, language, cache_key, start,
-                req.profile)
+                req.profile, req=req, cache_binding=cache_binding)
             hybrid_answered = bool(hybrid_trace and hybrid_trace.get("answered"))
             record_route_stage(
                 "hybrid_retrieval_8_cell",
@@ -430,8 +668,11 @@ class ChatService:
             round_table_used=round_table_used,
         )
 
-        if should_cache_result(result, self._query_frequency.get(cache_key, 0)):
-            self._hot_cache.set(cache_key, result.response, ttl=3600)
+        self._store_hot_cache_if_verified(
+            req, language, cache_binding, result.response,
+            confidence=result.confidence, origin_source=result.source,
+            route_type=route.route_type, policy_result=result,
+        )
 
         elapsed = (time.monotonic() - start) * 1000
 
@@ -677,9 +918,107 @@ class ChatService:
         except Exception:
             log.debug("Failed to record chat case", exc_info=True)
 
+    def _trusted_cache_binding(
+        self, req: ChatRequest, language: str,
+    ) -> _VerifiedCacheBinding | None:
+        """Cache binding from the trusted context, or None (bypass).
+
+        The context comes from ``cache_context_resolver``, never from the
+        request. Each request hint (profile, authorization_scope,
+        source_revision, user_id) must equal the trusted value exactly; a
+        missing, stale or padded hint bypasses the cache.
+        """
+        resolver = self._cache_context_resolver
+        if resolver is None:
+            return None
+        try:
+            context = _clean_cache_context(resolver(req))
+        except Exception:  # noqa: BLE001 - a failing resolver means no trust
+            log.debug("cache context resolver failed", exc_info=True)
+            return None
+        if context is None:
+            return None
+        for name in CACHE_CONTEXT_FIELDS:
+            hint = getattr(req, name, None)
+            if not isinstance(hint, str) or hint != context[name]:
+                return None
+        return _build_cache_binding(context, language, req.query)
+
+    def _cache_binding_current(
+        self,
+        req: ChatRequest,
+        language: str,
+        binding: _VerifiedCacheBinding | None,
+    ) -> bool:
+        """Re-resolve the trusted context: does it still give ``binding``?"""
+        if binding is None:
+            return False
+        return self._trusted_cache_binding(req, language) == binding
+
+    def hot_cache_entry(
+        self,
+        req: ChatRequest,
+        response: str,
+        *,
+        confidence: float,
+        origin_source: str,
+        route_type: str,
+    ) -> tuple[str, str] | None:
+        """``(key, value)`` this service would read for ``req``, or None.
+
+        For fixtures and seeders that fill a cache directly: the entry uses
+        the same trusted binding and value format as the service, so it is
+        never orphaned by a key or format change.
+        """
+        language = self._detect_language(req.query, req.language)
+        binding = self._trusted_cache_binding(req, language)
+        if binding is None:
+            return None
+        value = _encode_cache_entry(binding, response, confidence, origin_source, route_type)
+        return None if value is None else (binding.key, value)
+
+    def _store_hot_cache_if_verified(
+        self,
+        req: ChatRequest,
+        language: str,
+        cache_binding: _VerifiedCacheBinding | None,
+        value: str,
+        *,
+        confidence: object,
+        origin_source: object,
+        route_type: object,
+        policy_result: object | None = None,
+    ) -> bool:
+        """Write only under a binding that is still trusted, after the policy."""
+        if cache_binding is None:
+            return False
+        if not isinstance(value, str) or not value.strip():
+            return False
+        freq = self._query_frequency.get(cache_binding.key, 0)
+        allowed = (
+            should_cache_result(policy_result, freq)
+            if policy_result is not None
+            else should_cache_result_simple(value, freq)
+        )
+        if not allowed:
+            return False
+        entry = _encode_cache_entry(
+            cache_binding, value, confidence, origin_source, route_type
+        )
+        if entry is None:
+            return False
+        # The trusted context may have changed while the answer was computed.
+        if not self._cache_binding_current(req, language, cache_binding):
+            return False
+        self._hot_cache.set(cache_binding.key, entry, ttl=3600)
+        return True
+
     async def _try_hybrid_retrieval(
         self, query: str, intent: str, language: str,
-        cache_key: str, start: float, profile: str,
+        cache_key: str | None, start: float, profile: str,
+        *,
+        req: ChatRequest | None = None,
+        cache_binding: _VerifiedCacheBinding | None = None,
     ) -> dict | None:
         """Try hybrid FAISS + hex-cell retrieval. Returns dict with trace and optional result."""
         try:
@@ -737,8 +1076,16 @@ class ChatService:
                 elapsed = (time.monotonic() - start) * 1000
 
                 source = trace_result.answered_by_layer
-                if should_cache_result_simple(response, self._query_frequency.get(cache_key, 0)):
-                    self._hot_cache.set(cache_key, response, ttl=3600)
+                if (
+                    req is not None
+                    and cache_binding is not None
+                    and cache_key == cache_binding.key
+                ):
+                    self._store_hot_cache_if_verified(
+                        req, language, cache_binding, response,
+                        confidence=confidence, origin_source=source,
+                        route_type="hybrid_retrieval",
+                    )
 
                 self._record_telemetry(source, confidence, elapsed, True, query)
                 await self._record_low_confidence_gap(

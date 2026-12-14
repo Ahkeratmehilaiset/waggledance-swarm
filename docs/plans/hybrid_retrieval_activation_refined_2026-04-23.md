@@ -10,6 +10,7 @@
 - `docs/plans/hex_topology_performance_metrics_2026-04-23.md` (GPT-5 metrics spec)
 
 **Status:** Implementation-ready, but DO NOT execute Phase D (production enable) without explicit approval from Jani after Phase C oracle results land.
+**Status note (2026-11-28):** Superseded by `hybrid_retrieval_activation_v3_2026-04-23.md`.
 
 ---
 

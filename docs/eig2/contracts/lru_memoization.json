@@ -4,7 +4,7 @@
   "description": "Allowlist for @lru_cache on hot-path functions. See ADR-057.",
   "version": 1,
   "allowed_sites": [
-    {"module": "waggledance/adapters/http/routes/status.py", "function": "get_readiness_state", "maxsize": 1, "justification": "/status readiness check pre-existing, low-cost"}
+    {"module": "waggledance/adapters/http/routes/status.py", "function": "_resolve_package_version", "maxsize": 1, "justification": "/status package-version lookup, pre-existing, low-cost (cannot change within a process)"}
   ],
   "policy_defaults": {"forbid_unbounded_cache": true, "require_hashable_args": true, "require_pure_function": true},
   "invariants": [

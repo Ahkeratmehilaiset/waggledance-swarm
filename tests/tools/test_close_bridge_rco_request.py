@@ -5,9 +5,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import os
+import stat
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,8 +25,59 @@ from tools.close_bridge_rco_request import (  # noqa: E402
     close_bridge_rco_request,
     _read_events,
 )
-from tools.bridge_event_writer import _PortableTestBackend  # noqa: E402
+from tools.bridge_event_writer import (  # noqa: E402
+    _PortableDirectoryLease,
+    _PortableTestBackend,
+)
 from tools.idle_check import evaluate_idle_state  # noqa: E402
+
+
+
+class _BoundedCloseFixtureBackend(_PortableTestBackend):
+    """Injected portable fake: never mkdir existing ancestors outside its fixture.
+
+    This is not a replacement for the production Windows directory-lease backend.
+    All ancestor plain-directory checks remain; only creation is confined to the
+    synthetic root. The original D15 refusal receipts remain consumer-before evidence.
+    """
+
+    def __init__(self, fixture_root: Path, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.fixture_root = Path(os.path.abspath(fixture_root))
+
+    def open_plain_directory_chain(self, path: Path) -> list[_PortableDirectoryLease]:
+        full_path = Path(os.path.abspath(os.path.normpath(os.fspath(path))))
+        if not full_path.is_relative_to(self.fixture_root):
+            raise OSError("close fixture directory is outside its bounded root")
+        cursor = Path(full_path.anchor)
+        candidates = [cursor]
+        for part in full_path.relative_to(cursor).parts:
+            cursor = cursor / part
+            candidates.append(cursor)
+        leases = []
+        for candidate in candidates:
+            try:
+                info = candidate.lstat()
+            except FileNotFoundError:
+                if not candidate.is_relative_to(self.fixture_root):
+                    raise OSError("close fixture ancestor is absent; refusing creation")
+                candidate.mkdir()
+                info = candidate.lstat()
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0)
+                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+                raise OSError("close fixture requires plain directory ancestors")
+            leases.append(_PortableDirectoryLease())
+        return leases
+
+
+def test_bounded_close_fixture_refuses_a_directory_outside_its_root(tmp_path: Path) -> None:
+    fixture = tmp_path / "bounded"
+    fixture.mkdir()
+    outside = tmp_path / "never-created"
+    with pytest.raises(OSError, match="outside its bounded root"):
+        _BoundedCloseFixtureBackend(fixture).open_plain_directory_chain(outside)
+    assert not outside.exists()
 
 
 def _seed_bridge(tmp_path: Path, events: list[dict]) -> Path:
@@ -108,10 +161,15 @@ def test_close_emits_event_that_clears_open_rco(tmp_path: Path) -> None:
         merged_at="2026-05-20T19:00:00Z",
         now_utc=datetime(2026, 5, 21, 6, 0, tzinfo=timezone.utc),
         emit=True,
-        writer_backend=_PortableTestBackend(),
+        writer_backend=_BoundedCloseFixtureBackend(bridge_root, ),
     )
     assert result["ok"] is True
     assert result["emitted"] is True
+    assert result["queued"] is False
+    assert result["delivery_status"] == "canonical"
+    assert result["canonical_durable"] is True
+    assert result["retained_wal_path"] is None
+    assert result["retained_wal_sha256"] is None
     assert result["decision"] == "closed"
     assert result["proposed_event"]["type"] == "decision"
     assert result["proposed_event"]["status"] == "rco_closed_postmerge"
@@ -147,7 +205,7 @@ def test_close_does_not_extend_recent_merge_window(tmp_path: Path) -> None:
         merged_at="2026-05-20T19:00:00Z",
         now_utc=datetime(2026, 5, 21, 6, 0, tzinfo=timezone.utc),
         emit=True,
-        writer_backend=_PortableTestBackend(),
+        writer_backend=_BoundedCloseFixtureBackend(bridge_root, ),
     )
 
     # Idle gate query at the SAME instant as the close emit. If the close
@@ -188,7 +246,52 @@ def test_dry_run_does_not_write(tmp_path: Path) -> None:
     assert events_path.read_text(encoding="utf-8") == before
 
 
-def test_writer_failure_maps_to_typed_close_decision_without_sidecars(
+def test_queued_close_exposes_receipt_without_reporting_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bridge_root = _seed_bridge(
+        tmp_path,
+        [_opening_handoff("task-queued", "2026-05-20T18:00:00Z")],
+    )
+    events_path = bridge_root / "shared" / "events.jsonl"
+    before = events_path.read_bytes()
+    wal_path = bridge_root / "spool" / "pending-append-test.jsonl"
+    wal_sha256 = "b" * 64
+
+    monkeypatch.setattr(
+        closer,
+        "write_bridge_event",
+        lambda **kwargs: SimpleNamespace(
+            events_path=kwargs["events_path"],
+            delivery_status="queued",
+            canonical_durable=False,
+            retained_wal_path=wal_path,
+            retained_wal_sha256=wal_sha256,
+        ),
+    )
+
+    result = close_bridge_rco_request(
+        task_id="task-queued",
+        pr_number=9,
+        from_agent="claude",
+        bridge_root=bridge_root,
+        now_utc=datetime(2026, 5, 21, 6, 0, tzinfo=timezone.utc),
+        emit=True,
+    )
+
+    assert result["emitted"] is False
+    assert result["queued"] is True
+    assert result["decision"] == "queued"
+    assert result["delivery_status"] == "queued"
+    assert result["canonical_durable"] is False
+    assert result["retained_wal_path"] == str(wal_path)
+    assert result["retained_wal_sha256"] == wal_sha256
+    assert "events_path" not in result
+    assert events_path.read_bytes() == before
+
+
+def test_mutex_timeout_queues_close_without_reporting_closed_or_sidecars(
     tmp_path: Path,
 ) -> None:
     bridge_root = _seed_bridge(
@@ -198,22 +301,28 @@ def test_writer_failure_maps_to_typed_close_decision_without_sidecars(
     events_path = bridge_root / "shared" / "events.jsonl"
     before = events_path.read_bytes()
 
-    with pytest.raises(CloseRcoError) as excinfo:
-        close_bridge_rco_request(
+    with pytest.warns(RuntimeWarning, match="accepted into the durable replay queue"):
+        result = close_bridge_rco_request(
             task_id="task-write-fail",
             pr_number=8,
             from_agent="claude",
             bridge_root=bridge_root,
             now_utc=datetime(2026, 5, 21, 6, 0, tzinfo=timezone.utc),
             emit=True,
-            writer_backend=_PortableTestBackend(mutex_outcomes=["timeout"]),
+            writer_backend=_BoundedCloseFixtureBackend(bridge_root, mutex_outcomes=["clean", "timeout"]),
         )
 
-    assert excinfo.value.decision == "bridge_write_failed"
+    assert result["decision"] == "queued"
+    assert result["emitted"] is False
+    assert result["queued"] is True
+    assert result["delivery_status"] == "queued"
+    assert result["canonical_durable"] is False
+    assert result["retained_wal_sha256"]
+    assert Path(result["retained_wal_path"]).exists()
     assert events_path.read_bytes() == before
     assert not (bridge_root / "outbox").exists()
     assert not (bridge_root / "shared" / "last_claude.json").exists()
-    assert len(list((bridge_root / "spool").glob("failed-append-*.jsonl"))) == 1
+    assert len(list((bridge_root / "spool" / "accepted-v1" / "ready").glob("*.jsonl"))) == 1
 
 
 def test_invalid_from_agent_fails_before_wal_or_canonical_mutation(
@@ -234,7 +343,7 @@ def test_invalid_from_agent_fails_before_wal_or_canonical_mutation(
             bridge_root=bridge_root,
             now_utc=datetime(2026, 5, 21, 6, 0, tzinfo=timezone.utc),
             emit=True,
-            writer_backend=_PortableTestBackend(),
+            writer_backend=_BoundedCloseFixtureBackend(bridge_root, ),
         )
 
     assert excinfo.value.decision == "invalid_args"
@@ -270,7 +379,7 @@ def test_invalid_close_event_type_fails_before_wal_or_canonical_mutation(
             bridge_root=bridge_root,
             now_utc=datetime(2026, 5, 21, 6, 0, tzinfo=timezone.utc),
             emit=True,
-            writer_backend=_PortableTestBackend(),
+            writer_backend=_BoundedCloseFixtureBackend(bridge_root, ),
         )
 
     assert excinfo.value.decision == "invalid_args"
@@ -497,3 +606,4 @@ def test_cli_smoke(tmp_path: Path) -> None:
     assert payload["proposed_event"]["status"] == "rco_closed_postmerge"
     assert payload["proposed_event"]["to"] == "codex,claude"
     assert "operator" not in payload["proposed_event"]["to"]
+

@@ -5,6 +5,25 @@
   "primary_repo_root": "C:\\Python\\project2",
   "repo_common_git_dir": "C:\\Python\\project2\\.git",
   "runtime_root": "C:\\Python\\project2-master\\.agent-bridge",
+  "mind_read": {
+    "enabled": true,
+    "live_dir_mode": "shared_runtime_audit"
+  },
+  "external_native_runners": [
+    {
+      "name": "pythonw3.13.exe",
+      "executable_path": "C:\\Program Files\\WindowsApps\\PythonSoftwareFoundation.Python.3.13_3.13.3824.0_x64__qbz5n2kfra8p0\\pythonw3.13.exe",
+      "command_line": "C:\\Users\\janik\\AppData\\Local\\Microsoft\\WindowsApps\\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\\pythonw.exe -u S:\\kovaa_migration\\tools\\content_i18n\\continuous_runner.py run --root S:\\kovaa_migration --state-dir S:\\kovaa_migration\\logs\\continuous_migration --worker --pool",
+      "native_child_name": "codex.exe",
+      "native_child_executable_path": "C:\\Users\\janik\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe",
+      "native_child_command_prefix": "C:\\Users\\janik\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe -a never -s read-only -C S:\\kovaa_migration --search exec --json "
+    }
+  ],
+  "bridge_python": {
+    "executable": "C:\\Users\\janik\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+    "trust": "per_user_programs_python_no_windowsapps_no_reparse_sha256_recorded",
+    "site_packages_policy": "stdlib_only; every third-party import comes from the hash-pinned bundle python-site"
+  },
   "handshake_root": "C:\\Python\\wd-reboot-runtime\\handshakes",
   "grok_output_directory": "C:\\Python",
   "grok_markdown": "C:\\Python\\WD_GROK_MODEL_CURRENT.md",
@@ -21,7 +40,7 @@
   "parallel_policy": {
     "id": "wd-swarm-parallel-policy-v1",
     "relative_path": "WD_SWARM_PARALLEL_POLICY_V1.md",
-    "sha256": "11954BE51FED1F2A17573C153B54DA70A4D380C5DF80DC70A4CC24D6D01BD7D6",
+    "sha256": "8392EE768107EA17F1CCC2386B9D06AE6CC3DFF98E95280AEC70AD28AC5FCC91",
     "capability_effect": "none"
   },
   "state_precedence": {
@@ -37,20 +56,37 @@
     "required_bundle_files": [
       "start-wd-all.ps1",
       "start-wd-agent.ps1",
+      "Invoke-WdLaneTurnLoop.ps1",
+      "Invoke-WdCodexConversationLoop.ps1",
+      "Show-WdOperatorConversation.ps1",
       "Get-WdSwarmParallelStatus.ps1",
+      "Show-WdBridgeConversation.ps1",
       "Write-WdLaneCurrentState.ps1",
       "Watch-CodexPrompts.ps1",
       "Invoke-WdToolsCodex.ps1",
       "wd-fleet.json",
       "Resolve-WdGrokModel.ps1",
+      "Initialize-WdGrokRecovery.ps1",
+      "Invoke-WdGrok.ps1",
       "Set-WdTaskConsoleContainment.ps1",
       "WD_LOCAL_GPU_GUIDE.md",
       "WD_SWARM_PARALLEL_POLICY_V1.md",
       "WD_SWARM_TARGET_STATE_V1.md",
       "WaggleDanceSwarmAi.png",
       "tools-bootstrap/.agent-bridge/bin/AgentBridgeSessionIdentity.ps1",
+      "tools-bootstrap/.agent-bridge/bin/ClaimLeaseHeartbeat.ps1",
+      "tools-bootstrap/.agent-bridge/bin/BridgeNamedMutex.ps1",
+      "tools-bootstrap/.agent-bridge/bin/BridgeV2QueueMutex.ps1",
       "tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1",
       "tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1",
+      "tools-bootstrap/.agent-bridge/bin/Get-BridgeReplySnapshot.ps1",
+      "tools-bootstrap/.agent-bridge/bin/BridgeReplyIndex.ps1",
+      "tools-bootstrap/.agent-bridge/bin/BridgeTaskResult.ps1",
+      "tools-bootstrap/.agent-bridge/bin/Write-BridgeTaskReply.ps1",
+      "tools-bootstrap/.agent-bridge/bin/Get-BridgeExecutionEvidence.ps1",
+      "tools-bootstrap/.agent-bridge/bin/Record-BridgeReplyObservation.ps1",
+      "tools-bootstrap/.agent-bridge/bin/Drain-AcceptedBridgeQueue.ps1",
+      "tools-bootstrap/.agent-bridge/bin/Restore-BridgeSpool.ps1",
       "tools-bootstrap/.agent-bridge/bin/Send-Liveness.ps1",
       "tools-bootstrap/.agent-bridge/bin/Start-AgentBridgeConsumerLoop.ps1",
       "tools-bootstrap/.agent-bridge/bin/Start-AgentBridgeSession.ps1",
@@ -58,10 +94,14 @@
       "tools-bootstrap/.agent-bridge/bin/Test-BridgeWake.ps1",
       "tools-bootstrap/.agent-bridge/bin/Watch-Bridge.ps1",
       "tools-bootstrap/.agent-bridge/bin/Write-AgentEvent.ps1",
-      "tools-bootstrap/configs/bridge_identity_registry.json"
+      "tools-bootstrap/configs/bridge_identity_registry.json",
+      "BridgeCodeContext.ps1",
+      "Invoke-WdBridgePython.ps1",
+      "bridge-code-files.json"
     ]
   },
   "tools_supervisor": {
+    "conversation_surface": "native_terminal",
     "task_name": "WD-Supervisor",
     "snapshot_path": "C:\\Python\\wd_supervisor_loop_snapshot.json",
     "snapshot_schema": "wd.supervisor-loop.v2",
@@ -76,8 +116,8 @@
     "branch": "codex-tools-1/post-reboot-tools-sandbox-followup-20260731",
     "head": "1c4e388355d045835edcd1f30cd53eddfdc3d2cb",
     "resume_policy": "current_worktree",
-    "model": "gpt-5.6-terra",
-    "reasoning_effort": "high",
+    "model": "native",
+    "reasoning_effort": "native",
     "python_executable": "C:\\Users\\janik\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
     "require_dedicated_worktree": true,
     "process_markers": [
@@ -107,8 +147,20 @@
         "work_queue"
       ],
       "cli": "codex.cmd",
-      "model": "gpt-5.6-sol",
-      "effort": "ultra",
+      "turn_mode": "interactive",
+      "conversation_surface": "none",
+      "native_resume_policy": "recorded_conversation",
+      "conversation_permissions": {
+        "posture": "existing_interactive",
+        "network_access": true,
+        "additional_writable_roots": []
+      },
+      "conversation_config_baseline": {
+        "path": "C:\\Users\\janik\\.codex\\config.toml",
+        "security_sha256": "4DF9B547F7B2E3F2864E7C2D599E1D94CDF7DA56E26E41EDCF7575A854CDC67E"
+      },
+      "model": "native",
+      "effort": "native",
       "resume_policy": "current_worktree",
       "worktree": "C:\\Python\\project2",
       "branch": "codex-lead-1/magma-faiss-hex-genome-20260810",
@@ -133,8 +185,9 @@
         "work_queue"
       ],
       "cli": "claude.cmd",
-      "model": "sonnet",
-      "effort": "max",
+      "turn_mode": "interactive",
+      "model": "native",
+      "effort": "native",
       "resume_policy": "current_worktree",
       "worktree": "C:\\Python\\waggledance-agent-worktrees\\claude-rco-1-waggledance-claude-rco-1-claude-rco-1-session-20260728t165223z",
       "branch": "waggledance/claude-rco-1/claude-rco-1-session-20260728t165223z",
@@ -158,8 +211,9 @@
         "work_queue"
       ],
       "cli": "claude.cmd",
-      "model": "sonnet",
-      "effort": "max",
+      "turn_mode": "interactive",
+      "model": "native",
+      "effort": "native",
       "resume_policy": "current_worktree",
       "worktree": "C:\\Python\\waggledance-agent-worktrees\\claude-rco-2-waggledance-claude-rco-2-claude-rco-2-session-20260728t165224z",
       "branch": "waggledance/claude-rco-2/claude-rco-2-session-20260728t165224z",
@@ -183,8 +237,10 @@
         "work_queue"
       ],
       "cli": "claude.cmd",
-      "model": "fable",
-      "effort": "max",
+      "turn_mode": "interactive",
+      "model": "native",
+      "effort": "native",
+      "auto_compact_tokens": 400000,
       "resume_policy": "current_worktree",
       "worktree": "C:\\Python\\waggledance-agent-worktrees\\fable-5-hex-capability-probe-v1-20260730",
       "branch": "fable-5/hex-capability-probe-v1-20260730",

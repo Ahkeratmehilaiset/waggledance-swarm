@@ -1,0 +1,1 @@
+{"conversation_id":"00000000-0000-4000-8000-000000000002","status":"SUCCESS","response":"OK\n","duration_seconds":6.79,"num_turns":1,"usage":{"input_tokens":100,"output_tokens":329,"thinking_tokens":327,"cache_read_tokens":0,"total_tokens":429}}

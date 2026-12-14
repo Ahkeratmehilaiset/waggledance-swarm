@@ -1,13 +1,14 @@
 # Regression ledger
 
 This file is a **rendered** view of `state/regression_ledger.json`.
-Refresh by calling
+Refresh it manually by calling
 `Write-WaggleRegressionLedgerMarkdown` (defined in
-`orchestrator/lib/RegressionLedger.ps1`) or by running an iteration
-that touches the ledger — the dynamic epoch controller (REL-013)
-keeps it up to date.
+`orchestrator/lib/RegressionLedger.ps1`). No iteration or epoch
+controller calls it automatically. This copy was last written on
+2026-05-07 and is not a live view.
 
-The runtime data file (`state/regression_ledger.json`) is gitignored
+The runtime data file (`state/regression_ledger.json`) is not committed (nothing in .gitignore excludes it;
+`orchestrator/Test-LedgerContract.ps1` asserts it is not committed)
 because it changes per epoch. This rendered markdown is committed
 so PR reviewers can see the trajectory at any commit point. When
 the ledger is empty, the sections below say "_None._".

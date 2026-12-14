@@ -5,19 +5,31 @@
 
 .DESCRIPTION
   Preflights the entire pinned fleet before the first mutation. An Apply run
-  updates Codex and Claude Code once, resolves the current Grok model, ensures
+  runs codex update, claude update and grok update once without version pins
+  (a Grok-only update failure is recorded and does not stop the lanes),
+  resolves the current Grok model, ensures
   the supervisor-managed Tools consumer, and launches missing interactive lanes.
   DryRun performs validation and prints the update/launch plan without updating,
   writing handshake files, or starting fleet processes. With neither mode
   switch, the launcher defaults to DryRun; mutation always requires -Apply.
+  Supervisor OFF is the standing operator state: restore never registers,
+  enables, starts or one-shot bootstraps WD-Supervisor, and it refuses unless
+  that task is exactly Disabled. The four bridge watchers and Tools start
+  afterwards from the non-elevated -Auto fleet wrapper (WdBridgeLimitedBootstrap.ps1).
+  -SupervisorOff is still accepted and changes nothing.
 #>
 [CmdletBinding()]
 param(
   [string] $ManifestPath = '',
   [string] $RunId = '',
+  [string] $ExternalSessionsPath = '',
+  [string] $ExternalSessionsHash = '',
   [ValidateRange(10, 300)]
   [int] $HandshakeTimeoutSeconds = 90,
   [switch] $SkipCliUpdate,
+  [switch] $NoBridgeConversation,
+  [switch] $CanonicalWake,
+  [switch] $SupervisorOff,
   [switch] $Apply,
   [switch] $DryRun
 )
@@ -25,6 +37,238 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $script:WdGitExecutable = ''
+$fleetBootStartedUtc = [datetime]::UtcNow
+# The paired elevated child sets a run-specific PowerShell variable after its
+# dry run. Consume it before starting any lanes. Child processes never inherit it.
+$wdPairedRun = Get-Variable -Name WdLimitedPublisherRunId -Scope Global -ErrorAction SilentlyContinue
+$wdLimitedOwnsPublisher = $Apply -and $RunId -and $null -ne $wdPairedRun -and $wdPairedRun.Value -ceq $RunId
+$wdRestoreChannel = $null
+if ($wdLimitedOwnsPublisher) {
+  Remove-Variable -Name WdLimitedPublisherRunId -Scope Global
+  $pairedChannel = Get-Variable -Name WdLimitedRestoreChannel -Scope Global -ErrorAction SilentlyContinue
+  if ($pairedChannel) {
+    $wdRestoreChannel = $pairedChannel.Value
+    Remove-Variable -Name WdLimitedRestoreChannel -Scope Global
+    if ($wdRestoreChannel.RunId -cne $RunId) { throw 'Restore channel belongs to another run' }
+  }
+}
+
+function Join-WdTerminalArguments {
+  param([Parameter(Mandatory)] [string[]] $Arguments)
+
+  $quoted = foreach ($argument in $Arguments) {
+    # Terminal handles its own command delimiters after Windows splits argv.
+    $value = $argument.Replace(';', '\;')
+    if ($value.Length -gt 0 -and $value -notmatch '[\s"]') { $value; continue }
+
+    # Preserve backslashes before a literal quote or the closing delimiter.
+    $escaped = [regex]::Replace($value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    '"' + $escaped + '"'
+  }
+  return ($quoted -join ' ')
+}
+
+function Start-WdBridgeConversationWindow {
+  param(
+    [Parameter(Mandatory)] [string] $HostExecutable,
+    [Parameter(Mandatory)] [string] $ViewerPath,
+    [Parameter(Mandatory)] [string] $ReaderPath,
+    [Parameter(Mandatory)] [string] $RuntimeRoot,
+    [string] $WakeFleetPath
+  )
+  foreach ($path in @($HostExecutable, $ViewerPath, $ReaderPath)) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+      throw "conversation window input is missing: $path"
+    }
+  }
+  $runtime = [IO.Path]::GetFullPath($RuntimeRoot).TrimEnd('\')
+  if (-not (Test-Path -LiteralPath $runtime -PathType Container)) {
+    throw 'conversation window runtime directory is missing'
+  }
+  # File invocation only: message text is never interpolated into executable code.
+  $arguments = @(
+    '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+    ('"{0}"' -f [IO.Path]::GetFullPath($ViewerPath)),
+    '-RuntimeRoot', ('"{0}"' -f $runtime),
+    '-ReaderPath', ('"{0}"' -f [IO.Path]::GetFullPath($ReaderPath))
+  )
+  if ($WakeFleetPath) {
+    $arguments += '-WakeFleetPath', ('"{0}"' -f [IO.Path]::GetFullPath($WakeFleetPath))
+  }
+  Start-Process -FilePath $HostExecutable -ArgumentList ($arguments -join ' ') `
+    -WindowStyle Normal -PassThru
+}
+
+function Initialize-WdFleetWakeGeneration {
+  param(
+    [Parameter(Mandatory)] [string] $BundleRoot,
+    [Parameter(Mandatory)] $FilePins,
+    [Parameter(Mandatory)] [string] $ExpectedManifestHash,
+    [Parameter(Mandatory)] [datetime] $BootStartedUtc,
+    [Parameter(Mandatory)] [string] $HandshakeDirectory,
+    [Parameter(Mandatory)] [string] $LogDirectory,
+    [object[]] $SupervisedLaneStates,
+    [hashtable] $AttestationPaths,
+    [hashtable] $RestoreChannel,
+    [switch] $CanonicalWake
+  )
+
+  # The waiter library imports the guard next to it. Keep both verified files
+  # open without write or delete sharing until the publication is complete.
+  $streams = [Collections.Generic.List[IO.FileStream]]::new()
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    if (!$RestoreChannel -or $RestoreChannel.RunId -cne [IO.Path]::GetFileName($HandshakeDirectory)) {
+      throw 'Restore channel requires the matching paired fleet run'
+    }
+    $monitorRelative = 'tools-bootstrap/.agent-bridge/bin/Monitor-AgentBridge.ps1'
+    $libraries = @('tools-bootstrap/tools/wd_wake_guard.ps1', 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1',
+      'WdWakeFleetRoster.ps1', 'WdSupervisedWatcherReservations.ps1', 'WdBridgeLimitedBootstrap.ps1',
+      'WdWakeRestoreChannel.ps1', 'tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1',
+      'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1', $monitorRelative)
+    foreach ($relative in $libraries) {
+      $pin = $FilePins.PSObject.Properties[$relative]
+      if ($null -eq $pin -or [string]$pin.Value -cnotmatch '^[0-9A-Fa-f]{64}$') {
+        throw "Missing deployment hash for $relative"
+      }
+      $path = Join-Path $BundleRoot $relative
+      [void](Assert-WdFleetPathWithoutReparse -Path $path -TrustedRoot $BundleRoot -ExpectedType Leaf)
+      $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+      $streams.Add($stream)
+      $digest = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+      if ($digest -ine $pin.Value) { throw "Deployment hash mismatch for $relative" }
+    }
+    . (Join-Path $BundleRoot 'tools-bootstrap/tools/wd_wake_waiter_lease.ps1')
+    . (Join-Path $BundleRoot 'WdWakeFleetRoster.ps1')
+    $streams.Add((Open-WdWakeRosterAuxiliaryPin -BundleRoot $BundleRoot -FilePins $FilePins))
+    $bundle = Get-WdWakeFleetRoster -BundleRoot $BundleRoot -ExpectedManifestHash $ExpectedManifestHash
+    # Tools starts separately, but its waiter consumes the same fleet record.
+    $lanes = @($bundle.fleet.lanes) + @($bundle.fleet.tools_supervisor)
+    if ($bundle.enabled) { $lanes += @($bundle.lanes) }
+    if (@($lanes.agent | Sort-Object -Unique).Count -ne $lanes.Count) {
+      throw 'Duplicate lane in the wake fleet record'
+    }
+    $fleetRecord = [ordered]@{
+      schema = 'wd.wake-fleet.v1'
+      fleet_run_id = [IO.Path]::GetFileName($HandshakeDirectory)
+      boot_started_utc = $BootStartedUtc.ToUniversalTime().ToString('o')
+      lanes = @(foreach ($lane in $lanes) {
+        [ordered]@{ agent = $lane.agent; folder = [IO.Path]::Combine($lane.worktree, '.codex-audit') }
+      })
+    }
+    if (!$CanonicalWake) { $fleetRecord['index_publication'] = 'wd.wake-index-state.v1' }
+    . (Join-Path $BundleRoot 'tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1')
+    $logPath = Join-Path $LogDirectory 'events.jsonl'
+    $baseline = Read-BridgeEventTail -Path $logPath -MaxLines 1
+    $startupCursor = $baseline.candidate_cursor
+    if ($baseline.status -ceq 'IDLE' -and $baseline.reason -ceq 'no_rows' -and !$startupCursor) {
+      # The first row is still being written. Preserve offset zero even if a
+      # newline arrives between the tail read and identification of the file.
+      $first = Read-BridgeEventDelta -Path $logPath -Cursor $null -MaxRows 1
+      if ($first.status -in 'IDLE','OK' -and $first.candidate_cursor) {
+        $startupCursor = New-BridgeLogCandidateCursor -Offset 0 -FileIdentity $first.candidate_cursor.file_identity `
+          -Generation $first.candidate_cursor.generation
+      }
+    }
+    if ($baseline.status -notin 'OK','IDLE' -or !$startupCursor) {
+      throw "Cannot establish a complete, identity-bound fleet startup cursor: $($baseline.reason)"
+    }
+    $fleetRecord.startup_cursor = $startupCursor
+    $generation = [guid]::NewGuid().ToString('N')
+    . (Join-Path $BundleRoot 'WdSupervisedWatcherReservations.ps1')
+    . (Join-Path $BundleRoot 'WdBridgeLimitedBootstrap.ps1')
+    $retained = @()
+    $plans = @(foreach ($state in $SupervisedLaneStates) {
+      $lane = $state.lane
+      if ($lane.agent -cnotin @('claude-rco-1', 'claude-rco-2', 'fable-5')) { continue }
+      $session = $fleetRecord.fleet_run_id
+      $mode = 'planned'
+      if ($state.live.Count -gt 0) {
+        $observed = $state.live[0]
+        if ($state.live.Count -ne 1 -or -not (Test-LaneGenerationAttestation -Lane $lane -Process $observed @AttestationPaths)) {
+          throw "Cannot reserve retained watcher for $($lane.agent) without a unique attested launcher"
+        }
+        $process = Get-Process -Id $observed.ProcessId -ErrorAction Stop
+        try {
+          $started = $process.StartTime.ToUniversalTime()
+          # CIM creation times omit the last (100 ns) digit.
+          $ticks = $started.Ticks - $observed.CreationDate.ToUniversalTime().Ticks
+          if ($ticks -lt 0 -or $ticks -gt 9) { throw "Retained launcher PID changed for $($lane.agent)" }
+        } finally { $process.Dispose() }
+        $mode = 'retained'
+        $session = Get-NamedCommandLineArgumentValue -CommandLine $observed.CommandLine -Name 'RunId'
+        $retained += [pscustomobject]@{agent=$lane.agent; agent_uuid=$lane.agent_uuid; session_id=$session
+          pid=[int]$observed.ProcessId; process_start_utc=([datetimeoffset]$started).ToString('o')}
+      }
+      [pscustomobject]@{agent=$lane.agent; agent_uuid=$lane.agent_uuid; mode=$mode; session_id=$session}
+    })
+    $reservations = @(Get-WdSupervisedWatcherReservations -FleetRunId $fleetRecord.fleet_run_id `
+      -LogGeneration $generation -InteractivePlans $plans -RetainedEvidence $retained)
+    if (!$CanonicalWake) {
+      $nativeMonitorAgents = @()
+      $monitor = Get-Command -Name (Join-Path $BundleRoot $monitorRelative) -CommandType ExternalScript -ErrorAction Stop
+      $wakeParameters = 'WakeFleetDirectory','WakeLaneDirectory','WakeFleetRunId',
+        'WakeLogGeneration','WakeSessionGeneration','WakeFleetRecordSha256'
+      if (@($wakeParameters | Where-Object { !$monitor.Parameters.ContainsKey($_) }).Count -eq 0) {
+        foreach ($plan in $plans) {
+          if ($plan.mode -cne 'planned') { continue }
+          $registered = @($fleetRecord.lanes | Where-Object { $_.agent -ceq $plan.agent })
+          if ($registered.Count -ne 1) { throw "Missing native Monitor registration for $($plan.agent)" }
+          $registered[0]['wake_owner'] = 'native_monitor'
+          $nativeMonitorAgents += $plan.agent
+        }
+      } else {
+        Write-Warning 'Packaged Monitor lacks pinned cursor support. Claude lanes retain supervised watchers.'
+      }
+    }
+    [void](Assert-WdFleetPathWithoutReparse -Path $HandshakeDirectory `
+      -TrustedRoot ([IO.Path]::GetPathRoot($HandshakeDirectory)) -ExpectedType Directory -AllowMissing)
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($fleetRecord | ConvertTo-Json -Compress -Depth 4))
+    # Paired restore: the Limited parent owns every write in the run directory.
+    # This elevated child builds the same records and sends them over the
+    # checked channel; the parent writes them before it starts the publisher.
+    if ([IO.Path]::GetFullPath($HandshakeDirectory).TrimEnd([char]92) -ieq [IO.Path]::GetFullPath($LogDirectory).TrimEnd([char]92)) {
+      throw 'Wake generation requires a separate directory'
+    }
+    $generationBytes = [Text.Encoding]::ASCII.GetBytes(('{"generation":"' + $generation + '"}'))
+    $fleetHash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+    $context = New-WdSupervisedWatcherContext -EnableIndexedWake -FleetDirectory $HandshakeDirectory `
+      -FleetRunId $fleetRecord.fleet_run_id -FleetRecordSha256 $fleetHash -LogGeneration $generation `
+      -WatcherSessions $reservations -FleetRecordBytes $bytes -LogGenerationRecordBytes $generationBytes
+    . (Join-Path $BundleRoot 'WdWakeRestoreChannel.ps1')
+    $route = Send-WdWakeRestoreContext -Name $RestoreChannel.Name -ParentProcessId $RestoreChannel.ParentProcessId `
+      -ContextSha256 $context.WakeWatcherContextSha256 -LogGenerationRecord $generationBytes -FleetRecord $bytes `
+      -WatcherContext $context.WakeWatcherContextBytes -TimeoutMilliseconds $RestoreChannel.TimeoutMilliseconds `
+      -ReadyFrameTimeoutMilliseconds $RestoreChannel.ReadyFrameTimeoutMilliseconds -ReturnRoute
+    # The parent acknowledged readiness. Read only: the records it wrote must be the ones sent.
+    foreach ($record in @(
+        @{Name='wake-log-generation.json'; Bytes=$generationBytes}, @{Name='wake-fleet.json'; Bytes=$bytes},
+        @{Name='wake-supervised-watchers.json'; Bytes=$context.WakeWatcherContextBytes})) {
+      $path = Join-Path $HandshakeDirectory $record.Name
+      if ([IO.File]::GetAttributes($path) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
+        throw "Paired parent did not write an ordinary $($record.Name)"
+      }
+      $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+      try {
+        $expected = [BitConverter]::ToString($sha.ComputeHash($record.Bytes))
+        if ($stream.Length -ne $record.Bytes.Length -or [BitConverter]::ToString($sha.ComputeHash($stream)) -cne $expected) {
+          throw "Paired parent wrote a different $($record.Name)"
+        }
+      } finally { $stream.Dispose() }
+    }
+    if ($route -ceq 'canonical') {
+      $stop = @{StopPath=(Get-WdWakeWaiterStopPath $HandshakeDirectory $fleetRecord.fleet_run_id)}
+      if (Test-WdWakeWaiterStop $stop) { throw 'Fleet stop requested before canonical launch' }
+      return
+    }
+    if ($route -cne 'indexed' -or $CanonicalWake) { throw 'Unexpected paired wake route' }
+    return @{FleetRecordSha256=$fleetHash; LogGeneration=$generation; NativeMonitorAgents=$nativeMonitorAgents}
+  } finally {
+    foreach ($stream in $streams) { $stream.Dispose() }
+    $sha.Dispose()
+  }
+}
 
 function Set-WdFleetWindowsPowerShellModulePath {
   if ($PSVersionTable.PSEdition -cne 'Desktop') { return }
@@ -112,6 +356,13 @@ $DryRun = $launcherMode -ceq 'DryRun'
 if ($modeWasDefaulted) {
   Write-Warning 'No mode switch supplied; defaulting to byte-inert DryRun. Use -Apply to mutate.'
 }
+# Supervisor OFF is the standing operator state (2026-09-30): no switch and no record is
+# needed, and this release has no ON path. Restore therefore never registers, enables,
+# starts or one-shot bootstraps WD-Supervisor and refuses unless it is exactly Disabled.
+# Elevated workers would be opaque to a later Limited supervisor, so the four bridge
+# watchers and Tools start afterwards from the non-elevated -Auto fleet wrapper
+# (WdBridgeLimitedBootstrap.ps1) under the same Global reconcile mutexes.
+$restoreSupervisorOff = $true
 $bundleManifestAnchor = ''
 if (-not $ManifestPath) {
   $ManifestPath = Join-Path $PSScriptRoot 'wd-fleet.json'
@@ -163,16 +414,17 @@ function Assert-WdFleetPathWithoutReparse {
     [switch] $AllowMissing
   )
 
-  $candidate = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+  $separator = [IO.Path]::DirectorySeparatorChar
+  $candidate = [IO.Path]::GetFullPath($Path).TrimEnd($separator)
   $rootCandidate = [IO.Path]::GetFullPath($TrustedRoot)
   $root = if ($rootCandidate.Equals(
       [IO.Path]::GetPathRoot($rootCandidate),
       [StringComparison]::OrdinalIgnoreCase
-    )) { $rootCandidate } else { $rootCandidate.TrimEnd('\') }
+    )) { $rootCandidate } else { $rootCandidate.TrimEnd($separator) }
   if (
     -not $candidate.Equals($root, [StringComparison]::OrdinalIgnoreCase) -and
     -not $candidate.StartsWith(
-      $root.TrimEnd('\') + '\',
+      $root.TrimEnd($separator) + $separator,
       [StringComparison]::OrdinalIgnoreCase
     )
   ) {
@@ -185,11 +437,11 @@ function Assert-WdFleetPathWithoutReparse {
   if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
     throw "fleet safety path root is a reparse point: $root"
   }
-  $relative = $candidate.Substring($root.Length).TrimStart('\')
+  $relative = $candidate.Substring($root.Length).TrimStart($separator)
   $current = $root
   $missing = $false
   $currentItem = $rootItem
-  foreach ($segment in @($relative -split '\\')) {
+  foreach ($segment in @($relative.Split($separator))) {
     if (-not $segment) { continue }
     if (
       ($currentItem.Attributes -band [IO.FileAttributes]::Directory) -eq 0
@@ -1526,37 +1778,281 @@ function Get-WdCodexPromptWatcherState {
   }
 }
 
+function Get-WdLeadPromptWatcherPolicy {
+  param(
+    [Parameter(Mandatory)] $Lane,
+    [Parameter(Mandatory)] $WatcherState
+  )
+  if ([string]$Lane.agent -cne 'codex-lead-1' -or
+      [string]$Lane.cli -cne 'codex.cmd') {
+    throw 'Lead prompt-watcher policy requires the canonical Codex Lead lane'
+  }
+  $mode = 'interactive'
+  if ($Lane.PSObject.Properties.Name -contains 'turn_mode') {
+    $mode = [string]$Lane.turn_mode
+  }
+  if ($mode -cnotin @('interactive', 'managed')) {
+    throw 'Lead prompt-watcher policy received an unsupported turn mode'
+  }
+  $action = [string]$WatcherState.action
+  if ($action -cnotin @('launch', 'current', 'conflict')) {
+    throw 'Lead prompt-watcher policy received an unknown watcher state'
+  }
+  $nativeConversation = $Lane.PSObject.Properties.Name -contains 'native_resume_policy' -and
+    [string]$Lane.native_resume_policy -ceq 'recorded_conversation'
+  if ($mode -ceq 'managed' -or $nativeConversation) {
+    if ($action -cne 'launch') {
+      throw 'Managed Lead requires no UI prompt watcher; close the identified legacy watcher through a controlled handoff, never terminate an ambiguous process'
+    }
+    return [pscustomobject]@{
+      required = $false
+      summary = 'disabled; Lead uses explicit native permissions without a UI approval watcher'
+    }
+  }
+  if ($action -ceq 'conflict') {
+    throw "Codex Lead prompt watcher conflict: $($WatcherState.summary)"
+  }
+  return [pscustomobject]@{ required = $true; summary = [string]$WatcherState.summary }
+}
+
 function Get-LaneProcesses {
   param(
     [Parameter(Mandatory)] $Lane,
-    [Parameter(Mandatory)] [object[]] $Processes
+    [Parameter(Mandatory)] [object[]] $Processes,
+    [string] $ParserSourcePath = (Join-Path $PSScriptRoot 'wd_supervisor.ps1'),
+    [switch] $AllowUnpinnedParser
   )
-  $newLauncher = 'start-wd-agent.ps1'
-  $agentArgumentPattern = '(?i)(?:^|\s)-Agent\s+["'']?' +
-    [regex]::Escape([string]$Lane.agent) + '(?:["'']?)(?:\s|$)'
+  # Reuse the supervisor's tested Win32 argv/PowerShell host parser without
+  # executing its top-level runtime actions. The bundle preflight verifies this
+  # sibling source. Import only these pure parser definitions into local scope.
+  $parserTokens = $null
+  $parserErrors = $null
+  $parserManifest = Join-Path (Split-Path -Parent $ParserSourcePath) 'deployment-manifest.json'
+  if (Test-Path -LiteralPath $parserManifest -PathType Leaf) {
+    $manifestBytes = Read-Utf8FleetSnapshot -Path $parserManifest
+    if ([string]$manifestBytes.Hash -cne [string]$bundleManifestAnchor) { throw 'fleet parser manifest anchor mismatch' }
+    $parserDeployment = $manifestBytes.Text | ConvertFrom-Json -ErrorAction Stop
+    $parserPin = $parserDeployment.files.PSObject.Properties['wd_supervisor.ps1']
+    $parserSource = Read-Utf8FleetSnapshot -Path $ParserSourcePath
+    if ($null -eq $parserPin -or [string]$parserSource.Hash -cne [string]$parserPin.Value) { throw 'fleet parser source hash mismatch' }
+    $parserAst = [Management.Automation.Language.Parser]::ParseInput(
+      [string]$parserSource.Text, [ref]$parserTokens, [ref]$parserErrors
+    )
+  } else {
+    if (-not $AllowUnpinnedParser) { throw 'fleet parser deployment manifest is missing' }
+    $parserAst = [Management.Automation.Language.Parser]::ParseFile(
+      $ParserSourcePath, [ref]$parserTokens, [ref]$parserErrors
+    )
+  }
+  if ($parserErrors.Count) { throw 'fleet process parser source is invalid' }
+  foreach ($name in @(
+      'Initialize-WdSupervisorCommandLineParser',
+      'ConvertFrom-WdWindowsCommandLine',
+      'Test-WdPowerShellSwitchToken',
+      'Test-WdPowerShellHostOptionToken',
+      'Get-WdPowerShellHostKind',
+      'Test-WdPowerShellFileSwitchToken',
+      'Test-WdEncodedCommandValue',
+      'Get-WdPowerShellFileInvocation'
+    )) {
+    $definitions = @($parserAst.FindAll({ param($node)
+      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+      $node.Name -ceq $name
+    }, $true))
+    if ($definitions.Count -ne 1) { throw "fleet process parser missing or ambiguous: $name" }
+    . ([scriptblock]::Create($definitions[0].Extent.Text))
+  }
   return @(
     $Processes | Where-Object {
-      $commandLine = [string]$_.CommandLine
-      $newMatch = (
-        $commandLine.IndexOf(
-          $newLauncher,
-          [System.StringComparison]::OrdinalIgnoreCase
-        ) -ge 0 -and
-        $commandLine -match $agentArgumentPattern
-      )
-      $legacyMatch = $false
-      foreach ($marker in @($Lane.legacy_process_markers)) {
-        if ($commandLine.IndexOf(
-            [string]$marker,
-            [System.StringComparison]::OrdinalIgnoreCase
-          ) -ge 0) {
-          $legacyMatch = $true
-          break
-        }
+      $hostKind = 'Auto'
+      if ($null -ne $_.PSObject.Properties['Name']) {
+        if ([string]$_.Name -ieq 'powershell.exe') { $hostKind = 'WindowsPowerShell' }
+        elseif ([string]$_.Name -ieq 'pwsh.exe') { $hostKind = 'Pwsh' }
+        else { return $false }
       }
-      $newMatch -or $legacyMatch
+      $invocation = Get-WdPowerShellFileInvocation -CommandLine ([string]$_.CommandLine) -HostKind $hostKind
+      if ($null -eq $invocation) { return $false }
+      $leaf = ([string]$invocation.script_path -split '[\\/]')[-1]
+      if ($leaf -ieq 'start-wd-agent.ps1') {
+        for ($index = [int]$invocation.file_index + 2;
+             $index + 1 -lt $invocation.arguments.Count; $index++) {
+          if ([string]$invocation.arguments[$index] -ieq '-Agent' -and
+              [string]$invocation.arguments[$index + 1] -ieq [string]$Lane.agent) {
+            return $true
+          }
+        }
+        return $false
+      }
+      return $leaf -iin @($Lane.legacy_process_markers)
     }
   )
+}
+
+function Test-WdCliUpdateDeferred {
+  param([ValidateSet('all', 'codex', 'claude', 'grok')] [string] $Provider = 'all')
+  # Shared CLI installation paths must not change beneath either fleet lanes
+  # or unrelated operator sessions. Update once on a genuinely cold start.
+  # Get-AllProcessSnapshots is deliberately limited to PowerShell wrappers;
+  # query native processes independently, including those with no command line.
+  return @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+    [string]$_.Name -imatch '^(codex|claude|grok)\.exe$' -and
+      ($Provider -ceq 'all' -or [string]$_.Name -ieq ($Provider + '.exe'))
+  }).Count -gt 0
+}
+
+function Get-WdCliUpdateStatus {
+  param([ValidateSet('codex', 'claude', 'grok')] [string] $Provider, [switch] $Skip)
+  if ($Skip) { return 'operator_skipped' }
+  if (Test-WdCliUpdateDeferred -Provider $Provider) { return 'deferred_live_sessions' }
+  return 'pending'
+}
+
+function Invoke-WdGrokCliUpdate {
+  param([Parameter(Mandatory)] [string] $Wrapper, [switch] $Skip)
+  $updateStatus = Get-WdCliUpdateStatus -Provider grok -Skip:$Skip
+  if ($updateStatus -cne 'pending') {
+    return [pscustomobject]@{
+      schema = 'wd.grok-cli-update.v1'; update_status = $updateStatus
+      update_command = 'grok update'; before = $null; after = $null
+    }
+  }
+  # Use this launcher's verified package, never the inherited session's older
+  # pins. The helper holds Grok's existing OS lock across the update and probes
+  # and refuses an unresolved attempt. This is not a model consultation.
+  $global:LASTEXITCODE = 1
+  $output = @(& $Wrapper -Tool 'tools/wd_grok_helper.py' -VerifyPackage --update-cli)
+  $updateExitCode = $global:LASTEXITCODE
+  $outputText = $output -join [Environment]::NewLine
+  # The failure stays an exception here; error_kind and exit_code ride along
+  # so the cold-start caller can record why without parsing the message.
+  if ($updateExitCode -ne 0) {
+    $failure = [InvalidOperationException]::new(
+      ("grok update failed or blocked (exit {0}): {1}" -f $updateExitCode, $outputText))
+    $failure.Data['error_kind'] = 'update_failed_or_blocked'
+    $failure.Data['exit_code'] = [int]$updateExitCode
+    throw $failure
+  }
+  $report = $null
+  if (-not [string]::IsNullOrWhiteSpace($outputText)) {
+    try {
+      $report = $outputText | ConvertFrom-Json -ErrorAction Stop
+    } catch [ArgumentException] {
+      $report = $null
+    }
+  }
+  if (
+    $report -isnot [System.Management.Automation.PSCustomObject] -or
+    -not $report.PSObject.Properties['schema'] -or
+    -not $report.PSObject.Properties['update_status'] -or
+    [string]$report.schema -cne 'wd.grok-cli-update.v1' -or
+    [string]$report.update_status -cne 'updated'
+  ) {
+    $failure = [InvalidOperationException]::new('grok update returned no successful update receipt')
+    $failure.Data['error_kind'] = 'invalid_receipt'
+    $failure.Data['exit_code'] = 0
+    throw $failure
+  }
+  return $report
+}
+
+function Invoke-WdGrokCliUpdateOptional {
+  param([Parameter(Mandatory)] [string] $Wrapper, [switch] $Skip)
+  # Grok is an optional advisory helper, so an ordinary Grok update failure is
+  # recorded and shown and the native lanes still launch. Codex and Claude
+  # update failures still abort the cold start. Cancellation is never turned
+  # into a continued launch, and the helper's single-flight and unresolved
+  # attempt refusals are reported, never bypassed.
+  try {
+    return Invoke-WdGrokCliUpdate -Wrapper $Wrapper -Skip:$Skip
+  } catch [System.Management.Automation.PipelineStoppedException] {
+    throw
+  } catch [OperationCanceledException] {
+    throw
+  } catch {
+    $exception = $_.Exception
+    # Only the outcomes Invoke-WdGrokCliUpdate itself classified from the helper's reply (a refused or
+    # failed update, an invalid receipt) are optional. A throw from the pinned wrapper - deployment
+    # manifest, external anchor, package integrity or pin refusal from -VerifyPackage, the cold start's
+    # only full package check - or any other unclassified error stays fatal (RCO1 cold-start F1).
+    if (-not $exception.Data.Contains('error_kind') -or
+        [string]$exception.Data['error_kind'] -cnotin @('update_failed_or_blocked', 'invalid_receipt')) {
+      throw
+    }
+    $errorKind = [string]$exception.Data['error_kind']
+    $exitCode = $exception.Data['exit_code']
+    $errorText = ([string]$exception.Message -replace '\s+', ' ').Trim()
+    if ($errorText.Length -gt 480) {
+      $errorText = $errorText.Substring(0, 480)
+    }
+    # Explicit Continue: an inherited WarningPreference of Stop must not turn
+    # this optional-failure notice into an abort (RCO2 W1).
+    Write-Warning -WarningAction Continue (
+      "grok update: failed ({0}); Grok stays optional and the native lanes still launch: {1}" -f
+      $errorKind, $errorText)
+    return [pscustomobject]@{
+      schema = 'wd.grok-cli-update.v1'; update_status = 'failed'
+      update_command = 'grok update'; before = $null; after = $null
+      error_kind = $errorKind; exit_code = $exitCode; error = $errorText
+    }
+  }
+}
+
+function Invoke-WdGrokModelResolutionOptional {
+  param(
+    [Parameter(Mandatory)] [string] $Resolver,
+    [Parameter(Mandatory)] [string] $OutputDirectory,
+    [string] $GuidePath,
+    [switch] $DryRun
+  )
+  # A missing or failing Grok CLI, or no verified live or cached model, leaves
+  # Grok unavailable and visible; the native lanes still launch. The resolver
+  # itself refuses to guess a model, and so does this wrapper: status is
+  # verified only for the resolver's own verified record. Cancellation stops
+  # the caller.
+  $reason = $null
+  $record = $null
+  try {
+    $records = @(
+      @(& $Resolver -DryRun:$DryRun -OutputDirectory $OutputDirectory) | Where-Object {
+        $_ -is [psobject] -and $_.PSObject.Properties['Model']
+      }
+    )
+    if ($records.Count -eq 0) {
+      $reason = 'the Grok model resolver returned no verified model record'
+    } else {
+      $record = $records[-1]
+    }
+  } catch [System.Management.Automation.PipelineStoppedException] {
+    throw
+  } catch [OperationCanceledException] {
+    throw
+  } catch {
+    $reason = ([string]$_.Exception.Message -replace '\s+', ' ').Trim()
+  }
+  if ($null -ne $record -and $GuidePath -and -not (
+      (Test-Path -LiteralPath $GuidePath -PathType Leaf) -and
+      (Get-Item -LiteralPath $GuidePath).Length -gt 0)) {
+    $record = $null
+    $reason = 'the generated Grok model guide is missing or empty: ' + $GuidePath
+  }
+  if ($null -eq $record) {
+    if ($reason.Length -gt 480) {
+      $reason = $reason.Substring(0, 480)
+    }
+    # Explicit Continue, as above: a Stop preference must not abort on this notice.
+    Write-Warning -WarningAction Continue (
+      "Grok model: unavailable; Grok stays optional and the native lanes still launch: {0}" -f $reason)
+    return [pscustomobject]@{
+      schema = 'wd.grok-model-resolution.v1'; status = 'unavailable'
+      model = $null; resolver_status = $null; error = $reason
+    }
+  }
+  return [pscustomobject]@{
+    schema = 'wd.grok-model-resolution.v1'; status = 'verified'
+    model = [string]$record.Model
+    resolver_status = $(if ($record.PSObject.Properties['Status']) { [string]$record.Status } else { $null })
+    error = $null
+  }
 }
 
 function Test-WdProcessIdentitySetExact {
@@ -1675,10 +2171,45 @@ function Get-NamedCommandLineArgumentValue {
   return [string]$match.Groups['plain'].Value
 }
 
+function Resolve-WdLiveLaneManifest {
+  param([string] $CommandLine, [string] $BundleStore)
+  $explicit = Get-NamedCommandLineArgumentValue -CommandLine $CommandLine -Name 'ManifestPath'
+  if ($explicit) { return (Resolve-NormalizedPath -Path $explicit) }
+  # Stable wrappers supply ManifestPath inside PowerShell, not on the process
+  # command line. Resolve their original immutable bundle by the command's
+  # deployment hash, never by the mutable CURRENT deployment pointer.
+  $anchor = Get-NamedCommandLineArgumentValue -CommandLine $CommandLine -Name 'ExpectedManifestHash'
+  if ($anchor -cnotmatch '^[0-9A-Fa-f]{64}$') { throw 'Live wrapper has no deployment anchor' }
+  [void](Assert-WdFleetPathWithoutReparse -Path $BundleStore -TrustedRoot $BundleStore -ExpectedType Directory)
+  $bundleCandidates = @()
+  foreach ($directory in @(Get-ChildItem -LiteralPath $BundleStore -Directory)) {
+    if ($directory.Name -cnotmatch '^[0-9a-f]{40}$') { continue }
+    $deployment = Join-Path $directory.FullName 'deployment-manifest.json'
+    if (-not (Test-Path -LiteralPath $deployment -PathType Leaf)) { continue }
+    [void](Assert-WdFleetPathWithoutReparse -Path $deployment -TrustedRoot $BundleStore -ExpectedType Leaf)
+    if ((Get-FileHash -LiteralPath $deployment -Algorithm SHA256).Hash -ceq $anchor.ToUpperInvariant()) {
+      $bundleCandidates += Join-Path $directory.FullName 'wd-fleet.json'
+    }
+  }
+  if ($bundleCandidates.Count -ne 1) { throw 'Live wrapper deployment anchor does not identify exactly one installed bundle' }
+  return $bundleCandidates[0]
+}
+
+function Test-WdLaneStartupModelSelection {
+  param($Handshake, $Lane)
+  $selection = if ([string]$Lane.model -ceq 'native') { 'native_resume_or_default' } else { 'explicit' }
+  return ([string]$Handshake.model -ceq [string]$Lane.model -and
+    [string]$Handshake.effort -ceq [string]$Lane.effort -and
+    [string]$Handshake.model_selection -ceq $selection)
+}
+
 function Test-LaneGenerationAttestation {
   param(
     [Parameter(Mandatory)] $Lane,
-    [Parameter(Mandatory)] $Process
+    [Parameter(Mandatory)] $Process,
+    [Parameter(Mandatory)] [string] $BundleStore,
+    [Parameter(Mandatory)] [string] $MachineLauncher,
+    [Parameter(Mandatory)] [string] $HandshakeRoot
   )
 
   try {
@@ -1689,15 +2220,9 @@ function Test-LaneGenerationAttestation {
     $launcher = Resolve-NormalizedPath -Path (
       Get-NamedCommandLineArgumentValue -CommandLine $commandLine -Name 'File'
     )
-    $manifestArgument = Resolve-NormalizedPath -Path (
-      Get-NamedCommandLineArgumentValue `
-        -CommandLine $commandLine `
-        -Name 'ManifestPath'
-    )
-    $bundleStore = Resolve-NormalizedPath -Path 'C:\Python\wd-reboot-bundles'
-    $machineLauncher = Resolve-NormalizedPath -Path 'C:\Python\start-wd-agent.ps1'
+    $manifestArgument = Resolve-WdLiveLaneManifest -CommandLine $commandLine -BundleStore $BundleStore
     $bundleRoot = if ($launcher.Equals(
-        $machineLauncher,
+        $MachineLauncher,
         [System.StringComparison]::OrdinalIgnoreCase
       )) {
       Resolve-NormalizedPath -Path (Split-Path -Parent $manifestArgument)
@@ -1707,7 +2232,7 @@ function Test-LaneGenerationAttestation {
     if (
       [IO.Path]::GetFileName($launcher) -cne 'start-wd-agent.ps1' -or
       -not (Split-Path -Parent $bundleRoot).Equals(
-        $bundleStore,
+        $BundleStore,
         [System.StringComparison]::OrdinalIgnoreCase
       ) -or
       [IO.Path]::GetFileName($bundleRoot) -cnotmatch '^[0-9a-f]{40}$'
@@ -1720,7 +2245,7 @@ function Test-LaneGenerationAttestation {
     $deploymentPath = Join-Path $bundleRoot 'deployment-manifest.json'
     [void](Assert-WdFleetPathWithoutReparse `
       -Path $bundleRoot `
-      -TrustedRoot $bundleStore `
+      -TrustedRoot $BundleStore `
       -ExpectedType Directory)
     foreach ($authorityPath in @(
         $agentLauncherPath,
@@ -1729,7 +2254,7 @@ function Test-LaneGenerationAttestation {
       )) {
       [void](Assert-WdFleetPathWithoutReparse `
         -Path $authorityPath `
-        -TrustedRoot $bundleStore `
+        -TrustedRoot $BundleStore `
         -ExpectedType Leaf)
     }
     if (
@@ -1821,18 +2346,18 @@ function Test-LaneGenerationAttestation {
     $runId = Get-NamedCommandLineArgumentValue `
       -CommandLine $commandLine `
       -Name 'RunId'
-    $handshakeDirectory = Resolve-NormalizedPath -Path (
-      Get-NamedCommandLineArgumentValue `
-        -CommandLine $commandLine `
-        -Name 'HandshakeDirectory'
-    )
-    $handshakeRoot = Resolve-NormalizedPath -Path (
-      'C:\Python\wd-reboot-runtime\handshakes'
-    )
+    $handshakeArgument = Get-NamedCommandLineArgumentValue `
+      -CommandLine $commandLine -Name 'HandshakeDirectory'
+    if (-not $handshakeArgument -and $runId -cmatch '^[a-zA-Z0-9_-]+$') {
+      # start-wd-agent supports this default for a direct single-lane resume.
+      # Verify the same confined path rather than rejecting a valid live lane.
+      $handshakeArgument = Join-Path $HandshakeRoot $runId
+    }
+    $handshakeDirectory = Resolve-NormalizedPath -Path $handshakeArgument
     if (
       [string]::IsNullOrWhiteSpace($runId) -or
       -not (Split-Path -Parent $handshakeDirectory).Equals(
-        $handshakeRoot,
+        $HandshakeRoot,
         [System.StringComparison]::OrdinalIgnoreCase
       ) -or
       [IO.Path]::GetFileName($handshakeDirectory) -cne $runId
@@ -1860,9 +2385,9 @@ function Test-LaneGenerationAttestation {
       [string]$handshake.baseline_branch -cne [string]$Lane.branch -or
       [string]$handshake.baseline_head -cne [string]$Lane.head -or
       [string]$handshake.resume_policy -cne [string]$Lane.resume_policy -or
-      [string]$handshake.model -cne [string]$Lane.model -or
-      [string]$handshake.effort -cne [string]$Lane.effort -or
-      [string]$handshake.model_selection -cne 'explicit' -or
+      # A live process is attested against its own hash-verified generation.
+      # New startup preferences do not invalidate an unchanged running session.
+      -not (Test-WdLaneStartupModelSelection -Handshake $handshake -Lane $liveLane) -or
       -not ([string]$handshake.cli_executable).Equals(
         $expectedCliExecutable,
         [System.StringComparison]::OrdinalIgnoreCase
@@ -1913,6 +2438,26 @@ function Test-LaneGenerationAttestation {
       -Label 'live lane append canary creation'
     $ageAtHandshake = $handshakeCreated - $processCreated
     $ageAtCanary = $canaryCreated - $processCreated
+    if ([string]$Lane.agent -ceq 'codex-lead-1' -and [string]$Lane.turn_mode -ceq 'interactive') {
+      $readyPath=Join-Path ([string]$Lane.worktree) '.codex-audit/wd-turn-loop/native-terminal.json'
+      [void](Assert-WdFleetPathWithoutReparse -Path $readyPath -TrustedRoot ([IO.Path]::GetPathRoot($readyPath)) -ExpectedType Leaf)
+      $ready=(Read-NonEmptyFile -Path $readyPath -Label 'native Lead queue readiness') | ConvertFrom-Json
+      if ($ready.schema -cne 'wd.native-lead-ready.v1' -or $ready.agent -cne 'codex-lead-1' -or
+          $ready.status -cne 'terminal_ready' -or $ready.bridge_wake_transport -cne 'codex_queue' -or
+          $ready.generation -cne $bundleCommit -or $ready.session_id -cne $runId -or
+          [int]$ready.relay_pid -ne [int]$Process.ProcessId -or
+          $ready.thread_id -cnotmatch '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$' -or
+          -not ([string]$ready.worktree).Equals([string]$Lane.worktree,[StringComparison]::OrdinalIgnoreCase)) { return $false }
+      $native=@(Get-CimInstance Win32_Process -Filter ("ProcessId=" + [int]$ready.native_pid) -ErrorAction Stop)
+      if ($native.Count -ne 1 -or $native[0].Name -ine 'codex.exe' -or
+          [int]$native[0].ParentProcessId -ne [int]$Process.ProcessId -or
+          [string]$native[0].CommandLine -notmatch ('\bresume\s+"?' + [regex]::Escape($ready.thread_id) + '"?(?:\s|$)')) { return $false }
+      $nativeCreated=ConvertTo-UtcDateTimeOffset -Value $native[0].CreationDate -Label 'native Lead process'
+      $readyNativeCreated=ConvertTo-UtcDateTimeOffset -Value $ready.native_process_start_utc -Label 'native Lead readiness'
+      $readyRelayCreated=ConvertTo-UtcDateTimeOffset -Value $ready.relay_process_start_utc -Label 'Lead relay readiness'
+      if ([Math]::Abs(($readyNativeCreated-$nativeCreated).TotalSeconds) -ge 1 -or
+          [Math]::Abs(($readyRelayCreated-$processCreated).TotalSeconds) -ge 1) { return $false }
+    }
     return (
       $ageAtHandshake.TotalSeconds -ge 0 -and
       $ageAtHandshake.TotalMinutes -le 5 -and
@@ -1941,6 +2486,12 @@ function Test-ToolsProcessReadiness {
     }
     $record = (Get-Content -LiteralPath $readinessPath -Raw) |
       ConvertFrom-Json -ErrorAction Stop
+    $surfaceProperty = $ToolsConfig.PSObject.Properties['conversation_surface']
+    $surface = if ($null -eq $surfaceProperty) { 'none' } else { [string]$surfaceProperty.Value }
+    if ($surface -cnotin @('none', 'local_window', 'native_terminal')) { return $false }
+    $expectedSchema = if ($surface -ceq 'native_terminal') { 'wd.tools-consumer-ready.v3' } elseif ($surface -ceq 'local_window') {
+      'wd.tools-consumer-ready.v2'
+    } else { 'wd.tools-consumer-ready.v1' }
     $expectedCodex = Resolve-ApplicationPath -Name 'codex.cmd'
     $expectedCodexHash = (
       Get-FileHash -LiteralPath $expectedCodex -Algorithm SHA256
@@ -1966,7 +2517,7 @@ function Test-ToolsProcessReadiness {
       [string]$record.head -ceq [string]$ToolsConfig.head
     }
     if (
-      [string]$record.schema -cne 'wd.tools-consumer-ready.v1' -or
+      [string]$record.schema -cne $expectedSchema -or
       [string]$record.generation -cne $Generation -or
       [int]$record.pid -ne [int]$Process.ProcessId -or
       -not $pinValid -or
@@ -2027,6 +2578,51 @@ function Test-ToolsProcessReadiness {
     $canaryAt = ConvertTo-UtcDateTimeOffset `
       -Value $record.append_canary_event_utc `
       -Label 'Tools append canary creation'
+    if ($surface -ceq 'native_terminal') {
+      if ($record.status -cne 'terminal_ready' -or $record.readiness_scope -cne 'native_cli_only' -or
+          $record.conversation_surface -cne 'native_terminal' -or $record.agent -cne 'codex-tools-1' -or
+          $record.task_completion_verified -isnot [bool] -or $record.task_completion_verified -or
+          [string]$record.thread_id -cnotmatch '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$') { return $false }
+      $nativeMatches = @(Get-CimInstance Win32_Process | Where-Object { [int]$_.ProcessId -eq [int]$record.native_pid })
+      if ($nativeMatches.Count -ne 1) { return $false }
+      $native = $nativeMatches[0]
+      $nativeAt = ConvertTo-UtcDateTimeOffset -Value $native.CreationDate -Label 'Tools native creation'
+      $recordedNativeAt = ConvertTo-UtcDateTimeOffset -Value $record.native_process_start_utc -Label 'Tools native recorded creation'
+      if ([int]$native.ParentProcessId -ne [int]$Process.ProcessId -or
+          [int]$record.native_parent_pid -ne [int]$Process.ProcessId -or $native.Name -ine 'codex.exe' -or
+          -not ([string]$native.ExecutablePath).Equals($expectedCodex,[StringComparison]::OrdinalIgnoreCase) -or
+          $nativeAt -lt $recordCreated -or $nativeAt -gt $readyAt -or
+          [Math]::Abs(($nativeAt - $recordedNativeAt).TotalSeconds) -gt 1) { return $false }
+    }
+    if ($surface -ceq 'local_window') {
+      if ([string]$record.status -cne 'transport_ready' -or
+          [string]$record.conversation_surface -cne 'local_window' -or
+          [string]$record.readiness_scope -cne 'ui_transport_only' -or
+          -not (Test-WdJsonBooleanTrue -Object $record -Name 'transport_ready') -or
+          $record.native_checkpoint_verified -isnot [bool] -or
+          $record.task_completion_verified -isnot [bool] -or $record.task_completion_verified -or
+          [string]::IsNullOrWhiteSpace([string]$record.thread_id) -or
+          [string]$record.thread_id -cnotmatch '^[A-Za-z0-9._-]{1,128}$' -or
+          -not (Test-WdJsonIntegerRange -Object $record -Name 'native_pid' -Minimum 1 -Maximum ([int]::MaxValue)) -or
+          -not (Test-WdJsonIntegerRange -Object $record -Name 'native_parent_pid' -Minimum 1 -Maximum ([int]::MaxValue)) -or
+          [int]$record.native_parent_pid -ne [int]$Process.ProcessId) { return $false }
+      $transportAt = ConvertTo-UtcDateTimeOffset -Value $record.transport_ready_at_utc -Label 'Tools transport readiness'
+      $nativeAt = ConvertTo-UtcDateTimeOffset -Value $record.native_process_start_utc -Label 'Tools native creation'
+      if ($transportAt -ne $readyAt -or $readyAt -gt [DateTimeOffset]::UtcNow.AddSeconds(5) -or
+          $nativeAt -lt $recordCreated -or $nativeAt -gt $transportAt) { return $false }
+      $nativeProcesses = @(Get-CimInstance -ClassName Win32_Process `
+        -Filter ("ProcessId={0}" -f [int]$record.native_pid) -ErrorAction Stop)
+      if ($nativeProcesses.Count -ne 1) { return $false }
+      $native = $nativeProcesses[0]
+      $observedNativeAt = ConvertTo-UtcDateTimeOffset -Value $native.CreationDate -Label 'observed Tools native creation'
+      if ([int]$native.ProcessId -ne [int]$record.native_pid -or
+          [int]$native.ParentProcessId -ne [int]$Process.ProcessId -or
+          [string]$native.Name -ine 'codex.exe' -or
+          -not ([string]$native.ExecutablePath).Equals($expectedCodex, [StringComparison]::OrdinalIgnoreCase) -or
+          [Math]::Abs(($observedNativeAt - $nativeAt).TotalSeconds) -gt 1) { return $false }
+      # Transport attestation prevents duplicate ownership; it is never a
+      # substitute for native checkpoint or task/release acceptance evidence.
+    }
     return (
       [Math]::Abs(($recordCreated - $processCreated).TotalSeconds) -le 1 -and
       $readyAt -ge $recordCreated -and
@@ -2048,6 +2644,15 @@ function Write-ToolsReadinessWarning {
     -Path $readinessPath `
     -Label 'Tools readiness record') |
     ConvertFrom-Json -ErrorAction Stop
+  if ([string]$record.schema -ceq 'wd.tools-consumer-ready.v3') {
+    Write-Host 'codex-tools-1 is open in the standard Codex terminal. Bridge wake notifications are delivered through codex queue to this conversation, including while idle or minimized. Verify task progress in the terminal and bridge evidence.'
+    return
+  }
+  if ([string]$record.schema -ceq 'wd.tools-consumer-ready.v2') {
+    Write-Host ('codex-tools-1 conversation transport is live; latest native checkpoint verified: ' +
+      [string]$record.native_checkpoint_verified + '. Transport is not task completion.')
+    return
+  }
   if ([string]$record.status -ceq 'degraded') {
     Write-Warning (
       'codex-tools-1 is headless and live, but its initial Codex tick was ' +
@@ -2308,7 +2913,11 @@ function Assert-DeployedBundle {
       )) {
       throw "deployment manifest path escapes the bundle: $relativeName"
     }
-    [void](Read-NonEmptyFile -Path $candidate -Label 'deployed bundle file')
+    # Packages include empty Python initializers and binary dependencies.
+    # The externally anchored byte hash, not decoded text, verifies content.
+    if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+      throw "deployed bundle file is missing: $candidate"
+    }
     $expectedHash = ([string]$property.Value).ToUpperInvariant()
     $actualHash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToUpperInvariant()
     if ($expectedHash -cne $actualHash) {
@@ -2447,7 +3056,7 @@ if (
   throw 'fleet parallel-policy document hash mismatch'
 }
 if (@($manifest.lanes).Count -ne 4) {
-  throw "fleet manifest must pin exactly four interactive lanes"
+  throw "fleet manifest must pin exactly four windowed lanes"
 }
 
 Write-Host ''
@@ -2491,7 +3100,18 @@ $resolver = Join-Path $PSScriptRoot 'Resolve-WdGrokModel.ps1'
 $taskConsoleContainment = Join-Path $PSScriptRoot 'Set-WdTaskConsoleContainment.ps1'
 $scheduledTaskRegistration = Join-Path $PSScriptRoot 'Register-WdScheduledTasks.ps1'
 $agentLauncherTarget = Join-Path $PSScriptRoot 'start-wd-agent.ps1'
-$agentLauncher = 'C:\Python\start-wd-agent.ps1'
+$machineRoot = Split-Path -Parent (Resolve-NormalizedPath -Path $currentPointer)
+$agentLauncher = Join-Path $machineRoot 'start-wd-agent.ps1'
+$laneAttestationPaths = @{
+  BundleStore = if ($bundleMode -ceq 'deployed') {
+    Split-Path -Parent (Resolve-NormalizedPath -Path $PSScriptRoot)
+  } else {
+    # A source-tree DryRun is not inside an installed bundle.
+    'C:\Python\wd-reboot-bundles'
+  }
+  MachineLauncher = $agentLauncher
+  HandshakeRoot = Resolve-NormalizedPath -Path ([string]$manifest.handshake_root)
+}
 $promptWatcherScript = Join-Path $PSScriptRoot 'Watch-CodexPrompts.ps1'
 $promptWatcherTargetTitle = 'codex-lead-1'
 $promptWatcherWindowTitle = 'WD-Codex-Prompt-Watcher'
@@ -2524,20 +3144,33 @@ if ($bundleMode -ceq 'deployed') {
 
 $expectedCommonGit = Resolve-NormalizedPath -Path ([string]$manifest.repo_common_git_dir)
 $processes = Get-AllProcessSnapshots
+$codexUpdateStatus = Get-WdCliUpdateStatus -Provider codex -Skip:$SkipCliUpdate
+$claudeUpdateStatus = Get-WdCliUpdateStatus -Provider claude -Skip:$SkipCliUpdate
+$grokUpdateStatus = Get-WdCliUpdateStatus -Provider grok -Skip:$SkipCliUpdate
 $laneStates = @()
 $expectedLaneRuntimes = @{
-  'codex-lead-1' = [pscustomobject]@{ cli = 'codex.cmd'; model = 'gpt-5.6-sol'; effort = 'ultra' }
-  'claude-rco-1' = [pscustomobject]@{ cli = 'claude.cmd'; model = 'sonnet'; effort = 'max' }
-  'claude-rco-2' = [pscustomobject]@{ cli = 'claude.cmd'; model = 'sonnet'; effort = 'max' }
-  'fable-5' = [pscustomobject]@{ cli = 'claude.cmd'; model = 'fable'; effort = 'max' }
+  'codex-lead-1' = [pscustomobject]@{ cli = 'codex.cmd' }
+  'claude-rco-1' = [pscustomobject]@{ cli = 'claude.cmd' }
+  'claude-rco-2' = [pscustomobject]@{ cli = 'claude.cmd' }
+  'claude-rco-3' = [pscustomobject]@{ cli = 'claude.cmd' }
+  'fable-5' = [pscustomobject]@{ cli = 'claude.cmd' }
 }
 foreach ($lane in @($manifest.lanes)) {
+  $laneTurnMode = 'interactive'
+  if ($lane.PSObject.Properties.Name -contains 'turn_mode') {
+    $laneTurnMode = [string]$lane.turn_mode
+  }
+  if ($laneTurnMode -cnotin @('interactive', 'managed')) {
+    throw "lane '$($lane.agent)' has an unsupported turn mode"
+  }
   $expectedRuntime = $expectedLaneRuntimes[[string]$lane.agent]
   if (
     $null -eq $expectedRuntime -or
     [string]$lane.cli -cne [string]$expectedRuntime.cli -or
-    [string]$lane.model -cne [string]$expectedRuntime.model -or
-    [string]$lane.effort -cne [string]$expectedRuntime.effort
+    [string]$lane.model -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}$' -or
+    [string]$lane.effort -cnotin @('native','low','medium','high','xhigh','max','ultra') -or
+    (([string]$lane.model -ceq 'native') -ne ([string]$lane.effort -ceq 'native')) -or
+    ([string]$lane.model -ceq 'native' -and $laneTurnMode -cne 'interactive')
   ) {
     throw "lane '$($lane.agent)' runtime selection differs from the supported fleet contract"
   }
@@ -2570,13 +3203,13 @@ foreach ($lane in @($manifest.lanes)) {
   if (-not $actualCommon.Equals($expectedCommonGit, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "lane '$($lane.agent)' is not a canonical project2 worktree"
   }
-  $live = @(Get-LaneProcesses -Lane $lane -Processes $processes)
+  $live = @(Get-LaneProcesses -Lane $lane -Processes $processes -AllowUnpinnedParser:($bundleMode -ceq 'source' -and $DryRun))
   if ($live.Count -gt 1) {
     throw "duplicate live lane '$($lane.agent)' PID(s): $(@($live.ProcessId) -join ',')"
   }
   $liveGenerationAttested = (
     $live.Count -eq 1 -and
-    (Test-LaneGenerationAttestation -Lane $lane -Process $live[0])
+    (Test-LaneGenerationAttestation -Lane $lane -Process $live[0] @laneAttestationPaths)
   )
   $pinLiveCount = if ($bundleMode -ceq 'source' -and $DryRun) {
     # A source rehearsal cannot launch a duplicate. Model the next cold boot
@@ -2593,6 +3226,29 @@ foreach ($lane in @($manifest.lanes)) {
     -ActualHead $actualHead `
     -LiveCount $pinLiveCount `
     -LiveGenerationAttested:$liveGenerationAttested
+  if ($bundleMode -ceq 'deployed' -and $laneTurnMode -ceq 'managed' -and $live.Count -eq 0) {
+    # Reuse the lane launcher's read-only native occupancy guard before any
+    # Apply mutation. It rechecks again at actual launch; this is not a lease
+    # reservation or proof of a completed model turn.
+    $admission = & $agentLauncherTarget -Agent ([string]$lane.agent) `
+      -DryRun -CheckManagedAdmission -ExpectedManifestHash $bundleManifestAnchor `
+      -ExternalSessionsPath $ExternalSessionsPath -ExternalSessionsHash $ExternalSessionsHash
+    if ($null -eq $admission -or -not [bool]$admission.dry_run -or
+        [string]$admission.turn_mode -cne 'managed') {
+      throw "managed admission preflight did not return a valid result for $($lane.agent)"
+    }
+  }
+  if ($bundleMode -ceq 'deployed' -and $laneTurnMode -ceq 'interactive' -and $live.Count -eq 0) {
+    # Resolve saved provider conversations before updates, scheduler changes or
+    # opening any terminals. Broken history must not become a partial restore.
+    $resumePlan = & $agentLauncherTarget -Agent ([string]$lane.agent) -DryRun `
+      -ExpectedManifestHash $bundleManifestAnchor `
+      -ExternalSessionsPath $ExternalSessionsPath -ExternalSessionsHash $ExternalSessionsHash
+    if ($null -eq $resumePlan -or -not [bool]$resumePlan.dry_run -or
+        [string]$resumePlan.agent -cne [string]$lane.agent) {
+      throw "conversation resume preflight did not return a valid result for $($lane.agent)"
+    }
+  }
   if (-not [bool]$pinState.exact) {
     Write-Warning (
       "lane '$($lane.agent)' uses resume_policy=current_worktree and has moved from baseline " +
@@ -2618,6 +3274,8 @@ foreach ($lane in @($manifest.lanes)) {
     lane = $lane
     live = $live
     pin_state = $pinState
+    native_lead = ($lane.agent -ceq 'codex-lead-1' -and $laneTurnMode -ceq 'interactive' -and
+      (!$lane.PSObject.Properties['conversation_surface'] -or $lane.conversation_surface -ceq 'none'))
     actual_branch = $actualBranch
     actual_head = $actualHead
   }
@@ -2689,10 +3347,21 @@ $toolsConfig = $manifest.tools_supervisor
 $bundleToolsConfig = Join-Path $PSScriptRoot 'wd_supervisor_loop.json'
 $bundleToolsLauncher = Join-Path $PSScriptRoot 'start-wd-tools-consumer.ps1'
 [void](Read-NonEmptyFile -Path $bundleToolsConfig -Label 'bundled Tools consumer config')
+$bundledTools = (Get-Content -LiteralPath $bundleToolsConfig -Raw | ConvertFrom-Json -ErrorAction Stop).tools_consumer
+$fleetSurfaceProperty = $toolsConfig.PSObject.Properties['conversation_surface']
+$bundleSurfaceProperty = $bundledTools.PSObject.Properties['conversation_surface']
+$fleetToolsSurface = if ($null -eq $fleetSurfaceProperty) { 'none' } else { [string]$fleetSurfaceProperty.Value }
+$bundleToolsSurface = if ($null -eq $bundleSurfaceProperty) { 'none' } else { [string]$bundleSurfaceProperty.Value }
+if ($fleetToolsSurface -cnotin @('none', 'local_window', 'native_terminal') -or $fleetToolsSurface -cne $bundleToolsSurface) {
+  throw 'Tools conversation surface differs between fleet and supervisor config'
+}
 [void](Read-NonEmptyFile -Path $bundleToolsLauncher -Label 'bundled Tools consumer launcher')
 $supervisorTask = Get-WdSingleScheduledTask `
   -TaskName ([string]$toolsConfig.task_name)
 [void](Read-NonEmptyFile -Path ([string]$toolsConfig.supervisor_script) -Label 'Tools supervisor wrapper')
+$expectedSupervisorWorkingDirectory = [IO.Path]::GetDirectoryName(
+  [string]$toolsConfig.supervisor_script
+)
 $expectedSupervisorExecutable = [IO.Path]::Combine(
   [Environment]::SystemDirectory,
   'WindowsPowerShell',
@@ -2718,14 +3387,14 @@ $supervisorEnvelopeIsHidden = Test-WdSupervisorTaskEnvelopeExact `
   -Task $supervisorTask `
   -ExpectedExecutable $expectedSupervisorExecutable `
   -ExpectedArguments $expectedSupervisorArguments `
-  -ExpectedWorkingDirectory 'C:\Python' `
+  -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
   -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
   -ExpectedStartBoundary $expectedSupervisorStartBoundary
 $supervisorEnvelopeIsLegacy = Test-WdSupervisorTaskEnvelopeExact `
   -Task $supervisorTask `
   -ExpectedExecutable $expectedSupervisorExecutable `
   -ExpectedArguments $legacySupervisorArguments `
-  -ExpectedWorkingDirectory 'C:\Python' `
+  -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
   -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
   -ExpectedStartBoundary $expectedSupervisorStartBoundary
 if (-not $supervisorEnvelopeIsHidden -and -not $supervisorEnvelopeIsLegacy) {
@@ -2738,7 +3407,14 @@ $preflightSupervisorArguments = if ($supervisorEnvelopeIsHidden) {
   $legacySupervisorArguments
 }
 $supervisorTaskActivation = Get-WdSupervisorTaskActivationPlan -Task $supervisorTask
-Write-Host ("  WD-Supervisor activation: {0}" -f [string]$supervisorTaskActivation.summary)
+if ($restoreSupervisorOff -and [bool]$supervisorTaskActivation.initially_enabled) {
+  throw ('Supervisor OFF: WD-Supervisor is not exactly Disabled (state={0}); restore refused before any mutation and never disables it. Nothing was changed.' -f [string]$supervisorTask.State)
+}
+Write-Host ("  WD-Supervisor activation: {0}" -f $(if ($restoreSupervisorOff) {
+  'Supervisor OFF: exactly Disabled; restore never registers, enables or starts it'
+} else {
+  [string]$supervisorTaskActivation.summary
+}))
 
 $leadPromptWatcherLane = @(
   $laneStates | Where-Object {
@@ -2747,7 +3423,7 @@ $leadPromptWatcherLane = @(
   }
 )
 if ($leadPromptWatcherLane.Count -ne 1) {
-  throw 'Codex prompt watcher requires exactly one interactive codex-lead-1 lane'
+  throw 'Codex prompt watcher requires exactly one codex-lead-1 lane'
 }
 $promptWatcherState = Get-WdCodexPromptWatcherState `
   -Processes $processes `
@@ -2755,15 +3431,19 @@ $promptWatcherState = Get-WdCodexPromptWatcherState `
   -TargetTitle $promptWatcherTargetTitle `
   -LogPath $promptWatcherLogPath `
   -ExpectedExecutable $expectedSupervisorExecutable
-if ([string]$promptWatcherState.action -ceq 'conflict') {
-  throw "Codex Lead prompt watcher conflict: $($promptWatcherState.summary)"
-}
-Write-Host (
+$promptWatcherPolicy = Get-WdLeadPromptWatcherPolicy `
+  -Lane $leadPromptWatcherLane[0].lane -WatcherState $promptWatcherState
+$promptWatcherRequired = [bool]$promptWatcherPolicy.required
+if ($promptWatcherRequired) {
+  Write-Host (
   '  Codex Lead prompt watcher: {0}; DANGEROUS AllowAll, strict title={1}, log={2}' -f
     [string]$promptWatcherState.summary,
     $promptWatcherTargetTitle,
     $promptWatcherLogPath
-)
+  )
+} else {
+  Write-Host ("  Codex Lead prompt watcher: {0}" -f $promptWatcherPolicy.summary)
+}
 
 $toolsSnapshotPath = if ($bundleMode -ceq 'source') {
   $bundleToolsConfig
@@ -3029,18 +3709,17 @@ if ($toolsLive.Count -eq 1) {
 }
 
 Write-Host '  Grok model viability probe:'
-$grokPreflight = @(
-  & $resolver -DryRun -OutputDirectory ([string]$manifest.grok_output_directory)
-)
-$grokPreflightObjects = @(
-  $grokPreflight | Where-Object {
-    $_ -is [psobject] -and $_.PSObject.Properties['Model']
-  }
-)
-if ($grokPreflightObjects.Count -eq 0) {
-  throw 'Grok preflight returned no verified model record'
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'deployment-manifest.json')) {
+  Write-Host '  Passive Grok role, history and hourly-budget recovery:'
+  & (Join-Path $PSScriptRoot 'Initialize-WdGrokRecovery.ps1') | Format-List | Out-Host
 }
-Write-Host ("    model: {0}" -f [string]$grokPreflightObjects[-1].Model)
+$grokPreflightRecord = Invoke-WdGrokModelResolutionOptional `
+  -Resolver $resolver -OutputDirectory ([string]$manifest.grok_output_directory) -DryRun
+if ($grokPreflightRecord.status -ceq 'verified') {
+  Write-Host ("    model: {0}" -f $grokPreflightRecord.model)
+} else {
+  Write-Host '    model: unavailable (Grok is optional; the native lanes still launch)'
+}
 
 Write-Host '  Scheduled-task console/HOLD preflight:'
 $taskConsolePreflight = @(& $taskConsoleContainment)
@@ -3090,7 +3769,7 @@ if (-not $RunId) {
 if ($RunId -cnotmatch '^[A-Za-z0-9._-]{1,128}$') {
   throw 'RunId must match ^[A-Za-z0-9._-]{1,128}$'
 }
-$handshakeDirectory = Join-Path ([string]$manifest.handshake_root) $RunId
+$handshakeDirectory = Join-Path $laneAttestationPaths.HandshakeRoot $RunId
 if (Test-Path -LiteralPath $handshakeDirectory) {
   throw "refusing to reuse an existing reboot handshake generation: $handshakeDirectory"
 }
@@ -3098,9 +3777,9 @@ Write-Host '=== whole-fleet preflight passed ===' -ForegroundColor Green
 
 Write-Host ''
 Write-Host 'Update and launch plan:' -ForegroundColor Cyan
-Write-Host ("  Codex: {0}" -f $(if ($SkipCliUpdate) { 'explicitly skipped' } else { 'codex update (once)' }))
-Write-Host ("  Claude Code: {0}" -f $(if ($SkipCliUpdate) { 'explicitly skipped' } else { 'claude update (once)' }))
-Write-Host '  Grok: resolve authenticated CLI provider default and write exact high-effort usage'
+Write-Host ("  Codex: codex update (once); {0}" -f $codexUpdateStatus)
+Write-Host ("  Claude Code: claude update (once); {0}" -f $claudeUpdateStatus)
+Write-Host ("  Grok Build: grok update (once); {0}; optional, a failure is recorded and lanes still launch; then resolve the authenticated CLI provider default" -f $grokUpdateStatus)
 foreach ($state in $laneStates) {
   Write-Host (
     "  {0}: {1}/{2}; {3}" -f
@@ -3112,7 +3791,9 @@ foreach ($state in $laneStates) {
 }
 Write-Host (
   "  codex-tools-1: {0}" -f $(
-    if ($toolsLive.Count -eq 1) {
+    if ($restoreSupervisorOff) {
+      'Supervisor OFF: the non-elevated -Auto wrapper starts or verifies it after this restore'
+    } elseif ($toolsLive.Count -eq 1) {
       'supervisor-managed current generation is live'
     } elseif ($toolsStarting.Count -eq 1) {
       'supervisor-managed current generation is starting'
@@ -3125,7 +3806,9 @@ Write-Host (
 )
 Write-Host (
   "  WD-Supervisor: {0}" -f $(
-    if ([bool]$supervisorTaskActivation.enable_after_restore) {
+    if ($restoreSupervisorOff) {
+      'Supervisor OFF: stays exactly Disabled; never registered, enabled or started by restore'
+    } elseif ([bool]$supervisorTaskActivation.enable_after_restore) {
       'enable exact task only after verified fleet restore'
     } else {
       'leave exact enabled task enabled'
@@ -3135,6 +3818,9 @@ Write-Host (
 
 if ($DryRun) {
   Assert-WdBridgeSafetyBaseline -Baseline $bridgeSafetyBaseline
+  if (-not $NoBridgeConversation) {
+    Write-Host '  Bridge conversation: would open a deduplicated colored read-only window before restore; not a success indicator.'
+  }
   Write-Host ''
   Write-Host 'DRY RUN: no updates, file writes, task starts, WT tabs, or agent processes were started.' -ForegroundColor Yellow
   return
@@ -3186,7 +3872,7 @@ try {
       -Task $lockedSupervisorTask `
       -ExpectedExecutable $expectedSupervisorExecutable `
       -ExpectedArguments $preflightSupervisorArguments `
-      -ExpectedWorkingDirectory 'C:\Python' `
+      -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
       -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
       -ExpectedStartBoundary $expectedSupervisorStartBoundary) -or
     [bool]$lockedSupervisorTask.Settings.Enabled -ne
@@ -3230,37 +3916,77 @@ try {
     }
   }
 
-  Write-Host 'Applying scheduled-task console containment and merge-driver HOLD...' -ForegroundColor Cyan
-  $taskConsoleApply = @(& $taskConsoleContainment -Apply)
-  if ($taskConsoleApply.Count -ne 1 -or
-      [string]$taskConsoleApply[0].schema -cne
-        'wd.task-console-containment.v1' -or
-      -not [bool]$taskConsoleApply[0].applied) {
-    throw 'scheduled-task console containment did not return an applied record'
+  $nativeWakePins = $null
+  $conversationWake = @{}
+  if ($wdLimitedOwnsPublisher) {
+    if (!$wdRestoreChannel) { throw 'Paired restore requires the authenticated Limited parent channel' }
+    $nativeWakePins =
+      Initialize-WdFleetWakeGeneration -BundleRoot $PSScriptRoot -FilePins $deploymentAnchor.files `
+        -ExpectedManifestHash $bundleManifestAnchor -BootStartedUtc $fleetBootStartedUtc `
+        -HandshakeDirectory $handshakeDirectory -LogDirectory (Split-Path -Parent $bridgeSafetyBaseline.canonical.path) `
+        -SupervisedLaneStates $laneStates -AttestationPaths $laneAttestationPaths `
+        -RestoreChannel $wdRestoreChannel -CanonicalWake:$CanonicalWake
+    $conversationWake = @{WakeFleetPath=(Join-Path $handshakeDirectory 'wake-fleet.json')}
+  } else {
+    Write-Host 'Direct restore uses canonical wake routing. Optional index publication runs only under the Limited parent.'
   }
-  $taskConsoleApply[0] | Format-List | Out-Host
-
-  Write-Host 'Registering the exact hidden WD-Supervisor action...' -ForegroundColor Cyan
-  & $scheduledTaskRegistration `
-    -Apply `
-    -SupervisorScript ([string]$toolsConfig.supervisor_script)
-  $registeredSupervisorTask = Get-WdSingleScheduledTask `
-    -TaskName ([string]$toolsConfig.task_name)
-  if (
-    -not (Test-WdSupervisorTaskEnvelopeExact `
-      -Task $registeredSupervisorTask `
-      -ExpectedExecutable $expectedSupervisorExecutable `
-      -ExpectedArguments $expectedSupervisorArguments `
-      -ExpectedWorkingDirectory 'C:\Python' `
-      -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
-      -ExpectedStartBoundary $expectedSupervisorStartBoundary) -or
-    [bool]$registeredSupervisorTask.Settings.Enabled -ne
-      [bool]$supervisorTask.Settings.Enabled
-  ) {
-    throw 'WD-Supervisor hidden action registration postcondition failed'
+  if (-not $NoBridgeConversation) {
+    try {
+      $conversationProcess = Start-WdBridgeConversationWindow `
+        -HostExecutable (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') `
+        -ViewerPath (Join-Path $PSScriptRoot 'Show-WdBridgeConversation.ps1') `
+        -ReaderPath (Join-Path $PSScriptRoot 'tools-bootstrap\.agent-bridge\bin\BridgeIncrementalReader.ps1') `
+        -RuntimeRoot ([string]$manifest.runtime_root) `
+        @conversationWake
+      Write-Host ("  Bridge conversation window: viewer requested PID {0}; read-only, restore still in progress" -f $conversationProcess.Id)
+    } catch {
+      Write-Warning ("Conversation window could not open; restore is not yet verified: {0}" -f $_.Exception.Message)
+    }
+  }
+  # Console containment -Apply disables and stops the legacy merge-driver loop and rewrites two task
+  # actions, so under the standing Supervisor OFF it never runs: no scheduled task is mutated. The
+  # read-only containment plan and the read-only merge-driver HOLD verification above ran in preflight.
+  if (-not $restoreSupervisorOff) {
+    Write-Host 'Applying scheduled-task console containment and merge-driver HOLD...' -ForegroundColor Cyan
+    $taskConsoleApply = @(& $taskConsoleContainment -Apply)
+    if ($taskConsoleApply.Count -ne 1 -or
+        [string]$taskConsoleApply[0].schema -cne
+          'wd.task-console-containment.v1' -or
+        -not [bool]$taskConsoleApply[0].applied) {
+      throw 'scheduled-task console containment did not return an applied record'
+    }
+    $taskConsoleApply[0] | Format-List | Out-Host
+  }
+  else {
+    Write-Host 'Supervisor OFF: scheduled-task console containment not applied; no task is disabled, stopped or rewritten.' -ForegroundColor Yellow
   }
 
-  if (-not $SkipCliUpdate) {
+  if (-not $restoreSupervisorOff) {
+    Write-Host 'Registering the exact hidden WD-Supervisor action...' -ForegroundColor Cyan
+    & $scheduledTaskRegistration `
+      -Apply `
+      -SupervisorScript ([string]$toolsConfig.supervisor_script) `
+      -SupervisorWorkingDirectory $expectedSupervisorWorkingDirectory
+    $registeredSupervisorTask = Get-WdSingleScheduledTask `
+      -TaskName ([string]$toolsConfig.task_name)
+    if (
+      -not (Test-WdSupervisorTaskEnvelopeExact `
+        -Task $registeredSupervisorTask `
+        -ExpectedExecutable $expectedSupervisorExecutable `
+        -ExpectedArguments $expectedSupervisorArguments `
+        -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
+        -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
+        -ExpectedStartBoundary $expectedSupervisorStartBoundary) -or
+      [bool]$registeredSupervisorTask.Settings.Enabled -ne
+        [bool]$supervisorTask.Settings.Enabled
+    ) {
+      throw 'WD-Supervisor hidden action registration postcondition failed'
+    }
+  }
+
+  # Preflight can take minutes. A native session may have started since then.
+  $codexUpdateStatus = Get-WdCliUpdateStatus -Provider codex -Skip:$SkipCliUpdate
+  if ($codexUpdateStatus -ceq 'pending') {
     Write-Host ''
     $codexUpdateCurrentPath = Resolve-WdNpmUpdateShim -Name 'codex.cmd'
     if (
@@ -3274,10 +4000,23 @@ try {
       throw 'Codex npm update shim changed after preflight'
     }
     Write-Host 'Updating Codex CLI once...' -ForegroundColor Cyan
-    # Do not ask the native codex.exe to replace its own locked image on
-    # Windows. The trusted npm shim runs the same updater through Node without
-    # holding codex.exe open, avoiding deterministic EBUSY/exit-code 1.
-    [void](Invoke-CheckedNative -Path $codexUpdateCurrentPath -Arguments @('update') -Label 'codex update')
+    # Invoke the trusted installed npm entry point. Native inventory is checked
+    # again below; the shim can itself dispatch to codex.exe.
+    $codexUpdateStatus = Get-WdCliUpdateStatus -Provider codex -Skip:$SkipCliUpdate
+    if ($codexUpdateStatus -ceq 'pending') {
+      try {
+        [void](Invoke-CheckedNative -Path $codexUpdateCurrentPath -Arguments @('update') -Label 'codex update')
+        $codexUpdateStatus = 'updated'
+      } catch {
+        $codexUpdateStatus = 'failed'
+        Write-Warning 'codex update: failed; fleet launch aborted'
+        throw
+      }
+    }
+  }
+  Write-Host ("  codex update: {0}" -f $codexUpdateStatus)
+  $claudeUpdateStatus = Get-WdCliUpdateStatus -Provider claude -Skip:$SkipCliUpdate
+  if ($claudeUpdateStatus -ceq 'pending') {
     $claudeUpdateCurrentPath = Resolve-WdNpmUpdateShim -Name 'claude.cmd'
     if (
       -not $claudeUpdateCurrentPath.Equals(
@@ -3290,8 +4029,19 @@ try {
       throw 'Claude Code npm update shim changed after preflight'
     }
     Write-Host 'Updating Claude Code once...' -ForegroundColor Cyan
-    [void](Invoke-CheckedNative -Path $claudeUpdateCurrentPath -Arguments @('update') -Label 'claude update')
+    $claudeUpdateStatus = Get-WdCliUpdateStatus -Provider claude -Skip:$SkipCliUpdate
+    if ($claudeUpdateStatus -ceq 'pending') {
+      try {
+        [void](Invoke-CheckedNative -Path $claudeUpdateCurrentPath -Arguments @('update') -Label 'claude update')
+        $claudeUpdateStatus = 'updated'
+      } catch {
+        $claudeUpdateStatus = 'failed'
+        Write-Warning 'claude update: failed; fleet launch aborted'
+        throw
+      }
+    }
   }
+  Write-Host ("  claude update: {0}" -f $claudeUpdateStatus)
   $codexAfterPath = Resolve-ApplicationPath -Name 'codex.cmd'
   $claudeAfterPath = Resolve-ApplicationPath -Name 'claude.cmd'
   $wtPath = Resolve-ApplicationPath -Name 'wt.exe'
@@ -3314,8 +4064,8 @@ try {
     Get-FileHash -LiteralPath $claudeAfterPath -Algorithm SHA256
   ).Hash
   if (
-    $SkipCliUpdate -and
-    ($codexAfterHash -cne $codexHash -or $claudeAfterHash -cne $claudeHash)
+    ($codexUpdateStatus -cne 'updated' -and $codexAfterHash -cne $codexHash) -or
+    ($claudeUpdateStatus -cne 'updated' -and $claudeAfterHash -cne $claudeHash)
   ) {
     throw 'CLI executable bytes changed during a skipped update phase'
   }
@@ -3328,13 +4078,19 @@ try {
     -Path $claudeAfterPath `
     -Arguments @('--version') `
     -Label 'claude post-update version probe'
-  $cliVersionPath = 'C:\Python\WD_CLI_VERSIONS_CURRENT.json'
+  Write-Host 'Updating Grok Build once...' -ForegroundColor Cyan
+  $grokUpdateRecord = Invoke-WdGrokCliUpdateOptional `
+    -Wrapper (Join-Path $PSScriptRoot 'Invoke-WdBridgePython.ps1') -Skip:$SkipCliUpdate
+  $grokUpdateStatus = [string]$grokUpdateRecord.update_status
+  Write-Host ("  grok update: {0}" -f $grokUpdateStatus)
+  $cliVersionPath = Join-Path $machineRoot 'WD_CLI_VERSIONS_CURRENT.json'
   $cliVersionTemporary = "$cliVersionPath.$PID.tmp"
   $cliVersionRecord = [ordered]@{
     schema_version = 1
     verified_at_utc = [DateTime]::UtcNow.ToString('o')
-    update_status = $(if ($SkipCliUpdate) { 'operator_skipped' } else { 'completed' })
+    update_status = $(if ($codexUpdateStatus -ceq $claudeUpdateStatus -and $codexUpdateStatus -ceq $grokUpdateStatus) { $codexUpdateStatus } else { 'mixed' })
     codex = [ordered]@{
+      update_status = $codexUpdateStatus
       before = $codexVersion
       after = $codexAfterVersion
       executable = $codexAfterPath
@@ -3344,6 +4100,7 @@ try {
       update_command = 'codex update'
     }
     claude_code = [ordered]@{
+      update_status = $claudeUpdateStatus
       before = $claudeVersion
       after = $claudeAfterVersion
       executable = $claudeAfterPath
@@ -3352,6 +4109,7 @@ try {
       after_sha256 = $claudeAfterHash
       update_command = 'claude update'
     }
+    grok_build = $grokUpdateRecord
   }
   try {
     $cliVersionRecord |
@@ -3364,52 +4122,53 @@ try {
     }
   }
 
-  Write-Host ''
-  Write-Host 'Bootstrapping five bridge watchers and Tools through the Limited WD-Supervisor task...' -ForegroundColor Cyan
-  $supervisorBootstrapResult = Invoke-WdSupervisorTaskBootstrapHeld `
-    -TaskName ([string]$toolsConfig.task_name) `
-    -ExpectedExecutable $expectedSupervisorExecutable `
-    -ExpectedArguments $expectedSupervisorArguments `
-    -ExpectedWorkingDirectory 'C:\Python' `
-    -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
-    -ExpectedStartBoundary $expectedSupervisorStartBoundary
-  Write-Host (
-    '  Limited bootstrap: last_result={0}; WD-Supervisor returned to Disabled/HOLD' -f
-      [int64]$supervisorBootstrapResult.last_task_result
-  )
-  Start-Sleep -Milliseconds 500
-  $supervisorVerifyParameters = [hashtable]$supervisorPlan.verify_parameters
-  $supervisorVerifyOutput = @(
-    & ([string]$supervisorPlan.verify_script) @supervisorVerifyParameters
-  )
-  if (@($supervisorVerifyOutput | Where-Object {
-        [string]$_ -cmatch '(^|\s)CONFLICT(\s|$)'
-      }).Count -gt 0) {
-    throw 'supervisor post-bootstrap report returned a conflict'
-  }
-  if ($supervisorVerifyOutput) {
-    $supervisorVerifyOutput | Out-Host
-  }
+  if (-not $restoreSupervisorOff) {
+    Write-Host ''
+    Write-Host 'Bootstrapping four bridge watchers and Tools through the Limited WD-Supervisor task...' -ForegroundColor Cyan
+    $supervisorBootstrapResult = Invoke-WdSupervisorTaskBootstrapHeld `
+      -TaskName ([string]$toolsConfig.task_name) `
+      -ExpectedExecutable $expectedSupervisorExecutable `
+      -ExpectedArguments $expectedSupervisorArguments `
+      -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
+      -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
+      -ExpectedStartBoundary $expectedSupervisorStartBoundary
+    Write-Host (
+      '  Limited bootstrap: last_result={0}; WD-Supervisor returned to Disabled/HOLD' -f
+        [int64]$supervisorBootstrapResult.last_task_result
+    )
+    Start-Sleep -Milliseconds 500
+    $supervisorVerifyParameters = [hashtable]$supervisorPlan.verify_parameters
+    $supervisorVerifyOutput = @(
+      & ([string]$supervisorPlan.verify_script) @supervisorVerifyParameters
+    )
+    if (@($supervisorVerifyOutput | Where-Object {
+          [string]$_ -cmatch '(^|\s)CONFLICT(\s|$)'
+        }).Count -gt 0) {
+      throw 'supervisor post-bootstrap report returned a conflict'
+    }
+    if ($supervisorVerifyOutput) {
+      $supervisorVerifyOutput | Out-Host
+    }
 
-  Write-Host 'Waiting for the supervisor-managed Tools consumer...' -ForegroundColor Cyan
-  $toolsNowState = Wait-WdToolsCurrentProcess `
-    -ToolsConfig $toolsConfig `
-    -Generation $bundleGeneration `
-    -TimeoutSeconds ([int]$toolsConfig.wait_seconds) `
-    -BundleLauncherScript $bundleToolsLauncher
-  Write-ToolsReadinessWarning -ToolsConfig $toolsConfig
+    Write-Host 'Waiting for the supervisor-managed Tools consumer...' -ForegroundColor Cyan
+    $toolsNowState = Wait-WdToolsCurrentProcess `
+      -ToolsConfig $toolsConfig `
+      -Generation $bundleGeneration `
+      -TimeoutSeconds ([int]$toolsConfig.wait_seconds) `
+      -BundleLauncherScript $bundleToolsLauncher
+    Write-ToolsReadinessWarning -ToolsConfig $toolsConfig
+  }
 
   Write-Host 'Resolving the current Grok model...' -ForegroundColor Cyan
-  $grokResult = & $resolver -OutputDirectory ([string]$manifest.grok_output_directory)
-  [void](Read-NonEmptyFile -Path ([string]$manifest.grok_markdown) -Label 'generated Grok model guide')
-  if ($grokResult) {
-    $grokObjects = @($grokResult | Where-Object { $_ -is [psobject] })
-    if ($grokObjects.Count -gt 0 -and $grokObjects[-1].PSObject.Properties['Model']) {
-      Write-Host ("  Grok model: {0}" -f [string]$grokObjects[-1].Model)
-    }
+  $grokModelRecord = Invoke-WdGrokModelResolutionOptional `
+    -Resolver $resolver -OutputDirectory ([string]$manifest.grok_output_directory) `
+    -GuidePath ([string]$manifest.grok_markdown)
+  if ($grokModelRecord.status -ceq 'verified') {
+    Write-Host ("  Grok model: {0}" -f $grokModelRecord.model)
+  } else {
+    Write-Host '  Grok model: unavailable (Grok is optional; the native lanes still launch)'
   }
 
-  [void](New-Item -ItemType Directory -Path $handshakeDirectory -Force)
   $launchStartedUtc = [DateTimeOffset]::UtcNow
   $launched = @()
   foreach ($state in $laneStates) {
@@ -3425,6 +4184,7 @@ try {
       '--suppressApplicationTitle',
       '-d', [string]$state.lane.worktree,
       $expectedSupervisorExecutable,
+      '-STA',
       '-NoProfile',
       '-ExecutionPolicy', 'Bypass',
       '-File', $agentLauncher,
@@ -3435,7 +4195,19 @@ try {
       '-ExpectedManifestHash', $bundleManifestAnchor
     )
     Write-Host ("Launching {0}..." -f $state.lane.agent) -ForegroundColor Cyan
-    [void](Start-Process -FilePath $wtPath -ArgumentList $wtArguments -PassThru)
+    if ($wdLimitedOwnsPublisher -and $manifest.lanes.agent -ccontains $state.lane.agent) {
+      $wtArguments += '-PairedWakeControl'
+    }
+    if ($nativeWakePins -and ($state.native_lead -or $nativeWakePins.NativeMonitorAgents -ccontains $state.lane.agent)) {
+      $wtArguments += @('-WakeFleetRecordSha256', $nativeWakePins.FleetRecordSha256,
+        '-WakeLogGeneration', $nativeWakePins.LogGeneration)
+    }
+    if ($ExternalSessionsPath) {
+      $wtArguments += @('-ExternalSessionsPath', $ExternalSessionsPath,
+        '-ExternalSessionsHash', $ExternalSessionsHash)
+    }
+    $wtCommandLine = Join-WdTerminalArguments -Arguments $wtArguments
+    [void](Start-Process -FilePath $wtPath -ArgumentList $wtCommandLine -PassThru)
     $launched += [string]$state.lane.agent
   }
 
@@ -3481,7 +4253,7 @@ try {
         [string]$handshake.baseline_branch -cne [string]$lane.branch -or
         [string]$handshake.baseline_head -cne [string]$lane.head -or
         [string]$handshake.resume_policy -cne [string]$lane.resume_policy -or
-        [string]$handshake.model_selection -cne 'explicit' -or
+        [string]$handshake.model_selection -cne $(if ([string]$Lane.model -ceq 'native') { 'native_resume_or_default' } else { 'explicit' }) -or
         [string]$handshake.model -cne [string]$lane.model -or
         [string]$handshake.effort -cne [string]$lane.effort -or
         -not ([string]$handshake.cli_executable).Equals(
@@ -3552,9 +4324,11 @@ try {
     }
   }
 
-  # The UI prompt watcher is intentionally separate from the five bridge
+  # The UI prompt watcher is intentionally separate from the four bridge
   # watchers. Start it only after every newly launched interactive lane has
   # completed and passed its bridge-bootstrap handshake.
+  $promptWatcherAvailable = $false
+  if ($promptWatcherRequired) {
   $promptWatcherApplyState = Get-WdCodexPromptWatcherState `
     -Processes (Get-AllProcessSnapshots) `
     -WatcherScript $promptWatcherScript `
@@ -3637,6 +4411,8 @@ try {
     )
   }
 
+  }
+
   $finalProcesses = Get-AllProcessSnapshots
   $promptWatcherFinalState = Get-WdCodexPromptWatcherState `
     -Processes $finalProcesses `
@@ -3644,11 +4420,10 @@ try {
     -TargetTitle $promptWatcherTargetTitle `
     -LogPath $promptWatcherLogPath `
     -ExpectedExecutable $expectedSupervisorExecutable
-  if ([string]$promptWatcherFinalState.action -ceq 'conflict') {
-    throw "final Codex Lead prompt watcher verification found an ambiguous process set: $($promptWatcherFinalState.summary)"
-  }
+  [void](Get-WdLeadPromptWatcherPolicy `
+    -Lane $leadPromptWatcherLane[0].lane -WatcherState $promptWatcherFinalState)
   $promptWatcherAvailable = (
-    [string]$promptWatcherFinalState.action -ceq 'current'
+    $promptWatcherRequired -and [string]$promptWatcherFinalState.action -ceq 'current'
   )
   foreach ($state in $laneStates) {
     $finalLaneProcesses = @(
@@ -3658,94 +4433,111 @@ try {
       $finalLaneProcesses.Count -ne 1 -or
       -not (Test-LaneGenerationAttestation `
         -Lane $state.lane `
-        -Process $finalLaneProcesses[0])
+        -Process $finalLaneProcesses[0] @laneAttestationPaths)
     ) {
       throw "final lane generation verification failed for $($state.lane.agent)"
     }
   }
-  $finalToolsState = Get-ToolsProcessState `
-    -ToolsConfig $toolsConfig `
-    -Generation $bundleGeneration `
-    -Processes $finalProcesses `
-    -BundleLauncherScript $bundleToolsLauncher
-  if (
-    @($finalToolsState.current).Count -ne 1 -or
-    @($finalToolsState.starting).Count -ne 0 -or
-    @($finalToolsState.stale).Count -ne 0 -or
-    @($finalToolsState.legacy).Count -ne 0
-  ) {
-    throw 'final Tools generation verification failed before task activation'
-  }
+  if (-not $restoreSupervisorOff) {
+    $finalToolsState = Get-ToolsProcessState `
+      -ToolsConfig $toolsConfig `
+      -Generation $bundleGeneration `
+      -Processes $finalProcesses `
+      -BundleLauncherScript $bundleToolsLauncher
+    if (
+      @($finalToolsState.current).Count -ne 1 -or
+      @($finalToolsState.starting).Count -ne 0 -or
+      @($finalToolsState.stale).Count -ne 0 -or
+      @($finalToolsState.legacy).Count -ne 0
+    ) {
+      throw 'final Tools generation verification failed before task activation'
+    }
 
-  $finalSupervisorOutput = @(
-    & ([string]$supervisorPlan.verify_script) @supervisorVerifyParameters
-  )
-  if (@($finalSupervisorOutput | Where-Object {
-        [string]$_ -cmatch '(^|\s)CONFLICT(\s|$)'
-      }).Count -gt 0) {
-    throw 'final supervisor report returned a conflict before task activation'
-  }
-  if ($finalSupervisorOutput) {
-    $finalSupervisorOutput | Out-Host
+    $finalSupervisorOutput = @(
+      & ([string]$supervisorPlan.verify_script) @supervisorVerifyParameters
+    )
+    if (@($finalSupervisorOutput | Where-Object {
+          [string]$_ -cmatch '(^|\s)CONFLICT(\s|$)'
+        }).Count -gt 0) {
+      throw 'final supervisor report returned a conflict before task activation'
+    }
+    if ($finalSupervisorOutput) {
+      $finalSupervisorOutput | Out-Host
+    }
   }
   Assert-WdBridgeSafetyBaseline -Baseline $bridgeSafetyBaseline
 
-  $supervisorActivationResult = Enable-WdSupervisorTaskAfterRestore `
-    -TaskName ([string]$toolsConfig.task_name) `
-    -ExpectedExecutable $expectedSupervisorExecutable `
-    -ExpectedArguments $expectedSupervisorArguments `
-    -ExpectedWorkingDirectory 'C:\Python' `
-    -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
-    -ExpectedStartBoundary $expectedSupervisorStartBoundary
-  try {
-    $postActivationSupervisorOutput = @(
-      & ([string]$supervisorPlan.verify_script) @supervisorVerifyParameters
-    )
-    if (@($postActivationSupervisorOutput | Where-Object {
-          [string]$_ -cmatch '(^|\s)CONFLICT(\s|$)'
-        }).Count -gt 0) {
-      throw 'supervisor report returned a conflict after scheduled-path proof'
-    }
-    Assert-WdBridgeSafetyBaseline -Baseline $bridgeSafetyBaseline
-  } catch {
-    $postActivationFailure = $_
+  if (-not $restoreSupervisorOff) {
+    $supervisorActivationResult = Enable-WdSupervisorTaskAfterRestore `
+      -TaskName ([string]$toolsConfig.task_name) `
+      -ExpectedExecutable $expectedSupervisorExecutable `
+      -ExpectedArguments $expectedSupervisorArguments `
+      -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
+      -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
+      -ExpectedStartBoundary $expectedSupervisorStartBoundary
     try {
-      Set-WdSupervisorTaskHeld `
-        -TaskName ([string]$toolsConfig.task_name) `
-        -ExpectedExecutable $expectedSupervisorExecutable `
-        -ExpectedArguments $expectedSupervisorArguments `
-        -ExpectedWorkingDirectory 'C:\Python' `
-        -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
-        -ExpectedStartBoundary $expectedSupervisorStartBoundary
-    } catch {
-      throw (
-        "{0}; post-activation containment also failed: {1}" -f
-          $postActivationFailure.Exception.Message,
-          $_.Exception.Message
+      $postActivationSupervisorOutput = @(
+        & ([string]$supervisorPlan.verify_script) @supervisorVerifyParameters
       )
+      if (@($postActivationSupervisorOutput | Where-Object {
+            [string]$_ -cmatch '(^|\s)CONFLICT(\s|$)'
+          }).Count -gt 0) {
+        throw 'supervisor report returned a conflict after scheduled-path proof'
+      }
+      Assert-WdBridgeSafetyBaseline -Baseline $bridgeSafetyBaseline
+    } catch {
+      $postActivationFailure = $_
+      try {
+        Set-WdSupervisorTaskHeld `
+          -TaskName ([string]$toolsConfig.task_name) `
+          -ExpectedExecutable $expectedSupervisorExecutable `
+          -ExpectedArguments $expectedSupervisorArguments `
+          -ExpectedWorkingDirectory $expectedSupervisorWorkingDirectory `
+          -ExpectedPrincipalSid $expectedSupervisorPrincipalSid `
+          -ExpectedStartBoundary $expectedSupervisorStartBoundary
+      } catch {
+        throw (
+          "{0}; post-activation containment also failed: {1}" -f
+            $postActivationFailure.Exception.Message,
+            $_.Exception.Message
+        )
+      }
+      throw $postActivationFailure
     }
-    throw $postActivationFailure
+    Write-Host (
+      '  WD-Supervisor activation: changed={0}; state={1}; last_result={2}' -f
+        [bool]$supervisorActivationResult.changed,
+        [string]$supervisorActivationResult.state,
+        [int64]$supervisorActivationResult.last_task_result
+    )
   }
-  Write-Host (
-    '  WD-Supervisor activation: changed={0}; state={1}; last_result={2}' -f
-      [bool]$supervisorActivationResult.changed,
-      [string]$supervisorActivationResult.state,
-      [int64]$supervisorActivationResult.last_task_result
-  )
 
-  Write-Host ''
-  Write-Host ("Fleet restore complete; run_id={0}" -f $RunId) -ForegroundColor Green
-  Write-Host ("  interactive lanes launched: {0}" -f $(if ($launched.Count) { $launched -join ', ' } else { 'none (all already live)' }))
-  Write-Host '  Tools: supervisor-managed'
+  if (-not $restoreSupervisorOff) {
+    Write-Host ''
+    Write-Host 'Verifying that the four bridge workers actually answer new requests...'
+    & (Join-Path $PSScriptRoot 'Test-WdBridgeResponsiveness.ps1') `
+      -RuntimeRoot ([string]$manifest.runtime_root) `
+      -BridgeBin (Join-Path $PSScriptRoot 'tools-bootstrap\.agent-bridge\bin')
+    Write-Host ("Fleet restore complete; run_id={0}; four worker replies verified" -f $RunId) -ForegroundColor Green
+  } else {
+    Write-Host ("Elevated fleet restore complete; run_id={0}; Supervisor OFF: WD-Supervisor untouched (Disabled). The four bridge watchers and Tools are NOT verified here; the non-elevated -Auto wrapper starts and verifies them next." -f $RunId) -ForegroundColor Yellow
+  }
+  if (@($laneStates | Where-Object { $_.lane.PSObject.Properties.Name -contains 'turn_mode' -and [string]$_.lane.turn_mode -ceq 'managed' }).Count) {
+    Write-Host '  Managed lanes: bootstrap identity verified; inspect owner state and fresh turn receipt separately for wake health.'
+  }
+  Write-Host ("  windowed lanes launched: {0}" -f $(if ($launched.Count) { $launched -join ', ' } else { 'none (all already live)' }))
+  Write-Host $(if ($restoreSupervisorOff) { '  Tools: Bridge Limited bootstrap from the non-elevated -Auto wrapper' } else { '  Tools: supervisor-managed' })
   if ($promptWatcherAvailable) {
     Write-Host (
       '  Codex Lead prompt watcher: PID {0}; DANGEROUS AllowAll' -f
         [int]$promptWatcherFinalState.exact[0].ProcessId
     )
-  } else {
+  } elseif ($promptWatcherRequired) {
     Write-Warning (
       'Codex Lead prompt watcher: unavailable; fleet restore still succeeded'
     )
+  } else {
+    Write-Host '  Codex Lead prompt watcher: disabled; native permission policy applies'
   }
   Write-Host '  Merge driver: deliberate Disabled/HOLD containment preserved'
   Write-Host ("  CLI versions: Codex {0} -> {1}; Claude {2} -> {3}" -f $codexVersion, $codexAfterVersion, $claudeVersion, $claudeAfterVersion)

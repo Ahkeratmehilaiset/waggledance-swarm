@@ -4,6 +4,7 @@
 **Date:** 2026-05-04
 **Branch:** `phase17b/local-efficiency-benchmark`
 **Anchor:** `v3.9.1-local-efficiency-benchmark-alpha` candidate (PRERELEASE only).
+**Release-line note:** release-line statements are as of 2026-05-04; the current release is in CHANGELOG.md.
 
 This document publishes the raw measured numbers produced by `tools/run_phase17b_local_efficiency_benchmark.py` on `phase17b/local-efficiency-benchmark`. It is an **engineering** record. It does not assert WaggleDance is faster, more efficient, more correct, or otherwise superior to any named external system. The harness measures only what runs locally on this host.
 

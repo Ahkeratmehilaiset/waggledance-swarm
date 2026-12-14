@@ -11,8 +11,10 @@ while they are compliance-disabled; the operator-side launcher runs this lane
 on a valid Claude Code fallback model (`claude-opus-4-8` at the time of this
 update). It fills the producer slot left by the disabled Grok builder lane
 (Grok credits exhausted; reset 2026-07-01 — see `GROK_DEPLOYMENT_V1.md`). Its
-job is throughput on small, disjoint, well-tested PR slices; it holds **no
-review or merge authority of any kind**.
+primary job is to produce small, disjoint, well-tested PRs. Rule 9a gives Fable
+no approval slot. The opt-in Rule 12 route also allows independent review of
+other authors' work under the conditions below. Fable cannot review its own work
+or execute a merge.
 
 ## Identity facts
 
@@ -73,16 +75,24 @@ actionable `stalled_agents`. This keeps access limits visible as audit context
 without hiding real Lead/Tools/RCO stalls, while keeping the suppression policy
 out of the repository.
 
-## Not a gate identity
+## Review eligibility by route
 
-The consensus merge gate recognizes build identities
-`{codex-lead-1, codex-tools-1}` and RCO identities
-`{claude-rco-1, claude-rco-2}` only (see
-`BRIDGE_CONSENSUS_APPROVAL_V1.md`). `fable-5` is in **neither set**:
+With `review_policy=rule12`, an eligible `fable-5` may supply the opposite-family
+approval for GPT-authored work it did not implement. When no eligible recognized
+RCO is present, Fable may also qualify for the RCO pool fallback under its own
+identity. That route requires an exact-head `rco_pass` with the pool attestation,
+observes the Tools, Lead, Fable preference order among qualifying passes, and
+requires a distinct opposite-family approver. See the [Rule 12 evaluator](../../tools/bridge_rule12_review_eligibility.py).
+
+Under Rule 9a the build identities are `codex-lead-1` and `codex-tools-1`. The
+October 21 roster amendment added `claude-rco-3` to the June pair of `claude-rco-1`
+and `claude-rco-2`. Its passes require matching enrollment evidence. Fable has
+no build slot or recognized RCO identity on this route. See the [bridge consensus
+contract](BRIDGE_CONSENSUS_APPROVAL_V1.md).
 
 * A `build_consensus_pass` posted by `fable-5` is **producer evidence only**.
   It never fills a build slot or an RCO slot.
-* `fable-5` never posts `rco_pass`, never merges, and never self-merges.
+* Under Rule 9a, `fable-5` cannot supply an `rco_pass`. Its own changes always require independent review.
 * The approval contract verifies identities by **head-binding and
   distinctness** (`payload.head` == exact head SHA, distinct non-author
   identities, task-scoped; see `BRIDGE_CONSENSUS_APPROVAL_V1.md`), **and — as
@@ -100,7 +110,7 @@ The consensus merge gate recognizes build identities
   gate consumers did not check them at the time — under the registry binding
   that event class is now rejected as `mismatch_uuid`.
 
-## Merge path for fable-5 PRs
+## Rule 9a merge path for fable-5 PRs
 
 A `fable-5` PR lands through the normal gate, exactly like any non-core
 author:
@@ -139,10 +149,8 @@ files to ease a merge; no self-merge. If a slice is blocked on a genuine
 safety or charter question, file a `finding` to the RCO lane and take a
 different slice.
 
-## Relationship to the Grok lane
+## Relationship to the Grok lane in the June design
 
-`fable-5` replaces Grok's **producer** capacity only. Grok's advisory
-red-team/competitor-scout design in `GROK_DEPLOYMENT_V1.md` is unaffected and
-remains scheduled for reactivation when credits reset; the two lanes can run
-side by side because both are non-gate identities with disjoint duties
-(production vs. advisory review).
+The June design assigned Grok's former producer work to `fable-5`. It reserved
+advisory red-team and competitor review for Grok when credits returned. See the
+[June Grok deployment design](GROK_DEPLOYMENT_V1.md).

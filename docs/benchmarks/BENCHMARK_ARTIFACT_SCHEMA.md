@@ -2,7 +2,7 @@
 
 **Status:** Phase 18A introduces this schema family. Every artifact in the Phase 18A evidence bundle conforms to one of the schemas under `schemas/benchmarks/v1/`.
 
-**Anchor:** `v3.10.0-benchmark-schema-alpha` candidate (PRERELEASE only). v3.8.0 remains GitHub Latest.
+**Anchor (2026-05-05):** `v3.10.0-benchmark-schema-alpha` candidate. At that date v3.8.0 was GitHub Latest, and the bundle's `release_lineage` stays pinned to that snapshot. The current release is v3.14.0.
 
 This document explains the schema family. The authoritative contract is the JSON Schema files themselves; this document is a thin reader's index.
 

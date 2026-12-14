@@ -3,8 +3,8 @@
 
 Enforces CLAUDE.md Rule 9a: "RCO absence = NO merge". A valid
 recognized RCO `RCO_PASS` (type=decision or rco_review, status=rco_pass)
-whose *message* contains the exact --head SHA string, or whose structured
-``payload.exact_head`` equals it, must be present for
+whose structured ``payload.exact_head`` equals --head, or whose message
+contains the exact SHA when no structured head claim contradicts it, must be present for
 the --task-id (canonical branch name) at the *exact* --head. The passing
 RCO must not be the PR author.
 
@@ -14,8 +14,11 @@ Fail-closed rules (per spec):
    when agents write `author-agent/rest` while the queue supplied
    `author-agent-rest`, or the reverse. No other task-id mismatch counts.
 2. A PASS counts ONLY if type in {decision, rco_review}, status in {rco_pass},
-   AND message contains the exact --head (40-char SHA) string or
-   payload.exact_head equals it.
+   AND payload.exact_head equals the exact --head (40-char SHA), or the
+   message contains it. Structured claims are authoritative and cannot be
+   overridden by prose: a malformed claim, a claim for another head, or
+   payload.head and payload.exact_head disagreeing bind nothing. payload.head
+   alone still never satisfies the gate; the message must name it too.
 3. If a recognized RCO veto supersedes the satisfying RCO_PASS
    (changes_requested / finding / blocked / rco_block* etc), REFUSE.
 4. If NO qualifying RCO_PASS-at-exact-head exists, REFUSE. Silence/absence
@@ -50,16 +53,23 @@ from waggledance.core.bridge_identity_registry import (  # noqa: E402
 )
 from waggledance.core.work_queue import resolve_bridge_root  # noqa: E402
 from tools.check_bridge_changes_requested import (  # noqa: E402
+    APPROVAL_DISQUALIFYING_TOKENS as _BRIDGE_APPROVAL_DISQUALIFYING_TOKENS,
     INFORMATIONAL_FINDING_STATUSES,
     _author_task_id_aliases,
     _is_blocking_status as _bridge_is_blocking_status,
     _is_clear_status as _bridge_is_clear_status,
+    _is_rco_decision_block_status as _bridge_is_rco_decision_block_status,
 )
 
 DEFAULT_EVENTS_PATH = Path(".agent-bridge") / "shared" / "events.jsonl"
+from tools.bridge_rco_enrollment import (  # noqa: E402
+    load_rco_enrollment_context,
+    rco_event_enrollment_matches,
+)
+
 RCO_PASS_STATUSES = frozenset({"rco_pass"})
 DECISION_TYPES_FOR_PASS = frozenset({"decision", "rco_review"})
-DEFAULT_RCO_AGENTS: tuple[str, ...] = ("claude-rco-1", "claude-rco-2")
+DEFAULT_RCO_AGENTS: tuple[str, ...] = ("claude-rco-1", "claude-rco-2", "claude-rco-3")
 
 BRIDGE_BLOCK_WORD_TOKENS = frozenset({"block", "blocked", "blocks", "blocking"})
 
@@ -128,7 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Recognized RCO agent identity. Repeat to supply a set. "
-            "Defaults to claude-rco-1 and claude-rco-2."
+            "Defaults to claude-rco-1, claude-rco-2 and claude-rco-3."
         ),
     )
     parser.add_argument(
@@ -517,11 +527,15 @@ def check_rco_pass_present(
 
     # Find qualifying head-bound passes (type-restricted, status=rco_pass, bound to exact head)
     qualifying: list[tuple[int, Mapping[str, Any]]] = []
+    enrollment_context = load_rco_enrollment_context()
     for idx, ev in rco_events:
         agent = str(ev.get("agent", ""))
         if agent not in eligible_rco_agents:
             continue
-        if _is_qualifying_rco_pass(ev, head, agent):
+        if _is_qualifying_rco_pass(ev, head, agent) and (
+            agent != "claude-rco-3"
+            or rco_event_enrollment_matches(ev, context=enrollment_context)
+        ):
             qualifying.append((idx, ev))
 
     stale_rco_pass_events = _stale_rco_pass_events(
@@ -586,6 +600,126 @@ def check_rco_pass_present(
     base["ok"] = True
     base["decision"] = "rco_pass_present"
     return base
+
+
+def scan_recognized_rco_vetoes(
+    *,
+    events: Sequence[Any],
+    task_id: str,
+    author_agent: str,
+    rco_agent: str | Sequence[str] | None = None,
+    identity_registry: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Every veto-shaped event any recognized RCO posted on ``task_id``.
+
+    ``check_rco_pass_present`` stops at ``no_qualifying_pass`` before it
+    computes ``blocking_rco_agents``, so its ``latest_rco_is_veto`` is no proof
+    that the RCO slot is clear when no RCO passed. This scan has no early
+    return on missing passes and honours no retraction: it covers every
+    recognized RCO (an author RCO too) on the task id and its author aliases,
+    and a veto-shaped event with a missing or mismatched identity still
+    latches. Task ids match case-insensitively, and type and status are
+    stripped before classification (on a copy). A veto-shaped event whose
+    agent or task id is missing, empty or not a string, and whose other field
+    does not place it outside the scan, returns ``unattributable_veto_event``.
+    ``ok`` is True only for valid input with no such event; a spurious hold is
+    the safe failure (plan v3 B3).
+    """
+    task_id = task_id.strip() if type(task_id) is str else ""
+    author_agent = author_agent.strip() if type(author_agent) is str else ""
+    result: dict[str, Any] = {
+        "ok": False,
+        "decision": "invalid_input",
+        "task_id": task_id,
+        "author_agent": author_agent,
+        "recognized_rco_agents": [],
+        "task_id_aliases": [],
+        "veto_events": [],
+        "error": None,
+    }
+    try:
+        recognized = _normalize_rco_agents(rco_agent)
+    except (TypeError, ValueError) as exc:
+        result["error"] = f"invalid rco agents: {exc}"
+        return result
+    result["recognized_rco_agents"] = list(recognized)
+    if not task_id:
+        result["error"] = "task_id must not be empty"
+        return result
+    if not recognized or not all(AGENT_ID_RE.fullmatch(agent) for agent in recognized):
+        result["error"] = "rco_agent entries must be bridge agent ids"
+        return result
+    if not AGENT_ID_RE.fullmatch(author_agent):
+        result["error"] = "author_agent must be a bridge agent id"
+        return result
+    if not isinstance(events, Sequence) or isinstance(events, (str, bytes)):
+        result["error"] = "events must be a sequence of event objects"
+        return result
+    try:
+        registry = (
+            load_bridge_identity_registry()
+            if identity_registry is None
+            else dict(identity_registry)
+        )
+    except ValueError as exc:
+        result["decision"] = "invalid_identity_registry"
+        result["error"] = str(exc)
+        return result
+    # The alias is built from the case-folded id: the shared helper matches the
+    # (lower-case) author prefix case-sensitively, so a re-cased caller id got
+    # no alias (Grok c7307c39 BUG d).
+    aliases = _author_task_id_aliases(task_id.casefold(), author_agent)
+    result["task_id_aliases"] = list(aliases)
+    # Padded or re-cased task ids and agents still match: on a veto scan the
+    # safe error is to count too much (Grok self-challenges 4fbf92c7 item 3
+    # and 63c3aff4).
+    scope = frozenset(value.casefold() for value in (task_id, *aliases))
+    restricted = set(recognized)
+    vetoes: list[dict[str, Any]] = []
+    for event in events:
+        if not isinstance(event, Mapping):
+            result["decision"] = "malformed_event"
+            result["error"] = "events must hold only event objects"
+            return result
+        event_task = _scan_id(event.get("task_id"))
+        event_agent = _scan_id(event.get("agent"))
+        if event_task is not None and event_task.casefold() not in scope:
+            continue
+        if event_agent is not None and event_agent.lower() not in restricted:
+            continue
+        # The shared classifier lowercases type and status but does not strip
+        # them; classify a stripped copy so padding cannot hide a veto here.
+        classified = dict(event)
+        for key in ("type", "status"):
+            if type(classified.get(key)) is str:
+                classified[key] = classified[key].strip()
+        if not _is_rco_veto_event(classified):
+            continue
+        if event_task is None or event_agent is None:
+            # A missing agent or task id cannot prove this veto is someone
+            # else's: unknown attribution never clears the scan.
+            result["decision"] = "unattributable_veto_event"
+            result["error"] = "a veto-shaped event has no usable agent or task_id"
+            result["veto_events"] = vetoes
+            return result
+        summary = _summarize_event(event) or {}
+        summary["identity_binding_status"] = bridge_identity_binding_status(
+            event,
+            registry=registry,
+            restricted_agents=restricted,
+        )
+        vetoes.append(summary)
+    result["veto_events"] = vetoes
+    result["decision"] = "recognized_rco_veto_present" if vetoes else "no_recognized_rco_veto"
+    result["ok"] = not vetoes
+    return result
+
+
+def _scan_id(value: Any) -> str | None:
+    """A stripped, non-empty string id, or None when the event cannot be attributed."""
+    if type(value) is not str:
+        return None
+    return value.strip() or None
 
 
 def _find_task_id_mismatch_rco_pass_events(
@@ -708,14 +842,37 @@ def _is_qualifying_rco_pass(
     return False
 
 
-def _event_binds_head(event: Mapping[str, Any], head: str) -> bool:
+_STRUCTURED_HEAD_KEYS = ("exact_head", "head")
+
+
+def _structured_head_claims(event: Mapping[str, Any]) -> set[str | None] | None:
+    """Return normalized structured head claims, or ``None`` when absent.
+
+    Present claims are authoritative. A malformed claim, a claim for another
+    head, or two claims that disagree cannot be rescued by free text.
+    """
     payload = event.get("payload")
-    if isinstance(payload, Mapping):
-        value = payload.get("exact_head")
-        if isinstance(value, str) and value.strip().lower() == head:
+    if not isinstance(payload, Mapping):
+        return None
+    present = [key for key in _STRUCTURED_HEAD_KEYS if key in payload]
+    if not present:
+        return None
+    return {
+        payload[key].strip().lower() if isinstance(payload[key], str) else None
+        for key in present
+    }
+
+
+def _event_binds_head(event: Mapping[str, Any], head: str) -> bool:
+    claims = _structured_head_claims(event)
+    if claims is not None:
+        if claims != {head}:
+            return False
+        if "exact_head" in event["payload"]:
             return True
+        # payload.head alone does not satisfy the gate without a prose binding.
     message = str(event.get("message", "") or "")
-    # Per legacy spec: message contains the exact --head SHA string.
+    # Prose binds only when no structured claim contradicts it.
     # Use substring match on the provided head (caller normalizes to lower hex).
     if head in message:
         return True
@@ -763,8 +920,12 @@ def _is_rco_pass_shape(event: Mapping[str, Any]) -> bool:
 
 
 def _event_head_candidates(event: Mapping[str, Any]) -> list[str]:
-    text_parts = [str(event.get("message", "") or "")]
+    claims = _structured_head_claims(event)
+    if claims is not None:
+        return sorted(claim for claim in claims if claim and SHA_RE.fullmatch(claim))
+
     payload = event.get("payload")
+    text_parts = [str(event.get("message", "") or "")]
     if isinstance(payload, Mapping):
         for key in (
             "head",
@@ -809,6 +970,12 @@ def _is_rco_veto_event(event: Mapping[str, Any]) -> bool:
             return False
         return True
 
+    # Cause-B C1/C2: the same RCO's later decision/review that is not an exact
+    # approval or clear (``rco_pass_withheld``, ``hold``, ``do_not_merge``)
+    # supersedes its earlier pass, as in the peer gate.
+    if typ in DECISION_TYPES_FOR_PASS and _bridge_is_rco_decision_block_status(status):
+        return True
+
     return False
 
 
@@ -838,6 +1005,8 @@ def _is_approval_status(status: str) -> bool:
     if status in RCO_PASS_STATUSES:
         return True
     tokens = _status_tokens(status)
+    if tokens & _BRIDGE_APPROVAL_DISQUALIFYING_TOKENS:
+        return False
     return (
         {"rco", "pass"}.issubset(tokens)
         or "approved" in tokens

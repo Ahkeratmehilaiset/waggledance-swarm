@@ -51,11 +51,36 @@ def _config(out_dir, *, enabled=True, claim_window_paths=None):
     return config
 
 
+# Synthetic trusted cache context (P0.3): the service resolves it itself and
+# a request hint must match it exactly before the hot cache is read.
+_TRUSTED_CACHE_CONTEXT = {
+    "profile": "HOME",
+    "authorization_scope": "scope:home",
+    "source_revision": "rev-1",
+    "user_id": "user-1",
+}
+
+
+def _trusted_cache_context(req):
+    return dict(_TRUSTED_CACHE_CONTEXT)
+
+
 def _svc(config, mock_orchestrator, mock_memory_service, mock_hot_cache):
     return ChatService(
         orchestrator=mock_orchestrator, memory_service=mock_memory_service,
         hot_cache=mock_hot_cache, routing_policy_fn=select_route, config=config,
+        cache_context_resolver=_trusted_cache_context,
     )
+
+
+def _seed_hot_cache(svc, mock_hot_cache, query, response):
+    """Trusted request for ``query`` and a cache entry in the service format."""
+    req = ChatRequest(query=query, **_TRUSTED_CACHE_CONTEXT)
+    _, value = svc.hot_cache_entry(
+        req, response, confidence=0.9, origin_source="llm", route_type="llm"
+    )
+    mock_hot_cache.get.return_value = value
+    return req
 
 
 def _pending_ids(out_dir):
@@ -79,11 +104,11 @@ def test_hotcache_served_records_pending_no_raw(
 ):
     out_dir = str(tmp_path / "csr")
     svc = _svc(_config(out_dir), mock_orchestrator, mock_memory_service, mock_hot_cache)
-    mock_hot_cache.get.return_value = "cheapest hours 02-05"
     raw = "when is power cheapest SECRET-TOKEN-xyz"
+    req = _seed_hot_cache(svc, mock_hot_cache, raw, "cheapest hours 02-05")
 
     async def _run():
-        result = await svc.handle(ChatRequest(query=raw, profile="HOME"))
+        result = await svc.handle(req)
         assert result.source == "hotcache"
         await _drain(svc)
 
@@ -110,10 +135,10 @@ def test_hotcache_claim_window_evidence_opt_in_records_served_point_only(
         mock_memory_service,
         mock_hot_cache,
     )
-    mock_hot_cache.get.return_value = "cached answer"
+    req = _seed_hot_cache(svc, mock_hot_cache, "private hotcache query", "cached answer")
 
     async def _run():
-        result = await svc.handle(ChatRequest(query="private hotcache query", profile="HOME"))
+        result = await svc.handle(req)
         assert result.source == "hotcache"
         await _drain(svc)
 
@@ -161,10 +186,10 @@ def test_emit_failure_never_breaks_serving(
     svc = _svc(_config(out_dir), mock_orchestrator, mock_memory_service, mock_hot_cache)
     # force the emit path to blow up: serving must be unaffected (fail-OPEN)
     svc._chat_served_emitter_or_none = MagicMock(side_effect=RuntimeError("boom"))
-    mock_hot_cache.get.return_value = "cached answer"
+    req = _seed_hot_cache(svc, mock_hot_cache, "q", "cached answer")
 
     async def _run():
-        result = await svc.handle(ChatRequest(query="q", profile="HOME"))
+        result = await svc.handle(req)
         assert result.response == "cached answer" and result.source == "hotcache"
 
     asyncio.run(_run())                                         # no exception escaped -> fail-open

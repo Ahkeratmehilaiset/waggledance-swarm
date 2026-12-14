@@ -153,16 +153,43 @@ class _StaticConfig:
         return "standard"
 
 
-class _StaticHotCache:
-    def __init__(self, cached: Mapping[str, str]) -> None:
-        self._cached = {self._key(k): str(v) for k, v in cached.items()}
+# Fixed synthetic trust context for the corpus fixture. It comes from the
+# harness, never from the request, so ChatService binds its hot-cache key to
+# it exactly as in production; only the row's own profile varies.
+_FIXTURE_CACHE_CONTEXT = {
+    "authorization_scope": "corpus-fixture-scope",
+    "source_revision": "corpus-fixture-r1",
+    "user_id": "corpus-fixture-user",
+}
+_FIXTURE_CACHED_CONFIDENCE = 0.9
 
-    @staticmethod
-    def _key(query: str) -> str:
-        return str(query).strip().lower()
+
+class _FixtureCacheContext:
+    """Service-owned cache context resolver for the corpus fixture."""
+
+    def __init__(self) -> None:
+        self._current: dict[str, str] | None = None
+
+    def bind_row(self, profile: str) -> dict[str, str]:
+        self._current = {"profile": profile, **_FIXTURE_CACHE_CONTEXT}
+        return dict(self._current)
+
+    def __call__(self, req: Any) -> dict[str, str] | None:
+        # The request cannot change the fixture context.
+        return None if self._current is None else dict(self._current)
+
+
+class _StaticHotCache:
+    """Read-only cache seeded with entries in ChatService's own format."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, str] = {}
+
+    def seed(self, key: str, value: str) -> None:
+        self._entries[key] = value
 
     def get(self, key: str) -> str | None:
-        return self._cached.get(self._key(key))
+        return self._entries.get(key)
 
     def set(self, key: str, value: str, ttl: int | None = None) -> None:
         return None
@@ -569,31 +596,48 @@ def _classify_result(
 async def _run_rows(
     corpus: Sequence[Mapping[str, Any]], run_header: Mapping[str, Any]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    cached = {
-        str(row["query"]): str(row["cached_response"])
-        for row in corpus
-        if "cached_response" in row
-    }
+    cache = _StaticHotCache()
+    cache_context = _FixtureCacheContext()
     service = ChatService(
         orchestrator=_StaticOrchestrator(),
         memory_service=_StaticMemoryService(),
-        hot_cache=_StaticHotCache(cached),
+        hot_cache=cache,
         routing_policy_fn=select_route,
         config=_StaticConfig(),
+        cache_context_resolver=cache_context,
     )
+
+    def _request(row: Mapping[str, Any]) -> ChatRequest:
+        context = cache_context.bind_row(str(row["profile"]))
+        return ChatRequest(
+            query=str(row["query"]),
+            profile=context["profile"],
+            language=str(row["language"]),
+            user_id=context["user_id"],
+            authorization_scope=context["authorization_scope"],
+            source_revision=context["source_revision"],
+        )
+
+    for row in corpus:
+        if "cached_response" not in row:
+            continue
+        entry = service.hot_cache_entry(
+            _request(row),
+            str(row["cached_response"]),
+            confidence=_FIXTURE_CACHED_CONFIDENCE,
+            origin_source="corpus_fixture",
+            route_type="corpus_fixture",
+        )
+        if entry is not None:
+            cache.seed(*entry)
+
     records: list[dict[str, Any]] = []
     gaps: list[dict[str, Any]] = []
     cached_count = 0
 
     for emitted_at_seq, row in enumerate(corpus, start=1):
         try:
-            result = await service.handle(
-                ChatRequest(
-                    query=str(row["query"]),
-                    profile=str(row["profile"]),
-                    language=str(row["language"]),
-                )
-            )
+            result = await service.handle(_request(row))
             if result.cached:
                 cached_count += 1
                 continue

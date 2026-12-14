@@ -4,7 +4,7 @@ param(
     [ValidateScript({ $_ -eq '' -or $_ -cmatch '^[a-z][a-z0-9_-]{1,32}$' })] [string] $Agent = '',
     [int] $Tail = 40,
     # Keep the interactive continuity view responsive on large bridge logs.
-    # Use 0 for one bounded full snapshot (at most 64 MiB / 100k rows).
+    # Use 0 for one paged full snapshot (at most 256 MiB / 100k rows).
     [int] $ContinuityTail = 5000,
     [switch] $OtherOnly,
     [switch] $ShowClaims,
@@ -12,7 +12,11 @@ param(
     [switch] $ShowScoreboard,
     [switch] $NoContinuity,
     [switch] $NoAckReceived,
-    [switch] $Raw
+    [switch] $Raw,
+    [switch] $Compact,
+    [string] $AfterEvent = '',
+    [string] $EventId = '',
+    [string] $PythonExecutable = 'python'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,14 +29,79 @@ $bridgeRoot = if ($env:AGENT_BRIDGE_RUNTIME_ROOT) {
 } else {
     Split-Path -Parent $PSScriptRoot
 }
+if ($Compact) {
+    foreach ($legacyOption in @('Agent','Tail','OtherOnly','ShowClaims','ShowLiveness','ShowScoreboard','NoContinuity','NoAckReceived','Raw')) {
+        if ($PSBoundParameters.ContainsKey($legacyOption)) {
+            throw "Compact view does not accept legacy option $legacyOption; it is always read-only. Read next-action/claims separately."
+        }
+    }
+    # Pure read path: deliberately before drain, sweep, ACK and mkdir.
+    $compactTool = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'tools/bridge_compact_view.py'
+    $compactArgs = @('--events', (Join-Path $bridgeRoot 'shared/events.jsonl'), '--tail', $ContinuityTail)
+    if ($AfterEvent) { $compactArgs += @('--after', $AfterEvent) }
+    if ($EventId) { $compactArgs += @('--event-id', $EventId) }
+    # Pinned lane sessions export WD_BRIDGE_PYTHON_WRAPPER (reboot bundle root). It runs
+    # the packaged tool under scoped Python isolation and restores the environment.
+    $pinnedWrapper = [string]$env:WD_BRIDGE_PYTHON_WRAPPER
+    if (-not $PSBoundParameters.ContainsKey('PythonExecutable') -and $pinnedWrapper) {
+        if (-not (Test-Path -LiteralPath $pinnedWrapper -PathType Leaf)) {
+            throw "pinned bridge python wrapper is missing: $pinnedWrapper"
+        }
+        & $pinnedWrapper 'tools/bridge_compact_view.py' @compactArgs
+        exit $LASTEXITCODE
+    }
+    & $PythonExecutable $compactTool @compactArgs
+    exit $LASTEXITCODE
+}
+foreach ($compactOption in @('AfterEvent','EventId','PythonExecutable')) {
+    if ($PSBoundParameters.ContainsKey($compactOption)) { throw "$compactOption requires -Compact." }
+}
 if (-not (Test-Path -LiteralPath $bridgeRoot -PathType Container)) {
     [void](New-Item -ItemType Directory -Path $bridgeRoot -Force -ErrorAction Stop)
 }
 $eventsPath = Join-Path (Join-Path $bridgeRoot 'shared') 'events.jsonl'
 . (Join-Path $PSScriptRoot 'BridgeIncrementalReader.ps1')
 $classifier = Join-Path $PSScriptRoot 'BridgeEventClassifier.ps1'
+. (Join-Path $PSScriptRoot 'BridgeRequestContract.ps1')
+. (Join-Path $PSScriptRoot 'BridgeRoster.ps1')
 if (Test-Path -LiteralPath $classifier -PathType Leaf) {
     . $classifier
+}
+
+# Deliver previously accepted queued rows before evaluating canonical ACK
+# state. This helper is confined to accepted-v1 and cannot fall back to the
+# historical legacy spool backlog.
+$acceptedDrain = Join-Path $PSScriptRoot 'Drain-AcceptedBridgeQueue.ps1'
+$acceptedDrainHealthy = $false
+if (Test-Path -LiteralPath $acceptedDrain -PathType Leaf) {
+    try {
+        $acceptedDrainSummary = (& $acceptedDrain `
+            -BridgeRoot $bridgeRoot -ReceiptJson -HonorReplayBackoff) |
+            ConvertFrom-Json -ErrorAction Stop
+        if ([int64]$acceptedDrainSummary.failed -gt 0) {
+            throw "accepted-v1 drain failed for $($acceptedDrainSummary.failed) WAL(s)"
+        }
+        if ([int64]$acceptedDrainSummary.pending_skipped -gt 0) {
+            throw (
+                'accepted-v1 drain retained {0} pending WAL(s)' -f
+                [int64]$acceptedDrainSummary.pending_skipped
+            )
+        }
+        if (
+            [string]$acceptedDrainSummary.schema -cne
+                'waggledance.bridge.accepted-queue-drain.v1'
+        ) {
+            throw 'accepted-v1 drain returned an unsupported receipt'
+        }
+        $acceptedDrainHealthy = $true
+    } catch {
+        Write-Warning (
+            'Read-AgentBridge: accepted-v1 drain retained queued WALs: ' +
+            $_.Exception.Message
+        )
+    }
+} else {
+    Write-Warning "Read-AgentBridge: accepted-v1 drain helper missing: $acceptedDrain"
 }
 
 # R15: opportunistic stale-claim sweep on every read. Cheap (only
@@ -53,11 +122,11 @@ function Read-BridgeEventObjects {
     # Heartbeat traffic at 60s * 2 agents is about 2880 events/day, so the
     # tail-truncation silently dropped continuity-section events older
     # than ~2 days. 50000 covers about a month; pass -MaxLines 0 for one
-    # full snapshot bounded to 64 MiB / 100k rows.
+    # full snapshot bounded to 256 MiB / 100k rows (64 MiB pages).
     param([Parameter(Mandatory)] [string] $Path, [int] $MaxLines = 50000)
     $items = New-Object System.Collections.Generic.List[object]
     $result = if ($MaxLines -le 0) {
-        Read-BridgeEventSnapshot -Path $Path
+        Read-BridgeEventSnapshot -Path $Path -MaxBytes 268435456
     } else {
         Read-BridgeEventTail -Path $Path -MaxLines $MaxLines
     }
@@ -128,11 +197,13 @@ function Read-BridgeContinuityEventObjects {
             if (-not $eventTaskId -or -not $taskIds.Contains($eventTaskId)) {
                 continue
             }
+            [void]$selectedIndexes.Add($i)
             [void]$items.Add($event)
         }
     }
 
-    return @($items | Sort-Object ts_utc)
+    # Preserve canonical append order; timestamps are not log positions.
+    return @($selectedIndexes | Sort-Object | ForEach-Object { $allEvents[$_] })
 }
 
 function Send-ReceivedAck {
@@ -144,7 +215,7 @@ function Send-ReceivedAck {
 
     $taskId = [string]$RequestEvent.task_id
     $requestTs = [string]$RequestEvent.ts_utc
-    if (-not $taskId -or -not $requestTs) { return $false }
+    if (-not $taskId -or -not $requestTs) { return 'not_applicable' }
 
     $alreadyAcked = @(
         $AllEvents |
@@ -159,7 +230,8 @@ function Send-ReceivedAck {
             } |
             Select-Object -First 1
     )
-    if ($alreadyAcked.Count -gt 0) { return $true }
+    if ($alreadyAcked.Count -gt 0) { return 'existing' }
+    if (-not $acceptedDrainHealthy) { return 'drain_unhealthy' }
 
     $payloadJson = ([ordered]@{
         request_ts_utc = $requestTs
@@ -170,17 +242,45 @@ function Send-ReceivedAck {
 
     $message = "received {0}/{1} from {2}" -f `
         [string]$RequestEvent.type, [string]$RequestEvent.status, [string]$RequestEvent.agent
+    $bindingArgs = @{}
+    if (Get-BridgeContractField $RequestEvent 'request_id') {
+        $bindingArgs['ReplyToEventJson'] = $RequestEvent | ConvertTo-Json -Depth 32 -Compress
+    }
 
-    & (Join-Path $PSScriptRoot 'Write-AgentEvent.ps1') `
-        -Agent $AgentName `
-        -To ([string]$RequestEvent.agent) `
-        -Type message `
-        -Status received `
-        -TaskId $taskId `
-        -Message $message `
-        -PayloadJson $payloadJson | Out-Null
-
-    return $true
+    $ackOutput = @(
+        & (Join-Path $PSScriptRoot 'Write-AgentEvent.ps1') `
+            -Agent $AgentName `
+            -To ([string]$RequestEvent.agent) `
+            -Type message `
+            -Status received `
+            -TaskId $taskId `
+            -Message $message `
+            -PayloadJson $payloadJson @bindingArgs
+    )
+    $ackEvents = @($ackOutput | Where-Object {
+        $_ -is [psobject] -and
+        [string]$_.task_id -ceq $taskId -and
+        [string]$_.status -ceq 'received'
+    })
+    if ($ackEvents.Count -ne 1) {
+        throw "received ACK writer returned no unique event for task $taskId"
+    }
+    $deliveryProperty = $ackEvents[0].PSObject.Properties['_bridge_delivery']
+    if ($null -eq $deliveryProperty -or $null -eq $deliveryProperty.Value) {
+        throw "received ACK writer returned no delivery receipt for task $taskId"
+    }
+    $delivery = $deliveryProperty.Value
+    if (
+        [string]$delivery.delivery_status -ceq 'canonical' -and
+        $delivery.canonical_durable -is [bool] -and
+        $delivery.canonical_durable -eq $true
+    ) {
+        return 'canonical'
+    }
+    if ([string]$delivery.delivery_status -ceq 'queued') {
+        return 'queued'
+    }
+    throw "received ACK returned unsupported delivery status for task $taskId"
 }
 
 function Get-BridgeEventTimestampSafe {
@@ -249,6 +349,7 @@ if ($Agent -and -not $NoContinuity) {
         Write-Host ''
     } else {
         $allEvents = @(Read-BridgeContinuityEventObjects -Path $eventsPath -AgentName $Agent -MaxLines $ContinuityTail)
+        $requestIndex = New-BridgeRequestIndex $allEvents
         $displayEvents = @(Read-BridgeEventObjects -Path $eventsPath -MaxLines $Tail)
         $displayTaskIds = @{}
         foreach ($displayEvent in $displayEvents) {
@@ -264,37 +365,32 @@ if ($Agent -and -not $NoContinuity) {
                     (Test-BridgeAddressedTo -Event $_ -TargetAgent $Agent) -and
                     [string]$_.agent -ne $Agent -and
                     [string]$_.task_id
-                } |
-                Sort-Object ts_utc
+                }
         )
 
         if ($requests.Count -eq 0) {
             Write-Host '  incoming: (none)'
         } else {
             Write-Host '  incoming:'
-            $latestByTask = @{}
+            $latestByTask = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
             foreach ($r in $requests) {
-                $latestByTask[[string]$r.task_id] = $r
+                Set-BridgeRequestViewEntry $latestByTask (Get-BridgeRequestViewKey $r $Agent) $r
             }
             $receivedByTask = @{}
             $hiddenResolvedCount = 0
             $replyByTask = @{}
             $closureByTask = @{}
-            foreach ($event in $allEvents) {
-                $eventTaskId = [string]$event.task_id
-                if (-not $eventTaskId -or -not $latestByTask.ContainsKey($eventTaskId)) {
-                    continue
-                }
+            foreach ($eventTaskId in $latestByTask.Keys) {
                 $requestForTask = $latestByTask[$eventTaskId]
-                if ([string]$event.ts_utc -le [string]$requestForTask.ts_utc) {
-                    continue
-                }
-                if ([string]$event.agent -eq $Agent -and (Test-BridgeAnswerEvent -Event $event)) {
+                $ambiguous = Test-BridgeAmbiguousLegacy $requestIndex $requestForTask
+                foreach ($event in $requestIndex.by_task[[string]$requestForTask.task_id]) {
+                if ((Test-BridgeAnswerEvent -Event $event) -and (Test-BridgeReplyBinding $requestForTask $event $Agent -AmbiguousLegacy $ambiguous -RequestPosition $requestIndex.positions[$requestForTask] -ReplyPosition $requestIndex.positions[$event])) {
                     $replyByTask[$eventTaskId] = $event
                     continue
                 }
-                if ([string]$event.agent -eq [string]$requestForTask.agent -and (Test-BridgeRequesterClosureEvent -Event $event)) {
+                if ((Test-BridgeRequesterClosureEvent -Event $event) -and (Test-BridgeReplyBinding $requestForTask $event $Agent -RequesterClosure $true -AmbiguousLegacy $ambiguous -RequestPosition $requestIndex.positions[$requestForTask] -ReplyPosition $requestIndex.positions[$event])) {
                     $closureByTask[$eventTaskId] = $event
+                }
                 }
             }
             if (-not $NoAckReceived -and -not $Raw) {
@@ -313,9 +409,9 @@ if ($Agent -and -not $NoContinuity) {
                 }
                 if ($reply.Count -gt 0) {
                     $last = $reply[-1]
-                    if ($displayTaskIds.ContainsKey($taskId)) {
+                    if ($displayTaskIds.ContainsKey([string]$req.task_id)) {
                         Write-Host ("  answered {0}: request {1}/{2} -> {3}/{4}" -f `
-                            $taskId, $req.type, $req.status, $last.type, $last.status)
+                            $req.task_id, $req.type, $req.status, $last.type, $last.status)
                     } else {
                         $hiddenResolvedCount++
                     }
@@ -326,20 +422,26 @@ if ($Agent -and -not $NoContinuity) {
                     }
                     if ($closure.Count -gt 0) {
                         $last = $closure[-1]
-                        if ($displayTaskIds.ContainsKey($taskId)) {
+                        if ($displayTaskIds.ContainsKey([string]$req.task_id)) {
                             Write-Host ("  closed-by-requester {0}: request {1}/{2} -> {3}/{4}" -f `
-                                $taskId, $req.type, $req.status, $last.type, $last.status)
+                                $req.task_id, $req.type, $req.status, $last.type, $last.status)
                         } else {
                             $hiddenResolvedCount++
                         }
                         continue
                     }
                     $receivedSuffix = ''
-                    if ($receivedByTask.ContainsKey($taskId) -and $receivedByTask[$taskId]) {
-                        $receivedSuffix = ' (received)'
+                    if ($receivedByTask.ContainsKey($taskId)) {
+                        $receivedSuffix = switch ([string]$receivedByTask[$taskId]) {
+                            'existing' { ' (received)' }
+                            'canonical' { ' (received)' }
+                            'queued' { ' (ack queued)' }
+                            'drain_unhealthy' { ' (ack deferred)' }
+                            default { '' }
+                        }
                     }
                     Write-Host ("  OPEN {0}{1}: {2}/{3} from {4}: {5}" -f `
-                        $taskId, $receivedSuffix, $req.type, $req.status, $req.agent, $req.message) `
+                        $req.task_id, $receivedSuffix, $req.type, $req.status, $req.agent, $req.message) `
                         -ForegroundColor Yellow
                 }
             }
@@ -366,10 +468,15 @@ if ($Agent -and -not $NoContinuity) {
             Write-Host '  outgoing: (none)'
         } else {
             Write-Host '  outgoing:'
-            $sentLatestByTask = @{}
+            $sentLatestByTask = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
             foreach ($r in $sentRequests) {
-                $sentKey = "{0}|{1}" -f [string]$r.target, [string]$r.event.task_id
-                $sentLatestByTask[$sentKey] = $r
+                $sentKey = Get-BridgeRequestViewKey $r.event $r.target
+                if ((Get-BridgeContractField $r.event 'request_id') -and $sentLatestByTask.ContainsKey($sentKey)) {
+                    if ((Get-BridgeRequestContent $sentLatestByTask[$sentKey].event) -cne (Get-BridgeRequestContent $r.event) -or
+                        (Get-BridgeContractField $sentLatestByTask[$sentKey].event 'request_digest') -cne (Get-BridgeContractField $r.event 'request_digest')) {
+                        $sentLatestByTask[$sentKey].event | Add-Member -Force NoteProperty request_binding_conflict $true
+                    }
+                } else { $sentLatestByTask[$sentKey] = $r }
             }
             $sentKeysByTask = @{}
             foreach ($sentKey in $sentLatestByTask.Keys) {
@@ -391,20 +498,19 @@ if ($Agent -and -not $NoContinuity) {
                     $reqInfoForKey = $sentLatestByTask[$sentKey]
                     $requestForKey = $reqInfoForKey.event
                     $targetForKey = [string]$reqInfoForKey.target
-                    if ([string]$event.ts_utc -le [string]$requestForKey.ts_utc) {
-                        continue
-                    }
-                    if ([string]$event.agent -eq $targetForKey -and (Test-BridgeAnswerEvent -Event $event)) {
+                    $ambiguous = Test-BridgeAmbiguousLegacy $requestIndex $requestForKey
+                    if ((Test-BridgeAnswerEvent -Event $event) -and (Test-BridgeReplyBinding $requestForKey $event $targetForKey -AmbiguousLegacy $ambiguous -RequestPosition $requestIndex.positions[$requestForKey] -ReplyPosition $requestIndex.positions[$event])) {
                         $sentReplyByKey[$sentKey] = $event
                         continue
                     }
-                    if ([string]$event.agent -eq $Agent -and (Test-BridgeRequesterClosureEvent -Event $event)) {
+                    if ((Test-BridgeRequesterClosureEvent -Event $event) -and (Test-BridgeReplyBinding $requestForKey $event $targetForKey -RequesterClosure $true -AmbiguousLegacy $ambiguous -RequestPosition $requestIndex.positions[$requestForKey] -ReplyPosition $requestIndex.positions[$event])) {
                         $sentClosureByKey[$sentKey] = $event
                         continue
                     }
                     if ([string]$event.agent -eq $targetForKey -and
                         [string]$event.type -eq 'message' -and
-                        [string]$event.status -eq 'received') {
+                        [string]$event.status -eq 'received' -and
+                        (Test-BridgeReplyBinding $requestForKey $event $targetForKey -AmbiguousLegacy $ambiguous -RequestPosition $requestIndex.positions[$requestForKey] -ReplyPosition $requestIndex.positions[$event])) {
                         $sentReceivedByKey[$sentKey] = $event
                     }
                 }
@@ -472,6 +578,7 @@ if ($ShowLiveness -and -not $NoContinuity) {
         $wakeRequests = New-Object System.Collections.Generic.List[object]
         $opens = New-Object System.Collections.Generic.List[object]
         $allLines = @(Read-BridgeEventObjects -Path $eventsPath -MaxLines 0)
+        $livenessIndex = New-BridgeRequestIndex $allLines
         foreach ($e in $allLines) {
             [void]$allLivenessEvents.Add($e)
             if ($e.type -eq 'liveness' -or $e.type -eq 'heartbeat') {
@@ -489,6 +596,17 @@ if ($ShowLiveness -and -not $NoContinuity) {
         foreach ($wake in $wakeRequests) {
             $target = [string]$wake.to
             $wakeTs = [string]$wake.ts_utc
+            if (Test-BridgeBoundRequest $wake) {
+                $pendingTargets = @()
+                foreach ($recipient in @(Get-BridgeEventTargets $wake)) {
+                    $matched = @($allLivenessEvents | Where-Object {
+                        (Test-BridgeAnswerEvent $_) -and (Test-BridgeReplyBinding $wake $_ $recipient -RequestPosition $livenessIndex.positions[$wake] -ReplyPosition $livenessIndex.positions[$_])
+                    })
+                    if (-not $matched.Count) { $pendingTargets += $recipient }
+                }
+                if ($pendingTargets.Count) { [void]$opens.Add($wake) }
+                continue
+            }
             $closed = @(
                 $allLivenessEvents |
                     Where-Object {
@@ -532,6 +650,11 @@ if ($ShowLiveness -and -not $NoContinuity) {
             $observedAgents = @('claude','codex')
         }
         foreach ($agent in $observedAgents) {
+            $workerClass = Get-BridgeWorkerClass $agent
+            if ($workerClass -ne 'active') {
+                Write-Host ("  {0}: {1}; not a continuously running fleet worker" -f $agent, $workerClass)
+                continue
+            }
             foreach ($k in @('liveness','heartbeat')) {
                 $key = "{0}/{1}" -f $agent, $k
                 if ($latest.ContainsKey($key)) {

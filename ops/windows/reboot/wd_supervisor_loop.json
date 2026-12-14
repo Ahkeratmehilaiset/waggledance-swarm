@@ -17,7 +17,7 @@
   "parallel_policy": {
     "id": "wd-swarm-parallel-policy-v1",
     "relative_path": "WD_SWARM_PARALLEL_POLICY_V1.md",
-    "sha256": "11954BE51FED1F2A17573C153B54DA70A4D380C5DF80DC70A4CC24D6D01BD7D6",
+    "sha256": "8392EE768107EA17F1CCC2386B9D06AE6CC3DFF98E95280AEC70AD28AC5FCC91",
     "capability_effect": "none"
   },
   "watchers": {
@@ -28,10 +28,12 @@
     "replacement_conflict_root": "C:\\Python\\wd-reboot-runtime\\watcher-replacement-conflicts",
     "dependency_relatives": [
       "tools-bootstrap\\.agent-bridge\\bin\\BridgeIncrementalReader.ps1",
-      "tools-bootstrap\\.agent-bridge\\bin\\BridgeLogReader.ps1"
+      "tools-bootstrap\\.agent-bridge\\bin\\BridgeLogReader.ps1",
+      "tools-bootstrap\\.agent-bridge\\bin\\BridgeTelemetry.ps1",
+      "tools-bootstrap\\.agent-bridge\\bin\\BridgeEventClassifier.ps1",
+      "tools-bootstrap\\.agent-bridge\\bin\\BridgeRequestContract.ps1"
     ],
     "agents": [
-      "codex-lead-1",
       "codex-tools-1",
       "claude-rco-1",
       "claude-rco-2",
@@ -40,6 +42,11 @@
   },
   "tools_consumer": {
     "enabled": true,
+    "conversation_surface": "native_terminal",
+    "conversation_permissions": {
+      "network_access": true,
+      "additional_writable_roots": ["C:\\Python\\grok-scout-reports"]
+    },
     "launcher_script": "C:\\Python\\start-wd-tools-consumer.ps1",
     "config_path": "C:\\Python\\wd_supervisor_loop.json",
     "readiness_path": "C:\\Python\\wd-reboot-runtime\\codex-tools-1-ready.json",
@@ -61,8 +68,8 @@
     "expected_branch": "codex-tools-1/post-reboot-tools-sandbox-followup-20260731",
     "expected_head": "1c4e388355d045835edcd1f30cd53eddfdc3d2cb",
     "resume_policy": "current_worktree",
-    "model": "gpt-5.6-terra",
-    "reasoning_effort": "high",
+    "model": "native",
+    "reasoning_effort": "native",
     "python_executable": "C:\\Users\\janik\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
     "session_script_relative": ".agent-bridge\\bin\\Start-AgentBridgeSession.ps1",
     "consumer_script_relative": ".agent-bridge\\bin\\Start-AgentBridgeConsumerLoop.ps1",
@@ -71,7 +78,7 @@
     "codex_timeout_seconds": 600,
     "sandbox": "workspace-write",
     "approval_policy": "never",
-    "prompt": "Read C:\\Python\\WD_REBOOT_STATE_CURRENT.md first. Then read .codex-audit\\wd-current-state.json if valid, C:\\Python\\WD_AGENT_3PACK_ROLES.md, C:\\Python\\wd-agent-prompts\\codex-tools-1.md, and C:\\Python\\WD_SWARM_PARALLEL_POLICY_V1.md. Read C:\\Python\\WD_RESTART_HANDOFF.md and C:\\Python\\wd-agent-prompts\\handoff\\codex-tools-1.md only when compact state is absent, inconsistent, or a named historical fact is required; never load the dated reboot snapshot by default. Run python tools\\bridge_next_action.py --agent codex-tools-1 --json, reject stale acknowledgements, and act only on current exact task/session evidence. Claim one bounded file-disjoint implementation, test, tooling, diagnostic, or documentation slice. The single parent Tools identity may parallelize read-only discovery, exact-head checks, and disjoint test processes, but child workers never claim bridge work, emit as codex-tools-1, or edit the same write scope. Reuse evidence only for an exact matching SHA, command, config, and relevant file set. Update compact state with C:\\Python\\Write-WdLaneCurrentState.ps1 and write bridge evidence after the slice, then stop. The local GPU guide is optional for suitable local computation and does not accelerate cloud model inference. This grants no merge, release, deploy, runtime mutation, signature, or protected-path authority."
+    "prompt": "Read C:\\Python\\WD_REBOOT_STATE_CURRENT.md first. Then read .codex-audit\\wd-current-state.json if valid, C:\\Python\\WD_AGENT_3PACK_ROLES.md, C:\\Python\\wd-agent-prompts\\codex-tools-1.md, and C:\\Python\\WD_SWARM_PARALLEL_POLICY_V1.md. Read C:\\Python\\WD_RESTART_HANDOFF.md and C:\\Python\\wd-agent-prompts\\handoff\\codex-tools-1.md only when compact state is absent, inconsistent, or a named historical fact is required; never load the dated reboot snapshot by default. Run & \"$env:WD_BRIDGE_PYTHON_WRAPPER\" tools/bridge_next_action.py --agent codex-tools-1 --json (the hash-pinned bridge invocation wrapper exported by the launcher; never a worktree-relative copy or a bare python), reject stale acknowledgements, and act only on current exact task/session evidence. Claim one bounded file-disjoint implementation, test, tooling, diagnostic, or documentation slice. The single parent Tools identity may parallelize read-only discovery, exact-head checks, and disjoint test processes, but child workers never claim bridge work, emit as codex-tools-1, or edit the same write scope. Reuse evidence only for an exact matching SHA, command, config, and relevant file set. Update compact state with C:\\Python\\Write-WdLaneCurrentState.ps1 and write bridge evidence with the pinned helpers under $env:WD_BRIDGE_BIN after the slice, then stop. Git, build and test commands keep this worktree as their cwd; the pinned code root is not a task repository. The local GPU guide is optional for suitable local computation and does not accelerate cloud model inference. This grants no merge, release, deploy, runtime mutation, signature, or protected-path authority."
   },
   "driver_containment": {
     "standing_task": "WD-BridgeMergeDriverStandingOneShot",

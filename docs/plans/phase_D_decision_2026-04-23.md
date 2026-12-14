@@ -1,5 +1,7 @@
 # Phase D Decision — Hybrid Retrieval Activation
 
+**Superseded** the same day by `phase_D_decision_v2_2026-04-23.md` (v1 used mislabeled off-domain data). Current setting: candidate mode, `configs/settings.yaml` `hybrid_retrieval`.
+
 **Date:** 2026-04-23
 **Plan reference:** `hybrid_retrieval_activation_v3_2026-04-23.md` + v3.1 amendments
 **Evidence:**

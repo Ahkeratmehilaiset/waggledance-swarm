@@ -1,0 +1,31 @@
+{
+  "conversation_id": "conv-unexpected-turn",
+  "status": "SUCCESS",
+  "duration_seconds": 1.2,
+  "num_turns": 1,
+  "usage": {
+    "input_tokens": 40,
+    "output_tokens": 2,
+    "thinking_tokens": 0,
+    "cache_read_tokens": 0,
+    "total_tokens": 42
+  },
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "buckets": [
+            {
+              "id": "gemini-5h",
+              "window": "5h",
+              "remaining_fraction": 0.9,
+              "reset_time": "2026-12-07T13:06:41Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

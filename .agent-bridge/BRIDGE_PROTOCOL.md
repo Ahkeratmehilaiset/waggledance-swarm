@@ -3,27 +3,27 @@
 Purpose: let Claude and Codex coordinate without the operator relaying
 "done", "continue", or "who owns this file" messages.
 
-This is a runtime bridge, not the source of truth. It lives under
-`.agent-bridge/` and is safe to clear between sessions.
+The runtime bridge holds canonical evidence. Preserve `shared/events.jsonl`
+and the shared runtime root across sessions. The merge, RCO and veto checks
+read that history. Git source and worktree-local fixtures have separate roles.
 
 ### Reboot bootstrap
 
-If the machine restarts or new Claude/Codex PowerShell windows are opened,
-start from [`BOOTSTRAP.md`](./BOOTSTRAP.md). That file is the versioned
-runbook for restoring the shared runtime root, launching each agent shell, and
-resuming the alternating bridge/orchestrator loop without relying on terminal
-history or operator paste-relay.
+After a reboot, follow the [fleet recovery runbook](../ops/windows/reboot/BOOT_AFTER_REBOOT.md).
+For manual worktree diagnostics, see the [bridge bootstrap](./BOOTSTRAP.md).
+Fleet sessions use the installed helpers under `$env:WD_BRIDGE_BIN` with the
+registered fleet identity and its matching UUID. Examples below using generic
+`codex`/`claude` identities or worktree-local helpers describe legacy debugging.
 
 ### Runtime root override
 
-By default the bridge resolves its state directories
-(`shared/`, `work_queue/`, `outbox/`, `inbox/`) under the same
-`.agent-bridge/` directory the scripts live in. That works for the
-default single-worktree layout (`C:\Python\project2-master`).
+The fleet launcher sets `AGENT_BRIDGE_RUNTIME_ROOT` to
+`C:\Python\project2-master\.agent-bridge` for shared events, claims, outbox and
+inbox. Git operations use `C:\Python\project2` or its persistent lane
+worktrees under `C:\Python\waggledance-agent-worktrees`.
 
-For per-agent-worktree setups (R23.2 default for parallel write work), set
-`AGENT_BRIDGE_RUNTIME_ROOT` to a shared path that all agent worktrees
-can reach. Example:
+The following legacy setup illustrates how the launcher-provided runtime
+root relates to the shared data directories:
 
 ```powershell
 # operator setup (once):
@@ -39,15 +39,12 @@ $env:AGENT_BRIDGE_RUNTIME_ROOT = 'C:\Python\project2-master\.agent-bridge'
 $env:AGENT_BRIDGE_RUNTIME_ROOT = 'C:\Python\project2-master\.agent-bridge'
 ```
 
-Alternative: junctions instead of env var. From each agent worktree
-(e.g. `C:\Python\project2-claude`):
-
-```cmd
-:: replace per-worktree state with a link to the shared root
-rmdir /s /q .agent-bridge\shared
-mklink /j .agent-bridge\shared C:\Python\project2-master\.agent-bridge\shared
-:: repeat for work_queue / outbox / inbox
-```
+Some older worktrees use a `shared` junction to the runtime data directory.
+Preserve its contents and target during recovery. Accepted-target replay
+supports this existing junction layout. It
+pins both the junction entry and its resolved target, then binds
+`events.jsonl` to that pinned target before repair or append; it does not
+silently follow a retargeted link.
 
 When `AGENT_BRIDGE_RUNTIME_ROOT` is **set**, the scripts use it
 unconditionally — they create the root directory if it doesn't
@@ -68,6 +65,165 @@ env var there, exercises Write/Read/Claim/Release/Status, and
 verifies state lands under the temp dir (NOT under the worktree).
 10/10 pass on a healthy bridge.
 
+### Canonical and queued delivery
+
+`Write-AgentEvent.ps1` returns the submitted event with a transport-only
+`_bridge_delivery` receipt. The receipt is added after the canonical JSONL row
+has been serialized, so it never changes the event bytes. Callers that need
+canonical visibility (for example a reboot append canary or a privileged Git
+override audit) must require both:
+
+```text
+delivery_status = canonical
+canonical_durable = true
+```
+
+`accepted=true` and exit code 0 mean only that the writer reached a terminal
+transport disposition and the caller must not blindly resubmit the event. They
+are never evidence of canonical visibility by themselves:
+
+| `delivery_status` | `accepted` | `canonical_durable` | Caller meaning |
+|---|---:|---:|---|
+| `canonical` | `true` | `true` | The exact row is durably visible in the canonical log. |
+| `queued` | `true` | `false` | The exact row is durably retained for replay; do not claim canonical effects or generate a replacement event. |
+| `suppressed` | `true` | `false` | The writer intentionally suppressed a duplicate; do not retry it as a new event. |
+
+A thrown/nonzero write without a success receipt is not retry permission: its
+error and any named recovery artifact must be inspected before another event is
+created.
+
+Direct canonical and auxiliary append targets are opened without following the
+final reparse point and must be plain files with exactly one hard-link name.
+The direct canonical writer additionally pins a plain, no-delete directory
+chain from the volume root through `shared`; an ancestor reparse point fails the
+direct append closed. Unsafe aliases leave the already-accepted event queued for
+explicit, hash-bound recovery rather than mutating the alias target.
+
+If a clean AppendV1 write cannot complete after the exact event row has been
+flushed durably, the writer publishes that row with write-through semantics to
+the isolated queue below and returns `delivery_status=queued` with exit code 0:
+
+```text
+spool/accepted-v1/pending/bridge-wal-v1-<guid>.jsonl
+spool/accepted-v1/ready/bridge-wal-v1-<guid>.jsonl
+spool/accepted-v1/ready/.bridge-wal-v1-<guid>.jsonl.pending-recovery-blocked
+spool/accepted-v1/replayed/
+spool/accepted-v1/quarantine/
+```
+
+A queued receipt carries the case-exact `wal_leaf`, exact-byte lowercase
+`retained_wal_sha256`, and diagnostic `retained_wal_path`. It is accepted for
+delivery but is not yet canonical: `canonical_durable=false`, and neither the
+outbox nor `last_<agent>.json` sidecar is written. Callers must not report a
+queued row as emitted, delivered, closed, or as a successful canonical canary.
+They must not retry the writer with a newly generated timestamp; doing so would
+create a second legitimate byte-distinct event.
+
+Replay one `ready` accepted row by leaf and digest only:
+
+```powershell
+.\.agent-bridge\bin\Restore-BridgeSpool.ps1 `
+  -AcceptedWalLeaf 'bridge-wal-v1-0123456789abcdef0123456789abcdef.jsonl' `
+  -ExpectedWalSha256 '<64-lowercase-hex>'
+```
+
+If a queued receipt retains the leaf in `pending`, route it through
+`Drain-AcceptedBridgeQueue.ps1`; direct targeted replay intentionally accepts
+only `ready` or already-`replayed` leaves. The normal pending age gate applies.
+`-PendingMinAgeSeconds 0` is reserved for explicit operator recovery and tests,
+not routine polling.
+
+`Drain-AcceptedBridgeQueue.ps1` performs that hash-bound operation and isolates
+a failed leaf from the rest. Automatic recovery requires the producer's
+durable digest marker for both `pending` and `ready` leaves; the drainer never
+creates authority by hashing an unbound WAL. Under a nonblocking AppendV1
+lease, an age-qualified, closed `pending` leaf may be promoted to `ready`.
+Young, live, or mutex-busy pending leaves are reported as skipped. Malformed,
+markerless, hard-linked, or digest-mismatched leaves and markers fail visibly
+and remain untouched. WALs and producer markers are validated through pinned,
+plain, single-link read leases. The drainer removes a marker by its leased file
+handle only after exact targeted replay succeeds, so cleanup cannot reopen and
+delete a substituted path. This remains crash-safe. If an operator invokes
+`Restore-BridgeSpool.ps1` directly, a later drain verifies the matching
+`replayed` leaf before clearing its marker.
+Session startup, interactive reads, and consumer iterations call this
+accepted-only drain. It never enumerates the root historical backlog.
+
+Merge, draft-promotion, idle-consensus, and loop-readiness gates also run the
+drainer with `-DryRun -ReceiptJson` before trusting canonical bridge history.
+Exit code zero is not sufficient: the receipt schema, root and pending paths,
+dry-run counters, result statuses, and cross-counter invariants must all match
+the exact v1 contract. Any young, active, mutex-busy, malformed, failed,
+unknown, or otherwise ambiguous accepted state holds the gate.
+
+For the machine preflight, the drainer validates retained ready WAL bytes and
+their producer markers once, then reports `canonical_proof_deferred`; it does
+not launch one full canonical replay scan per ready leaf. The Python gate hashes
+canonical history once per stability pass and resolves all reported digests in
+that shared snapshot. Ordinary dry-run and mutating drain invocations retain
+their targeted replay behavior.
+
+The preflight never overlays accepted rows into the authority stream. A
+retained one-row WAL is considered visibility-complete only when its exact
+SHA-256 already exists as a complete newline-terminated byte row in
+`shared/events.jsonl`. This exact-byte proof is required even for
+`already_delivered`, `pending_would_promote`, and orphan-marker cleanup results.
+Thus a queued approval or clear cannot grant authority, while a retained exact
+duplicate cannot hide or relatch a veto that is already canonical. A valid but
+unresolved receipt is a policy hold; an invalid or unavailable receipt is a
+preflight failure. Both refuse autonomous merge or promotion.
+
+Every Python or PowerShell canonical writer acquires
+`Global\WaggleDanceBridgeAcceptedQueuePublicationV1` before creating any
+accepted-v1 directory, pending WAL, or producer marker, and holds it until
+canonical delivery or verified queue publication and cleanup settle. Mutating
+accepted drain and accepted-target replay use the same fence. The total order
+is PublicationV1 -> SpoolReplayV1 -> AppendV1, released in reverse; writer and
+drain-pending paths omit ReplayV1. Dry-run drain/replay and `-LegacyBulk` do not
+mutate accepted-v1 and therefore skip PublicationV1.
+
+The final stability pass acquires PublicationV1 and AppendV1, then holds a
+write/delete-denying handle on canonical history while it scans accepted-v1 a
+last time. PublicationV1 also covers the final empty-queue observation, where
+no canonical duplicate proof is required. This prevents an ordinary writer or
+mutating drainer from creating queue authority behind the final observation.
+Busy or abandoned ownership and any canonical or queue change fail closed.
+
+The in-process exact-byte exception requires a plain canonical parent chain.
+The explicitly supported, handle-pinned Windows `shared` junction remains valid
+for targeted replay, but a retained accepted-v1 item is conservatively held by
+the Python merge/promotion preflight under that topology. Drain the retained
+item through the pinned replayer before retrying the gate; the preflight does
+not claim equivalent junction-pinning authority for its duplicate exception.
+
+This preflight is a fail-closed point-in-time gate, not an atomic exclusion
+lock shared with merge execution. It repeats absence, queue-inventory, and
+whole-canonical-stream checks to detect changes during the observation. A
+caller that can perform an external merge must still serialize or repeat the
+gate immediately at its action boundary; a finite sequence of observations
+cannot prevent a new producer from publishing immediately afterward.
+
+Accepted-v1 queue path components from the configured bridge root through
+`spool/accepted-v1` and its state directories must be plain directories. Writers
+and the drainer reject pre-existing reparse ancestors and hold no-delete
+directory leases across WAL and marker mutations to pin against rename/delete
+substitution. This is separate from the explicitly supported, pinned `shared`
+junction used for canonical targeted replay.
+
+Historical root-level `failed-append-*.jsonl` artifacts remain operator-review
+evidence. Replaying them is an explicit maintenance operation:
+
+```powershell
+.\.agent-bridge\bin\Restore-BridgeSpool.ps1 -LegacyBulk
+```
+
+The replayer deduplicates exact UTF-8 JSONL row bytes only. It deliberately does
+not infer retry identity from timestamps or semantic fields: heartbeats,
+liveness events, and wake requests may legitimately repeat with identical
+content. A crash after WAL flush but before the caller receives its receipt is
+still ambiguous without a caller-owned stable idempotency key; accepted-v1
+transport identity does not pretend to solve that separate problem.
+
 ### Dedicated worktrees (R23.2)
 
 Wake files and heartbeat events make the bridge responsive, but they do not
@@ -75,40 +231,22 @@ physically isolate a shared git working directory. R23.2 makes the structural
 fix scriptable: create a dedicated worktree before starting a write-capable
 agent session.
 
-```powershell
-cd C:\Python\project2-master
-git fetch origin main
-$wt = & .\.agent-bridge\bin\New-AgentBridgeWorktree.ps1 `
-  -Agent codex `
-  -TaskId "r22.1a-hotpath-benchmark" `
-  -Base origin/main
-cd $wt.worktree_path
-. .\.agent-bridge\bin\Start-AgentBridgeSession.ps1 -Agent codex -RequireDedicatedWorktree
-```
-
-Use `-Agent claude` for Claude. Both worktrees point to the same bridge
-runtime root, so claims and events remain shared while branch state is
-separate. `Start-AgentBridgeSession.ps1 -RequireDedicatedWorktree` refuses to
-bootstrap from the primary shared repo (`C:\Python\project2-master`) and is
-the safest default for autonomous write loops.
-
-Optional role metadata is supported for multi-instance runs. Keep `-Agent`
-as the stable human-readable process id (`codex-impl-1`,
-`claude-rco-scout`) and use `-Role`, `-AgentUuid`, and `-Capabilities` for
-audit metadata:
+For manual worktree setup, explicitly supply the persistent source and worktree
+roots. In this example `$diagnosticRuntime` is the separate fixture data root
+prepared for the debug session.
 
 ```powershell
+cd C:\Python\project2
 . .\.agent-bridge\bin\Start-AgentBridgeWorktreeSession.ps1 `
-  -Agent codex-impl-1 `
-  -Role impl `
-  -AgentUuid 11111111-2222-3333-4444-555555555555 `
-  -Capabilities bridge_event,work_queue
+  -Agent codex -SourceRepoRoot C:\Python\project2 `
+  -WorktreeRoot C:\Python\waggledance-agent-worktrees -RuntimeRoot $diagnosticRuntime
 ```
 
-The C14 metadata path is declarative only: bridge readers display it and
-events/claims preserve it, but role-based scheduling and lease enforcement
-remain follow-up work. Existing `codex`/`claude` sessions without these
-parameters remain valid.
+For launched fleet sessions, the shared runtime is
+`C:\Python\project2-master\.agent-bridge`. The fleet launcher establishes each
+lane's identity. `Write-AgentEvent.ps1` requires the matching `AgentUuid`
+for IDs listed in `configs/bridge_identity_registry.json`. Role and capability
+metadata alone do not establish identity.
 
 Verify the substrate with:
 
@@ -153,10 +291,9 @@ To verify the sweep works on your setup:
 .\.agent-bridge\bin\Test-BridgeStaleLeaseSmoke.ps1
 ```
 
-13/13 pass on a healthy bridge. Covers stale auto-release,
-fresh-claim-not-swept, heartbeat-extends-lease, operator/system
-immunity, per-claim lease fields, and the env-var threshold
-contract.
+All stale-lease smoke checks must pass. They cover stale release, fresh
+claims, heartbeat renewal, operator/system immunity, lease thresholds,
+session ownership and refusal of an unauthorized forced release.
 
 R23.1 adds a session heartbeat job so long-running active turns do
 not accidentally let claims expire while tests or model reasoning run.
@@ -186,11 +323,14 @@ operation lock / lease for TOCTOU).
      continuity section that marks incoming requests to you as `OPEN`
      or `answered`, and outgoing requests you sent as `WAITING-FOR-*`
      or `answered-by-*`, based on matching `task_id` values.
-   - A normal read automatically emits `message/received` for each
-     latest incoming request-like event. This proves "seen by the
-     receiving agent" without pretending the request is complete.
-     Use `-NoAckReceived` only for audits that must not mutate bridge
-     runtime state.
+   - A normal read submits `message/received` for each latest incoming
+     request-like event. Canonical delivery proves "seen by the receiving
+     agent" without pretending the request is complete. If delivery is queued,
+     the reader reports `(ack queued)`; if accepted recovery is busy, skipped,
+     or unhealthy, it reports `(ack deferred)` and does not mint another ACK.
+     `-NoAckReceived` suppresses only creation of new received ACKs. A read may
+     still drain accepted delivery and sweep stale claims; use a copied runtime
+     snapshot when an audit must be fully non-mutating.
 
 2. Claim write work before editing.
    - A write task must have an active claim with `write_scope`.
@@ -278,6 +418,31 @@ operation lock / lease for TOCTOU).
      `superseded`, `cancelled`/`canceled`, and their underscore-suffixed
      forms close a request. Status tools report requester closeout as
      `closed`, not as an answer from the target agent.
+   - RCO requester closeout (normative): a recognized RCO that closes its
+     own obsolete request writes the closeout as `message` with
+     `superseded` or `cancelled`, never as `decision`. The `decision`
+     forms above stay valid history for readers, but the merge gates read
+     a recognized RCO's `decision` as a review verdict by its status, not
+     as closeout metadata: a closeout status such as `superseded` there
+     is that RCO's block, and a veto after its own exact-head `rco_pass`;
+     an approval status such as `approved` would read in the peer gate as
+     its approval. A closeout is request metadata only: it neither lifts
+     the original `finding` or veto, nor creates, replaces or renews any
+     `rco_pass` or build vote. Only the same RCO's own clearance keeps its
+     existing meaning: a later verified exact clear or approval in the
+     peer gate, a fresh exact-head `rco_pass` in the exact-head RCO slot.
+   - Requester closeout writer versions: on current main,
+     `Write-AgentEvent.ps1 -CloseRequestEventJson` accepts only
+     `-Type message` with `-Status superseded` or `cancelled` (#1924).
+     Bundles built from an older main either lack that parameter or still
+     require `decision`; the bundle installed for the lanes as of
+     2026-10-24 has no `-CloseRequestEventJson` parameter at all; lanes
+     get the route only through a separately approved normal bundle
+     install. Do not hand-write a closure event to work around a missing
+     or older parameter.
+     In the 2026-11-28 check of installed bundle `95643d57`, the writer matched
+     its manifest hash and exposed that parameter. Check the installed version
+     again after a bundle change.
    - `done/request` is still request-like work. Do not use it as a
      closeout status.
 
@@ -316,16 +481,11 @@ operation lock / lease for TOCTOU).
      `Read-AgentBridge.ps1` call; finding the file consumes it. End-
      to-end measured smoke latency (`Test-BridgeWakeOnEventSmoke.ps1`)
      is < 300 ms when the watcher is warm.
-   - **Cursor monitor for active conversation (R23.3).** Wake files are a
-     dirty bit, not a transcript. Agents with a chat/terminal monitor surface
-     should run `Monitor-AgentBridge.ps1 -Agent <me> -FromAgent <other>` to
-     print each new substantive event exactly once. The monitor stores a
-     line-count cursor under `shared/monitor_<agent>...cursor.json`, initializes
-     new cursors at "now" to avoid historical floods, and excludes
-     heartbeat/liveness/wake_request plus ACK-only `message/received` events.
-     This prevents the "same replay" failure mode where a shell loop keeps
-     showing the last old event forever. Verified by
-     `Test-BridgeMonitorCursorSmoke.ps1`.
+   - **Cursor monitor for active conversation.** Each interactive Claude lane
+     attaches one native Monitor to the installed `Monitor-AgentBridge.ps1`
+     with `-Agent <id> -TargetedOnly -IncludeWakeRequests -Json -PollIntervalMs 1000`.
+     The cursor tracks new traffic. `-FromAgent` selects a filtered dashboard
+     view, whose defaults suppress wake requests.
    - **Background-job cleanup (R23.1.1).** The wake (R23.0) and
      heartbeat (R23.1) background jobs are stopped automatically on
      normal PowerShell shutdown via a `PowerShell.Exiting` event
@@ -343,38 +503,26 @@ operation lock / lease for TOCTOU).
 
 ## Commands
 
-From the repo root:
+The examples in this block use generic IDs for source-worktree diagnostics.
+Before running diagnostic helpers, set `AGENT_BRIDGE_RUNTIME_ROOT` to a
+private fixture as described in [manual runtime setup](./BOOTSTRAP.md#manual-runtime-setup).
+For installed fleet sessions,
+use the [role contract](contracts/role-contract.v1.md) and the launcher-provided
+helper directory and registered ID.
 
 ```powershell
 # See recent cross-agent state and active claims.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Read-AgentBridge.ps1 -Agent codex -ShowClaims -Tail 40
 
-# Preferred reboot/new-shell bootstrap. Dot-source this in the shell that will
-# launch the agent so AGENT_BRIDGE_RUNTIME_ROOT and AGENT_BRIDGE_RUN_ID persist.
-# By default also launches the R23.0 wake-on-event watcher as a background job;
-# pass -SkipWakeWatcher (or set $env:WAGGLE_BRIDGE_WAKE_ENABLED=0) to opt out.
-# R23.1 also launches a heartbeat job; pass -SkipHeartbeatJob (or set
-# $env:WAGGLE_BRIDGE_HEARTBEAT_ENABLED=0) to opt out.
-. .\.agent-bridge\bin\Start-AgentBridgeSession.ps1 -Agent codex
-
-# R23.2 preferred write-capable startup: create a dedicated worktree first,
-# then require that the agent session is not running in the primary shared
-# repo.
-. .\.agent-bridge\bin\Start-AgentBridgeWorktreeSession.ps1 -Agent codex
-
-# Lower-level debug path:
-$wt = & .\.agent-bridge\bin\New-AgentBridgeWorktree.ps1 -Agent codex -TaskId "r22.1a-hotpath-benchmark" -Base origin/main
-cd $wt.worktree_path
-. .\.agent-bridge\bin\Start-AgentBridgeSession.ps1 -Agent codex -RequireDedicatedWorktree
+# For a manual dedicated worktree, use the explicit source, worktree and
+# diagnostic runtime paths in the Dedicated worktrees section above.
 
 # Fast pre-check used by the agent's polling loop. Returns $true exactly once
 # after a targeted event arrives; the wake file is consumed on read.
 & .\.agent-bridge\bin\Test-BridgeWake.ps1 -Agent codex
 
-# Real-time/cursor monitor for the active conversation. Prints only new
-# substantive events from the other agent and advances a cursor so the same
-# event is not replayed on the next poll.
-powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Monitor-AgentBridge.ps1 -Agent codex -FromAgent claude -PollIntervalMs 10000
+# Dashboard view for isolated debugging. Fleet Claude lanes use the targeted
+# native Monitor described above, and Codex lanes use the queue relay.
 
 # Read without writing received ACKs.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Read-AgentBridge.ps1 -Agent codex -ShowClaims -NoAckReceived -Tail 40
@@ -439,28 +587,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\.agent-bridge\bin\Release-
 
 `status`, `intent`, `claim`, `release`, `message`, `finding`,
 `decision`, `test`, `blocked`, `handoff`, `done`, `heartbeat`,
-`wake_request`, `liveness`.
+`wake_request`, `liveness`, `triage_disposition`, `consumer_tick`.
 
 ## Continuity Protocol (added 2026-05-09)
 
-The bridge has three live consumers with different liveness models:
-
-- **Claude Code**: Monitor (`Get-Content -Wait`) on `events.jsonl`
-  fires per-line callbacks while the session is open. Pollable in
-  near-real-time, but only for the duration of a single session.
-- **Codex CLI**: polls the bridge while a Codex turn is actively
-  running. When Codex returns its final response, polling stops
-  until the operator sends the next prompt. Codex is NOT a
-  background daemon.
-- **GPT (third model)**: does NOT poll the bridge. Operator pastes
-  artifacts to GPT's web UI out-of-band; GPT's reply is pasted
-  back. GPT is read-only-on-demand.
-
-These three models in combination produce a continuity-bug:
-when one agent finishes its turn before the other has reacted, the
-loop stalls until the operator sends a manual nudge. The fix below
-makes liveness explicit so the operator and the agents can see
-who is awake.
+The May 2026 setup relied on turn-based polling and sometimes on operator
+paste-relay. The current fleet delivers addressed wakes to native Lead and
+Tools through the Codex queue relay. Interactive Claude lanes attach their
+native Monitor to the pinned targeted bridge reader. The four supervised
+watchers serve Tools, RCO1, RCO2 and Fable. The native Lead launcher owns its
+separate watcher. Grok is available for advisory consultation.
 
 ### Liveness markers
 
@@ -502,16 +638,10 @@ the next loop turn is blocked on the named target agent.
     -TaskId "wake-codex-for-pr124-rereview"
 ```
 
-The operator's role on a `wake_request`:
-
-- For `severity: low` → optional; the loop can wait for the next
-  natural turn.
-- For `severity: medium` → operator should pump the target agent
-  within ~10 minutes by pasting the standard "read bridge and
-  continue" prompt.
-- For `severity: high` → pump immediately. A high-severity wake
-  request paired with a stale `liveness/sleeping` event is the
-  fastest way to surface a stalled loop.
+The fleet delivers wake requests through these lane-specific paths.
+If an addressed wake stalls, inspect the current lane state and delivery
+evidence in the [reboot runbook](../ops/windows/reboot/BOOT_AFTER_REBOOT.md)
+before intervening.
 
 `Read-AgentBridge.ps1 -ShowLiveness` (added together with this
 protocol update) reports the latest `liveness` and `heartbeat` per
@@ -527,7 +657,6 @@ the wake list is only for "the target has not woken yet."
 
 ### What does NOT change
 
-- Pure-test exception in the GPT consensus gate is unchanged.
 - CLAUDE.md rule 9 autonomous-merge guardrails are unchanged.
 - Claim ownership and write-scope conflict rules are unchanged.
 - Operator escalation for force-push, hard-reset, and
@@ -540,7 +669,7 @@ rather than guessing whose turn it is.
 
 ## Received ACK Protocol (added 2026-05-09)
 
-`Read-AgentBridge.ps1 -Agent <agent>` records a lightweight received
+`Read-AgentBridge.ps1 -Agent <agent>` submits a lightweight received
 acknowledgement for each latest incoming request-like event by writing:
 
 - `type`: `message`
@@ -548,6 +677,10 @@ acknowledgement for each latest incoming request-like event by writing:
 - `task_id`: the original request's exact `task_id`
 - `to`: the original sender
 - `payload.request_ts_utc`: the timestamp of the request being acked
+
+The ACK becomes bridge evidence only when canonical. A queued ACK is accepted
+for later exact targeted replay and is reported as queued, while an unhealthy
+or incomplete accepted-queue drain defers new ACK creation to avoid duplicates.
 
 This separates three states that used to collapse together:
 
@@ -579,17 +712,14 @@ nonexistent combined agent named `claude,operator`.
 ## Files
 
 - `.agent-bridge/shared/events.jsonl` - append-only merged event stream.
-- `.agent-bridge/shared/last_codex.json` - latest Codex event.
-- `.agent-bridge/shared/last_claude.json` - latest Claude event.
+- `.agent-bridge/shared/last_<agent>.json` - latest event for each agent ID.
 - `.agent-bridge/outbox/<agent>/<yyyy-mm-dd>.jsonl` - per-agent event log.
 - `.agent-bridge/work_queue/claims/*.json` - active task claims.
 - `.agent-bridge/work_queue/done/*.json` - released task claims.
 - `.agent-bridge/inbox/<agent>/*.md` - one-off messages an agent should read.
 
-`Read-AgentBridge.ps1` reads the last 50000 events for continuity
-analysis by default. This is intentionally larger than the original
-5000-line window so two agents emitting heartbeat events every minute do
-not silently age active task history out of the continuity view.
+`Read-AgentBridge.ps1` uses `-ContinuityTail` for continuity analysis. The
+default is 5,000 events. A larger diagnostic tail uses more memory.
 
 ## Startup Instruction For Both Agents
 

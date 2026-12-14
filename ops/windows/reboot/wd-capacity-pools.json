@@ -1,0 +1,41 @@
+{
+  "schema": "wd.capacity-pools.v1",
+  "mapping_source": "operator_declared",
+  "pools": [
+    {
+      "pool_ref": "codex-account-1",
+      "provider": "codex",
+      "lanes": [
+        "codex-lead-1",
+        "codex-tools-1"
+      ],
+      "external_use": true
+    },
+    {
+      "pool_ref": "claude-account-1",
+      "provider": "claude",
+      "lanes": [
+        "fable-5",
+        "claude-rco-1",
+        "claude-rco-2"
+      ],
+      "external_use": true
+    },
+    {
+      "pool_ref": "gemini-account-1",
+      "provider": "gemini",
+      "lanes": [
+        "gemini-build-1"
+      ],
+      "external_use": true
+    },
+    {
+      "pool_ref": "grok-account-1",
+      "provider": "grok",
+      "lanes": [
+        "grok-build-1"
+      ],
+      "external_use": true
+    }
+  ]
+}

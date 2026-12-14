@@ -60,7 +60,7 @@ docker start waggledance-prod
 ## Running the tool
 
 ```powershell
-cd C:\Python\project2-master
+cd C:\Python\project2
 
 python -m tools.runtime_gap_signal_concurrency_histogram `
   --db C:\snapshots\control_plane_2026_MM_DD.db `
@@ -125,7 +125,7 @@ The thresholds below match the tool's actual logic in
 | `r25-not-needed` | `pct_n2 <= 5 %` (i.e. ≤ 5 % of windows have ≥ 2 concurrent cells) | **Close the R25 track formally.** Production is single-branch-dominant. Re-run after major workload changes. |
 | `r25-defer` | `pct_n2 > 5 %` AND `pct_n4 <= 10 %` | **Keep R25 deferred.** Below the Run F knee at N=4. Re-check in 3 months or after major workload changes. |
 | `r25-consider` | `pct_n4 > 10 %` AND `pct_n4 <= 50 %` | **Collect a larger sample (7d minimum; longer if known weekly / month-end / batch cycles).** Knee region — single 24 h sample may be unrepresentative. |
-| `r25-strongly-recommended` | `pct_n4 > 50 %` | **Start the R25 RFC.** Production routinely crosses the knee; sharding will pay for itself. Codex's 12-document scout at `iterations/codex_scout_tasks/r25_*_codex_*.md` is the starting point. |
+| `r25-strongly-recommended` | `pct_n4 > 50 %` | **Start the R25 RFC.** Production routinely crosses the knee; sharding will pay for itself. Codex's 12-document scout at `iterations/codex_scout_tasks/r25_*_codex_*.md` (not in the repository: no `iterations/codex_scout_tasks/r25*` file is on main, and `git log --all` finds none; if the pack exists it is local-only, location unverified) is the starting point. |
 
 ### What "knee at N=4" means
 
@@ -165,7 +165,7 @@ If your production rarely has even 2 concurrent cells, you are **on the safe sid
 ### `r25-strongly-recommended`
 
 1. Save JSON.
-2. Read Codex's full R25 scout pack:
+2. Read Codex's full R25 scout pack (not in the repository: no `iterations/codex_scout_tasks/r25*` file is on main, and `git log --all` finds none; if the pack exists it is local-only, location unverified):
    - `iterations/codex_scout_tasks/r25_3d_hex_sharding_codex_verdict_2026_05_10.md` (Codex's pre-Option-B verdict — note that the framing has shifted post-Option-B; R25 now only addresses write contention)
    - `iterations/codex_scout_tasks/r25_db_sharding_hashing_codex_2026_05_10.md` (sharding design)
    - `iterations/codex_scout_tasks/r25_branch_routing_codex_2026_05_10.md` (routing layer)
@@ -192,7 +192,7 @@ If your production rarely has even 2 concurrent cells, you are **on the safe sid
 
 - **Tool**: `tools/runtime_gap_signal_concurrency_histogram.py` (PR #224, merged 2026-05-11)
 - **Run F measurement**: `iterations/EVOLUTION_INDEX.md` entry `r22-2d-branch-isolation-stress-inflection`
-- **Codex R25 scout pack**: 12 files under `iterations/codex_scout_tasks/r25_*_codex_*.md`
+- **Codex R25 scout pack**: 12 files under `iterations/codex_scout_tasks/r25_*_codex_*.md` (not in the repository: no `iterations/codex_scout_tasks/r25*` file is on main, and `git log --all` finds none; if the pack exists it is local-only, location unverified)
 - **Option B that eliminated the read-side regime**: PRs #223 + #227 + #229 + #230 + #231 (26/27 ControlPlaneDB read methods covered)
 - **This runbook**: `docs/operations/R25_DECISION_RUNBOOK.md`
 

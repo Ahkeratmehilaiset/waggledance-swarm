@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -39,6 +40,16 @@ WINDOWS_POWERSHELL = (
     and WINDOWS_POWERSHELL_PATH.is_file()
     else None
 )
+
+
+def _unique_shell_paths(paths):
+    # Windows path spelling is case-insensitive. Two PS5 aliases must not
+    # falsely satisfy a regression that requires distinct PS5/PS7 engines.
+    return list({os.path.normcase(os.path.abspath(path)): path
+                 for path in paths if path}.values())
+
+
+LANE_TEST_SHELLS = _unique_shell_paths([POWERSHELL, WINDOWS_POWERSHELL])
 
 
 def _run_powershell(
@@ -87,9 +98,24 @@ def test_all_reboot_powershell_files_parse() -> None:
     WINDOWS_POWERSHELL is None,
     reason="Windows PowerShell is unavailable",
 )
-def test_supervisor_action_registration_preserves_enabled_state_and_hides_window() -> None:
+@pytest.mark.parametrize("portable", [False, True], ids=["legacy-default", "portable"])
+def test_supervisor_action_registration_preserves_enabled_state_and_hides_window(
+    tmp_path: Path, portable: bool
+) -> None:
     register = str(REBOOT / "Register-WdScheduledTasks.ps1").replace("'", "''")
-    supervisor = str(REBOOT / "wd_supervisor.ps1").replace("'", "''")
+    supervisor_path = REBOOT / "wd_supervisor.ps1"
+    expected_directory = r"C:\Python"
+    directory_override = ""
+    if portable:
+        machine_root = tmp_path / "Fleet Root" / "Ty\u00f6"
+        machine_root.mkdir(parents=True)
+        supervisor_path = machine_root / "wd_supervisor.ps1"
+        supervisor_path.write_text("# inert scheduler fixture\n", encoding="ascii")
+        expected_directory = str(machine_root).replace("'", "''")
+        directory_override = (
+            f"$registerParameters.SupervisorWorkingDirectory = '{expected_directory}'"
+        )
+    supervisor = str(supervisor_path).replace("'", "''")
     result = _run_powershell(
         f"""
 $global:Enabled = $false
@@ -141,6 +167,11 @@ $expectedArguments = (
   '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden ' +
   '-ExecutionPolicy Bypass -File "{supervisor}" -Apply'
 )
+$registerParameters = @{{
+  TaskName = 'WD-Supervisor'
+  SupervisorScript = '{supervisor}'
+}}
+{directory_override}
 $results = New-Object 'System.Collections.Generic.List[object]'
 foreach ($initialEnabled in @($false, $true)) {{
   $global:Enabled = [bool]$initialEnabled
@@ -150,16 +181,13 @@ foreach ($initialEnabled in @($false, $true)) {{
     WorkingDirectory = 'C:\\old'
   }}
   $global:SetCalls = 0
-  & '{register}' `
-    -Apply `
-    -TaskName 'WD-Supervisor' `
-    -SupervisorScript '{supervisor}' `
-    6>$null
+  & '{register}' @registerParameters -Apply 6>$null
   [void]$results.Add([pscustomobject]@{{
     initial_enabled = [bool]$initialEnabled
     final_enabled = [bool]$global:Enabled
     set_calls = [int]$global:SetCalls
     arguments_exact = [string]$global:DesiredArguments -ceq $expectedArguments
+    directory_exact = [string]$global:CurrentAction[0].WorkingDirectory -ceq '{expected_directory}'
   }})
 }}
 
@@ -170,10 +198,7 @@ $global:CurrentAction = [pscustomobject]@{{
   WorkingDirectory = 'C:\\old'
 }}
 $global:SetCalls = 0
-& '{register}' `
-  -TaskName 'WD-Supervisor' `
-  -SupervisorScript '{supervisor}' `
-  6>$null
+& '{register}' @registerParameters 6>$null
 [pscustomobject]@{{
   apply = $results.ToArray()
   disabled_preflight_set_calls = [int]$global:SetCalls
@@ -190,12 +215,14 @@ $global:SetCalls = 0
                 "final_enabled": False,
                 "set_calls": 1,
                 "arguments_exact": True,
+                "directory_exact": True,
             },
             {
                 "initial_enabled": True,
                 "final_enabled": True,
                 "set_calls": 1,
                 "arguments_exact": True,
+                "directory_exact": True,
             },
         ],
         "disabled_preflight_set_calls": 0,
@@ -281,6 +308,14 @@ def test_fleet_manifest_pins_exact_persistent_generations() -> None:
         "tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1"
         in required_bundle_files
     )
+    assert (
+        "tools-bootstrap/.agent-bridge/bin/Drain-AcceptedBridgeQueue.ps1"
+        in required_bundle_files
+    )
+    assert (
+        "tools-bootstrap/.agent-bridge/bin/Restore-BridgeSpool.ps1"
+        in required_bundle_files
+    )
     tools_supervisor = manifest["tools_supervisor"]
     assert tools_supervisor["worktree"] == TOOLS_WORKTREE
     assert tools_supervisor["branch"] == TOOLS_BRANCH
@@ -288,8 +323,8 @@ def test_fleet_manifest_pins_exact_persistent_generations() -> None:
     assert tools_supervisor["require_dedicated_worktree"] is True
     assert tools_supervisor["wait_seconds"] == 660
     assert tools_supervisor["resume_policy"] == "current_worktree"
-    assert tools_supervisor["model"] == "gpt-5.6-terra"
-    assert tools_supervisor["reasoning_effort"] == "high"
+    assert tools_supervisor["model"] == "native"
+    assert tools_supervisor["reasoning_effort"] == "native"
     assert tools_supervisor["python_executable"] == (
         r"C:\Users\janik\AppData\Local\Programs\Python\Python313\python.exe"
     )
@@ -325,10 +360,10 @@ def test_fleet_manifest_pins_exact_persistent_generations() -> None:
     )
     assert len({lane["agent_uuid"] for lane in lanes.values()}) == 4
     expected_models = {
-        "codex-lead-1": ("gpt-5.6-sol", "ultra"),
-        "claude-rco-1": ("sonnet", "max"),
-        "claude-rco-2": ("sonnet", "max"),
-        "fable-5": ("fable", "max"),
+        "codex-lead-1": ("native", "native"),
+        "claude-rco-1": ("native", "native"),
+        "claude-rco-2": ("native", "native"),
+        "fable-5": ("native", "native"),
     }
     for agent, lane in lanes.items():
         assert lane["worktree"].startswith("C:\\")
@@ -486,7 +521,7 @@ def test_codex_prompt_watcher_launch_is_lead_only_and_post_handshake() -> None:
     assert "$promptWatcherWindowTitle = 'WD-Codex-Prompt-Watcher'" in launcher
     assert "Codex prompt-watcher window title is not native-argument safe" in launcher
     launch_block = launcher.index(
-        "# The UI prompt watcher is intentionally separate from the five bridge"
+        "# The UI prompt watcher is intentionally separate from the four bridge"
     )
     handshake_verify = launcher.index(
         'throw "bridge bootstrap handshake process is not alive for $launchedAgent"'
@@ -502,6 +537,77 @@ def test_codex_prompt_watcher_launch_is_lead_only_and_post_handshake() -> None:
     assert "fleet restore still succeeded" in launcher
     assert "unattended Lead" in launcher
     assert "prompt approval is disabled" in launcher
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell required")
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).stem)
+def test_lead_prompt_watcher_policy_never_adds_ui_approval_to_managed_mode(ps: str) -> None:
+    result = _run_powershell(f"""
+$ErrorActionPreference='Stop'
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile('{REBOOT / 'start-wd-all.ps1'}',[ref]$tokens,[ref]$errors)
+$function=$ast.Find({{param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-WdLeadPromptWatcherPolicy'}},$true)
+if (-not $function) {{ throw 'missing managed watcher policy' }}
+. ([scriptblock]::Create($function.Extent.Text))
+function Test-Policy($Mode,$Action,$Agent='codex-lead-1',$Cli='codex.cmd') {{
+  $lane=[pscustomobject]@{{agent=$Agent;cli=$Cli}}
+  if ($Mode -ne 'legacy') {{ $lane | Add-Member NoteProperty turn_mode $Mode }}
+  try {{ return [string](Get-WdLeadPromptWatcherPolicy -Lane $lane -WatcherState ([pscustomobject]@{{action=$Action;summary='fixture'}})).required }}
+  catch {{ return 'rejected' }}
+}}
+[pscustomobject]@{{
+  legacy=Test-Policy legacy launch; interactive_launch=Test-Policy interactive launch;
+  interactive_current=Test-Policy interactive current; interactive_conflict=Test-Policy interactive conflict;
+  managed_launch=Test-Policy managed launch; managed_current=Test-Policy managed current;
+  managed_conflict=Test-Policy managed conflict; unknown_mode=Test-Policy guess launch;
+  unknown_action=Test-Policy managed guess; wrong_agent=Test-Policy managed launch fable-5;
+  wrong_cli=Test-Policy managed launch codex-lead-1 claude.cmd
+}} | ConvertTo-Json -Compress
+""", executable=ps)
+    assert json.loads(result.stdout) == {
+        "legacy": "True", "interactive_launch": "True", "interactive_current": "True",
+        "interactive_conflict": "rejected", "managed_launch": "False", "managed_current": "rejected",
+        "managed_conflict": "rejected", "unknown_mode": "rejected", "unknown_action": "rejected",
+        "wrong_agent": "rejected", "wrong_cli": "rejected",
+    }
+    source = (REBOOT / "start-wd-all.ps1").read_text(encoding="utf-8")
+    apply_guard = source.index("if ($promptWatcherRequired)", source.index("$promptWatcherPolicy ="))
+    assert apply_guard < source.index("$promptWatcherApplyState =")
+    final_check = source.index("[void](Get-WdLeadPromptWatcherPolicy", source.index("$finalProcesses ="))
+    assert final_check < source.index("$promptWatcherAvailable =", final_check)
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell required")
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).stem)
+def test_managed_admission_probe_requires_dry_run_and_precedes_return(ps: str, tmp_path: Path) -> None:
+    result = _run_powershell(
+        f"& '{REBOOT / 'start-wd-agent.ps1'}' -Agent codex-lead-1 -CheckManagedAdmission -ManifestPath '{tmp_path / 'missing.json'}'",
+        executable=ps, check=False,
+    )
+    assert result.returncode != 0
+    assert "CheckManagedAdmission requires -DryRun" in result.stderr
+    source = (REBOOT / "start-wd-agent.ps1").read_text(encoding="utf-8")
+    block = source[source.index("if ($DryRun) {"):source.index("if ($turnMode -ceq 'managed') {", source.index("if ($DryRun) {"))]
+    assert "if ($CheckManagedAdmission -and $turnMode -ceq 'managed')" in block
+    assert block.index("Assert-WdLaneLaunchAvailable") < block.index("return [pscustomobject]")
+    # Execute the real DryRun branch with an inert guard; no bootstrap/model
+    # commands are reachable from this isolated branch.
+    observed = _run_powershell(f"""
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile('{REBOOT / 'start-wd-agent.ps1'}',[ref]$tokens,[ref]$errors)
+$dry=$ast.Find({{param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$DryRun'}},$true)
+if (-not $dry) {{ throw 'missing DryRun branch' }}
+function Assert-WdLaneLaunchAvailable {{ param($Lane,$KnownLanes,[switch]$AllowUnpinnedParser) $script:checks++ }}
+function Write-Host {{ param($Object) }}
+function Test-Dry($Mode,$Check) {{
+  $DryRun=$true; $turnMode=$Mode; $CheckManagedAdmission=$Check; $script:checks=0
+  $manifest=[pscustomobject]@{{lanes=@()}}
+  [void](& ([scriptblock]::Create($dry.Extent.Text)))
+  return $script:checks
+}}
+[pscustomobject]@{{plain=Test-Dry managed $false; managed=Test-Dry managed $true; interactive=Test-Dry interactive $true}} | ConvertTo-Json -Compress
+""", executable=ps)
+    assert json.loads(observed.stdout) == {"plain": 0, "managed": 1, "interactive": 0}
 
 
 def test_compact_state_and_parallel_policy_replace_dated_default_bootstrap() -> None:
@@ -654,7 +760,873 @@ def test_target_state_is_binary_to_preserve_raw_manifest_hash() -> None:
     assert "ops/windows/reboot/WaggleDanceSwarmAi.png binary" in attributes
 
 
-def test_interactive_launchers_pin_agent_specific_models_and_effort() -> None:
+def test_managed_turn_mode_is_explicit_and_runner_is_packaged() -> None:
+    manifest = json.loads((REBOOT / "wd-fleet.json").read_text(encoding="utf-8"))
+    modes = {lane["agent"]: lane.get("turn_mode") for lane in manifest["lanes"]}
+    assert modes == {
+        "codex-lead-1": "interactive",
+        "claude-rco-1": "interactive",
+        "claude-rco-2": "interactive",
+        "fable-5": "interactive",
+    }
+    assert "Invoke-WdLaneTurnLoop.ps1" in manifest["deployment"]["required_bundle_files"]
+    deployer = (REBOOT / "Deploy-WdRebootBundle.ps1").read_text(encoding="utf-8")
+    assert "'Invoke-WdLaneTurnLoop.ps1'," in deployer
+
+
+def test_native_lead_uses_terminal_while_tools_keeps_conversation_backend() -> None:
+    manifest = json.loads((REBOOT / "wd-fleet.json").read_text(encoding="utf-8"))
+    surfaces = {lane["agent"]: lane.get("conversation_surface", "none")
+                for lane in manifest["lanes"]}
+    assert surfaces == {
+        "codex-lead-1": "none", "claude-rco-1": "none",
+        "claude-rco-2": "none", "fable-5": "none",
+    }
+    for filename in ("Invoke-WdCodexConversationLoop.ps1", "Show-WdOperatorConversation.ps1"):
+        assert filename in manifest["deployment"]["required_bundle_files"]
+        assert f"'{filename}'," in (REBOOT / "Deploy-WdRebootBundle.ps1").read_text(encoding="utf-8")
+
+
+def test_tools_window_is_supervisor_owned_and_permissions_are_explicit() -> None:
+    fleet = json.loads((REBOOT / "wd-fleet.json").read_text(encoding="utf-8"))
+    tools = json.loads((REBOOT / "wd_supervisor_loop.json").read_text(encoding="utf-8"))["tools_consumer"]
+    assert fleet["tools_supervisor"]["conversation_surface"] == "native_terminal"
+    assert tools["conversation_surface"] == "native_terminal"
+    assert "codex-tools-1" not in [lane["agent"] for lane in fleet["lanes"]]
+    lead = next(lane for lane in fleet["lanes"] if lane["agent"] == "codex-lead-1")
+    assert lead["conversation_permissions"] == {
+        "posture": "existing_interactive",
+        "network_access": True,
+        "additional_writable_roots": [],
+    }
+    assert tools["conversation_permissions"] == {
+        "network_access": True,
+        "additional_writable_roots": [r"C:\Python\grok-scout-reports"],
+    }
+
+
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).stem)
+def test_conversation_permission_config_does_not_coerce_invalid_values(ps: str) -> None:
+    launcher = str(REBOOT / "start-wd-agent.ps1").replace("'", "''")
+    result = _run_powershell(f"""
+$ErrorActionPreference='Stop'
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile('{launcher}',[ref]$tokens,[ref]$errors)
+$fn=$ast.Find({{param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-WdLaneConversationPermissions'}},$true)
+if (-not $fn) {{ throw 'missing permission parser' }}
+. ([scriptblock]::Create($fn.Extent.Text))
+$default=Get-WdLaneConversationPermissions -Lane ([pscustomobject]@{{}})
+$valid=Get-WdLaneConversationPermissions -Lane ([pscustomobject]@{{conversation_permissions=[pscustomobject]@{{network_access=$true;additional_writable_roots=@('C:\\Python\\project2\\.git')}}}})
+$compat=Get-WdLaneConversationPermissions -Lane ([pscustomobject]@{{agent='codex-lead-1';conversation_permissions=[pscustomobject]@{{posture='existing_interactive';network_access=$true;additional_writable_roots=@()}}}})
+$blocked=0
+foreach ($policy in @(
+  [pscustomobject]@{{network_access='false';additional_writable_roots=@()}},
+  [pscustomobject]@{{network_access=$true;additional_writable_roots='C:\\Python'}},
+  [pscustomobject]@{{network_access=$true;additional_writable_roots=@(123)}},
+  [pscustomobject]@{{network_access=$true;additional_writable_roots=@();arbitrary=$true}}
+  [pscustomobject]@{{posture='existing_interactive';network_access=$true;additional_writable_roots=@()}}
+)) {{ try {{ [void](Get-WdLaneConversationPermissions -Lane ([pscustomobject]@{{conversation_permissions=$policy}})) }} catch {{ $blocked++ }} }}
+[pscustomobject]@{{default_network=$default.NetworkAccess;default_count=@($default.AdditionalWritableRoots).Count;network=$valid.NetworkAccess;roots=@($valid.AdditionalWritableRoots);posture=$compat.CodexPermissionPosture;blocked=$blocked}} | ConvertTo-Json -Compress
+""", executable=ps)
+    assert json.loads(result.stdout) == {"default_network": False, "default_count": 0,
+        "network": True, "roots": [r"C:\Python\project2\.git"], "posture": "existing_interactive", "blocked": 5}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows launch paths")
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).stem)
+def test_lead_compatibility_refuses_changed_user_or_project_config(tmp_path: Path, ps: str) -> None:
+    config = tmp_path / "user-config.toml"
+    config.write_text('approval_policy = "never"\nsandbox_mode = "danger-full-access"\n', encoding="utf-8")
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    digest = hashlib.sha256(config.read_bytes()).hexdigest().upper()
+    security_digest = hashlib.sha256(config.read_text(encoding="utf-8").encode("utf-8")).hexdigest().upper()
+    launcher = str(REBOOT / "start-wd-agent.ps1").replace("'", "''")
+    result = _run_powershell(f"""
+$ErrorActionPreference='Stop'
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile('{launcher}',[ref]$tokens,[ref]$errors)
+foreach ($name in @('Resolve-NormalizedPath','Assert-LanePathWithoutReparse','Read-Utf8LaneSnapshot','Get-WdCodexSecurityFingerprint','Assert-WdLeadInteractivePostureBaseline')) {{
+ $fn=$ast.Find({{param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}},$true)
+ if (-not $fn) {{ throw "missing function $name" }}
+ . ([scriptblock]::Create($fn.Extent.Text))
+}}
+$lane=[pscustomobject]@{{conversation_config_baseline=[pscustomobject]@{{path='{config}';security_sha256='{security_digest}'}}}}
+# This fixture must exercise project-config ancestry without inheriting a real
+# user-home .codex/config.toml above pytest's temporary directory.  The
+# production function remains unchanged: the test-only shim hides only such
+# external ancestor config paths and delegates every normal Test-Path call.
+$fixtureRoot=[IO.Path]::GetFullPath('{tmp_path}')
+function Test-Path {{
+ [CmdletBinding(DefaultParameterSetName='Path')]
+ param(
+  [Parameter(ParameterSetName='Path',Position=0)][string[]]$Path,
+  [Parameter(ParameterSetName='LiteralPath')][string[]]$LiteralPath,
+  [ValidateSet('Any','Container','Leaf')][string]$PathType
+ )
+ $candidates=if($PSBoundParameters.ContainsKey('LiteralPath')){{$LiteralPath}}else{{$Path}}
+ foreach($candidate in @($candidates)){{
+  if(-not $candidate){{continue}}
+  $full=[IO.Path]::GetFullPath($candidate)
+  $parent=[IO.Path]::GetDirectoryName($full)
+  $isCodexConfig=([IO.Path]::GetFileName($full) -ceq 'config.toml' -and
+    [IO.Path]::GetFileName($parent) -ceq '.codex')
+  $insideFixture=($full -ceq $fixtureRoot -or
+    $full.StartsWith($fixtureRoot.TrimEnd('\\')+'\\',[StringComparison]::OrdinalIgnoreCase))
+  if($isCodexConfig -and -not $insideFixture){{return $false}}
+ }}
+ $forward=@{{}}
+ if($PSBoundParameters.ContainsKey('LiteralPath')){{$forward['LiteralPath']=$LiteralPath}}else{{$forward['Path']=$Path}}
+ if($PSBoundParameters.ContainsKey('PathType')){{$forward['PathType']=$PathType}}
+ return Microsoft.PowerShell.Management\\Test-Path @forward
+}}
+$ok=Assert-WdLeadInteractivePostureBaseline -Lane $lane -Worktree '{worktree}' -UserConfigPath '{config}'
+$original=[IO.File]::ReadAllText('{config}')
+[IO.File]::AppendAllText('{config}', '[notice]'+"`n"+'hidden = true'+"`n"+'[tui.model_availability_nux]'+"`n"+'count = 999'+"`n")
+$ui=Assert-WdLeadInteractivePostureBaseline -Lane $lane -Worktree '{worktree}' -UserConfigPath '{config}'
+[IO.File]::WriteAllText('{config}', $original)
+$blocked=0
+try {{ Assert-WdLeadInteractivePostureBaseline -Lane $lane -Worktree '{worktree}' -UserConfigPath '{tmp_path / 'other.toml'}' | Out-Null }} catch {{ $blocked++ }}
+[IO.File]::AppendAllText('{config}', '# operator changed configuration')
+try {{ Assert-WdLeadInteractivePostureBaseline -Lane $lane -Worktree '{worktree}' -UserConfigPath '{config}' | Out-Null }} catch {{ $blocked++ }}
+[IO.File]::WriteAllText('{config}', 'approval_policy = "never"'+[Environment]::NewLine+'sandbox_mode = "read-only"')
+$lane.conversation_config_baseline.security_sha256=Get-WdCodexSecurityFingerprint -Text (Read-Utf8LaneSnapshot -Path '{config}').Text
+try {{ Assert-WdLeadInteractivePostureBaseline -Lane $lane -Worktree '{worktree}' -UserConfigPath '{config}' | Out-Null }} catch {{ $blocked++ }}
+[IO.File]::WriteAllText('{config}', 'approval_policy = "never"'+[Environment]::NewLine+'sandbox_mode = "danger-full-access"')
+$lane.conversation_config_baseline.security_sha256=Get-WdCodexSecurityFingerprint -Text (Read-Utf8LaneSnapshot -Path '{config}').Text
+[void][IO.Directory]::CreateDirectory('{tmp_path / '.codex'}')
+[IO.File]::WriteAllText('{tmp_path / '.codex/config.toml'}', 'sandbox_mode = "read-only"')
+try {{ Assert-WdLeadInteractivePostureBaseline -Lane $lane -Worktree '{worktree}' -UserConfigPath '{config}' | Out-Null }} catch {{ $blocked++ }}
+[IO.File]::Delete('{tmp_path / '.codex/config.toml'}')
+[void][IO.Directory]::CreateDirectory('{worktree / '.codex'}')
+[IO.File]::WriteAllText('{worktree / '.codex/config.toml'}', 'sandbox_mode = "read-only"')
+try {{ Assert-WdLeadInteractivePostureBaseline -Lane $lane -Worktree '{worktree}' -UserConfigPath '{config}' | Out-Null }} catch {{ $blocked++ }}
+[pscustomobject]@{{hash=$ok.sha256;sandbox=$ok.sandbox_mode;approval=$ok.approval_policy;blocked=$blocked;ui_accepted=($ui.security_sha256 -ceq $ok.security_sha256 -and $ui.sha256 -cne $ok.sha256)}} | ConvertTo-Json -Compress
+""", executable=ps, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout) == {"hash": digest, "sandbox": "danger-full-access", "approval": "never", "blocked": 5, "ui_accepted": True}
+
+
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).stem)
+def test_codex_security_fingerprint_ignores_only_exact_ui_tables(ps: str) -> None:
+    launcher = str(REBOOT / "start-wd-agent.ps1").replace("'", "''")
+    result = _run_powershell(f"""
+$ErrorActionPreference='Stop'
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile('{launcher}',[ref]$tokens,[ref]$errors)
+$fn=$ast.Find({{param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-WdCodexSecurityFingerprint'}},$true)
+if (-not $fn) {{ throw 'missing security fingerprint helper' }}
+. ([scriptblock]::Create($fn.Extent.Text))
+$base='approval_policy = "never"'+"`n"+'sandbox_mode = "danger-full-access"'+"`n"
+$ui1='[notice]'+"`n"+'hide = true'+"`n"+'[tui.model_availability_nux]'+"`n"+'count = 1'+"`n"
+$ui2=$ui1.Replace('true','false').Replace('1','999')
+$protected='[plugins.example]'+"`n"+'enabled = false'+"`n"+'[projects.example]'+"`n"+'trust_level = "trusted"'+"`n"
+$expected=Get-WdCodexSecurityFingerprint ($base+$protected)
+$same=@(
+ (Get-WdCodexSecurityFingerprint ($base+$ui1+$protected)),
+ (Get-WdCodexSecurityFingerprint ($base+$ui2+$protected)),
+ (Get-WdCodexSecurityFingerprint (($base+$ui2+$protected).Replace("`n","`r`n")))
+)
+$different=@()
+foreach ($text in @(
+ ($base.Replace('danger-full-access','read-only')+$ui2+$protected),
+ ($base+$ui2+$protected.Replace('false','true')),
+ ($base+$ui2+$protected.Replace('trusted','untrusted')),
+ ($base+$ui2+$protected+"# unknown change`n"),
+ ($base+$ui2+'[notice.child]'+"`n"+'value = 1'+"`n"+$protected),
+ ($base+$ui2+'[mcp_servers.example]'+"`n"+'enabled = true'+"`n"+$protected)
+)) {{ $different+=((Get-WdCodexSecurityFingerprint $text) -cne $expected) }}
+$ambiguous=$false
+try {{ Get-WdCodexSecurityFingerprint ($base+'[notice]'+"`n"+'value = '+([string][char]34)*3+"`n"+'[plugins.example]') | Out-Null }} catch {{ $ambiguous=$true }}
+[pscustomobject]@{{expected=$expected;same=$same;different=$different;ambiguous=$ambiguous}} | ConvertTo-Json -Compress
+""", executable=ps, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    value = json.loads(result.stdout)
+    assert value["same"] == [value["expected"]] * 3
+    assert value["different"] == [True] * 6
+    assert value["ambiguous"] is True
+
+
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).stem)
+def test_conversation_surface_rejects_unknown_or_other_lane_modes(ps: str) -> None:
+    launcher = str(REBOOT / "start-wd-agent.ps1").replace("'", "''")
+    result = _run_powershell(f"""
+$ErrorActionPreference='Stop'
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile('{launcher}',[ref]$tokens,[ref]$errors)
+foreach ($name in @('Get-WdLaneTurnMode','Get-WdLaneConversationSurface')) {{
+  $fn=$ast.Find({{param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}},$true)
+  if (-not $fn) {{ throw "missing function $name" }}
+  . ([scriptblock]::Create($fn.Extent.Text))
+}}
+$blocked=0
+foreach ($lane in @(
+  [pscustomobject]@{{agent='codex-lead-1';turn_mode='managed';conversation_surface='guess'}},
+  [pscustomobject]@{{agent='claude-rco-1';turn_mode='managed';conversation_surface='local_window'}},
+  [pscustomobject]@{{agent='codex-lead-1';turn_mode='interactive';conversation_surface='local_window'}}
+)) {{ try {{ [void](Get-WdLaneConversationSurface -Lane $lane) }} catch {{ $blocked++ }} }}
+[pscustomobject]@{{
+ legacy=Get-WdLaneConversationSurface -Lane ([pscustomobject]@{{agent='codex-lead-1'}})
+ selected=Get-WdLaneConversationSurface -Lane ([pscustomobject]@{{agent='codex-lead-1';turn_mode='managed';conversation_surface='local_window'}})
+ blocked=$blocked
+}} | ConvertTo-Json -Compress
+""", executable=ps)
+    assert json.loads(result.stdout) == {"legacy": "none", "selected": "local_window", "blocked": 3}
+
+
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).stem)
+def test_conversation_code_snapshot_is_hash_pinned_and_filename_allowlisted(tmp_path: Path, ps: str) -> None:
+    filename = "Invoke-WdCodexConversationLoop.ps1"
+    content = b"function Invoke-WdCodexConversationLoop { throw 'fixture, do not execute' }"
+    (tmp_path / filename).write_bytes(content)
+    expected = hashlib.sha256(content).hexdigest().upper()
+    launcher = str(REBOOT / "start-wd-agent.ps1").replace("'", "''")
+    fixture = str(tmp_path).replace("'", "''")
+    result = _run_powershell(f"""
+$ErrorActionPreference='Stop'
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile('{launcher}',[ref]$tokens,[ref]$errors)
+foreach ($name in @('Assert-LanePathWithoutReparse','Read-Utf8LaneSnapshot','Read-WdLaneTurnRunnerSnapshot')) {{
+ $fn=$ast.Find({{param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}},$true)
+ . ([scriptblock]::Create($fn.Extent.Text))
+}}
+$anchor=[pscustomobject]@{{files=[pscustomobject]@{{'{filename}'='{expected}'}}}}
+$snapshot=Read-WdLaneTurnRunnerSnapshot -ScriptRoot '{fixture}' -FileName '{filename}' -DeploymentAnchor $anchor
+$blocked=0
+try {{ Read-WdLaneTurnRunnerSnapshot -ScriptRoot '{fixture}' -FileName '../outside.ps1' -SourceTreeMode }} catch {{ $blocked++ }}
+$anchor.files.'{filename}'='0'*64
+try {{ Read-WdLaneTurnRunnerSnapshot -ScriptRoot '{fixture}' -FileName '{filename}' -DeploymentAnchor $anchor }} catch {{ $blocked++ }}
+try {{ Read-WdLaneTurnRunnerSnapshot -ScriptRoot '{fixture}' -FileName '{filename}' }} catch {{ $blocked++ }}
+[pscustomobject]@{{hash=$snapshot.Hash;blocked=$blocked}}|ConvertTo-Json -Compress
+""", executable=ps)
+    assert json.loads(result.stdout) == {"hash": expected, "blocked": 3}
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
+def test_lane_turn_mode_defaults_legacy_records_and_rejects_unknown() -> None:
+    launcher = str(REBOOT / "start-wd-agent.ps1").replace("'", "''")
+    result = _run_powershell(f"""
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile(
+  '{launcher}', [ref]$tokens, [ref]$errors
+)
+$function = $ast.Find({{
+  param($n)
+  $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -eq 'Get-WdLaneTurnMode'
+}}, $true)
+if (-not $function) {{ throw 'missing turn mode resolver' }}
+. ([scriptblock]::Create($function.Extent.Text))
+$rejected = $false
+try {{ Get-WdLaneTurnMode -Lane ([pscustomobject]@{{ turn_mode = 'guess' }}) }}
+catch {{ $rejected = $true }}
+[pscustomobject]@{{
+  legacy = Get-WdLaneTurnMode -Lane ([pscustomobject]@{{ agent = 'claude-rco-1' }})
+  interactive = Get-WdLaneTurnMode -Lane ([pscustomobject]@{{ turn_mode = 'interactive' }})
+  managed = Get-WdLaneTurnMode -Lane ([pscustomobject]@{{ turn_mode = 'managed' }})
+  rejected = $rejected
+}} | ConvertTo-Json -Compress
+""")
+    assert json.loads(result.stdout) == {
+        "legacy": "interactive", "interactive": "interactive",
+        "managed": "managed", "rejected": True,
+    }
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).stem)
+def test_lane_trusted_path_uses_native_root_and_containment(tmp_path: Path, ps: str) -> None:
+    root = tmp_path / "trusted"
+    root.mkdir()
+    inside = root / "inside.txt"
+    inside.write_text("trusted")
+    sibling = tmp_path / "trusted-sibling"
+    sibling.mkdir()
+    outside = sibling / "outside.txt"
+    outside.write_text("outside")
+    escaped = lambda path: str(path).replace("'", "''")
+    result = _run_powershell(f"""
+$ErrorActionPreference='Stop'
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile('{REBOOT / 'start-wd-agent.ps1'}',[ref]$tokens,[ref]$errors)
+$function=$ast.Find({{param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-LanePathWithoutReparse'}},$true)
+. ([scriptblock]::Create($function.Extent.Text))
+$inside='{escaped(inside)}'; $root='{escaped(root)}'
+[void](Assert-LanePathWithoutReparse -Path $inside -TrustedRoot ([IO.Path]::GetPathRoot($inside)) -ExpectedType Leaf)
+[void](Assert-LanePathWithoutReparse -Path ([IO.Path]::GetPathRoot($inside)) -TrustedRoot ([IO.Path]::GetPathRoot($inside)) -ExpectedType Directory)
+[void](Assert-LanePathWithoutReparse -Path $inside -TrustedRoot $root -ExpectedType Leaf)
+$outsideRejected=$false
+try {{ [void](Assert-LanePathWithoutReparse -Path '{escaped(outside)}' -TrustedRoot $root -ExpectedType Leaf) }}
+catch {{ $outsideRejected=$true }}
+[pscustomobject]@{{outside_rejected=$outsideRejected;separator=[string][IO.Path]::DirectorySeparatorChar}} | ConvertTo-Json -Compress
+""", executable=ps)
+    assert json.loads(result.stdout) == {"outside_rejected": True, "separator": os.sep}
+    if os.name != "nt":
+        # POSIX backslashes are literal characters, not traversal separators;
+        # case-distinct siblings must never inherit trusted-root authority.
+        case_sibling = tmp_path / "TRUSTED"
+        case_sibling.mkdir()
+        case_file = case_sibling / "outside.txt"
+        case_file.write_text("outside")
+        case_result = _run_powershell(f"""
+$ErrorActionPreference='Stop'
+{result.args[-1].split("$inside=")[0]}
+Assert-LanePathWithoutReparse -Path '{escaped(case_file)}' -TrustedRoot '{escaped(root)}' -ExpectedType Leaf
+""", executable=ps, check=False)
+        assert case_result.returncode != 0
+        assert "escaped its root" in case_result.stderr
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).stem)
+def test_lane_turn_runner_requires_matching_pin_and_reads_without_mutation(tmp_path: Path, ps: str) -> None:
+    runner = tmp_path / "Invoke-WdLaneTurnLoop.ps1"
+    runner.write_text("# fixture only; never invoked\n", encoding="utf-8")
+    expected_hash = hashlib.sha256(runner.read_bytes()).hexdigest().upper()
+    launcher = str(REBOOT / "start-wd-agent.ps1").replace("'", "''")
+    root = str(tmp_path).replace("'", "''")
+    result = _run_powershell(f"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile(
+  '{launcher}', [ref]$tokens, [ref]$errors
+)
+foreach ($name in @('Assert-LanePathWithoutReparse', 'Read-Utf8LaneSnapshot',
+    'Read-WdLaneTurnRunnerSnapshot')) {{
+  $function = $ast.Find({{
+    param($n)
+    $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name
+  }}, $true)
+  if (-not $function) {{ throw "missing function $name" }}
+  . ([scriptblock]::Create($function.Extent.Text))
+}}
+$anchor = [pscustomobject]@{{ files = [pscustomobject]@{{
+  'Invoke-WdLaneTurnLoop.ps1' = '{expected_hash}'
+}} }}
+$valid = Read-WdLaneTurnRunnerSnapshot -ScriptRoot '{root}' -DeploymentAnchor $anchor
+$source = Read-WdLaneTurnRunnerSnapshot -ScriptRoot '{root}' -SourceTreeMode
+$missingRejected = $false
+try {{ Read-WdLaneTurnRunnerSnapshot -ScriptRoot '{root}' }}
+catch {{ $missingRejected = $true }}
+$anchor.files.'Invoke-WdLaneTurnLoop.ps1' = '0' * 64
+$mismatchRejected = $false
+try {{ Read-WdLaneTurnRunnerSnapshot -ScriptRoot '{root}' -DeploymentAnchor $anchor }}
+catch {{ $mismatchRejected = $true }}
+[pscustomobject]@{{
+  hash = $valid.Hash
+  source_hash = $source.Hash
+  missing_rejected = $missingRejected
+  mismatch_rejected = $mismatchRejected
+}} | ConvertTo-Json -Compress
+""", executable=ps)
+    assert json.loads(result.stdout) == {
+        "hash": expected_hash, "source_hash": expected_hash,
+        "missing_rejected": True, "mismatch_rejected": True,
+    }
+    assert list(tmp_path.iterdir()) == [runner]
+    assert hashlib.sha256(runner.read_bytes()).hexdigest().upper() == expected_hash
+
+
+@pytest.mark.skipif(os.name != "nt", reason="real Windows argv parsing")
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
+def test_managed_lane_guard_rejects_live_owner_and_unknown_process_snapshot() -> None:
+    launcher = str(REBOOT / "start-wd-agent.ps1").replace("'", "''")
+    result = _run_powershell(fr"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile(
+  '{launcher}', [ref]$tokens, [ref]$errors
+)
+$function = $ast.Find({{
+  param($n)
+  $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -eq 'Assert-WdLaneLaunchAvailable'
+}}, $true)
+if (-not $function) {{ throw 'missing managed lane owner guard' }}
+. ([scriptblock]::Create($function.Extent.Text))
+$PSDefaultParameterValues['Assert-WdLaneLaunchAvailable:ParserSourcePath']='{REBOOT / "wd_supervisor.ps1"}'
+$PSDefaultParameterValues['Assert-WdLaneLaunchAvailable:AllowUnpinnedParser']=$true
+$lane = [pscustomobject]@{{ agent = 'codex-lead-1'; legacy_process_markers = @('start-wd-codex-lead.ps1') }}
+$global:fixtureProcesses = @()
+$global:fixtureUnknown = $false
+function Get-CimInstance {{
+  param($ClassName, $ErrorAction)
+  if ($global:fixtureUnknown) {{ throw 'CIM unavailable' }}
+  return $global:fixtureProcesses
+}}
+function Test-Guard {{
+  try {{ Assert-WdLaneLaunchAvailable -Lane $lane -CurrentPid 100; return $true }}
+  catch {{ return $false }}
+}}
+$global:fixtureProcesses = @([pscustomobject]@{{ ProcessId = 100; Name = 'powershell.exe'; CommandLine = 'powershell.exe -File C:\Python\start-wd-agent.ps1 -Agent codex-lead-1' }})
+$currentOnly = Test-Guard
+$global:fixtureProcesses[0].ProcessId = 101
+$liveOther = Test-Guard
+$global:fixtureProcesses[0].CommandLine = 'powershell.exe -File "C:\Python\start-wd-codex-lead.ps1"'
+$legacyOther = Test-Guard
+$global:fixtureProcesses[0].CommandLine = 'powershell.exe -File C:\Python\start-wd-agent.ps1 -Agent codex-lead-10'
+$nearbyAgent = Test-Guard
+$global:fixtureProcesses[0].CommandLine = 'powershell.exe -Command "Write-Output start-wd-agent.ps1 -Agent codex-lead-1"'
+$commandText = Test-Guard
+$global:fixtureProcesses = @()
+$global:fixtureUnknown = $true
+$unknown = Test-Guard
+[pscustomobject]@{{ current_only = $currentOnly; live_other = $liveOther;
+  legacy_other = $legacyOther; nearby_agent = $nearbyAgent;
+  command_text = $commandText; unknown = $unknown }} | ConvertTo-Json -Compress
+""")
+    assert json.loads(result.stdout) == {
+        "current_only": True, "live_other": False, "legacy_other": False,
+        "nearby_agent": True, "command_text": True, "unknown": False,
+    }
+
+
+@pytest.mark.skipif(os.name != "nt", reason="real Windows argv parsing")
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).stem)
+def test_managed_lane_guard_rejects_unattributed_native_and_checks_ancestry(ps: str) -> None:
+    launcher = str(REBOOT / "start-wd-agent.ps1").replace("'", "''")
+    result = _run_powershell(fr"""
+$ErrorActionPreference='Stop'
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile('{launcher}',[ref]$tokens,[ref]$errors)
+$function=$ast.Find({{ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-WdLaneLaunchAvailable' }},$true)
+. ([scriptblock]::Create($function.Extent.Text))
+$PSDefaultParameterValues['Assert-WdLaneLaunchAvailable:ParserSourcePath']='{REBOOT / "wd_supervisor.ps1"}'
+$PSDefaultParameterValues['Assert-WdLaneLaunchAvailable:AllowUnpinnedParser']=$true
+$lane=[pscustomobject]@{{agent='codex-lead-1';legacy_process_markers=@('start-wd-codex-lead.ps1')}}
+$other=[pscustomobject]@{{agent='fable-5';legacy_process_markers=@('start-wd-fable-5.ps1')}}
+$global:fixtureProcesses=@()
+function Get-CimInstance {{ param($ClassName,$ErrorAction) return $global:fixtureProcesses }}
+function Test-Available {{
+  $guardArgs=@{{Lane=$lane;CurrentPid=100}}
+  if ((Get-Command Assert-WdLaneLaunchAvailable).Parameters.ContainsKey('KnownLanes')) {{ $guardArgs.KnownLanes=@($lane,$other) }}
+  try {{ Assert-WdLaneLaunchAvailable @guardArgs; return $true }}
+  catch {{ return $false }}
+}}
+function New-Row($Id,$Parent,$Name,$Command,$Seconds) {{
+  [pscustomobject]@{{ProcessId=$Id;ParentProcessId=$Parent;Name=$Name;CommandLine=$Command;
+    CreationDate=[datetime]'2026-09-14T00:00:00Z'+[timespan]::FromSeconds($Seconds)}}
+}}
+$native=New-Row 201 200 'codex.exe' 'codex.exe' 2
+$global:fixtureProcesses=@($native)
+$unmarkedCodex=Test-Available
+$native.Name='claude.exe'
+$unmarkedClaude=Test-Available
+$native.Name='claude.exe.old.1789358503699'
+$unmarkedRenamedClaude=Test-Available
+$native.Name='codex.exe.old.1789358503699'
+$unmarkedRenamedCodex=Test-Available
+$known=New-Row 200 1 'powershell.exe' 'powershell -File C:\Python\start-wd-agent.ps1 -Agent fable-5' 0
+$global:fixtureProcesses=@($native,$known)
+$knownOther=Test-Available
+$native.Name='claude.exe.old.1789358503699'
+$knownRenamedOther=Test-Available
+$known.CreationDate=[datetime]'2026-09-15T00:00:00Z'
+$reusedParent=Test-Available
+$known.CreationDate=[datetime]'2026-09-14T00:00:00Z'
+$known.CommandLine='powershell -Command "start-wd-agent.ps1 -Agent fable-5"'
+$notAFileLauncher=Test-Available
+$known.CommandLine='powershell -File C:\Python\wd-reboot-bundles\0123456789012345678901234567890123456789\start-wd-tools-consumer.ps1'
+$native.Name='codex.exe'
+$middle=New-Row 202 200 'powershell.exe' 'powershell -EncodedCommand fixed-wrapper' 1
+$native.ParentProcessId=202
+$global:fixtureProcesses=@($native,$middle,$known)
+$knownTools=Test-Available
+$known.CommandLine='powershell -File C:\Python\Start-AgentBridgeConsumerLoop.ps1 -Agent codex-tools-1'
+$knownToolsConsumer=Test-Available
+$known.CommandLine='powershell -File C:\Python\Invoke-WdToolsCodex.ps1'
+$knownToolsShim=Test-Available
+$known.CommandLine='powershell -Command unrelated'
+$known.ParentProcessId=202
+$cycle=Test-Available
+$global:fixtureProcesses=@($native)
+$missingParent=Test-Available
+[pscustomobject]@{{ unmarked_codex=$unmarkedCodex; unmarked_claude=$unmarkedClaude;
+  unmarked_renamed_codex=$unmarkedRenamedCodex; unmarked_renamed_claude=$unmarkedRenamedClaude;
+  known_renamed_other=$knownRenamedOther;
+  known_other=$knownOther; reused_parent=$reusedParent; not_a_file_launcher=$notAFileLauncher;
+  tools=$knownTools; tools_consumer=$knownToolsConsumer; tools_shim=$knownToolsShim;
+  cycle=$cycle; missing_parent=$missingParent }} | ConvertTo-Json -Compress
+""", executable=ps)
+    assert json.loads(result.stdout) == {
+        "unmarked_codex": False, "unmarked_claude": False, "known_other": True,
+        "unmarked_renamed_codex": False, "unmarked_renamed_claude": False,
+        "known_renamed_other": True,
+        "reused_parent": False, "not_a_file_launcher": False,
+        "tools": True, "tools_consumer": True, "tools_shim": True,
+        "cycle": False, "missing_parent": False,
+    }
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
+@pytest.mark.parametrize("mode", ["interactive", "managed"])
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).stem)
+def test_pacing_prompt_supersedes_only_legacy_self_pacing(mode: str, ps: str) -> None:
+    launcher = (REBOOT / "start-wd-agent.ps1").read_text(encoding="utf-8")
+    start = launcher.index("if ($nativeMonitor) {\n  $inboxArguments")
+    end = launcher.index("$startupPrompt += (\n  ' Grok", start)
+    helper = launcher[launcher.index("function Get-WdClaudeMonitorInboxArguments "):launcher.index("function Read-NonEmptyFile ")]
+    result = _run_powershell(
+        helper + "$startupPrompt=''; $cliName='claude.cmd'; $Agent='fable-5'; "
+        "$indexedWakeSessionArgs=@{}; $bootstrapRoot=$PWD.Path; "
+        f"$turnMode='{mode}';\n"
+        + next(line for line in launcher.splitlines() if line.startswith("$nativeMonitor ="))
+        + "\n" + launcher[start:end] + "\n$startupPrompt | ConvertTo-Json -Compress",
+        executable=ps,
+    )
+    prompt = json.loads(result.stdout)
+    assert "supersede only legacy self-pacing" in prompt
+    assert "role permissions, task scope, claims, and merge authority remain unchanged" in prompt
+    assert "must still call ScheduleWakeup every turn" not in prompt
+    if mode == "managed":
+        assert "Do not invoke /loop" in prompt
+        assert "Do not create CronCreate or ScheduleWakeup jobs" in prompt
+    else:
+        assert "-Agent fable-5 -TargetedOnly -IncludeWakeRequests -Json -PollIntervalMs 1000." in prompt
+        assert "CronList" in prompt
+        assert "preserve an existing pending dynamic one-shot" in prompt
+        assert "CLAUDE_CODE_DISABLE_CRON=1" in prompt
+        assert "Do not call unavailable CronList or CronCreate" in prompt
+        assert "Do not rearm merely because a no-op turn ran" in prompt
+        assert "scheduler-confirmed" in prompt
+        assert "After a one-shot has fired" in prompt
+        assert "new future deadline" in prompt
+        assert "not recovery of a missing pending wake" in prompt
+
+
+def test_managed_lane_launch_is_after_dry_run_and_carries_initial_image() -> None:
+    launcher = (REBOOT / "start-wd-agent.ps1").read_text(encoding="utf-8")
+    invocation = launcher.index("$managedTurnParameters = @{")
+    assert invocation > launcher.index("if ($DryRun) {")
+    assert invocation > launcher.index("$handshake = [ordered]@{")
+    assert "turn_mode = $turnMode" in launcher
+    handshake = launcher[launcher.index("$handshake = [ordered]@{"):invocation]
+    assert "turn_mode = $turnMode" in handshake
+    assert "turn_runner_sha256 = $turnRunnerHash" in handshake
+    assert "ImagePath = $targetImagePath" in launcher[invocation:]
+    assert "SessionId = $RunId" in launcher[invocation:]
+    assert "Generation = $bundleGeneration" in launcher[invocation:]
+    assert "CompactStatePath = $laneCurrentStatePath" in launcher[invocation:]
+    assert "if ($backend -ceq 'claude')" in launcher[invocation:]
+    assert "$managedTurnParameters['ClaudePermissionPosture'] = 'existing_interactive'" in launcher[invocation:]
+    assert "Forever = $true" in launcher[invocation:]
+    assert "$nativeMonitor = $cliName -ieq 'claude.cmd' -and $turnMode -ceq 'interactive'" in launcher
+    assert "Do not create CronCreate or ScheduleWakeup jobs" in launcher
+    assert "lane turn runner bundle hash mismatch" in launcher
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
+def test_verified_runner_import_preserves_launcher_arguments_and_scope(tmp_path: Path) -> None:
+    fixture_manifest = json.loads((REBOOT / "wd-fleet.json").read_text(encoding="utf-8"))
+    lead = next(lane for lane in fixture_manifest["lanes"] if lane["agent"] == "codex-lead-1")
+    lead["turn_mode"] = "managed"
+    lead["model"] = "gpt-6-astra"
+    lead["effort"] = "xhigh"
+    fixture_path = tmp_path / "fleet-managed-opt-in.json"
+    fixture_path.write_text(json.dumps(fixture_manifest), encoding="utf-8")
+    fixture_quoted = str(fixture_path).replace("'", "''")
+    launcher = str(REBOOT / "start-wd-agent.ps1").replace("'", "''")
+    result = _run_powershell(f"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile(
+  '{launcher}', [ref]$tokens, [ref]$errors
+)
+$modeResolver = $ast.Find({{
+  param($n)
+  $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -eq 'Get-WdLaneTurnMode'
+}}, $true)
+if (-not $modeResolver) {{ throw 'missing turn mode resolver' }}
+. ([scriptblock]::Create($modeResolver.Extent.Text))
+$fixture = Get-Content -LiteralPath '{fixture_quoted}' -Raw | ConvertFrom-Json
+$fixtureLane = $fixture.lanes | Where-Object {{ $_.agent -ceq 'codex-lead-1' }}
+$fixtureMode = Get-WdLaneTurnMode -Lane $fixtureLane
+if ($fixtureMode -cne 'managed') {{ throw 'fixture did not select managed opt-in' }}
+$assignment = $ast.Find({{
+  param($n)
+  $n -is [Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left.Extent.Text -eq '$turnResult'
+}}, $true)
+if (-not $assignment) {{ throw 'missing managed invocation' }}
+$Agent = [string]$fixtureLane.agent
+$Model = [string]$fixtureLane.model
+$turnRunnerSnapshot = [pscustomobject]@{{ Text = @'
+param([string] $Agent, [string] $Model, [string] $StartupPrompt)
+function Invoke-WdLaneTurnLoop {{
+  param($Agent, $Model, $StartupPrompt, $ContinuationPrompt, $ImagePath, [switch]$Forever)
+  [pscustomobject]@{{ agent=$Agent; model=$Model; startup=$StartupPrompt;
+    continuation=$ContinuationPrompt; image=$ImagePath; forever=[bool]$Forever }}
+}}
+'@ }}
+$managedTurnParameters = @{{ Agent=$Agent; Model=$Model; StartupPrompt='FIRST visual';
+  ContinuationPrompt='Read compact state'; ImagePath='target.png'; Forever=$true }}
+. ([scriptblock]::Create($assignment.Extent.Text))
+[pscustomobject]@{{ turn_mode=$fixtureMode; parent_agent=$Agent; parent_model=$Model; result=$turnResult }} |
+  ConvertTo-Json -Depth 5 -Compress
+""")
+    assert json.loads(result.stdout) == {
+        "turn_mode": "managed",
+        "parent_agent": "codex-lead-1", "parent_model": "gpt-6-astra",
+        "result": {
+            "agent": "codex-lead-1", "model": "gpt-6-astra",
+            "startup": "FIRST visual", "continuation": "Read compact state",
+            "image": "target.png", "forever": True,
+        },
+    }
+
+
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS)
+def test_conversation_dispatch_executes_verified_bytes_and_preserves_parent_scope(ps: str) -> None:
+    launcher = str(REBOOT / "start-wd-agent.ps1").replace("'", "''")
+    result = _run_powershell(f"""
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile('{launcher}',[ref]$tokens,[ref]$errors)
+$assignment=$ast.Find({{
+  param($n)
+  $n -is [Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left.Extent.Text -eq '$turnResult'
+}},$true)
+$Agent='codex-lead-1'; $Model='gpt-5.6-sol'
+$turnRunnerSnapshot=[pscustomobject]@{{Text=@'
+param([string]$Agent, [string]$Model)
+function Invoke-WdLaneTurnLoop {{ throw 'incorrect non-conversation dispatch' }}
+function Get-SharedRunnerMarker {{ 'verified-shared' }}
+'@}}
+$verifiedConversationCode=@{{
+ 'Show-WdOperatorConversation.ps1'=@'
+function Get-ConversationViewMarker {{ 'verified-view' }}
+'@
+ 'Invoke-WdCodexConversationLoop.ps1'=@'
+function Invoke-WdCodexConversationLoop {{
+  param($Agent,$Model,$Effort,$ImagePath,$StartupPrompt,[switch]$Forever)
+  [pscustomobject]@{{agent=$Agent;model=$Model;effort=$Effort;image=$ImagePath;
+    startup=$StartupPrompt;forever=[bool]$Forever;
+    shared=Get-SharedRunnerMarker;view=Get-ConversationViewMarker}}
+}}
+'@
+}}
+$managedTurnParameters=@{{Agent=$Agent;Model=$Model;Effort='ultra';ImagePath='exact.png';
+  StartupPrompt='First original image';Forever=$true}}
+. ([scriptblock]::Create($assignment.Extent.Text))
+[pscustomobject]@{{agent=$Agent;model=$Model;result=$turnResult;
+  leaked=[bool](Get-Command Get-ConversationViewMarker -ErrorAction SilentlyContinue)}} |
+  ConvertTo-Json -Depth 5 -Compress
+""", executable=ps)
+    assert json.loads(result.stdout) == {
+        "agent": "codex-lead-1", "model": "gpt-5.6-sol", "leaked": False,
+        "result": {
+            "agent": "codex-lead-1", "model": "gpt-5.6-sol", "effort": "ultra",
+            "image": "exact.png", "startup": "First original image", "forever": True,
+            "shared": "verified-shared", "view": "verified-view",
+        },
+    }
+
+
+def test_lead_manual_recovery_is_explicit_and_never_fleet_scheduled() -> None:
+    launcher = (REBOOT / "start-wd-agent.ps1").read_text(encoding="utf-8")
+    fleet_launcher = (REBOOT / "start-wd-all.ps1").read_text(encoding="utf-8")
+    assert "[switch] $RecoverInteractive" in launcher
+    assert "[switch] $RetireManagedAttempt" in launcher
+    assert "[string] $ReviewedJournalDigest" in launcher
+    assert "[string] $RetirementReason" in launcher
+    assert "Read-Host" in launcher
+    assert "operator_abandoned_uncertain_attempt" in launcher
+    assert "external_effects_unknown = $true" in launcher
+    assert "task_completion_verified = $false" in launcher
+    assert "$managedTurnParameters['TurnTimeoutSeconds'] = 3600" in launcher
+    for switch in ("RecoverInteractive", "RetireManagedAttempt"):
+        assert switch not in fleet_launcher
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path and lease semantics")
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).stem)
+def test_lead_manual_recovery_inventory_and_retirement_are_byte_preserving(
+    tmp_path: Path, ps: str,
+) -> None:
+    launcher = str(REBOOT / "start-wd-agent.ps1").replace("'", "''")
+    root = str(tmp_path).replace("'", "''")
+    result = _run_powershell(fr"""
+$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile('{launcher}',[ref]$tokens,[ref]$errors)
+foreach ($name in @(
+  'Resolve-NormalizedPath','Assert-LanePathWithoutReparse','Read-Utf8LaneSnapshot',
+  'Get-WdManagedAttemptInventory','Assert-WdManagedOwnerInactive',
+  'Get-WdManagedAttemptEvidence','Enter-WdManagedAttemptLease',
+  'Invoke-WdManagedAttemptRetirement'
+)) {{
+  $fn=$ast.Find({{param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}},$true)
+  if (-not $fn) {{ throw "missing recovery function $name" }}
+  . ([scriptblock]::Create($fn.Extent.Text))
+}}
+$worktree=Join-Path '{root}' 'worktree'; $runtime=Join-Path '{root}' 'runtime'
+$audit=Join-Path $worktree '.codex-audit'; $journal=Join-Path $audit 'wd-turn-loop'
+[void][IO.Directory]::CreateDirectory($journal); [void][IO.Directory]::CreateDirectory($runtime)
+$pending=Join-Path $journal 'turn-0123456789abcdef0123456789abcdef.pending'
+[IO.File]::WriteAllBytes($pending,[byte[]](0,1,2,3,255))
+[IO.File]::WriteAllText((Join-Path $journal 'conversation.json'),'{{"thread":"provider-thread"}}',[Text.UTF8Encoding]::new($false))
+$pointer=Join-Path $runtime '.wd-turn-codex-lead-1.owner.json'
+$owner=[ordered]@{{schema='wd.lane-turn-owner.v1';agent='codex-lead-1';session_id='old-session';generation=('a'*40);
+  pid=2147483000;process_start_utc='2026-09-14T08:00:00.0000000Z';child_pid=$null;status='blocked';
+  worktree=$worktree;journal_root=$journal;pending_path=$pending;last_disposition='native_completion_uncertain'}}
+$ownerText=$owner | ConvertTo-Json -Depth 8
+[IO.File]::WriteAllText($pointer,$ownerText,[Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText((Join-Path $journal 'owner.json'),$ownerText,[Text.UTF8Encoding]::new($false))
+$idle=[pscustomobject]@{{ProcessId=0;ParentProcessId=0;Name='System Idle Process';CreationDate=$null;CommandLine=$null}}
+$live=[pscustomobject]@{{ProcessId=2147483000;ParentProcessId=0;Name='powershell.exe';CommandLine='powershell';CreationDate=[datetimeoffset]'2026-09-14T08:00:00Z'}}
+$liveBlocked=$false
+try {{ [void](Get-WdManagedAttemptEvidence -Agent codex-lead-1 -Worktree $worktree -RuntimeRoot $runtime -ProcessSnapshot @($idle,$live)) }} catch {{ $liveBlocked=$true }}
+$live.CreationDate=[datetimeoffset]'2026-09-14T08:00:01Z'
+$reusedAccepted=$null -ne (Get-WdManagedAttemptEvidence -Agent codex-lead-1 -Worktree $worktree -RuntimeRoot $runtime -ProcessSnapshot @($idle,$live))
+$before=@{{}}
+foreach($file in @($pointer)+(Get-ChildItem -LiteralPath $journal -File -Recurse)) {{
+  $filePath=if($file -is [IO.FileInfo]){{$file.FullName}}else{{[string]$file}}
+  $before[[IO.Path]::GetFileName($filePath)]=(Read-Utf8LaneSnapshot -Path $filePath).Hash
+}}
+$evidence=Get-WdManagedAttemptEvidence -Agent codex-lead-1 -Worktree $worktree -RuntimeRoot $runtime -ProcessSnapshot @()
+$lockPath=Join-Path $runtime '.wd-turn-codex-lead-1.lock'
+[IO.File]::WriteAllBytes($lockPath,[byte[]]@())
+$held=[IO.File]::Open($lockPath,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+$leaseBlocked=$false
+try {{ [void](Enter-WdManagedAttemptLease -RuntimeRoot $runtime -Agent codex-lead-1) }} catch {{ $leaseBlocked=$true }}
+$held.Dispose()
+$lease=Enter-WdManagedAttemptLease -RuntimeRoot $runtime -Agent codex-lead-1
+try {{
+  $wrongRejected=$false
+  try {{ [void](Invoke-WdManagedAttemptRetirement -Evidence $evidence -ReviewedJournalDigest ('0'*64) -Reason 'reviewed and abandoned' -DryRun) }} catch {{ $wrongRejected=$true }}
+  $dry=Invoke-WdManagedAttemptRetirement -Evidence $evidence -ReviewedJournalDigest $evidence.digest -Reason 'reviewed and abandoned' -DryRun
+  $pointerHold=[IO.File]::Open($pointer,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+  $partialBlocked=$false
+  try {{ [void](Invoke-WdManagedAttemptRetirement -Evidence $evidence -ReviewedJournalDigest $evidence.digest -Reason 'reviewed and abandoned') }} catch {{ $partialBlocked=$true }}
+  finally {{ $pointerHold.Dispose() }}
+  $restored=(Test-Path -LiteralPath $pointer -PathType Leaf) -and (Test-Path -LiteralPath $journal -PathType Container)
+  $evidence=Get-WdManagedAttemptEvidence -Agent codex-lead-1 -Worktree $worktree -RuntimeRoot $runtime -ProcessSnapshot @()
+  $done=Invoke-WdManagedAttemptRetirement -Evidence $evidence -ReviewedJournalDigest $evidence.digest -Reason 'reviewed and abandoned'
+}} finally {{ $lease.Dispose() }}
+$manifest=Get-Content -LiteralPath $done.manifest_path -Raw | ConvertFrom-Json
+$after=@{{}}
+foreach($file in @(Join-Path $done.archive_path 'runtime-owner-pointer.json')+(Get-ChildItem -LiteralPath (Join-Path $done.archive_path 'journal') -File -Recurse)) {{
+  $filePath=if($file -is [IO.FileInfo]){{$file.FullName}}else{{[string]$file}}
+  $after[[IO.Path]::GetFileName($filePath)]=(Read-Utf8LaneSnapshot -Path $filePath).Hash
+}}
+$rerunRejected=$false
+try {{ [void](Invoke-WdManagedAttemptRetirement -Evidence $evidence -ReviewedJournalDigest $evidence.digest -Reason 'reviewed and abandoned') }} catch {{ $rerunRejected=$true }}
+[pscustomobject]@{{digest=$evidence.digest;pending=$evidence.pending_count;live_blocked=$liveBlocked;reused_accepted=$reusedAccepted;lease_blocked=$leaseBlocked;
+  wrong_rejected=$wrongRejected;dry=$dry.dry_run;partial_blocked=$partialBlocked;restored=$restored;
+  archived=(-not (Test-Path -LiteralPath $pointer) -and -not (Test-Path -LiteralPath $journal));
+  exact=(@(Compare-Object $before.GetEnumerator() $after.GetEnumerator()).Count -eq 0);
+  disposition=[string]$manifest.disposition;unknown=[bool]$manifest.external_effects_unknown;
+  verified=[bool]$manifest.task_completion_verified;rerun_rejected=$rerunRejected}} | ConvertTo-Json -Compress
+""", executable=ps, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    observed = json.loads(result.stdout)
+    assert re.fullmatch(r"[0-9A-F]{64}", observed["digest"])
+    assert observed == {
+        "digest": observed["digest"], "pending": 1, "live_blocked": True,
+        "reused_accepted": True, "lease_blocked": True,
+        "wrong_rejected": True, "dry": True, "partial_blocked": True,
+        "restored": True, "archived": True, "exact": True,
+        "disposition": "operator_abandoned_uncertain_attempt", "unknown": True,
+        "verified": False, "rerun_rejected": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_error"),
+    [
+        pytest.param(
+            "signed_terminal",
+            None,
+            marks=pytest.mark.skipif(
+                os.name != "nt", reason="Windows Terminal path semantics",
+            ),
+        ),
+        pytest.param(
+            "model",
+            "manual recovery cannot be invoked by a model-owned native process",
+        ),
+        pytest.param(
+            "lane",
+            "manual recovery cannot be invoked by another Lead launcher",
+        ),
+        pytest.param(
+            "noninteractive",
+            "manual recovery refuses a non-interactive PowerShell host",
+        ),
+        pytest.param(
+            "fake_terminal",
+            "interactive boundary is not the installed Microsoft Windows Terminal package",
+        ),
+    ],
+    ids=["signed_terminal", "model", "lane", "noninteractive", "fake_terminal"],
+)
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).stem)
+def test_retirement_operator_boundary_rejects_model_ancestry(
+    ps: str, case: str, expected_error: str | None,
+) -> None:
+    launcher = str(REBOOT / "start-wd-agent.ps1").replace("'", "''")
+    result = _run_powershell(fr"""
+$ErrorActionPreference='Stop'
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile('{launcher}',[ref]$tokens,[ref]$errors)
+foreach($name in @('Assert-WdTrustedInteractiveBoundary','Assert-WdOperatorInvocationLineage')) {{
+ $fn=$ast.Find({{param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}},$true)
+ if (-not $fn) {{ throw "missing operator-lineage function $name" }}
+ . ([scriptblock]::Create($fn.Extent.Text))
+}}
+function Assert-LanePathWithoutReparse {{ param($Path,$TrustedRoot,$ExpectedType) return $Path }}
+function Get-AuthenticodeSignature {{ param($LiteralPath,$ErrorAction) [pscustomobject]@{{Status='Valid';SignerCertificate=[pscustomobject]@{{Subject='CN=Microsoft Corporation, O=Microsoft Corporation, C=US'}}}} }}
+function Invoke-CimMethod {{ param($InputObject,$MethodName,$ErrorAction) [pscustomobject]@{{ReturnValue=[uint32]0;Sid='S-1-5-21-test'}} }}
+function Row($processId,$parent,$name,$command,$second) {{ [pscustomobject]@{{ProcessId=$processId;ParentProcessId=$parent;Name=$name;
+  CommandLine=$command;CreationDate=([datetimeoffset]'2026-09-14T08:00:00Z').AddSeconds($second);SessionId=1;ExecutablePath=$null}} }}
+$terminal=@((Row 100 99 'powershell.exe' 'powershell -File start-wd-agent.ps1 -Agent codex-lead-1' 2),(Row 99 8592 'WindowsTerminal.exe' 'WindowsTerminal.exe' 1))
+$terminal[1].ExecutablePath='C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.24.11911.0_x64__8wekyb3d8bbwe\WindowsTerminal.exe'
+$model=@($terminal[0],(Row 99 98 'powershell.exe' 'powershell -Command child' 1),(Row 98 0 'codex.exe' 'codex app-server' 0))
+$lane=@($terminal[0],(Row 99 0 'powershell.exe' 'powershell -File C:\Python\start-wd-agent.ps1 -Agent codex-lead-1' 1))
+$selected=@($terminal)
+switch ('{case}') {{
+  'model' {{ $selected=@($model) }}
+  'lane' {{ $selected=@($lane) }}
+  'noninteractive' {{ $terminal[0].CommandLine='powershell -NonInteractive -File start-wd-agent.ps1' }}
+  'fake_terminal' {{ $terminal[1].ExecutablePath='C:\Temp\WindowsTerminal.exe' }}
+}}
+$accepted=$false; $rejectionReason=''
+try {{ Assert-WdOperatorInvocationLineage -CurrentPid 100 -ProcessSnapshot $selected; $accepted=$true }}
+catch {{ $rejectionReason=$_.Exception.Message }}
+[pscustomobject]@{{accepted=$accepted;error=$rejectionReason}} | ConvertTo-Json -Compress
+""", executable=ps, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    observed = json.loads(result.stdout)
+    if expected_error is None:
+        assert observed == {"accepted": True, "error": ""}
+    else:
+        assert observed["accepted"] is False
+        assert expected_error in observed["error"]
+
+
+def test_native_claude_bootstrap_preserves_pending_absolute_wake_deadline() -> None:
+    launcher = (REBOOT / "start-wd-agent.ps1").read_text(encoding="utf-8")
+    policy = (REBOOT / "WD_SWARM_PARALLEL_POLICY_V1.md").read_text(encoding="utf-8")
+    for text in (launcher, policy):
+        assert "session-only" in text
+        assert "after every restart" in text.lower()
+        assert "absolute" in text
+        assert "CronList" in text
+        assert "pending" in text
+        assert "no-op" in text
+        assert "confirmed" in text
+        assert "must still call ScheduleWakeup every turn" not in text
+        assert "durable five-minute" not in text
+        assert "seven-day" not in text
+        assert "idle" in text and "Monitor" in text
+        assert "Empty-queue" in text or "empty inbox must not consume a model turn" in text
+
+
+def test_interactive_launchers_support_explicit_and_native_model_policy() -> None:
     agent_launcher = (REBOOT / "start-wd-agent.ps1").read_text(encoding="utf-8")
     bundle_text = "\n".join(
         path.read_text(encoding="utf-8")
@@ -669,15 +1641,15 @@ def test_interactive_launchers_pin_agent_specific_models_and_effort() -> None:
     assert "'--image', $targetImagePath" in agent_launcher
     assert "FIRST use the Read tool once on the exact PNG" in agent_launcher
     assert "before any bridge read or work" in agent_launcher
-    assert "model_selection = 'explicit'" in agent_launcher
+    assert "model_selection = $(if ($model -ceq 'native')" in agent_launcher
     assert "legacy model labels" in agent_launcher
     assert "target_state_manifested" in agent_launcher
     assert "-Status target_state_manifested" in agent_launcher
-    assert "@('low', 'medium', 'high', 'xhigh', 'max', 'ultra')" in agent_launcher
-    assert "@('low', 'medium', 'high', 'xhigh', 'max')" in agent_launcher
-    assert "gpt-5.6-sol'; effort = 'ultra'" in agent_launcher
-    assert "sonnet'; effort = 'max'" in agent_launcher
-    assert "fable'; effort = 'max'" in agent_launcher
+    assert "@('native', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')" in agent_launcher
+    assert "@('native', 'low', 'medium', 'high', 'xhigh', 'max')" in agent_launcher
+    assert "gpt-6-astra'; effort = 'xhigh'" not in agent_launcher
+    assert "sonnet'; effort = 'max'" not in agent_launcher
+    assert "fable'; effort = 'max'" not in agent_launcher
 
 
 def test_each_lane_manifests_hash_bound_target_before_model_launch() -> None:
@@ -691,14 +1663,28 @@ def test_each_lane_manifests_hash_bound_target_before_model_launch() -> None:
     target = (REBOOT / "WD_SWARM_TARGET_STATE_V1.md").read_text(encoding="utf-8")
     target_image = REBOOT / "WaggleDanceSwarmAi.png"
 
+    for required_helper in (
+        "Drain-AcceptedBridgeQueue.ps1",
+        "Restore-BridgeSpool.ps1",
+    ):
+        assert required_helper in agent_launcher
+        assert required_helper in tools_launcher
     assert agent_launcher.count("-Status target_state_manifested `") == 1
     assert tools_launcher.count("-Status target_state_manifested `") == 1
+    assert "target-state manifest event was not canonically durable" in agent_launcher
+    assert "target-state manifest event was not canonically durable" in tools_launcher
     assert agent_launcher.count("-Status append_canary `") == 1
     assert tools_launcher.count("-Status append_canary `") == 1
+    assert "Properties['_bridge_delivery']" in agent_launcher
+    assert "Properties['_bridge_delivery']" in tools_launcher
+    assert "delivery_status -cne 'canonical'" in agent_launcher
+    assert "delivery_status -cne 'canonical'" in tools_launcher
+    assert "canonical_durable -ne $true" in agent_launcher
+    assert "canonical_durable -ne $true" in tools_launcher
     assert agent_launcher.index("-Status target_state_manifested `") < (
-        agent_launcher.index("model_selection = 'explicit'")
+        agent_launcher.index("model_selection = $(if ($model -ceq 'native')")
     )
-    assert agent_launcher.index("model_selection = 'explicit'") < (
+    assert agent_launcher.index("model_selection = $(if ($model -ceq 'native')") < (
         agent_launcher.index("& $cliPath @launchArguments")
     )
     assert "cli_executable_sha256 = $cliExecutableHash" in agent_launcher
@@ -706,7 +1692,7 @@ def test_each_lane_manifests_hash_bound_target_before_model_launch() -> None:
         tools_launcher.index("$initialOutput = @(& $consumerScript")
     )
     assert agent_launcher.index("-Status append_canary `") < (
-        agent_launcher.index("model_selection = 'explicit'")
+        agent_launcher.index("model_selection = $(if ($model -ceq 'native')")
     )
     assert tools_launcher.index("-Status append_canary `") < (
         tools_launcher.index("$initialOutput = @(& $consumerScript")
@@ -763,7 +1749,11 @@ def test_reboot_path_cannot_create_git_worktrees_or_rearm_merge_driver() -> None
     assert "Test-NamedCommandLineLeafArgument `" in supervisor
     assert "-Value $ScriptName" not in supervisor
     assert "-Name 'Agent' `" in supervisor
-    assert "'-RuntimeRoot', $runtimeRoot" in supervisor
+    watcher_launch = supervisor.split("function Start-WdSupervisorWatcherProcess {", 1)[1]
+    watcher_launch = watcher_launch.split("\nfunction ", 1)[0]
+    assert "'-Agent', $Agent, '-RuntimeRoot', $RuntimeRoot" in watcher_launch
+    assert "ArgumentList = $arguments" in watcher_launch
+    assert watcher_launch.count("Start-OutOfTaskJobPowerShell @launch") == 1
     assert "CommandLineToArgvW" in supervisor
     assert "Get-WdPowerShellFileInvocation" in supervisor
     assert "Test-WdCanonicalWatcherProcess `" in supervisor
@@ -791,12 +1781,13 @@ def test_reboot_path_cannot_create_git_worktrees_or_rearm_merge_driver() -> None
     )
     watcher_lock = supervisor[watcher_lock_start:watcher_lock_end]
     assert watcher_lock.index("$watcherProcesses = @(") < watcher_lock.index(
-        "foreach ($agent in $watcherAgents)"
+        "foreach ($agent in $watcherPlanAgents)"
     )
     assert "$watcherProcesses `" in watcher_lock
-    assert watcher_lock.index("foreach ($agent in $watcherAgents)") < (
-        watcher_lock.index("Start-OutOfTaskJobPowerShell `")
+    assert watcher_lock.index("foreach ($agent in $watcherPlanAgents)") < (
+        watcher_lock.index("Start-WdSupervisorWatcherProcess -HostPath")
     )
+    assert "-Agent $plan.agent -RuntimeRoot $runtimeRoot" in watcher_lock
     assert "watcher reconciliation mutex is owned by another supervisor" in (
         watcher_lock
     )
@@ -919,7 +1910,7 @@ def test_reboot_path_cannot_create_git_worktrees_or_rearm_merge_driver() -> None
     assert "EnvironmentVariables = [string[]]$environment.ToArray()" in (
         supervisor
     )
-    assert supervisor.count("Start-OutOfTaskJobPowerShell `") == 3
+    assert supervisor[tools_lock:].count("Start-OutOfTaskJobPowerShell `") == 2
     assert "Tools consumer preflight did not resolve stable Windows PowerShell" in (
         supervisor
     )
@@ -1782,14 +2773,14 @@ foreach ($name in @(
   . ([scriptblock]::Create($functionAst.Extent.Text))
 }}
 $agents = @(
-  'codex-lead-1', 'codex-tools-1', 'claude-rco-1',
+  'codex-tools-1', 'claude-rco-1',
   'claude-rco-2', 'fable-5'
 )
 $exactSet = $true
 try {{ Assert-WdExactWatcherAgentSet $agents }}
 catch {{ $exactSet = $false }}
 $duplicateRejected = $false
-try {{ Assert-WdExactWatcherAgentSet @($agents[0], $agents[0], $agents[2..4]) }}
+try {{ Assert-WdExactWatcherAgentSet @($agents[0], $agents[0], $agents[2..3]) }}
 catch {{ $duplicateRejected = $true }}
 $disabledToolsEscapeRejected = $false
 try {{
@@ -4068,7 +5059,10 @@ catch {{
 )
 def test_lane_generation_attestation_rejects_reparse_bundle_before_read(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The child uses Windows PowerShell even when pytest starts in PowerShell 7.
+    monkeypatch.setenv("PSMODULEPATH", str(Path(WINDOWS_POWERSHELL).parent / "Modules"))
     launcher_path = REBOOT / "start-wd-all.ps1"
     launcher_text = launcher_path.read_text(encoding="utf-8")
     attestation_text = launcher_text.split(
@@ -4092,6 +5086,8 @@ foreach ($name in @(
     'Assert-WdFleetPathWithoutReparse',
     'Test-NamedCommandLineArgument',
     'Get-NamedCommandLineArgumentValue',
+    'Resolve-NormalizedPath',
+    'Resolve-WdLiveLaneManifest',
     'Test-LaneGenerationAttestation'
   )) {{
   $functionAst = $ast.Find(
@@ -4107,29 +5103,41 @@ foreach ($name in @(
 }}
 
 $root = [IO.Path]::GetFullPath('{temp}')
-$store = Join-Path $root 'wd-reboot-bundles'
-$handshakeRoot = Join-Path $root 'handshakes'
+$store = Join-Path $root 'Fleet Bundles'
+$handshakeRoot = Join-Path $root 'Fleet Handshakes'
+$machineLauncher = Join-Path $root 'Fleet Machine\\start-wd-agent.ps1'
 [void](New-Item -ItemType Directory -Path $store)
 [void](New-Item -ItemType Directory -Path $handshakeRoot)
-$script:Store = $store
-$script:HandshakeRoot = $handshakeRoot
-$script:ReadCalls = 0
-
-function Resolve-NormalizedPath {{
-  param([Parameter(Mandatory)] [string] $Path)
-  if ($Path -ceq 'C:\\Python\\wd-reboot-bundles') {{ return $script:Store }}
-  if ($Path -ceq 'C:\\Python\\start-wd-agent.ps1') {{
-    return (Join-Path $root 'machine-start-wd-agent.ps1')
-  }}
-  if ($Path -ceq 'C:\\Python\\wd-reboot-runtime\\handshakes') {{
-    return $script:HandshakeRoot
-  }}
-  return [IO.Path]::GetFullPath($Path).TrimEnd('\\')
+$lanePaths = @{{
+  BundleStore = $store
+  MachineLauncher = $machineLauncher
+  HandshakeRoot = $handshakeRoot
 }}
+$lane = [pscustomobject]@{{
+  agent = 'codex-lead-1'
+  agent_uuid = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
+  role = 'lead-impl'
+  branch = 'fixture'
+  head = 'd' * 40
+  worktree = $root
+}}
+$script:ReadCalls = 0
+$script:ReadFixtureAuthority = $false
+$script:ProbedHandshake = ''
+
 function Read-Utf8FleetSnapshot {{
   param([Parameter(Mandatory)] [string] $Path)
   $script:ReadCalls++
-  throw "authority read boundary reached: $Path"
+  if (-not $script:ReadFixtureAuthority) {{ throw "authority read boundary reached: $Path" }}
+  [pscustomobject]@{{
+    Hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    Text = [IO.File]::ReadAllText($Path)
+  }}
+}}
+function Read-NonEmptyFile {{
+  param([string] $Path, [string] $Label)
+  $script:ProbedHandshake = $Path
+  throw 'fixture reached the handshake read'
 }}
 function New-PlainBundle {{
   param([Parameter(Mandatory)] [string] $Generation)
@@ -4149,14 +5157,17 @@ function New-PlainBundle {{
   return $bundle
 }}
 function New-LaneProcess {{
-  param([Parameter(Mandatory)] [string] $Bundle)
-  $commandLine = (
-    'powershell.exe -NoProfile -File "' +
-    (Join-Path $Bundle 'start-wd-agent.ps1') +
-    '" -ManifestPath "' +
-    (Join-Path $Bundle 'wd-fleet.json') +
-    '" -Agent codex-lead-1'
-  )
+  param([Parameter(Mandatory)] [string] $Bundle, [switch] $Stable, [string] $HandshakeDirectory)
+  $scriptPath = Join-Path $Bundle 'start-wd-agent.ps1'
+  $manifestArgument = '-ManifestPath "' + (Join-Path $Bundle 'wd-fleet.json') + '"'
+  if ($Stable) {{
+    $scriptPath = $machineLauncher
+    $manifestArgument = '-ExpectedManifestHash ' +
+      (Get-FileHash -LiteralPath (Join-Path $Bundle 'deployment-manifest.json') -Algorithm SHA256).Hash
+  }}
+  $commandLine = 'powershell.exe -NoProfile -File "' + $scriptPath + '" ' +
+    $manifestArgument + ' -Agent codex-lead-1 -RunId portable-probe'
+  if ($HandshakeDirectory) {{ $commandLine += ' -HandshakeDirectory "' + $HandshakeDirectory + '"' }}
   return [pscustomobject]@{{
     Name = 'powershell.exe'
     CommandLine = $commandLine
@@ -4164,18 +5175,44 @@ function New-LaneProcess {{
   }}
 }}
 function Invoke-AttestationCase {{
-  param([Parameter(Mandatory)] [string] $Bundle)
+  param([Parameter(Mandatory)] [string] $Bundle, [switch] $Stable, [string] $HandshakeDirectory)
   $before = $script:ReadCalls
-  $accepted = Test-LaneGenerationAttestation `
-    -Lane ([pscustomobject]@{{ agent = 'codex-lead-1' }}) `
-    -Process (New-LaneProcess -Bundle $Bundle)
+  $script:ProbedHandshake = ''
+  $process = New-LaneProcess -Bundle $Bundle -Stable:$Stable -HandshakeDirectory $HandshakeDirectory
+  $accepted = Test-LaneGenerationAttestation -Lane $lane -Process $process @lanePaths
   return [pscustomobject]@{{
     accepted = [bool]$accepted
     reads = $script:ReadCalls - $before
+    probed = $script:ProbedHandshake
   }}
 }}
 
 $plain = New-PlainBundle -Generation ('b' * 40 -join '')
+$plainResult = Invoke-AttestationCase -Bundle $plain
+$stableResult = Invoke-AttestationCase -Bundle $plain -Stable
+$fleetPath = Join-Path $plain 'wd-fleet.json'
+$launcherPath = Join-Path $plain 'start-wd-agent.ps1'
+$fleet = @{{ lanes = @($lane); handshake_root = $handshakeRoot }}
+[IO.File]::WriteAllText($fleetPath, ($fleet | ConvertTo-Json -Depth 5 -Compress))
+$deployment = @{{
+  schema_version = 1
+  source_commit = [IO.Path]::GetFileName($plain)
+  files = @{{
+    'wd-fleet.json' = (Get-FileHash -LiteralPath $fleetPath -Algorithm SHA256).Hash
+    'start-wd-agent.ps1' = (Get-FileHash -LiteralPath $launcherPath -Algorithm SHA256).Hash
+  }}
+}}
+[IO.File]::WriteAllText(
+  (Join-Path $plain 'deployment-manifest.json'),
+  ($deployment | ConvertTo-Json -Depth 5 -Compress)
+)
+$script:ReadFixtureAuthority = $true
+$expectedHandshake = Join-Path (Join-Path $handshakeRoot 'portable-probe') 'codex-lead-1.json'
+$defaultHandshake = Invoke-AttestationCase -Bundle $plain
+$explicitHandshake = Invoke-AttestationCase -Bundle $plain -HandshakeDirectory (Split-Path -Parent $expectedHandshake)
+$foreignHandshake = Invoke-AttestationCase -Bundle $plain -HandshakeDirectory (Join-Path $root 'foreign\\portable-probe')
+$script:ReadFixtureAuthority = $false
+
 $outside = Join-Path $root 'outside-root-junction'
 [void](New-Item -ItemType Directory -Path $outside)
 foreach ($name in @(
@@ -4209,11 +5246,15 @@ for ($i = 0; $i -lt $leafNames.Count; $i++) {{
   $leafCases[$leafNames[$i]] = Invoke-AttestationCase -Bundle $bundle
 }}
 
-$plainResult = Invoke-AttestationCase -Bundle $plain
 $rootResult = Invoke-AttestationCase -Bundle $rootJunction
 [pscustomobject]@{{
   plain_accepted = [bool]$plainResult.accepted
   plain_reads = [int]$plainResult.reads
+  stable_accepted = [bool]$stableResult.accepted
+  stable_reads = [int]$stableResult.reads
+  default_handshake_bound = $defaultHandshake.probed -ceq $expectedHandshake
+  explicit_handshake_bound = $explicitHandshake.probed -ceq $expectedHandshake
+  foreign_handshake_reads = [bool]$foreignHandshake.probed
   root_accepted = [bool]$rootResult.accepted
   root_reads = [int]$rootResult.reads
   deployment_reads = [int]$leafCases['deployment-manifest.json'].reads
@@ -4221,11 +5262,18 @@ $rootResult = Invoke-AttestationCase -Bundle $rootJunction
   launcher_reads = [int]$leafCases['start-wd-agent.ps1'].reads
 }} | ConvertTo-Json -Compress
 """,
+        check=False,
         executable=WINDOWS_POWERSHELL,
     )
+    assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {
         "plain_accepted": False,
         "plain_reads": 1,
+        "stable_accepted": False,
+        "stable_reads": 1,
+        "default_handshake_bound": True,
+        "explicit_handshake_bound": True,
+        "foreign_handshake_reads": False,
         "root_accepted": False,
         "root_reads": 0,
         "deployment_reads": 0,
@@ -4239,8 +5287,9 @@ $rootResult = Invoke-AttestationCase -Bundle $rootJunction
     os.name != "nt",
     reason="Tools generation probe requires Windows path semantics",
 )
+@pytest.mark.parametrize("conversation", [False, True], ids=["legacy", "conversation"])
 def test_tools_process_generation_distinguishes_current_stale_and_legacy(
-    tmp_path: Path,
+    tmp_path: Path, conversation: bool,
 ) -> None:
     launcher_path = REBOOT / "start-wd-all.ps1"
     launcher = str(launcher_path).replace("'", "''")
@@ -4292,6 +5341,7 @@ $config = [pscustomobject]@{{
   model = 'gpt-5.6-terra'
   reasoning_effort = 'high'
   python_executable = '{python_executable}'
+  conversation_surface = '{"local_window" if conversation else "none"}'
 }}
 $bundleGeneration = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 $targetState = [pscustomobject]@{{
@@ -4343,6 +5393,25 @@ $ready = [ordered]@{{
   append_canary_latency_ms = 100
   ready_at_utc = [DateTimeOffset]::UtcNow.ToString('o')
 }}
+if ($config.conversation_surface -ceq 'local_window') {{
+  $ready.schema='wd.tools-consumer-ready.v2'
+  $ready.status='transport_ready'
+  $ready.conversation_surface='local_window'
+  $ready.readiness_scope='ui_transport_only'
+  $ready.transport_ready=$true
+  $ready.native_checkpoint_verified=$false
+  $ready.task_completion_verified=$false
+  $ready.thread_id='fixture-owned-thread'
+  $ready.native_pid=201
+  $ready.native_parent_pid=101
+  $ready.native_process_start_utc=$processStarted.AddMilliseconds(200).ToString('o')
+  $ready.transport_ready_at_utc=$ready.ready_at_utc
+}}
+function Get-CimInstance {{
+  param($ClassName,$Filter,$ErrorAction)
+  if ($ClassName -cne 'Win32_Process' -or $Filter -cne 'ProcessId=201') {{ throw 'unexpected native process query' }}
+  return [pscustomobject]@{{ProcessId=201;ParentProcessId=$ready.native_parent_pid;Name='codex.exe';CreationDate=$processStarted.AddMilliseconds(200);ExecutablePath=$codexExecutable}}
+}}
 $ready | ConvertTo-Json | Set-Content -LiteralPath '{readiness_path}' -Encoding UTF8
 $stale = [pscustomobject]@{{
   ProcessId = 102
@@ -4384,6 +5453,7 @@ $bundleCurrent = [pscustomobject]@{{
   )
 }}
 $ready.pid = 105
+if ($config.conversation_surface -ceq 'local_window') {{ $ready.native_parent_pid=105 }}
 $ready | ConvertTo-Json | Set-Content -LiteralPath '{readiness_path}' -Encoding UTF8
 $bundleState = Get-ToolsProcessState `
   -ToolsConfig $config `
@@ -4391,6 +5461,7 @@ $bundleState = Get-ToolsProcessState `
   -Processes @($bundleCurrent) `
   -BundleLauncherScript $bundleLauncher
 $ready.pid = 101
+if ($config.conversation_surface -ceq 'local_window') {{ $ready.native_parent_pid=101 }}
 $ready.target_state_manifested = 'false'
 $ready | ConvertTo-Json | Set-Content -LiteralPath '{readiness_path}' -Encoding UTF8
 $stringTargetRejected = -not (Test-ToolsProcessReadiness $current $config $bundleGeneration)
@@ -4402,6 +5473,23 @@ $ready.append_canary = $true
 $ready.append_canary_latency_ms = '100'
 $ready | ConvertTo-Json | Set-Content -LiteralPath '{readiness_path}' -Encoding UTF8
 $stringLatencyRejected = -not (Test-ToolsProcessReadiness $current $config $bundleGeneration)
+$ready.append_canary_latency_ms=100
+$v2InvalidRejected=$true
+if ($config.conversation_surface -ceq 'local_window') {{
+  foreach ($mutation in @('schema','native_process_start_utc','native_checkpoint_verified','transport_ready','task_completion_verified')) {{
+    $saved=$ready[$mutation]
+    switch ($mutation) {{
+      schema {{ $ready.schema='wd.tools-consumer-ready.v1' }}
+      native_process_start_utc {{ $ready.native_process_start_utc=$processStarted.AddMinutes(-10).ToString('o') }}
+      native_checkpoint_verified {{ $ready.native_checkpoint_verified='false' }}
+      transport_ready {{ $ready.transport_ready='true' }}
+      task_completion_verified {{ $ready.task_completion_verified=$true }}
+    }}
+    $ready | ConvertTo-Json | Set-Content -LiteralPath '{readiness_path}' -Encoding UTF8
+    if (Test-ToolsProcessReadiness $current $config $bundleGeneration) {{ $v2InvalidRejected=$false }}
+    $ready[$mutation]=$saved
+  }}
+}}
 [pscustomobject]@{{
   current = @($state.current).Count
   current_pid = [int](@($state.current)[0].ProcessId)
@@ -4415,6 +5503,7 @@ $stringLatencyRejected = -not (Test-ToolsProcessReadiness $current $config $bund
   string_target_rejected = $stringTargetRejected
   string_canary_rejected = $stringCanaryRejected
   string_latency_rejected = $stringLatencyRejected
+  v2_invalid_rejected = $v2InvalidRejected
 }} | ConvertTo-Json -Compress
 """
     )
@@ -4431,6 +5520,7 @@ $stringLatencyRejected = -not (Test-ToolsProcessReadiness $current $config $bund
         "string_target_rejected": True,
         "string_canary_rejected": True,
         "string_latency_rejected": True,
+        "v2_invalid_rejected": True,
     }
 
 
@@ -4774,6 +5864,9 @@ def test_supervisor_snapshot_is_structured_and_version_independent() -> None:
     assert snapshot["watchers"]["dependency_relatives"] == [
         r"tools-bootstrap\.agent-bridge\bin\BridgeIncrementalReader.ps1",
         r"tools-bootstrap\.agent-bridge\bin\BridgeLogReader.ps1",
+        r"tools-bootstrap\.agent-bridge\bin\BridgeTelemetry.ps1",
+        r"tools-bootstrap\.agent-bridge\bin\BridgeEventClassifier.ps1",
+        r"tools-bootstrap\.agent-bridge\bin\BridgeRequestContract.ps1",
     ]
     assert tools["agent"] == "codex-tools-1"
     assert tools["agent_uuid"] == "7a8af68d-20bc-4598-9953-23c5dd98b102"
@@ -4797,8 +5890,8 @@ def test_supervisor_snapshot_is_structured_and_version_independent() -> None:
     assert tools["approval_policy"] == "never"
     assert "executable" not in tools
     assert tools["resume_policy"] == "current_worktree"
-    assert tools["model"] == "gpt-5.6-terra"
-    assert tools["reasoning_effort"] == "high"
+    assert tools["model"] == "native"
+    assert tools["reasoning_effort"] == "native"
     assert snapshot["target_state"]["id"] == "wd-swarm-target-state-v1"
     serialized = json.dumps(snapshot)
     assert "WindowsApps" not in serialized
@@ -5738,6 +6831,8 @@ def test_real_launcher_updates_each_cli_once_and_dry_run_returns_first() -> None
         REBOOT / "start-wd-tools-consumer.ps1"
     ).read_text(encoding="utf-8")
     assert launcher.count("-Arguments @('update')") == 2
+    assert launcher.count("$grokUpdateRecord = Invoke-WdGrokCliUpdate") == 1
+    assert "grok update (once)" in launcher
     assert "[switch] $Apply" in launcher
     assert "function Enter-WdFleetRebootMutex" in launcher
     assert "catch [Threading.AbandonedMutexException]" in launcher
@@ -5834,7 +6929,7 @@ def test_real_launcher_updates_each_cli_once_and_dry_run_returns_first() -> None
     assert "$progressMessage = ((" in launcher
     assert "Write-Host $progressMessage" in launcher
     assert "ask WD-Supervisor to replace stale generation" in launcher
-    assert "Bootstrapping five bridge watchers" in launcher
+    assert "Bootstrapping four bridge watchers" in launcher
     assert "supervisor reconciliation conflict" in supervisor
     containment_body = supervisor[
         supervisor.index("function Invoke-TaskContainment") : supervisor.index(
@@ -6034,7 +7129,19 @@ def test_deployer_requires_clean_pushed_commit_before_machine_writes() -> None:
         "'tools-bootstrap/.agent-bridge/bin/BridgeLogReader.ps1'"
         in text
     )
+    assert (
+        "'tools-bootstrap/.agent-bridge/bin/Drain-AcceptedBridgeQueue.ps1'"
+        in text
+    )
+    assert (
+        "'tools-bootstrap/.agent-bridge/bin/Restore-BridgeSpool.ps1'"
+        in text
+    )
     assert "'tools-bootstrap/configs/bridge_identity_registry.json'" in text
+    assert "'tools/wd_wake_guard.ps1'" in text
+    assert "'tools-bootstrap/tools/wd_wake_guard.ps1'" in text
+    assert "'tools/wd_wake_waiter_lease.ps1'" in text
+    assert "'tools-bootstrap/tools/wd_wake_waiter_lease.ps1'" in text
     assert "'archive'," in text
     assert "'--format=zip'," in text
     assert "$materializedRebootRoot" in text
@@ -6053,9 +7160,13 @@ def test_deployer_requires_clean_pushed_commit_before_machine_writes() -> None:
     assert text.index("if ($Auto -and -not (Test-WdWrapperAdministrator))") < text.index(
         "Write-Host 'Running byte-inert fleet preflight"
     )
-    assert text.index("$dryRunParameters['DryRun'] = $true") < text.index(
-        "$applyParameters['Apply'] = $true"
+    # Since 7779e9a2 (Supervisor OFF) the non-elevated wrapper writes ONE elevated script that
+    # runs the byte-inert DryRun before the Apply, and an elevated -Auto refuses instead of
+    # restoring (it has no Limited context for the bridge workers).
+    assert text.index('("  {0} -DryRun" -f $restoreCommand)') < text.index(
+        '("  {0} -Apply" -f $restoreCommand)'
     )
+    assert "Supervisor OFF: an elevated -Auto cannot start the four supervised watchers and Tools." in text
     assert "'Set-WdTaskConsoleContainment.ps1'," in text
     assert "Name = 'Set-WdTaskConsoleContainment.ps1'" in text
     assert "unexpected recursive file set" in text
@@ -6107,7 +7218,7 @@ def test_interactive_lane_uses_anchored_bundle_bootstrap() -> None:
     assert "Assert-LaneBootstrapIntegrity" in launcher
     assert "source lane launcher supports -DryRun only" in launcher
     assert "Join-Path $worktree '.agent-bridge\\bin" not in launcher
-    assert "SkipWakeWatcher = $true" in launcher
+    assert "SkipWakeWatcher = (-not $nativeLead)" in launcher
     assert "function Assert-LanePathWithoutReparse" in launcher
     assert launcher.index("-Path $ManifestPath -TrustedRoot") < launcher.index(
         "$manifestSnapshot = Read-Utf8LaneSnapshot"
@@ -6238,9 +7349,86 @@ def test_deployed_wrappers_preserve_named_parameters() -> None:
     )
     assert "Set-WdFleetWindowsPowerShellModulePath" in start_all
     assert start_all.count("'--inheritEnvironment'") == 2
-    assert (
-        r"C:\Python\start-wd-all.ps1 -Auto'" in text
+
+
+@pytest.mark.skipif(
+    WINDOWS_POWERSHELL is None,
+    reason="Windows PowerShell is unavailable",
+)
+@pytest.mark.parametrize(
+    "machine_root",
+    [r"C:\Python", "C:\\Fleet Root\\Ty\u00f6's $layout"],
+    ids=["legacy", "portable"],
+)
+def test_machine_root_is_used_for_cli_version_receipt_and_restore_command(
+    machine_root: str,
+) -> None:
+    root = machine_root.replace("'", "''")
+    launcher = str(REBOOT / "start-wd-all.ps1").replace("'", "''")
+    deployer = str(REBOOT / "Deploy-WdRebootBundle.ps1").replace("'", "''")
+    result = _run_powershell(
+        f"""
+$ErrorActionPreference = 'Stop'
+$machineRoot = '{root}'
+$machineFull = $machineRoot
+
+function Read-FixtureAst([string] $File) {{
+  $tokens = $null
+  $errors = $null
+  $ast = [Management.Automation.Language.Parser]::ParseFile($File, [ref]$tokens, [ref]$errors)
+  if ($errors.Count) {{ throw "Failed to parse $File" }}
+  return $ast
+}}
+$launcher = Read-FixtureAst '{launcher}'
+$versionPaths = @($launcher.FindAll({{
+  param($node)
+  $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+    $node.Left.Extent.Text -cin @('$cliVersionPath', '$cliVersionTemporary')
+}}, $true))
+if ($versionPaths.Count -ne 2) {{ throw 'Expected one receipt path and one temporary path' }}
+. ([scriptblock]::Create(($versionPaths.Extent.Text -join [Environment]::NewLine)))
+
+$deployer = Read-FixtureAst '{deployer}'
+$restore = @($deployer.FindAll({{
+  param($node)
+  $node -is [Management.Automation.Language.CommandAst] -and
+    $node.GetCommandName() -ceq 'Write-Host' -and
+    $node.Extent.Text.Contains(' -ExecutionPolicy Bypass -File ') -and
+    $node.Extent.Text.Contains(' -Auto')
+}}, $true))
+if ($restore.Count -ne 1) {{ throw 'Expected one printed restore command' }}
+# Capture the printed command. Parse its arguments without invoking it.
+function Write-Host([string] $Object) {{ $Object }}
+$command = & ([scriptblock]::Create($restore[0].Extent.Text))
+$tokens = $null
+$errors = $null
+$parsed = [Management.Automation.Language.Parser]::ParseInput($command, [ref]$tokens, [ref]$errors)
+if ($errors.Count) {{ throw 'Printed restore command is invalid PowerShell' }}
+$arguments = $parsed.EndBlock.Statements[0].PipelineElements[0].CommandElements
+$record = [ordered]@{{
+  receipt = $cliVersionPath
+  temporary_is_sibling = $cliVersionTemporary -ceq "$cliVersionPath.$PID.tmp"
+  command = $arguments[0].Value
+  argument_count = $arguments.Count - 1
+  file_switch = $arguments[4].ParameterName
+  file_path = $arguments[5].Value
+  auto_switch = $arguments[6].ParameterName
+}}
+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($record | ConvertTo-Json -Compress)))
+""",
+        check=False,
+        executable=WINDOWS_POWERSHELL,
     )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(base64.b64decode(result.stdout)) == {
+        "receipt": str(Path(machine_root) / "WD_CLI_VERSIONS_CURRENT.json"),
+        "temporary_is_sibling": True,
+        "command": "powershell",
+        "argument_count": 6,
+        "file_switch": "File",
+        "file_path": str(Path(machine_root) / "start-wd-all.ps1"),
+        "auto_switch": "Auto",
+    }
 
 
 @pytest.mark.skipif(
@@ -6248,7 +7436,9 @@ def test_deployed_wrappers_preserve_named_parameters() -> None:
     reason="Windows PowerShell is unavailable",
 )
 def test_generated_wrappers_forward_switches_and_named_values(tmp_path: Path) -> None:
-    target = tmp_path / "target.ps1"
+    bundle = tmp_path / "Fleet Ty\u00f6"
+    bundle.mkdir()
+    target = bundle / "target.ps1"
     target.write_text(
         """
 [CmdletBinding()]
@@ -6256,6 +7446,8 @@ param(
   [string] $RunId = '',
   [ValidateRange(10, 300)] [int] $HandshakeTimeoutSeconds = 90,
   [switch] $SkipCliUpdate,
+  [switch] $NoBridgeConversation,
+  [switch] $SupervisorOff,
   [switch] $Apply,
   [switch] $DryRun
 )
@@ -6264,6 +7456,8 @@ $global:LASTEXITCODE = 7
   run_id = $RunId
   timeout = $HandshakeTimeoutSeconds
   skip_update = [bool]$SkipCliUpdate
+  no_conversation = [bool]$NoBridgeConversation
+  supervisor_off = [bool]$SupervisorOff
   apply = [bool]$Apply
   dry_run = [bool]$DryRun
   handled_native_status = $LASTEXITCODE
@@ -6272,25 +7466,8 @@ $global:LASTEXITCODE = 7
         + "\n",
         encoding="utf-8",
     )
-    agent_target = tmp_path / "agent-target.ps1"
-    agent_target.write_text(
-        """
-[CmdletBinding()]
-param(
-  [Parameter(Mandatory)] [string] $Agent,
-  [string] $RunId = '',
-  [switch] $DryRun
-)
-[pscustomobject]@{
-  agent = $Agent
-  run_id = $RunId
-  dry_run = [bool]$DryRun
-}
-""".strip()
-        + "\n",
-        encoding="utf-8",
-    )
-    tools_target = tmp_path / "tools-target.ps1"
+    agent_target = bundle / "agent-target.ps1"
+    tools_target = bundle / "tools-target.ps1"
     tools_target.write_text(
         """
 [CmdletBinding()]
@@ -6308,7 +7485,7 @@ param(
         + "\n",
         encoding="utf-8",
     )
-    deployment_manifest = tmp_path / "deployment-manifest.json"
+    deployment_manifest = bundle / "deployment-manifest.json"
     deployment_manifest.write_text('{"schema_version":1}\n', encoding="utf-8")
 
     deploy = str(REBOOT / "Deploy-WdRebootBundle.ps1").replace("'", "''")
@@ -6319,6 +7496,10 @@ param(
     agent_wrapper = str(tmp_path / "agent-wrapper.ps1").replace("'", "''")
     tools_wrapper = str(tmp_path / "tools-wrapper.ps1").replace("'", "''")
     deployment_manifest_quoted = str(deployment_manifest).replace("'", "''")
+    # The 684ceba6 launcher guard: every generated launcher pins this exact final pair and refuses unless the
+    # state pointer next to it matches (all fake targets share tmp_path as their bundle directory).
+    final_commit = "f" * 40
+    pointer_quoted = str(tmp_path / "WD_REBOOT_STATE_CURRENT.json").replace("'", "''")
     result = _run_powershell(
         f"""
 $ErrorActionPreference = 'Stop'
@@ -6346,30 +7527,75 @@ $utf8 = New-Object Text.UTF8Encoding($false)
 $manifestHash = (
   Get-FileHash -LiteralPath '{deployment_manifest_quoted}' -Algorithm SHA256
 ).Hash
+$pointer = [ordered]@{{
+  source_commit = '{final_commit}'
+  final_commit = '{final_commit}'
+  manifest_sha256 = $manifestHash
+  final_manifest_sha256 = $manifestHash
+  active_bundle = (Split-Path -Parent '{target_quoted}')
+}}
+[IO.File]::WriteAllBytes(
+  '{pointer_quoted}',
+  $utf8.GetBytes([string]($pointer | ConvertTo-Json -Compress))
+)
 $fleetText = New-ForwardingWrapper `
   -Target '{target_quoted}' `
   -ExpectedHash (Get-FileHash -LiteralPath '{target_quoted}' -Algorithm SHA256).Hash `
   -ExpectedManifestHash $manifestHash `
-  -WrapperKind fleet
+  -WrapperKind fleet `
+  -ExpectedFinalCommit '{final_commit}' `
+  -ExpectedFinalManifestHash $manifestHash
 [IO.File]::WriteAllBytes(
   '{fleet_wrapper}',
   $utf8.GetBytes([string]$fleetText)
 )
-$agentText = New-ForwardingWrapper `
-  -Target '{agent_target_quoted}' `
-  -ExpectedHash (Get-FileHash -LiteralPath '{agent_target_quoted}' -Algorithm SHA256).Hash `
-  -ExpectedManifestHash $manifestHash `
-  -WrapperKind agent `
-  -FixedAgent fable-5
-[IO.File]::WriteAllBytes(
-  '{agent_wrapper}',
-  $utf8.GetBytes([string]$agentText)
-)
+# Reuse the bundled parameter contract with a body that only reports its inputs.
+$signature = (Get-Command './ops/windows/reboot/start-wd-agent.ps1').ScriptBlock.Ast.ParamBlock
+$probe = @'
+[pscustomobject]@{{
+  agent = $Agent
+  run_id = $RunId
+  dry_run = [bool]$DryRun
+  received = $PSBoundParameters
+}}
+'@
+[IO.File]::WriteAllText('{agent_target_quoted}', "[CmdletBinding()]`n" + $signature.Extent.Text + "`n" + $probe)
+foreach ($fixed in @('', 'fable-5')) {{
+  $agentText = New-ForwardingWrapper `
+    -Target '{agent_target_quoted}' `
+    -ExpectedHash (Get-FileHash -LiteralPath '{agent_target_quoted}' -Algorithm SHA256).Hash `
+    -ExpectedManifestHash $manifestHash `
+    -WrapperKind agent `
+    -FixedAgent $fixed `
+    -ExpectedFinalCommit '{final_commit}' `
+    -ExpectedFinalManifestHash $manifestHash
+  [IO.File]::WriteAllBytes('{agent_wrapper}', $utf8.GetBytes([string]$agentText))
+  $arguments = @{{}}
+  foreach ($parameter in $signature.Parameters) {{
+    $name = $parameter.Name.VariablePath.UserPath
+    if ($name -eq 'Agent') {{
+      if (!$fixed) {{ $arguments[$name] = 'fable-5' }}
+    }} elseif ($parameter.StaticType -eq [switch]) {{
+      $arguments[$name] = $true
+    }} else {{
+      $arguments[$name] = "test value for $name"
+    }}
+  }}
+  $result = & '{agent_wrapper}' @arguments
+  if ($result.agent -cne 'fable-5') {{ throw 'agent identity forwarding failed' }}
+  foreach ($name in $arguments.Keys) {{
+    if (!$result.received.ContainsKey($name) -or $result.received[$name] -ne $arguments[$name]) {{
+      throw "agent wrapper lost parameter $name"
+    }}
+  }}
+}}
 $toolsText = New-ForwardingWrapper `
   -Target '{tools_target_quoted}' `
   -ExpectedHash (Get-FileHash -LiteralPath '{tools_target_quoted}' -Algorithm SHA256).Hash `
   -ExpectedManifestHash $manifestHash `
-  -WrapperKind tools
+  -WrapperKind tools `
+  -ExpectedFinalCommit '{final_commit}' `
+  -ExpectedFinalManifestHash $manifestHash
 [IO.File]::WriteAllBytes(
   '{tools_wrapper}',
   $utf8.GetBytes([string]$toolsText)
@@ -6395,11 +7621,12 @@ foreach ($path in @('{fleet_wrapper}', '{agent_wrapper}', '{tools_wrapper}')) {{
     assert "Start-Transcript -LiteralPath" in fleet_wrapper_text
     assert "Elevated restore failure log" in fleet_wrapper_text
     assert "Set-WdWrapperWindowsPowerShellModulePath" in fleet_wrapper_text
+    assert "WD_REBOOT_STATE_CURRENT.json" in fleet_wrapper_text  # the fail-closed pointer guard is generated
     assert fleet_wrapper_text.index(
         "Set-WdWrapperWindowsPowerShellModulePath"
     ) < fleet_wrapper_text.index("Get-FileHash -LiteralPath $manifestPath")
     poisoned_environment = os.environ.copy()
-    poisoned_environment["PSModulePath"] = str(tmp_path / "missing-modules")
+    poisoned_environment["PSMODULEPATH"] = str(tmp_path / "missing-modules")
     poisoned = subprocess.run(
         [
             WINDOWS_POWERSHELL,
@@ -6419,6 +7646,39 @@ foreach ($path in @('{fleet_wrapper}', '{agent_wrapper}', '{tools_wrapper}')) {{
     )
     assert poisoned.returncode == 0, poisoned.stderr
     assert "fable-5" in poisoned.stdout
+    mixed_environment = {
+        **os.environ,
+        "PSMODULEPATH": os.pathsep.join((
+            str(tmp_path / "PowerShell 7" / "Modules"),
+            str(Path(WINDOWS_POWERSHELL).parent / "Modules"),
+        )),
+    }
+    preflight = subprocess.run(
+        [
+            WINDOWS_POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+            "RemoteSigned", "-File", fleet_wrapper.replace("''", "'"),
+            "-RunId", "mixed-preflight", "-DryRun",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=mixed_environment,
+        timeout=60,
+    )
+    assert preflight.returncode == 0, preflight.stderr
+    assert "mixed-preflight" in preflight.stdout
+    # Verify the supported fixture entry point still checks the same manifest bytes.
+    original_manifest = deployment_manifest.read_bytes()
+    deployment_manifest.write_bytes(original_manifest + b"\n")
+    try:
+        refused = subprocess.run(
+            preflight.args, check=False, capture_output=True, text=True,
+            env=mixed_environment, timeout=60,
+        )
+        assert refused.returncode != 0
+        assert "deployment manifest integrity mismatch" in refused.stderr
+    finally:
+        deployment_manifest.write_bytes(original_manifest)
     result = _run_powershell(
         f"""
 $ErrorActionPreference = 'Stop'
@@ -6430,6 +7690,8 @@ $fleetDry = @(& '{fleet_wrapper}' `
   -RunId reboot-123 `
   -HandshakeTimeoutSeconds 42 `
   -SkipCliUpdate `
+  -NoBridgeConversation `
+  -SupervisorOff `
   -DryRun) | Where-Object {{ $_.PSObject.Properties['run_id'] }} |
     Select-Object -Last 1
 $fleetApply = @(& '{fleet_wrapper}' `
@@ -6448,12 +7710,16 @@ $tools = @(& '{tools_wrapper}' `
   fleet_dry_run_id = [string]$fleetDry.run_id
   fleet_dry_timeout = [int]$fleetDry.timeout
   fleet_dry_skip_update = [bool]$fleetDry.skip_update
+  fleet_dry_no_conversation = [bool]$fleetDry.no_conversation
+  fleet_dry_supervisor_off = [bool]$fleetDry.supervisor_off
   fleet_dry_apply = [bool]$fleetDry.apply
   fleet_dry_dry_run = [bool]$fleetDry.dry_run
   fleet_dry_native_status = [int]$fleetDry.handled_native_status
   fleet_apply_run_id = [string]$fleetApply.run_id
   fleet_apply_timeout = [int]$fleetApply.timeout
   fleet_apply_skip_update = [bool]$fleetApply.skip_update
+  fleet_apply_no_conversation = [bool]$fleetApply.no_conversation
+  fleet_apply_supervisor_off = [bool]$fleetApply.supervisor_off
   fleet_apply_apply = [bool]$fleetApply.apply
   fleet_apply_dry_run = [bool]$fleetApply.dry_run
   fleet_apply_native_status = [int]$fleetApply.handled_native_status
@@ -6473,12 +7739,16 @@ $tools = @(& '{tools_wrapper}' `
         "fleet_dry_run_id": "reboot-123",
         "fleet_dry_timeout": 42,
         "fleet_dry_skip_update": True,
+        "fleet_dry_no_conversation": True,
+        "fleet_dry_supervisor_off": True,
         "fleet_dry_apply": False,
         "fleet_dry_dry_run": True,
         "fleet_dry_native_status": 7,
         "fleet_apply_run_id": "reboot-apply-123",
         "fleet_apply_timeout": 43,
         "fleet_apply_skip_update": False,
+        "fleet_apply_no_conversation": False,
+        "fleet_apply_supervisor_off": False,
         "fleet_apply_apply": True,
         "fleet_apply_dry_run": False,
         "fleet_apply_native_status": 7,
@@ -6554,8 +7824,10 @@ exit 7
         (tmp_path / "WD_GROK_MODEL_CURRENT.json").read_text(encoding="utf-8")
     )
     assert persisted["model"] == "grok-9.9"
-    assert "--model 'grok-9.9'" in persisted["usage"]["single_turn"]
-    assert "--effort high" in persisted["usage"]["single_turn"]
+    assert "Invoke-WdGrok.ps1" in persisted["usage"]["single_turn"]
+    assert "-TaskId" in persisted["usage"]["single_turn"]
+    assert "--always-approve" not in persisted["usage"]["single_turn"]
+    assert "-Status" in persisted["usage"]["interactive"]
 
     repeated = _run_powershell(
         f"& '{resolver}' -GrokCommand '{fake_quoted}' "
@@ -6604,7 +7876,880 @@ def test_grok_contract_uses_provider_default_without_strength_guessing() -> None
 
     assert "Authenticated CLI provider default" in resolver
     assert "no local version-name ranking" in resolver
-    assert "authenticated CLI provider default" in launcher
+    # Check actual resolver wiring, not a removed launcher status sentence.
+    assert "$resolver = Join-Path $PSScriptRoot 'Resolve-WdGrokModel.ps1'" in launcher
+    # The resolver runs through the optional Grok wrapper (#1758 port): dry run in the preflight, real run at apply.
+    assert ("$grokPreflightRecord = Invoke-WdGrokModelResolutionOptional `\n"
+            "  -Resolver $resolver -OutputDirectory ([string]$manifest.grok_output_directory) -DryRun"
+            in launcher.replace("\r\n", "\n"))
+    assert ("$grokModelRecord = Invoke-WdGrokModelResolutionOptional `\n"
+            "    -Resolver $resolver -OutputDirectory ([string]$manifest.grok_output_directory) `"
+            in launcher.replace("\r\n", "\n"))
+    assert "$defaultModel = $defaultMatches[0]" in resolver
+    assert "Model = $defaultModel" in resolver
     assert "does not guess a “strongest” model" in runbook
     assert "strongest current general model" not in launcher
     assert "default/strongest" not in runbook
+
+    # Where PowerShell is available, exercise only the offline parser: a newer
+    # available name must not outrank the provider default. No CLI/provider call.
+    if POWERSHELL is not None:
+        resolver_path = str(REBOOT / "Resolve-WdGrokModel.ps1").replace("'", "''")
+        result = _run_powershell(f"""
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile('{resolver_path}',[ref]$tokens,[ref]$errors)
+if ($errors.Count) {{ throw 'resolver parse failure' }}
+$fn=$ast.Find({{param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'ConvertFrom-GrokModelsOutput'}},$true)
+if ($null -eq $fn) {{ throw 'missing provider-default parser' }}
+. ([scriptblock]::Create($fn.Extent.Text))
+$model=ConvertFrom-GrokModelsOutput -Lines @('Default model: grok-1.0','Available models:','- grok-99.9','* grok-1.0')
+$missing=$false
+try {{ [void](ConvertFrom-GrokModelsOutput -Lines @('Default model: grok-1.0','Available models:','- grok-99.9')) }} catch {{ $missing=$true }}
+@{{model=$model.Model;missing_default_rejected=$missing}} | ConvertTo-Json -Compress
+""")
+        assert json.loads(result.stdout) == {
+            "model": "grok-1.0", "missing_default_rejected": True,
+        }
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell unavailable")
+def test_conversation_window_launch_is_visible_file_invocation(tmp_path):
+    paths = [tmp_path / name for name in ("host space.exe", "viewer space.ps1", "reader space.ps1")]
+    for path in paths:
+        path.write_text("fixture", encoding="utf-8")
+    script = f"""
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile('{REBOOT / 'start-wd-all.ps1'}', [ref]$tokens, [ref]$errors)
+$function = $ast.Find({{ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-WdBridgeConversationWindow' }}, $true)
+if (-not $function) {{ throw 'Missing conversation launcher' }}
+Invoke-Expression $function.Extent.Text
+function Start-Process {{
+ param($FilePath, $ArgumentList, $WindowStyle, [switch]$PassThru)
+ [pscustomobject]@{{ file=$FilePath; arguments=$ArgumentList; style=[string]$WindowStyle; pass=[bool]$PassThru }}
+}}
+Start-WdBridgeConversationWindow -HostExecutable '{paths[0]}' -ViewerPath '{paths[1]}' -ReaderPath '{paths[2]}' -RuntimeRoot '{tmp_path}' | ConvertTo-Json -Compress
+"""
+    result = _run_powershell(script)
+    data = json.loads(result.stdout)
+    assert data["style"] == "Normal"
+    assert data["file"] == str(paths[0])
+    assert '-File "' + str(paths[1]) + '"' in data["arguments"]
+    assert '-ReaderPath "' + str(paths[2]) + '"' in data["arguments"]
+    assert "-Command" not in data["arguments"]
+    assert data["pass"] is True
+
+
+def test_conversation_window_is_opt_out_and_visible_during_restore():
+    launcher = (REBOOT / "start-wd-all.ps1").read_text(encoding="utf-8")
+    deployer = (REBOOT / "Deploy-WdRebootBundle.ps1").read_text(encoding="utf-8")
+    manifest = json.loads((REBOOT / "wd-fleet.json").read_text(encoding="utf-8"))
+    assert "[switch] $NoBridgeConversation" in launcher
+    assert "[switch] $NoBridgeConversation" in deployer
+    assert "$targetParameters['NoBridgeConversation']" in deployer
+    assert "Show-WdBridgeConversation.ps1" in manifest["deployment"]["required_bundle_files"]
+    call = launcher.rindex("Start-WdBridgeConversationWindow")
+    assert call > launcher.index("if ($DryRun) {")
+    assert call < launcher.index("Write-Host 'Applying scheduled-task console containment")
+    assert "if (-not $NoBridgeConversation)" in launcher[call - 250:call]
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell unavailable")
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda p: Path(p).stem)
+def test_conversation_does_not_extend_elevated_restore_wait(tmp_path, ps):
+    deployer = (REBOOT / "Deploy-WdRebootBundle.ps1").read_text(encoding="utf-8")
+    start = deployer.index("$elevated = Start-Process")
+    launch = deployer[start:deployer.index("-ErrorAction Stop", start) + len("-ErrorAction Stop")]
+    wait = deployer[deployer.index("$restoreWatch =", start):deployer.index("$elevated.Refresh()", start) + len("$elevated.Refresh()")]
+    # Start-Process -Wait follows descendants on Windows, including the
+    # indefinite conversation viewer. Only the restore process may be awaited.
+    assert "-Wait `" not in launch
+    assert "$elevated.WaitForExit()" in wait
+    result = _run_powershell(f"""
+$ErrorActionPreference = 'Stop'
+$elevationHost = 'unused-fixture-host'
+$encodedCommand = 'unused-fixture-command'
+$elevationLogPath = '{tmp_path / 'restore.log'}'
+[IO.File]::WriteAllText($elevationLogPath, 'Waiting for a bounded worker reply')
+$global:steps = New-Object 'System.Collections.Generic.List[string]'
+function Start-Process {{
+  param($FilePath, $Verb, $ArgumentList, $WindowStyle, [switch]$PassThru, $ErrorAction)
+  [void]$global:steps.Add('start')
+  $process = [pscustomobject]@{{ ExitCode = $null; Handle = 123; polls = 0 }}
+  $process | Add-Member ScriptMethod WaitForExit {{
+    param([int]$Milliseconds)
+    if($Milliseconds -gt 0) {{
+      [void]$global:steps.Add('poll-parent'); $this.polls++
+      return ($this.polls -gt 1)
+    }}
+    [void]$global:steps.Add('wait-parent'); $this.ExitCode = 7
+  }}
+  $process | Add-Member ScriptMethod Refresh {{
+    [void]$global:steps.Add('refresh')
+  }}
+  return $process
+}}
+. {{ {launch}
+    {wait} }} 6> '{tmp_path / 'progress.txt'}'
+[pscustomobject]@{{ steps = @($global:steps); exit_code = $elevated.ExitCode }} |
+  ConvertTo-Json -Compress
+""", executable=ps)
+    data = json.loads(result.stdout)
+    assert data == {"steps": ["start", "poll-parent", "poll-parent", "wait-parent", "refresh"], "exit_code": 7}
+    progress_bytes = (tmp_path / 'progress.txt').read_bytes()
+    progress = progress_bytes.decode('utf-16' if progress_bytes.startswith(b'\xff\xfe') else 'utf-8-sig')
+    assert 'Administrator restore started' in deployer
+    assert 'Restore still running; elapsed=' in progress
+    assert 'Waiting for a bounded worker reply' in progress
+
+
+def test_rejection_recovery_helper_is_a_required_bundle_file():
+    deployer = (REBOOT / "Deploy-WdRebootBundle.ps1").read_text(encoding="utf-8")
+    required = deployer[deployer.index("foreach ($required in @("):]
+    assert "'Resolve-WdNativeWakeRejection.ps1'," in required[:required.index(")) {")]
+
+
+def test_supervisor_off_is_standing_and_the_fleet_wrapper_ships_the_bridge_bootstrap():
+    launcher = (REBOOT / "start-wd-all.ps1").read_text(encoding="utf-8")
+    deployer = (REBOOT / "Deploy-WdRebootBundle.ps1").read_text(encoding="utf-8")
+    # OFF needs no switch and no record; the switch stays accepted, forwarded and inert.
+    assert "[switch] $SupervisorOff" in launcher
+    assert "Supervisor OFF: restore refused before any fleet read" not in launcher
+    assert launcher.count("$restoreSupervisorOff = ") == 1
+    standing = launcher.index("$restoreSupervisorOff = $true")
+    assert launcher.index("$DryRun = $launcherMode -ceq 'DryRun'") < standing
+    assert standing < launcher.index('throw "fleet manifest is missing: $ManifestPath"')
+    exact = launcher.index("if ($restoreSupervisorOff -and [bool]$supervisorTaskActivation.initially_enabled) {")
+    assert launcher.index("$supervisorTaskActivation = Get-WdSupervisorTaskActivationPlan -Task $supervisorTask") < exact
+    assert exact < launcher.index("if ($DryRun) {\n  Assert-WdBridgeSafetyBaseline")
+    assert "[switch] $SupervisorOff" in deployer
+    assert "if ([bool]$targetParameters['SupervisorOff']) {" in deployer
+    assert "[void]$commandParts.Add('-SupervisorOff')" in deployer
+    assert "[void]$commandParts.Add('-Auto')" not in deployer
+    assert "Supervisor OFF: restore refused before Administrator checks" not in deployer
+    required = deployer[deployer.index("foreach ($required in @("):]
+    assert "'WdBridgeLimitedBootstrap.ps1'," in required[:required.index(")) {")]
+    assert "'WdSupervisedWatcherReservations.ps1'," in required[:required.index(")) {")]
+    # The sibling supervisor launcher declares -BridgeWorkersOnly and forwards every bound parameter; as an
+    # advanced script it turns an older launcher or supervisor without the switch into a binding error.
+    assert ("'supervisor' {\n@'\nparam(\n    [switch] $Apply,\n    [switch] $BridgeWorkersOnly,\n"
+            "    [string] $ConfigPath = '',\n") in deployer
+    assert "[CmdletBinding()]\n$parameterBlock" in deployer
+    assert "'& $target @PSBoundParameters'" in deployer
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell unavailable")
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).name)
+def test_every_wd_supervisor_task_path_in_start_all_sits_behind_the_standing_off(ps: str) -> None:
+    launcher = str(REBOOT / "start-wd-all.ps1").replace("'", "''")
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile('__LAUNCHER__', [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'launcher parse failed' }
+function Test-WdOffGuarded($node) {
+    for ($child = $node; $null -ne $child.Parent; $child = $child.Parent) {
+        $parent = $child.Parent
+        if ($parent -is [Management.Automation.Language.FunctionDefinitionAst]) { return $null }
+        if ($parent -is [Management.Automation.Language.IfStatementAst] -and
+            $parent.Clauses[0].Item1.Extent.Text -ceq '-not $restoreSupervisorOff' -and
+            [object]::ReferenceEquals($parent.Clauses[0].Item2, $child)) {
+            return $true
+        }
+    }
+    return $false
+}
+$markers = @(
+    '& $scheduledTaskRegistration',
+    'Invoke-WdSupervisorTaskBootstrapHeld',
+    '& ([string]$supervisorPlan.verify_script)',
+    'Wait-WdToolsCurrentProcess',
+    'Enable-WdSupervisorTaskAfterRestore',
+    'Set-WdSupervisorTaskHeld',
+    'Test-WdBridgeResponsiveness.ps1',
+    '& $taskConsoleContainment -Apply'
+)
+$commands = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true))
+$report = [ordered]@{}
+foreach ($marker in $markers) {
+    $verdicts = @($commands | Where-Object { $_.Extent.Text.Contains($marker) } |
+        ForEach-Object { Test-WdOffGuarded $_ } | Where-Object { $null -ne $_ })
+    $report[$marker] = [ordered]@{ count = $verdicts.Count; guarded = @($verdicts | Where-Object { $_ }).Count }
+}
+$assignments = @($ast.FindAll({
+    param($node)
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -ieq '$restoreSupervisorOff'
+}, $true))
+$switchUses = @($ast.FindAll({
+    param($node)
+    $node -is [Management.Automation.Language.VariableExpressionAst] -and
+        $node.VariablePath.UserPath -ieq 'SupervisorOff'
+}, $true)).Count
+[pscustomobject]@{
+    markers = $report
+    assignments = @($assignments | ForEach-Object { $_.Extent.Text })
+    switch_uses = $switchUses
+} | ConvertTo-Json -Compress -Depth 5
+"""
+    completed = _run_powershell(script.replace("__LAUNCHER__", launcher), executable=ps, check=False)
+    assert completed.returncode == 0, completed.stderr
+    observed = json.loads(completed.stdout.strip())
+    for marker, verdict in observed["markers"].items():
+        assert verdict["count"] >= 1, marker
+        assert verdict["guarded"] == verdict["count"], marker
+    assert observed["assignments"] == ["$restoreSupervisorOff = $true"]
+    # Declared and forwarded by the fleet wrapper, read nowhere in the launcher.
+    assert observed["switch_uses"] == 1
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell unavailable")
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda p: Path(p).stem)
+@pytest.mark.parametrize("switch", [[], ["-SupervisorOff"]], ids=["standing", "explicit"])
+def test_the_supervisor_off_switch_is_inert_before_the_fleet_manifest(tmp_path, ps, switch):
+    # No early refusal any more: both forms stop at the absent manifest, still before any
+    # fleet read or change.
+    absent = tmp_path / "absent-wd-fleet.json"
+    result = subprocess.run(
+        [ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+         str(REBOOT / "start-wd-all.ps1"), "-ManifestPath", str(absent), *switch, "-DryRun"],
+        cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert "fleet manifest is missing" in output
+    assert "Supervisor OFF: restore refused" not in output
+
+
+FAKE_BRIDGE_HELPER = r"""
+function Invoke-WdBridgeWrapperBootstrap {
+    param($BundleRoot, $FleetManifest, $SupervisorConfig, $SupervisorScript, $HostPath,
+          $WakeWatcherContextPath, $WakeWatcherContextSha256)
+    $global:wdCounters.bootstrap++
+    $global:wdWakeSteps.Add('bootstrap')
+    $global:wdBootstrapArgs = [ordered]@{
+        BundleRoot = $BundleRoot
+        ContextPath = $WakeWatcherContextPath
+        ContextHash = $WakeWatcherContextSha256
+        FleetInput = $FleetManifest.tools_supervisor.fixture
+        SupervisorInput = $SupervisorConfig.driver_containment.fixture
+        SupervisorScript = $SupervisorScript; HostPath = $HostPath
+    }
+    if ($global:wdBootstrapOk) { return [pscustomobject]@{ ok = $true; stage = 'done'; reasons = @() } }
+    return [pscustomobject]@{ ok = $false; stage = 'tools'; reasons = @('no Tools readiness record bound the pinned generation and thread') }
+}
+"""
+
+FAKE_WORKER_LANES = r"""
+function Open-WdWorkerLanes {
+    param($BundleRoot, $ExpectedManifestHash, $HostPath)
+    $global:wdWorkerCalls++
+    $global:wdWorkerArgs = [ordered]@{ BundleRoot = $BundleRoot; Hash = $ExpectedManifestHash; HostPath = $HostPath }
+    if ($global:wdWorkersFail) { throw 'fake worker lane failure' }
+    return @('Worker lane fake-1: window requested.')
+}
+function Open-WdMindOwner {
+    param($BundleRoot, $ExpectedManifestHash, $HostPath)
+    $global:wdMindCalls++
+    $global:wdMindArgs = [ordered]@{ BundleRoot = $BundleRoot; Hash = $ExpectedManifestHash; HostPath = $HostPath }
+    return 'Mind owner: window requested.'
+}
+"""
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell unavailable")
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).name)
+@pytest.mark.parametrize(
+    "case, administrator, mode",
+    [
+        ("elevated_auto", True, "-Auto"),
+        ("limited_auto", False, "-Auto"),
+        ("limited_auto_canonical", False, "-Auto"),
+        ("limited_auto_publisher_busy", False, "-Auto"),
+        ("limited_auto_canonical_stopped", False, "-Auto"),
+        ("limited_auto_stop_before_ack", False, "-Auto"),
+        ("limited_auto_recheck_building", False, "-Auto"),
+        ("limited_auto_coverage_bad_row", False, "-Auto"),
+        ("limited_auto_trusted_exit", False, "-Auto"),
+        ("limited_auto_recheck_failed", False, "-Auto"),
+        ("limited_auto_recheck_exit", False, "-Auto"),
+        ("limited_auto_recheck_missing", False, "-Auto"),
+        ("limited_auto_fallback_stale_generation", False, "-Auto"),
+        ("limited_auto_first_boot", False, "-Auto"),
+        ("limited_auto_bootstrap_refused", False, "-Auto"),
+        ("limited_auto_restore_failed", False, "-Auto"),
+        ("limited_auto_no_context", False, "-Auto"),
+        ("limited_auto_wrong_digest", False, "-Auto"),
+        ("limited_auto_wrong_generation", False, "-Auto"),
+        ("limited_auto_wrong_ready_generation", False, "-Auto"),
+        ("limited_auto_late_exit", False, "-Auto"),
+        ("limited_auto_readiness_lost", False, "-Auto"),
+        ("limited_auto_helper_tampered", False, "-Auto"),
+        ("limited_auto_anchor_tampered", False, "-Auto"),
+        ("limited_auto_fleet_tampered", False, "-Auto"),
+        ("limited_auto_alternate_fleet", False, "-Auto"),
+        ("limited_auto_config_changed_after_child", False, "-Auto"),
+        ("limited_auto_anchor_changed_after_child", False, "-Auto"),
+        ("limited_auto_worker_library_tampered", False, "-Auto"),
+        ("limited_auto_publisher_library_tampered", False, "-Auto"),
+        ("limited_auto_retirement_pending", False, "-Auto"),
+        ("limited_auto_index_pending", False, "-Auto"),
+        ("limited_auto_index_failed", False, "-Auto"),
+        ("limited_auto_publisher_exited", False, "-Auto"),
+        ("limited_auto_worker_lanes_failed", False, "-Auto"),
+        ("apply", True, "-Apply"),
+        ("dry_run", False, "-DryRun"),
+        ("default", True, ""),
+    ],
+)
+def test_generated_fleet_wrapper_starts_bridge_workers_only_from_a_limited_auto(
+    tmp_path: Path, ps: str, case: str, administrator: bool, mode: str
+) -> None:
+    """Exercise generated fleet control flow with fake elevation and a fake bootstrap helper."""
+    bundle = tmp_path / ("Fleet Ty\u00f6") / ("b" * 40)
+    bundle.mkdir(parents=True)
+    helper = bundle / "WdBridgeLimitedBootstrap.ps1"
+    helper.write_text(FAKE_BRIDGE_HELPER, encoding="utf-8")
+    worker_library = bundle / "WdWorkerLanes.ps1"
+    worker_library.write_text(FAKE_WORKER_LANES, encoding="utf-8")
+    native_dirs = [tmp_path / "worktrees" / name for name in ("fixture-new", "fixture-existing")]
+    for path in native_dirs:
+        (path / ".codex-audit").mkdir(parents=True)
+    existing_lock = native_dirs[1] / ".codex-audit/wake-waiter.lock"
+    existing_lock.write_bytes(b"existing-owner")
+    staged_inputs = {
+        "wd-fleet.json": json.dumps({
+            "lanes": [{"agent": path.name, "worktree": str(path)} for path in native_dirs],
+            "tools_supervisor": {"fixture": "pinned-fleet"},
+            "handshake_root": str(tmp_path / "new-handshakes" if case == "limited_auto_first_boot" else tmp_path),
+            "runtime_root": str(tmp_path),
+        }).encode(),
+        "WdWakeRestoreChannel.ps1": (REBOOT / "WdWakeRestoreChannel.ps1").read_bytes() + b"""
+function New-WdWakeRestoreChannel {
+    return @{Name=('wd-wake-restore-' + [guid]::NewGuid().ToString('N')); Pipe=[IO.MemoryStream]::new()}
+}
+function Receive-WdWakeRestoreChildContext {
+    param($Channel, $Child, $TimeoutMilliseconds)
+    $global:wdContextTimeout = $TimeoutMilliseconds
+    if ($global:wdFixtureCase -in 'limited_auto_restore_failed','limited_auto_no_context') {return}
+    $dir = Join-Path $wdHandshakeRoot $targetParameters['RunId']
+    [void][IO.Directory]::CreateDirectory($dir)
+    if ($global:wdFixtureCase -eq 'limited_auto_canonical_stopped') {
+        [IO.File]::WriteAllText((Join-Path $dir 'fixture-stop'), '')
+    }
+    $generation = if ($global:wdFixtureCase -eq 'limited_auto_wrong_generation') {'c'*32} else {'a'*32}
+    $fleetBytes = [Text.Encoding]::UTF8.GetBytes((@{schema='wd.wake-fleet.v1'; fleet_run_id=$targetParameters['RunId']} | ConvertTo-Json -Compress))
+    [IO.File]::WriteAllBytes((Join-Path $dir 'wake-fleet.json'), $fleetBytes)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $fleetHash = [BitConverter]::ToString($hash.ComputeHash($fleetBytes)).Replace('-', '') } finally { $hash.Dispose() }
+    $context = @{schema='wd.supervised-wake.v1'; fleet_directory=$dir; fleet_run_id=$targetParameters['RunId'];
+                 log_generation=$generation; fleet_record_sha256=$fleetHash}
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($context | ConvertTo-Json -Compress))
+    [IO.File]::WriteAllBytes((Join-Path $dir 'wake-supervised-watchers.json'), $bytes)
+    if ($global:wdFixtureCase -eq 'limited_auto_wrong_digest') {return ('B'*64)}
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {return [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')} finally {$sha.Dispose()}
+}
+function Confirm-WdWakeRestoreReady {
+    param($Channel, [switch]$CanonicalWake)
+    if ($CanonicalWake) { $global:wdWakeSteps.Add('confirm-canonical') }
+    else { $global:wdWakeSteps.Add('confirm') }
+}
+""",
+        "WdWakePublisherLifecycle.ps1": b"""
+function Get-WdWakePublisherPin { param($Manifest,$Path) return ('A'*64) }
+function Invoke-WdWakePublisherStopMarker {
+    param($Run)
+    $stop = Join-Path $Run.Directory 'fixture-stop'
+    if ($global:wdFixtureCase -eq 'limited_auto_stop_before_ack') { [IO.File]::WriteAllText($stop, '') }
+    return $stop
+}
+function Read-WdWakePublisherJson {
+    param($Path,$Limit,$ExpectedHash)
+    return Read-WdWrapperPinnedJson -Path $Path -ExpectedHash $ExpectedHash
+}
+function Get-WdWakePublisherGeneration {
+    param($RunDirectory,$RunId)
+    if ($global:wdWakeSteps.Contains('wait-ready') -and $global:wdFixtureCase -eq 'limited_auto_fallback_stale_generation') { return ('b'*32) }
+    return ('a'*32)
+}
+function Wait-WdWakePublisherReady {
+    param($Session, $TimeoutMilliseconds)
+    if ($Session -cne 'private-session') {throw 'incorrect publisher session'}
+    if ($TimeoutMilliseconds) {
+        $global:wdWakeSteps.Add('wait-ready')
+        # A fake publisher publishes at the scheduled instant on this virtual clock.
+        $publication = switch ($global:wdFixtureCase) {
+            limited_auto_first_boot {150000}
+            limited_auto_index_pending {300001}
+            limited_auto_index_failed {98000}
+            default {0}
+        }
+        $global:wdPublicationElapsed = [Math]::Min([int]$publication, [int]$TimeoutMilliseconds)
+        if ($global:wdFixtureCase -in 'limited_auto_coverage_bad_row','limited_auto_fallback_stale_generation') {
+            return @{State='failed'; Detail='coverage_unavailable'; CanonicalEligible=$true}
+        }
+        if ($global:wdFixtureCase -eq 'limited_auto_trusted_exit') {return @{State='exited'; CanonicalEligible=$true}}
+        if ($publication -gt $TimeoutMilliseconds) {
+            return @{State='pending'; Detail='first publication timed out'; CanonicalEligible=$true}
+        }
+    }
+    else {
+        $global:wdWakeSteps.Add('recheck')
+        if ($global:wdFixtureCase -eq 'limited_auto_readiness_lost') {return @{State='exited'}}
+        if ($global:wdFixtureCase -eq 'limited_auto_recheck_building') {return @{State='pending'; CanonicalEligible=$true; Rebuilding=$true}}
+        if ($global:wdFixtureCase -eq 'limited_auto_recheck_missing') {return @{State='pending'; CanonicalEligible=$true; Rebuilding=$false}}
+        if ($global:wdFixtureCase -eq 'limited_auto_recheck_failed') {return @{State='failed'; CanonicalEligible=$true}}
+        if ($global:wdFixtureCase -eq 'limited_auto_recheck_exit') {return @{State='exited'; CanonicalEligible=$true}}
+    }
+    $generation = if ($global:wdFixtureCase -eq 'limited_auto_wrong_ready_generation') {'b'*32} else {'a'*32}
+    return @{State=$global:wdIndexState; Boundary=@{log=@{generation=$generation}}; Detail='fixture'}
+}
+""",
+        "WdWakePublisherRetirement.ps1": r"""
+function Get-WdWakePublisherOwner {
+    param($HandshakeRoot)
+    if ($HandshakeRoot -ne '__ROOT__') {throw 'incorrect handshake root'}
+    $global:wdWakeSteps.Add('observe')
+    return 'observed-owner'
+}
+function Start-WdWakePublisherAfterRetirement {
+    param($HandshakeRoot,$BundleRoot,$ExpectedManifestHash,$FleetDirectory,$LogPath,$ObservedOwner,
+          $RetireTimeoutMilliseconds,$LockTimeoutMilliseconds)
+    $expectedOwner = if (!$global:wdFirstBoot) {'observed-owner'}
+    if ($ObservedOwner -cne $expectedOwner -or $BundleRoot -ne $global:wdBundleRoot -or
+        $ExpectedManifestHash -ne $env:WD_REBOOT_EXPECTED_MANIFEST_HASH -or
+        (Split-Path $FleetDirectory) -ne $HandshakeRoot -or
+        $LogPath -ne (Join-Path '__ROOT__' 'shared/events.jsonl')) {throw 'incorrect publisher arguments'}
+    $global:wdWakeSteps.Add('start')
+    $global:wdFleetDirectory = $FleetDirectory
+    if ($global:wdRetirementPending) {return @{State='retirement_pending'; Detail='no stop proof'}}
+    if ($global:wdFixtureCase -eq 'limited_auto_publisher_busy') {return @{State='busy'}}
+    return @{State='started'; Session='private-session'}
+}
+function Close-WdWakePublisherOwner {
+    param($HandshakeRoot,$Session,$TimeoutMilliseconds,$LockTimeoutMilliseconds)
+    if ($Session -cne 'private-session') {throw 'closed wrong publisher'}
+    $global:wdWakeSteps.Add('close')
+    return @{State='stopped';Recorded=$true}
+}
+""".replace("__ROOT__", str(tmp_path).replace("'", "''")).encode(),
+        "wd_supervisor_loop.json": b'{"driver_containment":{"fixture":"pinned-supervisor"}}',
+    }
+    for name, content in staged_inputs.items():
+        (bundle / name).write_bytes(content)
+    files = {name: hashlib.sha256(content).hexdigest().upper()
+             for name, content in staged_inputs.items()}
+    files[helper.name] = "TAMPERED" if case == "limited_auto_helper_tampered" else "HELPERHASH"
+    files[worker_library.name] = (
+        "TAMPERED" if case == "limited_auto_worker_library_tampered" else "HELPERHASH"
+    )
+    deployment_bytes = json.dumps({"files": files}).encode("utf-8")
+    deployment_path = bundle / "deployment-manifest.json"
+    deployment_path.write_bytes(deployment_bytes)
+    if case == "limited_auto_anchor_tampered":
+        deployment_path.write_bytes(deployment_bytes + b"\n")
+    elif case == "limited_auto_fleet_tampered":
+        (bundle / "wd-fleet.json").write_bytes(staged_inputs["wd-fleet.json"] + b"\n")
+    elif case == "limited_auto_publisher_library_tampered":
+        (bundle / "WdWakePublisherRetirement.ps1").write_bytes(b"throw 'unverified code ran'")
+    alternate = tmp_path / "other-fleet.json"
+    alternate.write_bytes(staged_inputs["wd-fleet.json"])
+    deploy = str(REBOOT / "Deploy-WdRebootBundle.ps1").replace("'", "''")
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile('__DEPLOY__', [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'deployer parse failed' }
+$generator = $ast.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'New-ForwardingWrapper'
+}, $true)
+if ($null -eq $generator) { throw 'generator missing' }
+. ([scriptblock]::Create($generator.Extent.Text))
+$hash = 'a' * 64
+$wrapper = New-ForwardingWrapper -Target 'fake-target.ps1' -ExpectedHash $hash -ExpectedManifestHash $hash `
+    -WrapperKind 'fleet' -ExpectedFinalCommit ('f' * 40) -ExpectedFinalManifestHash $hash
+$wrapperAst = [Management.Automation.Language.Parser]::ParseInput($wrapper, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'generated wrapper parse failed' }
+if ($wrapper.Contains('Supervisor OFF: restore refused')) { throw 'early OFF refusal survived' }
+$start = $wrapper.IndexOf('if ($Auto -and ($Apply -or $DryRun)) {')
+if ($start -lt 0) { throw 'fleet invocation missing' }
+foreach ($integrityCheck in @(
+    'Get-FileHash -LiteralPath $manifestPath',
+    'Get-FileHash -LiteralPath $target',
+    'WD_REBOOT_STATE_CURRENT.json'
+)) {
+    $index = $wrapper.IndexOf($integrityCheck)
+    if ($index -lt 0 -or $index -ge $start) {
+        throw "integrity check lost or moved into the fleet invocation: $integrityCheck"
+    }
+}
+$admin = $wrapperAst.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Test-WdWrapperAdministrator'
+}, $true)
+if ($null -eq $admin -or $admin.Extent.StartOffset -le $start) {
+    throw 'administrator check is not inside the fleet invocation'
+}
+$fakeAdmin = @'
+function Test-WdWrapperAdministrator {
+    $global:wdCounters.admin++
+    return $global:wdFakeAdministrator
+}
+'@
+$body = $wrapper.Substring($start).Replace($admin.Extent.Text, $fakeAdmin)
+if ('__CASE__' -eq 'limited_auto') {
+    $body = $body.Replace('[DateTime]::UtcNow', "([DateTime]'2026-12-04T12:00:00Z').ToUniversalTime()")
+}
+$body = @(
+    '$manifestPath = Join-Path ''__BUNDLE__'' ''deployment-manifest.json'''
+    '$env:WD_REBOOT_EXPECTED_MANIFEST_HASH = ''__DEPLOYMENT_HASH__'''
+    $body
+) -join [Environment]::NewLine
+$isolated = $wrapperAst.ParamBlock.Extent.Text + [Environment]::NewLine + $body
+if ($isolated.Contains('[Security.Principal.WindowsIdentity]::GetCurrent()')) {
+    throw 'real administrator implementation survived instrumentation'
+}
+$wrapperFile = Join-Path '__ROOT__' 'start-wd-all.ps1'
+[IO.File]::WriteAllText($wrapperFile, $isolated, (New-Object Text.UTF8Encoding($true)))
+$global:wdCounters = [ordered]@{ admin = 0; process = 0; target = 0; bootstrap = 0 }
+$global:wdFakeAdministrator = __ADMIN__
+$global:wdChildExit = __CHILD_EXIT__
+$global:wdBootstrapOk = __BOOTSTRAP_OK__
+$global:wdChangeAfterChild = '__CHANGE_AFTER_CHILD__'
+$global:wdBundleRoot = '__BUNDLE__'
+$global:wdBootstrapArgs = $null
+$global:wdWorkerCalls = 0
+$global:wdWorkerArgs = $null
+$global:wdMindCalls = 0
+$global:wdMindArgs = $null
+$global:wdWorkersFail = __WORKERS_FAIL__
+$global:wdWarnings = New-Object 'System.Collections.Generic.List[string]'
+$global:wdChildArguments = @()
+$global:wdTargetModes = New-Object System.Collections.Generic.List[string]
+$global:wdWakeSteps = New-Object System.Collections.Generic.List[string]
+$global:wdFleetDirectory = ''
+$global:wdRetirementPending = '__CASE__' -eq 'limited_auto_retirement_pending'
+$global:wdFixtureCase = '__CASE__'
+$global:wdFirstBoot = '__CASE__' -eq 'limited_auto_first_boot'
+$global:wdIndexState = switch ('__CASE__') {
+    limited_auto_index_failed {'failed'}
+    limited_auto_publisher_exited {'exited'}
+    default {'ready'}
+}
+$manifestPath = Join-Path '__BUNDLE__' 'deployment-manifest.json'
+function Start-Process {
+    [CmdletBinding()]
+    param($FilePath, $Verb, $ArgumentList, $WindowStyle, [switch] $PassThru)
+    $global:wdCounters.process++
+    $global:wdWakeSteps.Add('elevate')
+    $global:wdChildArguments = @($ArgumentList)
+    if ($global:wdChangeAfterChild) {
+        [IO.File]::AppendAllText(
+            (Join-Path $global:wdBundleRoot $global:wdChangeAfterChild),
+            [Environment]::NewLine
+        )
+    }
+    $child = [pscustomobject]@{ Handle = 1; ExitCode = $global:wdChildExit }
+    $child | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+        if ($args.Count) { return $true }
+        $global:wdWakeSteps.Add('restore-exit')
+    }
+    $child | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }
+    $child | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+    return $child
+}
+function Write-Host { }
+function Write-Warning { param($Message) $global:wdWarnings.Add([string]$Message) }
+function Test-Path { [CmdletBinding()] param($LiteralPath, $PathType) return $true }
+function Get-Item {
+    [CmdletBinding()] param($LiteralPath, [switch] $Force)
+    return [pscustomobject]@{ PSIsContainer = $true; Attributes = [IO.FileAttributes]::Directory }
+}
+function New-Item { throw 'FAKE New-Item denied' }
+function Get-FileHash { [CmdletBinding()] param($LiteralPath, $Algorithm) return [pscustomobject]@{ Hash = 'HELPERHASH' } }
+function Get-Content {
+    [CmdletBinding()] param($LiteralPath, [switch] $Raw, $Encoding, $Tail)
+    return @('fake elevated restore log line')
+}
+$target = {
+    param([switch] $SupervisorOff, [switch] $Apply, [switch] $DryRun)
+    $global:wdCounters.target++
+    $global:wdTargetModes.Add(('apply={0};dry_run={1};off={2}' -f [bool]$Apply, [bool]$DryRun, [bool]$SupervisorOff))
+}
+$failure = $null
+try {
+    & $wrapperFile __MODE__ -SupervisorOff __MANIFEST_ARGUMENT__
+} catch {
+    $failure = $_.Exception.Message
+}
+$child = ''
+$at = [array]::IndexOf([object[]]$global:wdChildArguments, '-EncodedCommand')
+if ($at -ge 0) {
+    $child = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([string]$global:wdChildArguments[$at + 1]))
+}
+$json = [pscustomobject]@{
+    error = $failure
+    counters = $global:wdCounters
+    child = $child
+    bootstrap = $global:wdBootstrapArgs
+    workers = $global:wdWorkerCalls
+    worker_args = $global:wdWorkerArgs
+    mind = $global:wdMindCalls
+    mind_args = $global:wdMindArgs
+    warnings = @($global:wdWarnings)
+    targets = @($global:wdTargetModes)
+    wake_steps = @($global:wdWakeSteps)
+    fleet_directory = $global:wdFleetDirectory
+    publication_elapsed = $global:wdPublicationElapsed
+    context_timeout = $global:wdContextTimeout
+} | ConvertTo-Json -Compress -Depth 5
+if ('__CASE__' -eq 'limited_auto') {
+    & $wrapperFile -Auto -SupervisorOff
+    $at = [array]::IndexOf([object[]]$global:wdChildArguments, '-EncodedCommand')
+    $second = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($global:wdChildArguments[$at + 1]))
+    $pattern = "-RunId '([^']+)'"
+    if ([regex]::Match($child, $pattern).Groups[1].Value -ceq [regex]::Match($second, $pattern).Groups[1].Value) {
+        throw 'Two automatic restores in the same second used the same fleet directory'
+    }
+}
+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+"""
+    script = (
+        script.replace("__DEPLOY__", deploy)
+        .replace("__CASE__", case)
+        .replace("__ROOT__", str(tmp_path).replace("'", "''"))
+        .replace("__BUNDLE__", str(bundle).replace("'", "''"))
+        .replace("__ADMIN__", "$true" if administrator else "$false")
+        .replace("__CHILD_EXIT__", "1" if case in {"limited_auto_restore_failed", "limited_auto_late_exit"} else "0")
+        .replace("__BOOTSTRAP_OK__", "$false" if case == "limited_auto_bootstrap_refused" else "$true")
+        .replace("__WORKERS_FAIL__", "$true" if case == "limited_auto_worker_lanes_failed" else "$false")
+        .replace("__DEPLOYMENT_HASH__", hashlib.sha256(deployment_bytes).hexdigest().upper())
+        .replace("__CHANGE_AFTER_CHILD__", {
+            "limited_auto_config_changed_after_child": "wd_supervisor_loop.json",
+            "limited_auto_anchor_changed_after_child": "deployment-manifest.json",
+        }.get(case, ""))
+        .replace("__MANIFEST_ARGUMENT__", "-ManifestPath '" + str(alternate).replace("'", "''") + "'"
+                 if case == "limited_auto_alternate_fleet" else "")
+        .replace("__MODE__", mode + {
+            "limited_auto_worker_lanes_failed": " -RunId 'operator-run.01'",
+            "limited_auto_first_boot": " -HandshakeTimeoutSeconds 10",
+            "limited_auto_canonical": " -CanonicalWake",
+            "limited_auto_canonical_stopped": " -CanonicalWake",
+            "limited_auto_index_pending": " -HandshakeTimeoutSeconds 300",
+        }.get(case, ""))
+    )
+    completed = _run_powershell(script, executable=ps, check=False)
+    assert completed.returncode == 0, completed.stderr
+    try:
+        observed = json.loads(base64.b64decode(completed.stdout.strip()))
+    except (ValueError, UnicodeError) as exc:
+        raise AssertionError(f"fake wrapper stdout={completed.stdout!r}; stderr={completed.stderr!r}") from exc
+    canonical_reasons = {
+        "limited_auto_canonical": "operator_selected", "limited_auto_publisher_busy": "publisher_busy",
+        "limited_auto_retirement_pending": "retirement_pending", "limited_auto_index_pending": "publication_timeout",
+        "limited_auto_coverage_bad_row": "coverage_failed", "limited_auto_trusted_exit": "publisher_exited",
+    }
+    mixed_reasons = {"limited_auto_recheck_failed": "coverage_failed", "limited_auto_recheck_exit": "publisher_exited",
+                     "limited_auto_recheck_missing": "readiness_lost"}
+    counters = observed["counters"]
+    if case == "elevated_auto":
+        assert "Supervisor OFF: an elevated -Auto cannot start" in observed["error"]
+        assert counters == {"admin": 1, "process": 0, "target": 0, "bootstrap": 0}
+    elif case in {"limited_auto_helper_tampered", "limited_auto_worker_library_tampered",
+                  "limited_auto_publisher_library_tampered"}:
+        # A bad bundle refuses before the one elevation.
+        assert "integrity mismatch" in observed["error"]
+        assert counters == {"admin": 1, "process": 0, "target": 0, "bootstrap": 0}
+    elif case in {"limited_auto_anchor_tampered", "limited_auto_fleet_tampered", "limited_auto_alternate_fleet"}:
+        message = (
+            "requires its bundled wd-fleet.json"
+            if case == "limited_auto_alternate_fleet" else "integrity mismatch"
+        )
+        assert message in observed["error"]
+        assert counters == {"admin": 1, "process": 0, "target": 0, "bootstrap": 0}
+    elif case.startswith("limited_auto"):
+        assert (counters["admin"], counters["process"], counters["target"]) == (1, 1, 0)
+        child = observed["child"]
+        assert " -Auto" not in child
+        pinned_path = str(bundle / "wd-fleet.json").replace("'", "''")
+        assert child.count(f"-ManifestPath '{pinned_path}'") == 2
+        run_ids = re.findall(r"-RunId '([^']+)'", child)
+        assert len(run_ids) == 2 and run_ids[0] == run_ids[1]
+        if case == "limited_auto_worker_lanes_failed":
+            assert run_ids[0] == "operator-run.01"
+        else:
+            assert re.fullmatch(r"wd-reboot-\d{8}T\d{6}Z-[a-f0-9]{32}", run_ids[0])
+        assert child.index("-SupervisorOff -DryRun") < child.index("-SupervisorOff -Apply")
+        marker = f"$global:WdLimitedPublisherRunId = '{run_ids[0]}'"
+        assert child.index("-SupervisorOff -DryRun") < child.index(marker) < child.index("-SupervisorOff -Apply")
+        assert child.index(marker) < child.index("$global:WdLimitedRestoreChannel =") < child.index("-SupervisorOff -Apply")
+        context_timeout = {"limited_auto_first_boot": 10000, "limited_auto_index_pending": 300000}.get(case, 90000)
+        assert observed["context_timeout"] == context_timeout
+        assert f"TimeoutMilliseconds={context_timeout}; ReadyFrameTimeoutMilliseconds={context_timeout + 330000}" in child
+        canonical = case in canonical_reasons or case in mixed_reasons
+        if case in {"limited_auto_config_changed_after_child", "limited_auto_anchor_changed_after_child"}:
+            assert "integrity mismatch" in observed["error"]
+            assert counters["bootstrap"] == 0
+        elif case in {"limited_auto_restore_failed", "limited_auto_late_exit"}:
+            assert "elevated automatic restore failed with exit code 1" in observed["error"]
+            assert counters["bootstrap"] == 0
+        elif case in {"limited_auto_no_context", "limited_auto_wrong_digest", "limited_auto_wrong_generation",
+                      "limited_auto_readiness_lost"}:
+            expected = {"limited_auto_no_context": "without supplying", "limited_auto_wrong_digest": "integrity mismatch",
+                        "limited_auto_wrong_generation": "does not match", "limited_auto_readiness_lost": "lost readiness"}
+            assert expected[case] in observed["error"]
+            assert counters["bootstrap"] == 0
+        elif canonical:
+            assert observed["error"] is None
+            assert counters["bootstrap"] == 1
+            assert not observed["bootstrap"]["ContextPath"] and not observed["bootstrap"]["ContextHash"]
+            if case == "limited_auto_index_pending":
+                assert observed["publication_elapsed"] == 300000
+            assert any("canonical" in msg.lower() for msg in observed["warnings"])
+            status = json.loads((Path(tmp_path) / run_ids[0] / "wake-routing.json").read_bytes())
+            assert status == {"schema": "wd.wake-routing.v1", "fleet_run_id": run_ids[0], "log_generation": "a" * 32,
+                              "route": "mixed" if case in mixed_reasons else "canonical",
+                              "reason": (canonical_reasons | mixed_reasons)[case]}
+        elif case == "limited_auto_fallback_stale_generation":
+            assert counters["bootstrap"] == 0 and "generation" in observed["error"]
+            assert not (tmp_path / run_ids[0] / "wake-routing.json").exists()
+        elif case in {"limited_auto_canonical_stopped", "limited_auto_stop_before_ack"}:
+            assert counters["bootstrap"] == 0
+            assert "Fleet stop requested" in observed["error"]
+            assert not (tmp_path / run_ids[0] / "wake-routing.json").exists()
+        elif case in {"limited_auto_index_failed", "limited_auto_publisher_exited",
+                      "limited_auto_wrong_ready_generation"}:
+            assert counters["bootstrap"] == 0
+            assert "index readiness" in observed["error"]
+            if case == "limited_auto_index_failed":
+                assert observed["publication_elapsed"] == 98000 and "failed" in observed["error"]
+        else:
+            assert counters["bootstrap"] == 1, observed["error"]
+            if case == "limited_auto_first_boot":
+                assert observed["publication_elapsed"] == 150000
+            passed = observed["bootstrap"]
+            assert passed["BundleRoot"] == str(bundle)
+            context = Path(observed["fleet_directory"]) / "wake-supervised-watchers.json"
+            assert passed["ContextPath"] == str(context)
+            assert passed["ContextHash"] == hashlib.sha256(context.read_bytes()).hexdigest().upper()
+            assert passed["FleetInput"] == "pinned-fleet"
+            assert passed["SupervisorInput"] == "pinned-supervisor"
+            assert passed["SupervisorScript"] == str(tmp_path / "wd_supervisor.ps1")
+            # [Environment]::SystemDirectory is empty off Windows, so there the host is only the relative join
+            # (pwsh on Linux CI, 2026-10-01); the elevated restore it names exists only on Windows.
+            if os.name == "nt":
+                assert passed["HostPath"].lower().endswith("\\windowspowershell\\v1.0\\powershell.exe")
+            if case == "limited_auto_recheck_building":
+                assert not (Path(observed["fleet_directory"]) / "wake-routing.json").exists()
+            if case in {"limited_auto", "limited_auto_first_boot", "limited_auto_worker_lanes_failed", "limited_auto_recheck_building"}:
+                # A worker lane failure is only a warning: the restore itself succeeded.
+                assert observed["error"] is None
+            else:
+                assert "Bridge Limited bootstrap refused at stage tools" in observed["error"]
+    else:
+        assert observed["error"] is None
+        assert counters == {"admin": 0, "process": 0, "target": 1, "bootstrap": 0}
+        assert observed["targets"] == [{
+            "apply": "apply=True;dry_run=False;off=True",
+            "dry_run": "apply=False;dry_run=True;off=True",
+            "default": "apply=False;dry_run=False;off=True",
+        }[case]]
+    # Worker lanes open exactly once, last, and only from a limited automatic restore whose
+    # bridge bootstrap succeeded: never from a dry run, an Apply or any refused restore.
+    opens_workers = (case in {"limited_auto", "limited_auto_first_boot", "limited_auto_worker_lanes_failed",
+                              "limited_auto_recheck_building"} or case in canonical_reasons or case in mixed_reasons)
+    steps = observed["wake_steps"]
+    new_lock = native_dirs[0] / ".codex-audit/wake-waiter.lock"
+    if "confirm" in steps or "confirm-canonical" in steps or case == "limited_auto_stop_before_ack":
+        assert new_lock.read_bytes() == b"W"
+    else:
+        assert not new_lock.exists()
+    assert existing_lock.read_bytes() == b"existing-owner"
+    if opens_workers and canonical:
+        expected = ["elevate"] if case == "limited_auto_canonical" else ["observe", "elevate", "start"]
+        if case in {"limited_auto_index_pending", "limited_auto_coverage_bad_row", "limited_auto_trusted_exit"}:
+            expected += ["wait-ready"]
+        if case in mixed_reasons:
+            assert steps == expected + ["wait-ready", "confirm", "restore-exit", "recheck", "bootstrap"]
+        else:
+            assert steps == expected + ["confirm-canonical", "restore-exit", "bootstrap"]
+    elif case == "limited_auto_canonical_stopped":
+        assert steps == ["elevate"]
+    elif case == "limited_auto_stop_before_ack":
+        assert steps == ["observe", "elevate", "start", "wait-ready", "close"]
+    elif opens_workers or case == "limited_auto_bootstrap_refused":
+        assert Path(observed["fleet_directory"]).name == run_ids[0]
+        observation = [] if case == "limited_auto_first_boot" else ["observe"]
+        assert steps == observation + ["elevate", "start", "wait-ready", "confirm", "restore-exit", "recheck", "bootstrap"] + (
+            ["close"] if case == "limited_auto_bootstrap_refused" else []
+        )
+    elif case in {"limited_auto_no_context", "limited_auto_restore_failed"}:
+        assert steps == ["observe", "elevate", "restore-exit"]
+    elif case in {"limited_auto_late_exit", "limited_auto_readiness_lost"}:
+        recheck = ["recheck"] if case == "limited_auto_readiness_lost" else []
+        assert steps == ["observe", "elevate", "start", "wait-ready", "confirm", "restore-exit", *recheck, "close"]
+    elif case in {"limited_auto_index_failed", "limited_auto_publisher_exited",
+                  "limited_auto_wrong_ready_generation", "limited_auto_fallback_stale_generation"}:
+        assert steps == ["observe", "elevate", "start", "wait-ready", "close"]
+    elif counters["process"]:
+        assert steps == ["observe", "elevate"]
+    else:
+        assert steps == []
+    assert observed["workers"] == (1 if opens_workers else 0)
+    worker_warnings = [line for line in observed["warnings"] if "Worker lanes" in line]
+    if opens_workers:
+        assert observed["worker_args"]["BundleRoot"] == str(bundle)
+        assert observed["worker_args"]["Hash"] == hashlib.sha256(deployment_bytes).hexdigest().upper()
+        assert observed["worker_args"]["HostPath"] == observed["bootstrap"]["HostPath"]
+    # The Mind owner tab opens once, after the worker lanes, in the same cases, also when the
+    # worker lanes failed (no manual steps at boot, the operator's decision of 2026-12-01).
+    assert observed["mind"] == (1 if opens_workers else 0)
+    if opens_workers:
+        assert observed["mind_args"] == observed["worker_args"]
+    assert worker_warnings == (
+        ["Worker lanes were not opened: fake worker lane failure"]
+        if case == "limited_auto_worker_lanes_failed" else []
+    )
+
+
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell unavailable")
+@pytest.mark.parametrize("ps", LANE_TEST_SHELLS, ids=lambda value: Path(value).name)
+def test_only_paired_apply_generates_wake_records_for_the_matching_run(tmp_path, ps):
+    source = (REBOOT / "start-wd-all.ps1").read_text(encoding="utf-8-sig")
+    marker = source[source.index("$wdPairedRun ="):source.index("function Join-WdTerminalArguments")]
+    after_mutex = source.index("$mutexAcquired = Enter-WdFleetRebootMutex")
+    publish = source[source.index("  $nativeWakePins = $null", after_mutex):source.index("  if (-not $NoBridgeConversation)", after_mutex)]
+    assert "wd_wake_first_publication.py" not in source
+    fixture = tmp_path / "publish.ps1"
+    fixture.write_text(
+        "param([string]$RunId)\n$Apply=$true\n$handshakeDirectory='fixture'\n"
+        "$bridgeSafetyBaseline=@{canonical=@{path='fixture'}}\n" + marker + publish,
+        encoding="utf-8-sig",
+    )
+    script = r"""
+$ErrorActionPreference='Stop'
+function Write-Host { }
+function Initialize-WdFleetWakeGeneration { $global:publications++ }
+function Write-Warning {param($Message) throw $Message}
+$global:publications=0
+$global:WdLimitedPublisherRunId='paired'
+& '__FIXTURE__' -RunId other
+if ($publications -or $global:WdLimitedPublisherRunId -cne 'paired') {throw 'Other run affected'}
+$missingChannel = $false
+try { & '__FIXTURE__' -RunId paired } catch { $missingChannel = $_ -like '*authenticated Limited parent channel*' }
+if (!$missingChannel -or $publications) { throw 'Accepted an incomplete paired restore' }
+$global:WdLimitedPublisherRunId='paired'
+$global:WdLimitedRestoreChannel=@{RunId='paired'}
+& '__FIXTURE__' -RunId paired
+if ($publications -ne 1 -or (Get-Variable WdLimitedPublisherRunId -Scope Global -ErrorAction SilentlyContinue)) {
+    throw 'Paired run failed to consume the deferral'
+}
+& '__FIXTURE__' -RunId paired
+if ($publications -ne 1) {throw 'Direct elevated apply generated optional wake state'}
+""".replace("__FIXTURE__", str(fixture).replace("'", "''"))
+    completed = _run_powershell(script, executable=ps, check=False)
+    assert completed.returncode == 0, completed.stderr

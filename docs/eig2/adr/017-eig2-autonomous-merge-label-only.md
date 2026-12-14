@@ -6,6 +6,8 @@ Peer reviewer: Codex (signed 2026-05-11)
 Date: 2026-05-11
 R-rule: R17 (Claude addition, agreed in bridge thread `claude-eig2-coldrehearsal-2026-05-11`)
 
+Status note (v3.14.0, 2026-11-28): CLAUDE.md rule 9 has since gained condition (e) bridge consensus (rule 9a); the four-condition paraphrase below is the 2026-05-11 wording. CLAUDE.md governs. A self-granted merge authority based on `.eig2.autonomous_merge` should be classified `INVARIANT_BREAK`, but `.orchestrator/bridge_classify.py` has no pattern for it yet. The '(planned)' tests below were not created (PR3, #269, merged without the PR3 ones).
+
 Companion ADR: 016 (atomic-flip via STAGE2_CUTOVER_RFC) — R17 elaborates the residual semantic for `.eig2.autonomous_merge` once R16 strips its authority.
 
 ## Context

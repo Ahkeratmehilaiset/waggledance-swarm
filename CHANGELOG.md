@@ -1,5 +1,91 @@
 # WaggleDance Swarm AI — CHANGELOG
 
+## [v3.14.0: Mind free-text route, owner memory gate, vector-cache repair] -- 2026-11-28
+
+Changes on main since v3.13.0 (`d99bcf46..95643d57`, 6 first-parent merges). The README states what is measured and what is not claimed.
+
+- Mind (train 3, installed 2026-11-26): composed query, budget report and README changes (#2194).
+- Mind (train 4): one free-text question route beside the fixed startup question (session command line only; the question is read from a file and never logged); refused owner pipes name their stage; the owner checks its current commit charge before publishing a refresh and keeps the old index on refusal (`OWNER_MEMORY_BUDGET`); operator status view; Tools status projection refreshed at task boundaries (#2206).
+- Mind vector cache: per-row digests, and damage in at most 5 % of rows is repaired by re-encoding only those rows within the owner memory budget (#2203).
+- Lane launch: the launcher pins no model and accepts the operator's own model and effort choice (#2198).
+- Capacity: offline capacity replay and reserve estimates (#2199).
+- Tests: swarm test fixes of main and the lane catalog entry for gpt-6.2-sol (#2197).
+- Version fields: `pyproject.toml` and `waggledance/__init__.py` stay at 3.12.0, as at v3.13.0. The Mind content reader pins the bytes of `waggledance/__init__.py` (`_REQUIRED_CODE` in `tools/wd_mind_content_query_readonly.py`). Aligning the version therefore needs a Mind-class change and new operator content decisions, so it is left for a separate PR.
+
+## [Bridge fleet: review gates, wake delivery, capacity and writer hardening] -- 2026-09-13 to 2026-10-11
+
+Component-scoped bridge changes on main (`32c16efc..46e60547`, 53 first-parent
+merges). This is not a stable WD runtime release; the last bridge release tag
+is `bridge-2026.09.27-bridge-final-acceptance`. Entries are taken from the
+merged pull request titles.
+
+- Review and merge gates: bind the RCO pass to a structured exact head (#1740);
+  exact-bound operator path-exception receipts (#1727); integrated
+  one-signature readiness candidate (#1751); manual merge and MAGMA execution
+  capability (#1828); Rule 12 RCO-slot pool fallback gate code (Tools, Lead,
+  Fable, then Grok) (#1826).
+- Bridge writers and the accepted queue: production 9645 lineage and the C5
+  accepted-queue fix (#1810); the PowerShell and Python writers refuse non-ASCII
+  JSON object keys before any write (#1832, #1833); binding tests composed with
+  WAL replay type parity (#1839).
+- Reboot and lane launch: independent agent conversations and verified reboot
+  recovery (#1689); startup repair, neutral telemetry and corrected Lead
+  authorship (#1711); Tools recovery with the Codex daemon disabled (#1735);
+  per-lane auto-compact window from the fleet manifest (#1748); an
+  operator-explicit fresh session for one interactive Claude lane, and a
+  live-owner guard for every interactive Claude launch (#1852, carries #1848).
+- Wake and reply delivery: wake continuation (#1688); late replies delivered to
+  native Lead and Grok consultations shown (#1697); native inbox noise filtered
+  and wake delivery evidence distinguished (#1701); concurrent reply snapshots
+  preserved and task results validated (#1700); faster reply checks and
+  corrected fleet health evidence (#1698).
+- Capacity observation and recovery: bounded capacity observation and guarded
+  recovery primitives (#1702); reliable observer retries and scheduling
+  (#1703); status hardening, readiness, cron resume, routing and dynamic
+  startup (#1704, #1705, #1706, #1707, #1709); healthy turns preserved and
+  shadow switches gated by task risk (#1714); consolidated capacity and
+  recovery foundations (#1717); the observer task starts through the pinned
+  silent launcher (#1732, #1734).
+- Lane profile switching, shadow and read-only stages: catalog and validator
+  (#1736), record and session binding (#1737), relaunch checks with a shadow
+  planner and executor using fakes (#1739), launcher shadow read (#1742),
+  capacity pacer (#1741), model registry and value analysis (#1743), effective
+  model resolver (#1744), launch preflight in alert mode (#1745), catalog with
+  operator-accepted defaults (#1746), profile cost meter (#1747).
+- Other integration: observability (#1687), chat boot (#1690), runtime recovery
+  (#1693), CLI update guard (#1694), request contract (#1695), launcher identity
+  (#1696), status from the installed root (#1699), dormant admission foundation
+  (#1723), dormant work accounting and evidence sources (#1724), reviewed
+  routing, ownership, journal and transport fixes (#1731), static package
+  closure checks (#1730), Grok operator task exceptions bounded by exact
+  requests and a durable attempt budget (#1713), Grok hourly recovery (#1686).
+
+Operational note: native Lead receives idle bridge wakes only while a
+`Watch-Bridge.ps1` watcher for `codex-lead-1` runs; see
+`ops/windows/reboot/BOOT_AFTER_REBOOT.md`.
+
+## [Bridge reboot and compact-read improvements] -- 2026-09-13
+
+Component-scoped bridge prerelease changes, not a stable WD runtime release.
+
+- Pin bridge code and Python dependencies in the commit-addressed reboot
+  bundle; isolate tool imports without overwriting task worktrees.
+- Restore Grok's advisory role and previous report with a shared durable
+  one-attempt-per-hour budget, including failed attempts. Retire legacy
+  autonomous/bypass launch paths through explicit backup-first migration.
+- Read initial log tails backwards in 64 KiB blocks, stopping after enough
+  complete rows instead of reading the entire byte budget. Preserve snapshot,
+  generation, byte-limit, partial-record and cursor checks.
+- Force UTF-8 output only inside bridge Python invocations, fixing Windows
+  Unicode output failures without changing the parent development environment.
+- Fix recovery timestamp handling across Windows PowerShell and PowerShell 7.
+
+On one existing 5,000-row log sample, initial read bytes dropped from
+67,108,864 to 6,029,312 with identical rows and end offset. This is not a
+general latency, token-cost, or fleet-throughput guarantee. Compact views
+remain opt-in; the canonical log is not rewritten. Full-fleet live soak and
+the unrelated stable WD release gates remain separate requirements.
+
 ## [10-agent substrate wave: bridge parity + worktree isolation] -- 2026-05-18
 
 Eight PRs merged via Claude + Codex mutual RCO + autonomous-merge in

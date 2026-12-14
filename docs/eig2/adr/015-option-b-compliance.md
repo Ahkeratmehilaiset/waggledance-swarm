@@ -6,6 +6,8 @@ Peer reviewer: Codex (signed 2026-05-11)
 Date: 2026-05-11
 R-rule: R15 (Claude addition, agreed in bridge thread `claude-eig2-coldrehearsal-2026-05-11`)
 
+Status note (v3.14.0, 2026-11-28): no `tests/storage/test_control_plane_option_b_*.py` file exists (the '(existing)' R22.2e entry below was not found), and the planned M3-M5 tests below were not created. `bridge_classify.py` should emit `STORAGE_RESOURCE_ISSUE` for a new writer without the three contract tests, but no dedicated pattern exists yet. The per-profile reader budget P is not yet present in `configs/explosive_intelligence_growth_v2.yaml` `resource_quotas`.
+
 ## Context
 
 The R22.2e "Option B" iteration (shipped 2026-05-11, pre-audit-fix-series CHANGELOG entry) deliberately relaxed read-side locks on `data/control_plane.db` to keep reader p99 stable while writers operate. This trade-off is profile-load-bearing: it works because writer count is bounded and the histogram of write durations uses the corrected wall-clock denominator from PR #224 (where an earlier active-window-only denominator hid pause-time costs and made operator dashboards look healthier than reality).

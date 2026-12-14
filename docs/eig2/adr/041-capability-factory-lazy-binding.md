@@ -1,9 +1,11 @@
 # ADR-041 — Capability adapter factory pattern (lazy binding)
 
-* Status: **substrate-only landing** (contract + ADR pinned; implementation deferred)
+* Status: **implemented** (contract + ADR pinned; implementation landed in PR #340, f8a68ecf7; this ADR was the substrate-only landing)
 * Date: 2026-05-12
 * Related: PR #281 (lazy autonomy_growth package init), ADR-021 (progressive replay)
 * Implements: L54-reframed (per Claude's empirical measurements)
+
+Note (2026-11-28): the `.tmp-claude-1000-obs/` artifacts cited here were local session files and are not in the repository.
 
 ## Context
 
@@ -102,11 +104,11 @@ Pinned in `docs/eig2/contracts/capability_factory_lazy_binding.json` and verifie
 4. **available check at first use.** If `executor.available is False`, capability_id added to `_factory_failed` set and `None` returned. Subsequent calls short-circuit to None without re-running the factory.
 5. **Exception safe.** Factory exceptions are caught + logged at DEBUG + capability_id added to `_factory_failed`. Exception does NOT propagate to caller.
 6. **No regression on eager API.** Existing `register_executor(cap_id, executor)` still works unchanged for callers that need eager binding.
-7. **Boot saving target.** Empirical benchmark: full `bind_executors()` lazy path must complete in < 100 ms (vs ~6,855 ms eager today). Tested via `.tmp-claude-1000-obs/bench-capability-loader.py` regression run.
+7. **Boot saving target.** Empirical benchmark: full `bind_executors()` lazy path must complete in < 100 ms (vs ~6,855 ms eager before PR #340). Tested via `.tmp-claude-1000-obs/bench-capability-loader.py` regression run.
 
 ## Out of scope (this ADR)
 
-* Implementation of `register_executor_factory` method + table-driven `bind_executors()` — separate PR (substantive code change).
+* Implementation landed separately in PR #340 (f8a68ecf7).
 * Migration of any current direct callers (none identified).
 * Predictive eager-warm-up at boot for known-hot capabilities — future ADR if measured benefit warrants.
 

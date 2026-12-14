@@ -21,9 +21,9 @@ The artifact is intentionally claim-safe:
 
 The measured value is the count of bridge candidates whose composition score is
 at least the configured threshold. This is local evidence for one future-scale
-axis, not proof of unlimited scalability. Manifest aggregation is deferred until
-the sibling `contradiction_rate` and `insight_score` benchmark artifacts land on
-their own disjoint paths.
+axis, not proof of unlimited scalability. The WD Image #1 manifest aggregates
+this artifact as benchmark-contract evidence only, with
+`claim_gate_satisfied=false` (#852).
 
 The `source.axiom_scan_summary` block reports aggregate scanned/loaded/skipped
 counts and skip reasons. It deliberately omits individual file paths so a

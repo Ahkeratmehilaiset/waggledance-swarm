@@ -1,0 +1,104 @@
+name: Docker smoke
+
+on:
+  pull_request:
+    paths:
+      - ".dockerignore"
+      - ".github/workflows/docker-smoke.yml"
+      - "Dockerfile"
+      - "docker-compose*.yml"
+      - "docs/deployment/DOCKER_QUICKSTART.md"
+      - "requirements-ci.txt"
+      - "pyproject.toml"
+      - "waggledance/**"
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: wd-docker-smoke
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Verify source and tool versions
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          test ! -e .env
+          docker version
+          docker compose version
+
+      - name: Build the image with synthetic context markers
+        run: |
+          for dir in .codex-audit .agent-bridge/shared .agent-bridge/spool .agent-bridge/state .agent-bridge/work_queue; do
+            mkdir -p "$dir"
+            printf 'docker smoke marker\n' > "$dir/docker-smoke-sentinel"
+          done
+          docker build --tag waggledance:docker-smoke .
+          docker image inspect --format '{{.Id}}' waggledance:docker-smoke
+
+      - name: Run the model-free image without networking
+        run: |
+          docker run --detach --name wd-docker-smoke-image --network none \
+            waggledance:docker-smoke python -m waggledance.adapters.cli.start_runtime --stub
+          expected_version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          for attempt in {1..60}; do
+            if docker exec wd-docker-smoke-image curl --fail --silent --max-time 2 http://127.0.0.1:8000/health >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          docker exec wd-docker-smoke-image curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8000/health \
+            | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "ok"'
+          docker exec wd-docker-smoke-image curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8000/version \
+            | python3 -c 'import json, sys; assert json.load(sys.stdin)["version"] == sys.argv[1]' "$expected_version"
+          docker exec wd-docker-smoke-image sh -ec 'test ! -e /app/.codex-audit && test ! -e /app/.agent-bridge'
+
+      - name: Verify CPU and optional overlay configuration
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.ollama.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.ollama.yml -f docker-compose.gpu.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.no-llm.yml config --format json \
+            | python3 -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+          assert set(services) == {"waggledance"}, services.keys()
+          app = services["waggledance"]
+          assert app["command"][-1] == "--stub"
+          assert not app.get("depends_on")
+          assert not app.get("deploy", {}).get("resources", {}).get("reservations", {}).get("devices")
+          assert app["environment"]["WAGGLE_VECTOR_BACKEND"] == "inmemory"
+          '
+          WAGGLE_VECTOR_BACKEND= docker compose -f docker-compose.yml -f docker-compose.no-llm.yml config --format json \
+            | python3 -c 'import json, sys; assert json.load(sys.stdin)["services"]["waggledance"]["environment"]["WAGGLE_VECTOR_BACKEND"] == ""'
+
+      - name: Run the documented CPU quickstart and verify host HTTP
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.no-llm.yml up --build --wait --wait-timeout 120
+          expected_version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8000/health \
+            | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "ok"'
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8000/version \
+            | python3 -c 'import json, sys; assert json.load(sys.stdin)["version"] == sys.argv[1]' "$expected_version"
+
+      - name: Report smoke failure
+        if: failure()
+        run: |
+          docker logs --tail 150 wd-docker-smoke-image || true
+          docker compose -f docker-compose.yml -f docker-compose.no-llm.yml logs --tail 150 || true
+
+      - name: Clean up smoke containers
+        if: always()
+        run: |
+          if docker container inspect wd-docker-smoke-image >/dev/null 2>&1; then
+            docker rm --force wd-docker-smoke-image
+          fi
+          docker compose -f docker-compose.yml -f docker-compose.no-llm.yml down --volumes

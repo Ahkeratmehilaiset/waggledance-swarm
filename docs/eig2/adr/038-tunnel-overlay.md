@@ -45,8 +45,7 @@ Routing path:
 
 ### Storage
 
-* TunnelRegistry persisted as YAML at `configs/tunnel_overlay.yaml`. Operator-editable.
-* Telemetry-mined tunnels appended atomically. Operator can hand-edit to add/remove specific tunnels.
+* TunnelRegistry can be loaded from YAML at `configs/tunnel_overlay.yaml` (file not shipped at v3.14.0; no writer or telemetry append exists yet). Operator can hand-edit to add/remove specific tunnels.
 
 ### Operational
 
@@ -60,7 +59,7 @@ Pinned in `docs/eig2/contracts/tunnel_overlay.json` and verified by `tests/contr
 1. **Sparse threshold.** Default `min_trust_score=0.70` to add a tunnel. Operator-tunable.
 2. **Auditable.** Every tunnel has `provenance_event_id` pointing to the co-fire event that justified it. NULL provenance forbidden.
 3. **Bidirectional kinds.** `direction` is `"forward"` (route this way) or `"negative"` (do NOT route this way). Negative tunnels (L5) extend the registry, do not create a separate registry.
-4. **YAML persistence.** Lives at `configs/tunnel_overlay.yaml`. Loadable via yaml.CSafeLoader.
+4. **YAML persistence.** Planned at `configs/tunnel_overlay.yaml` (loader only; file not yet shipped). Loadable via yaml.CSafeLoader.
 5. **Hot-path lookup budget.** `tunnel_registry.lookup_tunnels()` must be < 5 µs per call. Test this against the L34 hot-path budget contract.
 6. **Slots dataclass.** Tunnel record uses `@dataclass(frozen=True, slots=True)` per L60-NEW pattern.
 7. **Validation freshness.** A tunnel is REVALIDATED periodically (default 30 days). Tunnels not revalidated for > 90 days auto-archive (kept in YAML but `active: false`).

@@ -1,0 +1,63 @@
+{
+  "schema": "wd.worker-lanes.v1",
+  "purpose": "Optional worker lanes outside the four windowed fleet lanes. Each has a Bridge identity, worktree and role file. The mind_read capability admits the worker to Mind under the build-lane content policy. Workers have no vote, review slot, merge or wake watcher.",
+  "enabled": true,
+  "lanes": [
+    {
+      "agent": "grok-build-1",
+      "agent_uuid": "76226b85-2656-4a24-b30b-04595f0032f0",
+      "role": "worker",
+      "capabilities": [
+        "implementation",
+        "tests",
+        "docs",
+        "bridge_event",
+        "work_queue",
+        "mind_read"
+      ],
+      "cli": "grok.exe",
+      "start": "launcher",
+      "environment": {
+        "GROK_CLAUDE_HOOKS_ENABLED": "false",
+        "GROK_CLAUDE_MCPS_ENABLED": "false"
+      },
+      "arguments": [
+        "--session-id",
+        "{new_session_uuid}",
+        "--no-auto-update",
+        "--always-approve",
+        "--no-plan",
+        "--rules",
+        "You are the worker lane grok-build-1 of the WaggleDance swarm. Your role file is the installed file that the environment variable WD_AGENT_PROMPT_FILE names. Read it before anything else and follow it.",
+        "Read the file that the environment variable WD_AGENT_PROMPT_FILE names and follow it. Then check the bridge once, as that file says."
+      ],
+      "worktree": "C:\\Python\\waggledance-agent-worktrees\\grok-build-1",
+      "branch": "grok-build-1/work",
+      "role_file": "wd-worker-role-grok-build-1.md"
+    },
+    {
+      "agent": "gemini-build-1",
+      "agent_uuid": "f0be0916-682b-4778-b58a-444d20d82f57",
+      "role": "worker",
+      "capabilities": [
+        "implementation",
+        "tests",
+        "docs",
+        "bridge_event",
+        "work_queue",
+        "mind_read"
+      ],
+      "cli": "agy",
+      "start": "launcher",
+      "environment": {},
+      "arguments": [
+        "--dangerously-skip-permissions",
+        "--prompt-interactive",
+        "Read the file that the environment variable WD_AGENT_PROMPT_FILE names and follow it. Then check the bridge once, as that file says."
+      ],
+      "worktree": "C:\\Python\\waggledance-agent-worktrees\\gemini-build-1",
+      "branch": "gemini-build-1/work",
+      "role_file": "wd-worker-role-gemini-build-1.md"
+    }
+  ]
+}

@@ -7,8 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
+import tools.check_bridge_changes_requested as check_bridge_changes_requested
+import tools.check_rco_pass_present as check_rco_pass_present
 import tools.idle_consensus_auto_merge as idle_merge_tool
 from tools.bridge_pr_author import github_pr_git_identity_evidence
+from tools.bridge_rco_enrollment import load_rco_enrollment_context
 from tools.idle_consensus_auto_merge import (
     AutoMergeGateError,
     build_parser,
@@ -362,6 +365,75 @@ def test_apply_invokes_exact_head_merge_command(tmp_path: Path) -> None:
     assert report["apply_recheck"]["ok"] is True
 
 
+def test_unresolved_accepted_queue_blocks_an_otherwise_ready_plan(
+    tmp_path: Path,
+) -> None:
+    report = evaluate_auto_merge_gate(
+        pr_status=_status(),
+        expected_head=HEAD,
+        expected_base_sha=BASE,
+        consensus_proposal_id="idle-consensus-001",
+        receipt_bundle_path="docs/receipts/manifest.json",
+        events_path=_events_path(tmp_path, [_rco_pass()]),
+        bridge_task_id="idle-consensus-001",
+        accepted_queue_checker=lambda **kwargs: {
+            "ok": True,
+            "complete": False,
+            "decision": "accepted_queue_incomplete",
+            "errors": [],
+        },
+    )
+
+    assert report["ok"] is False
+    assert report["decision"] == "operator_review_required"
+    assert report["accepted_queue_preflight"]["complete"] is False
+    assert any("accepted bridge queue" in reason for reason in report["reasons"])
+
+
+def test_fresh_apply_recheck_sees_new_accepted_queue_item(
+    tmp_path: Path,
+) -> None:
+    runner_calls: list[list[str]] = []
+    preflight_calls: list[int] = []
+    runner = _canonical_apply_runner(runner_calls)
+
+    def accepted_queue_checker(**kwargs) -> dict:
+        preflight_calls.append(len(preflight_calls) + 1)
+        if len(preflight_calls) == 1:
+            return {
+                "ok": True,
+                "complete": True,
+                "decision": "accepted_queue_complete",
+                "errors": [],
+            }
+        return {
+            "ok": True,
+            "complete": False,
+            "decision": "accepted_queue_incomplete",
+            "errors": [],
+        }
+
+    report = evaluate_auto_merge_gate(
+        pr_status=_status(),
+        expected_head=HEAD,
+        expected_base_sha=BASE,
+        consensus_proposal_id="idle-consensus-001",
+        receipt_bundle_path="docs/receipts/manifest.json",
+        events_path=_events_path(tmp_path, [_rco_pass()]),
+        bridge_task_id="idle-consensus-001",
+        apply=True,
+        runner=runner,
+        accepted_queue_checker=accepted_queue_checker,
+    )
+
+    assert preflight_calls == [1, 2]
+    assert not any(call[:3] == ["gh", "pr", "merge"] for call in runner_calls)
+    assert report["decision"] == "operator_review_required"
+    assert report["apply_recheck"]["fresh_gate"][
+        "accepted_queue_preflight"
+    ]["complete"] is False
+
+
 def test_apply_accepts_utf8_bom_events_file(tmp_path: Path) -> None:
     calls: list[list[str]] = []
     events_path = _events_path(tmp_path, [_rco_pass()])
@@ -693,6 +765,99 @@ def test_daily_rate_limit_blocks_without_runner(
         "quota_total": 5,
     }
     assert "daily rate limit exceeded: 5/5 for 2026-05-18" in report["reasons"]
+
+
+def test_operator_signed_bridge_consensus_merges_do_not_count_toward_daily_quota(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock the existing counter scope; this is a pin, not a bug fix.
+
+    ``_count_daily_auto_merges`` counts a bridge event only when its payload
+    carries ``auto_merged: true`` or, as a legacy fallback, when it is a
+    ``done`` event whose status contains ``auto_merge``.  A
+    ``message``/``merged`` event that lacks both markers (the ordinary Rule 9a
+    bridge-consensus record, including a merge executed under an operator's
+    head-exact signature) is not counted.  The code inspects no signature and
+    does not verify that every such merge lacks the marker; this test pins the
+    marker rule and requires the charter to describe it the same way.  The
+    quota total is deliberately not pinned here (it is loader-owned).
+    """
+    monkeypatch.setattr(idle_merge_tool, "_today_utc", lambda: "2026-05-18")
+    # Gate tests must read no live bundle: pin an empty-root unknown enrollment
+    # context in both gate modules so the inherited lane pins are never opened.
+    enrollment = load_rco_enrollment_context(
+        bundle_root="", expected_manifest_sha256=""
+    )
+    monkeypatch.setattr(
+        idle_merge_tool, "load_rco_enrollment_context", lambda: enrollment
+    )
+    monkeypatch.setattr(
+        check_rco_pass_present, "load_rco_enrollment_context", lambda: enrollment
+    )
+    monkeypatch.setattr(
+        check_bridge_changes_requested,
+        "load_rco_enrollment_context",
+        lambda: enrollment,
+    )
+    signed_merges = [
+        _bridge_event(
+            agent="codex-lead-1",
+            type_="message",
+            status="merged",
+            task_id=f"codex-tools-1/s16-signed-merge-{index}",
+        )
+        | {
+            "message": f"PR{1940 + index} merged once exact {HEAD}",
+            "payload": {
+                "head": HEAD,
+                "pr": 1940 + index,
+                "autonomous_gate_pass_claimed": False,
+            },
+        }
+        for index in range(1, 6)
+    ]
+    assert idle_merge_tool._count_daily_auto_merges(signed_merges, "2026-05-18") == 0
+
+    # Legacy fallback stays counted: a ``done`` event whose status contains
+    # ``auto_merge`` counts even without the payload flag.
+    legacy_done = _auto_merge_event(6) | {"payload": {}}
+    assert legacy_done["type"] == "done" and "auto_merge" in legacy_done["status"]
+    assert (
+        idle_merge_tool._count_daily_auto_merges(
+            signed_merges + [legacy_done], "2026-05-18"
+        )
+        == 1
+    )
+
+    report = evaluate_auto_merge_gate(
+        pr_status=_status(),
+        expected_head=HEAD,
+        expected_base_sha=BASE,
+        consensus_proposal_id="idle-consensus-001",
+        receipt_bundle_path="docs/receipts/manifest.json",
+        events_path=_events_path(tmp_path, signed_merges),
+        utc_date="2026-05-18",
+    )
+    assert report["rate_gate"]["allowed"] is True
+    assert report["rate_gate"]["utc_date"] == "2026-05-18"
+    assert report["rate_gate"]["quota_used"] == 0
+    assert report["decision"] != "rate_limited"
+    assert not any("daily rate limit exceeded" in reason for reason in report["reasons"])
+
+    charter = (
+        Path(__file__).resolve().parents[2]
+        / "docs"
+        / "architecture"
+        / "IDLE_AUTONOMY_CHARTER.md"
+    ).read_text(encoding="utf-8")
+    rate_limit_section = charter.split("## Daily rate-limit details", 1)[1].split("\n## ", 1)[0]
+    assert "`_count_daily_auto_merges`" in rate_limit_section
+    assert "`auto_merged: true`" in rate_limit_section
+    assert "legacy fallback" in rate_limit_section
+    assert "`done` event whose status contains `auto_merge`" in rate_limit_section
+    assert "operator's head-exact signature" in rate_limit_section
+    assert "not counted" in rate_limit_section
 
 
 @pytest.mark.parametrize(
@@ -1213,7 +1378,7 @@ def test_bridge_consensus_build_author_waiver_still_requires_peer_build_slot(
     )
 
 
-def test_bridge_consensus_accepts_exact_head_alias_with_stale_legacy_head_key(
+def test_bridge_consensus_rejects_conflicting_exact_and_legacy_head_keys(
     tmp_path: Path,
 ) -> None:
     events = [
@@ -1249,8 +1414,53 @@ def test_bridge_consensus_accepts_exact_head_alias_with_stale_legacy_head_key(
         bridge_task_id="idle-consensus-001",
         require_bridge_consensus=True,
     )
+    assert report["decision"] == "operator_review_required"
+    assert report["rco_pass_gate"]["ok"] is False
+    assert (
+        "missing exact-head RCO_PASS from recognized non-author RCO"
+        in report["reasons"]
+    )
+
+
+def test_bridge_consensus_accepts_matching_exact_and_legacy_head_keys(
+    tmp_path: Path,
+) -> None:
+    events = [
+        _bridge_event(
+            agent="codex-lead-1",
+            type_="decision",
+            status="build_consensus_pass",
+            ts="2026-06-07T17:34:11Z",
+        )
+        | {"payload": {"head": HEAD, "exact_head": HEAD}},
+        _bridge_event(
+            agent="codex-tools-1",
+            type_="decision",
+            status="build_consensus_pass",
+            ts="2026-06-07T17:38:40Z",
+        )
+        | {"payload": {"head": HEAD, "exact_head": HEAD}},
+        _bridge_event(
+            agent="claude-rco-1",
+            type_="decision",
+            status="rco_pass",
+            ts="2026-06-07T17:39:47Z",
+        )
+        | {"payload": {"pr": 477, "head": HEAD, "exact_head": HEAD}},
+    ]
+    report = evaluate_auto_merge_gate(
+        pr_status=_status(),
+        expected_head=HEAD,
+        expected_base_sha=BASE,
+        consensus_proposal_id="idle-consensus-001",
+        receipt_bundle_path="docs/receipts/manifest.json",
+        events_path=_events_path(tmp_path, events),
+        bridge_task_id="idle-consensus-001",
+        require_bridge_consensus=True,
+    )
     assert report["decision"] == "auto_merge_plan_ready"
     assert report["bridge_consensus"]["ok"] is True
+    assert report["rco_pass_gate"]["ok"] is True
 
 
 def test_bridge_consensus_rejects_stale_exact_head_payload_alias(
@@ -1652,6 +1862,153 @@ def test_bridge_consensus_cleared_status_resets_prior_same_agent_block(
     # cleared resets the prior block but is NOT an approval.
     assert build_tools["block_index"] is None
     assert build_tools["approved"] is False
+
+
+def test_bridge_consensus_ignores_cross_task_veto_with_prose_target_head(
+    tmp_path: Path,
+) -> None:
+    events = [
+        _bridge_event(
+            agent="codex-lead-1",
+            type_="decision",
+            status="build_consensus_pass",
+            ts="2026-06-07T17:34:11Z",
+        )
+        | {"message": f"lead pass exact head {HEAD}", "payload": {"head": HEAD}},
+        _bridge_event(
+            agent="codex-tools-1",
+            type_="decision",
+            status="build_consensus_pass",
+            ts="2026-06-07T17:38:40Z",
+        )
+        | {"message": f"tools pass exact head {HEAD}", "payload": {"head": HEAD}},
+        _rco_pass(),
+        _bridge_event(
+            agent="codex-tools-1",
+            type_="decision",
+            status="changes_requested",
+            task_id="pr-1728-unrelated-task",
+            ts="2026-06-07T17:39:47Z",
+        )
+        | {
+            "message": f"PR1728 veto cites unrelated PR1724 base {HEAD}",
+            "payload": {"head": OTHER_BASE},
+        },
+    ]
+
+    report = evaluate_auto_merge_gate(
+        pr_status=_status(),
+        expected_head=HEAD,
+        expected_base_sha=BASE,
+        consensus_proposal_id="idle-consensus-001",
+        receipt_bundle_path="docs/receipts/manifest.json",
+        events_path=_events_path(tmp_path, events),
+        bridge_task_id="idle-consensus-001",
+        require_bridge_consensus=True,
+    )
+
+    assert report["decision"] == "auto_merge_plan_ready"
+    assert report["bridge_peer_gate"]["clear_to_merge"] is True
+    assert report["bridge_consensus"]["ok"] is True
+
+
+def test_bridge_consensus_cross_task_clear_does_not_clear_target_veto(
+    tmp_path: Path,
+) -> None:
+    events = [
+        _bridge_event(
+            agent="codex-lead-1",
+            type_="decision",
+            status="build_consensus_pass",
+            ts="2026-06-07T17:34:11Z",
+        )
+        | {"message": f"lead pass exact head {HEAD}", "payload": {"head": HEAD}},
+        _bridge_event(
+            agent="codex-tools-1",
+            type_="decision",
+            status="build_consensus_pass",
+            ts="2026-06-07T17:38:40Z",
+        )
+        | {"message": f"tools pass exact head {HEAD}", "payload": {"head": HEAD}},
+        _rco_pass(),
+        _bridge_event(
+            agent="codex-tools-1",
+            type_="decision",
+            status="changes_requested",
+            ts="2026-06-07T17:39:47Z",
+        )
+        | {"message": f"target veto exact head {HEAD}", "payload": {"head": HEAD}},
+        _bridge_event(
+            agent="codex-tools-1",
+            type_="done",
+            status="changes_requested_cleared",
+            task_id="pr-1728-unrelated-task",
+            ts="2026-06-07T17:40:00Z",
+        )
+        | {
+            "message": f"PR1728 clear cites unrelated PR1724 base {HEAD}",
+            "payload": {"head": OTHER_BASE},
+        },
+    ]
+
+    report = evaluate_auto_merge_gate(
+        pr_status=_status(),
+        expected_head=HEAD,
+        expected_base_sha=BASE,
+        consensus_proposal_id="idle-consensus-001",
+        receipt_bundle_path="docs/receipts/manifest.json",
+        events_path=_events_path(tmp_path, events),
+        bridge_task_id="idle-consensus-001",
+        require_bridge_consensus=True,
+    )
+
+    assert report["decision"] == "operator_review_required"
+    assert report["bridge_peer_gate"]["clear_to_merge"] is False
+    assert report["bridge_consensus"]["ok"] is False
+
+
+def test_bridge_consensus_preserves_same_task_veto(
+    tmp_path: Path,
+) -> None:
+    events = [
+        _bridge_event(
+            agent="codex-lead-1",
+            type_="decision",
+            status="build_consensus_pass",
+            ts="2026-06-07T17:34:11Z",
+        )
+        | {"message": f"lead pass exact head {HEAD}", "payload": {"head": HEAD}},
+        _bridge_event(
+            agent="codex-tools-1",
+            type_="decision",
+            status="build_consensus_pass",
+            ts="2026-06-07T17:38:40Z",
+        )
+        | {"message": f"tools pass exact head {HEAD}", "payload": {"head": HEAD}},
+        _rco_pass(),
+        _bridge_event(
+            agent="codex-tools-1",
+            type_="decision",
+            status="changes_requested",
+            ts="2026-06-07T17:39:47Z",
+        )
+        | {"message": "same-task veto", "payload": {"head": HEAD}},
+    ]
+
+    report = evaluate_auto_merge_gate(
+        pr_status=_status(),
+        expected_head=HEAD,
+        expected_base_sha=BASE,
+        consensus_proposal_id="idle-consensus-001",
+        receipt_bundle_path="docs/receipts/manifest.json",
+        events_path=_events_path(tmp_path, events),
+        bridge_task_id="idle-consensus-001",
+        require_bridge_consensus=True,
+    )
+
+    assert report["decision"] == "operator_review_required"
+    assert report["bridge_peer_gate"]["clear_to_merge"] is False
+    assert report["bridge_consensus"]["ok"] is False
 
 
 def test_bridge_consensus_no_changes_requested_text_does_not_clear_real_block(
@@ -2488,7 +2845,7 @@ def test_author_resolves_from_bridge_claim_not_operator_github_login(
 
     assert report["decision"] == "operator_review_required"
     assert report["rco_pass_gate"]["author_agent"] == "claude-rco-1"
-    assert report["rco_pass_gate"]["eligible_rco_agents"] == ["claude-rco-2"]
+    assert report["rco_pass_gate"]["eligible_rco_agents"] == ["claude-rco-2", "claude-rco-3"]
     assert report["rco_pass_gate"]["ok"] is False
     assert (
         "missing exact-head RCO_PASS from recognized non-author RCO"
@@ -3645,3 +4002,248 @@ def test_cli_pr_status_uses_strict_json_and_utf8(
     report = json.loads(capsys.readouterr().out)
     assert report["decision"] == "invalid_pr_status"
     assert report["external_effect"] is False
+
+
+def _cause_b_build_events() -> list[dict]:
+    return [
+        _bridge_event(
+            agent="codex-lead-1",
+            type_="decision",
+            status="build_consensus_pass",
+        )
+        | {"payload": {"head": HEAD, "pr": 477}},
+        _bridge_event(
+            agent="codex-tools-1",
+            type_="decision",
+            status="build_consensus_pass",
+        )
+        | {"payload": {"head": HEAD, "pr": 477}},
+    ]
+
+
+def _cause_b_consensus_events(*rco_events: dict) -> list[dict]:
+    return [*_cause_b_build_events(), _rco_pass(), *rco_events]
+
+
+def _cause_b_rco_signal(
+    agent: str,
+    status: str,
+    *,
+    ts: str,
+    type_: str = "decision",
+    head: str = HEAD,
+    task_id: str = "idle-consensus-001",
+    pr: int = 477,
+) -> dict:
+    return _bridge_event(
+        agent=agent, type_=type_, status=status, task_id=task_id, ts=ts
+    ) | {
+        "message": f"{status} at exact head {head}",
+        "payload": {"head": head, "pr": pr},
+    }
+
+
+def test_rco_withholding_decision_after_pass_blocks_bridge_consensus() -> None:
+    # Cause-B C1/C2 (operator directive 2026-10-04): a recognized RCO's later
+    # withholding decision is that RCO's block in the consensus verifier too.
+    baseline = verify_bridge_consensus(
+        events=_cause_b_consensus_events(),
+        task_id="idle-consensus-001",
+        head_sha=HEAD,
+        pr_number=477,
+        author_agent="fable-5",
+    )
+    assert baseline["ok"] is True
+
+    for status in [
+        "rco_pass_withheld",
+        "not_approved",
+        "hold",
+        "do_not_merge",
+        "veto_not_retracted",
+    ]:
+        report = verify_bridge_consensus(
+            events=_cause_b_consensus_events(
+                _bridge_event(
+                    agent="claude-rco-1",
+                    type_="decision",
+                    status=status,
+                    ts="2026-05-18T01:05:00Z",
+                )
+                | {"payload": {"head": HEAD, "pr": 477}}
+            ),
+            task_id="idle-consensus-001",
+            head_sha=HEAD,
+            pr_number=477,
+            author_agent="fable-5",
+        )
+
+        assert report["ok"] is False, status
+        assert any(
+            "recognized RCO veto blocks consensus: claude-rco-1" in reason
+            for reason in report["reasons"]
+        ), (status, report["reasons"])
+
+
+# Cause-B sequence and neutral-record controls (operator T2, 2026-10-04).
+CAUSE_B_RCO_PAIRS = [
+    ("claude-rco-1", "claude-rco-2"),
+    ("claude-rco-2", "claude-rco-1"),
+]
+CAUSE_B_NEUTRAL_RECORD_STATUSES = [
+    "autonomous_merge_receipt",
+    "merged_operator_authorized",
+    "operator_authorized",
+    "rco_closed_postmerge",
+]
+CAUSE_B_OTHER_HEAD = "0" * 40
+
+
+def _cause_b_verify(events: list[dict]) -> dict:
+    return verify_bridge_consensus(
+        events=events,
+        task_id="idle-consensus-001",
+        head_sha=HEAD,
+        pr_number=477,
+        author_agent="fable-5",
+    )
+
+
+def test_unenrolled_third_rco_cannot_supply_the_live_consensus_pass() -> None:
+    event = _cause_b_rco_signal("claude-rco-3", "rco_pass", ts="2026-05-18T01:00:00Z")
+    event["agent_uuid"] = "3c7f49d1-5ac4-4ca3-8ff5-6c97c07bcd50"
+    result = _cause_b_verify([*_cause_b_build_events(), event])
+    assert result["ok"] is False
+    assert result["identities"]["rco"]["approved"] is False
+
+
+def _cause_b_rco_vetoed(report: dict, agent: str) -> bool:
+    return any(
+        f"recognized RCO veto blocks consensus: {agent}" in reason
+        for reason in report["reasons"]
+    )
+
+
+def test_rco_clear_after_block_lifts_consensus_block_but_merge_needs_fresh_pass(
+    tmp_path: Path,
+) -> None:
+    for agent, _other in CAUSE_B_RCO_PAIRS:
+        passed = _cause_b_rco_signal(agent, "rco_pass", ts="2026-10-04T12:00:00Z")
+        blocked = _cause_b_rco_signal(agent, "hold", ts="2026-10-04T12:01:00Z")
+        cleared = _cause_b_rco_signal(
+            agent, "changes_requested_retracted", ts="2026-10-04T12:02:00Z"
+        )
+        fresh = _cause_b_rco_signal(agent, "rco_pass", ts="2026-10-04T12:03:00Z")
+
+        report = _cause_b_verify([*_cause_b_build_events(), passed, blocked])
+        assert report["ok"] is False, agent
+        assert _cause_b_rco_vetoed(report, agent), agent
+
+        # Unchanged consensus rule: the same RCO's exact clear pops its block
+        # and its earlier head-bound pass counts again in this verifier.
+        report = _cause_b_verify([*_cause_b_build_events(), passed, blocked, cleared])
+        assert report["ok"] is True, agent
+
+        # The merge gate also requires the exact-head RCO slot, where a clear
+        # does not re-issue approval: only a fresh exact-head pass does.
+        for name, events, expect_slot_ok in [
+            ("cleared", [passed, blocked, cleared], False),
+            ("fresh_pass", [passed, blocked, cleared, fresh], True),
+        ]:
+            case_dir = tmp_path / f"{agent}-{name}"
+            case_dir.mkdir()
+            # The PR author is a non-RCO so both RCOs stay eligible for the slot.
+            gate = evaluate_auto_merge_gate(
+                pr_status=_status(author_agent="fable-5"),
+                expected_head=HEAD,
+                expected_base_sha=BASE,
+                consensus_proposal_id="idle-consensus-001",
+                receipt_bundle_path="docs/receipts/manifest.json",
+                events_path=_events_path(
+                    case_dir,
+                    [*_cause_b_build_events(), *events],
+                    claim_agent="fable-5",
+                ),
+                bridge_task_id="idle-consensus-001",
+            )
+            missing = (
+                "missing exact-head RCO_PASS from recognized non-author RCO"
+                in gate["reasons"]
+            )
+
+            assert gate["rco_pass_gate"]["ok"] is expect_slot_ok, (agent, name)
+            assert missing is not expect_slot_ok, (agent, name)
+            if expect_slot_ok:
+                assert gate["rco_pass_gate"]["satisfying_rco_agent"] == agent
+            else:
+                assert gate["rco_pass_gate"]["decision"] == "vetoed_after_pass", (
+                    agent,
+                    gate["rco_pass_gate"]["decision"],
+                )
+                assert gate["rco_pass_gate"]["blocking_rco_agents"] == [agent]
+
+
+def test_rco_consensus_block_survives_foreign_unverified_or_wrong_head_signal() -> None:
+    for agent, other in CAUSE_B_RCO_PAIRS:
+        passed = _cause_b_rco_signal(agent, "rco_pass", ts="2026-10-04T12:00:00Z")
+        blocked = _cause_b_rco_signal(agent, "hold", ts="2026-10-04T12:01:00Z")
+        clear_ts = "2026-10-04T12:02:00Z"
+        attempts = {
+            "other_rco_clear": _cause_b_rco_signal(
+                other, "changes_requested_retracted", ts=clear_ts
+            ),
+            "wrong_uuid_clear": _cause_b_rco_signal(
+                agent, "changes_requested_retracted", ts=clear_ts
+            )
+            | {"agent_uuid": AGENT_UUIDS[other]},
+            "other_task_wrong_head_clear": _cause_b_rco_signal(
+                agent,
+                "changes_requested_retracted",
+                ts=clear_ts,
+                head=CAUSE_B_OTHER_HEAD,
+                task_id="other-task",
+                pr=999,
+            ),
+            "wrong_head_fresh_pass": _cause_b_rco_signal(
+                agent, "rco_pass", ts=clear_ts, head=CAUSE_B_OTHER_HEAD
+            ),
+        }
+        for name, attempt in attempts.items():
+            report = _cause_b_verify(
+                [*_cause_b_build_events(), passed, blocked, attempt]
+            )
+
+            assert report["ok"] is False, (agent, name)
+            assert _cause_b_rco_vetoed(report, agent), (agent, name)
+
+
+def test_rco_neutral_record_matrix_in_bridge_consensus() -> None:
+    for agent, _other in CAUSE_B_RCO_PAIRS:
+        passed = _cause_b_rco_signal(agent, "rco_pass", ts="2026-10-04T12:01:00Z")
+        blocked = _cause_b_rco_signal(agent, "hold", ts="2026-10-04T12:02:00Z")
+        for event_type in ["decision", "rco_review"]:
+            for status in CAUSE_B_NEUTRAL_RECORD_STATUSES:
+
+                def neutral(ts: str) -> dict:
+                    return _cause_b_rco_signal(agent, status, ts=ts, type_=event_type)
+
+                for position, rco_events, expect_ok in [
+                    ("before_pass", [neutral("2026-10-04T12:00:00Z"), passed], True),
+                    ("after_pass", [passed, neutral("2026-10-04T12:03:00Z")], True),
+                    (
+                        "before_block",
+                        [passed, neutral("2026-10-04T12:01:30Z"), blocked],
+                        False,
+                    ),
+                    (
+                        "after_block",
+                        [passed, blocked, neutral("2026-10-04T12:03:00Z")],
+                        False,
+                    ),
+                ]:
+                    case = (agent, event_type, status, position)
+                    report = _cause_b_verify([*_cause_b_build_events(), *rco_events])
+
+                    assert report["ok"] is expect_ok, (case, report["reasons"])
+                    if not expect_ok:
+                        assert _cause_b_rco_vetoed(report, agent), case

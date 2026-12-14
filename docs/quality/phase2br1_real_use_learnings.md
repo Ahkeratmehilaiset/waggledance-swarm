@@ -100,7 +100,9 @@ component against the live `iterations/` tree on
   pscustomobject that lacks `role`. Operators using `-DryRun` for
   prompt-shape testing should expect the staging directory to be
   populated even when the caller exits 1; do not classify dry-run
-  exit-1 as "the prompt failed to render".
+  exit-1 as "the prompt failed to render". Fixed in Phase 2B-R2
+  (REL-019, `docs/design/phase_fix_ledger.md`); -DryRun no longer
+  exits 1 for this reason.
 
 ## What synthetic tests didn't catch
 
@@ -140,13 +142,14 @@ surface should also add a fixture that intentionally mixes old-shape
   compact, but `max_files=2` is a hard ceiling that some genuinely
   trivial fixes (e.g., adding a tiny null-guard + a 1-line test)
   will hit. The current behavior (refuse to emit) is correct
-  conservative behavior, but operators should know to bump `-MaxFiles`
-  to 3 for trivial-fix-with-test cases.
+  conservative behavior, but operators should raise
+  `max_files_for_trivial_auto_fix` in the orchestrator config
+  (LOCAL_REPAIR already allows 3) for trivial-fix-with-test cases.
 
 ## Configuration defaults to adjust
 
 * **`max_files=2` for `Build-WaggleAutoRepairPrompt`** — leave at
-  2 for now; operators can override per-call. Re-evaluate if the
+  2 for now; operators can override it in the orchestrator config. Re-evaluate if the
   classifier's TRIVIAL_AUTO_FIX route refuses too often in the
   next phase's traffic.
 * **`Test-CockpitData` fixtures** — keep both 2-segment and

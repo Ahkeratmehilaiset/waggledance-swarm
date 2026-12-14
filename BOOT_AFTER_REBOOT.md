@@ -1,28 +1,37 @@
 # Boot after reboot — current quick reference
 
-The supported whole-fleet restore is one command:
+After sign-in, open an ordinary Windows PowerShell window. Run the whole-fleet
+restore there and accept the single Windows elevation prompt.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\Python\start-wd-all.ps1 -Apply
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Python\start-wd-all.ps1 -Auto
 ```
 
-Verify the complete plan without changing files, tasks, caches, bridge state,
-or processes:
+To preview the plan separately, run:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\Python\start-wd-all.ps1 -DryRun
 ```
 
-After Windows sign-in, run the dry run first. With no mode switch the launcher
-also defaults to byte-inert DryRun. If the explicit DryRun exits `0`, run the
-restore command once. It updates and re-verifies both agent CLIs before any new
-agent starts, then reconciles Tools plus the five real-time bridge watchers and
-opens the four interactive lanes. A single stale watcher is replaced only from a verified,
-hash-bound old reboot bundle; duplicates and unknown processes fail closed.
-An exactly configured `WD-Supervisor` task left Disabled by deployment remains
-held throughout DryRun and is enabled only after the complete fleet, bridge
-prefix, and spool inventory pass verification. The launcher then demand-starts
-that task once and requires a fresh successful scheduler result.
+With no mode switch the launcher defaults to byte-inert DryRun. With `-Auto`,
+its elevated child runs DryRun and proceeds to Apply after preflight succeeds.
+The Apply command below performs only that part of the restore:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Python\start-wd-all.ps1 -Apply
+```
+
+Apply checks Codex and Claude Code separately before
+starting an agent. A live session defers its provider's update while the other
+provider remains eligible. Apply verifies already-live interactive lanes and
+starts the missing ones. Duplicate live lanes stop the restore. A stale watcher
+replacement requires a verified, hash-bound old reboot bundle.
+
+After Apply succeeds, the original ordinary PowerShell process starts or
+verifies the four supervised bridge watchers and Tools. The native Lead owns
+its own session producer. The `WD-Supervisor` scheduled task must be Disabled
+throughout. Starting `-Auto` in an already elevated window is refused
+because the launcher needs the original ordinary process for this last step.
 
 The installed entry point is a hash-checking wrapper around the exact pushed
 bundle recorded in:
@@ -33,26 +42,29 @@ bundle recorded in:
 
 The launcher validates all persistent worktrees before mutation. It does not
 fetch, check out, reset, create a branch, or create a replacement worktree.
-On a real restore it updates Codex and Claude Code, resolves the current
-provider-default Grok model, and resumes the canonical current C-drive
-worktrees. Lead uses `gpt-5.6-sol/ultra`, Tools uses
-`gpt-5.6-terra/high`, RCO1/RCO2 use Claude `sonnet/max`, and Fable uses
-Claude `fable/max`.
+Apply resumes the fleet's persistent C-drive worktrees. All five lanes use
+native model and effort selection. The CLI uses the saved session settings or
+provider defaults. Read native telemetry for the model and effort actually used.
+Grok is optional. An ordinary Grok update failure is recorded, and if the
+resolver cannot verify a model the launcher marks Grok unavailable. The native
+lanes can still start after their launch checks pass.
 
 Each lane emits one hash-bound `target_state_manifested` status and one
 unaddressed `append_canary` through the deployed manifest-hashed writer before
 its model starts. The canary must complete within five seconds without creating
 a new spool file. The target describes the image-backed swarm direction and
-does not claim that the capability already exists. Durable bridge state,
-handoffs, Git worktrees, and pushed savepoints—not an assumed provider
-transcript—determine where work resumes.
+does not claim that the capability already exists.
 
-Startup state precedence is:
+To recover a lane's task, consult these sources in order.
 
-1. live bridge state read without acknowledging stale events;
-2. newer fleet and per-agent handoffs;
-3. the current reboot pointer;
-4. dated reboot snapshots as historical evidence.
+1. Read live bridge state without acknowledging stale events.
+2. Read the lane's valid compact checkpoint at `<worktree>\.codex-audit\wd-current-state.json`.
+3. Use the fleet or per-agent Markdown handoff when the checkpoint is missing,
+   inconsistent, or lacks a needed historical fact.
+
+The current reboot pointer and policy define bootstrap. Dated reboot snapshots
+supply historical evidence. The persistent worktree and pushed savepoints
+preserve the lane's code.
 
 Recovery grants no merge, deploy, signature, canary, runtime-authority, or
 `claim_safe` permission. `WD-BridgeMergeDriverStandingOneShot` is deliberately
@@ -63,8 +75,8 @@ The supervisor may still disable/stop a merge-driver task during a watcher
 conflict because HOLD is the dominant safety invariant. Watcher and Tools
 replacement remains blocked. A durable watcher replacement marker must be
 investigated rather than deleted blindly. Recovery is roll-forward: if a later
-CLI, Grok, handshake, or terminal step fails after verified helper convergence,
-fix the reported cause and repeat DryRun then Apply. Never bulk-replay spool
+required CLI, handshake, or terminal step fails after verified helper convergence,
+fix the reported cause and repeat the whole-fleet command. Never bulk-replay spool
 files as part of reboot recovery.
 
 The source-controlled implementation and detailed runbook live in

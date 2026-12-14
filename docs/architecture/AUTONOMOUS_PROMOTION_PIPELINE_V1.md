@@ -100,9 +100,19 @@ review throughput for the cases that *do* need re-consensus.)
 
 Never `--admin`, `--no-verify`, or force-push. PR-only.
 
-## Enforcement verifier (to be implemented by impl lane)
+## Enforcement verifier
 
-`tools/check_promotion_eligible.py` — a fail-closed verifier the executor calls:
+The shipped CLI reads the changed paths, diff and CI rollup from the PR status snapshot. Supply the canonical branch name, exact head, current `origin/main` SHA and PR author along with that snapshot. From the repository root, with those values set in PowerShell, run:
+
+```powershell
+python tools/check_promotion_eligible.py --pr-status-file $Snapshot --task-id $Branch --head $Head --origin-main-sha $MainSha --author-agent $Author --json
+```
+
+The optional `--bridge-root` selects the runtime bridge. See the [CLI parser](../../tools/check_promotion_eligible.py) and [CLI tests](../../tests/tools/test_check_promotion_eligible.py) for the accepted options and snapshot fields.
+
+### Original proposed interface
+
+The design proposed the following verifier inputs and behavior:
 
 * Inputs: `--task-id` (canonical = PR `headRefName`), `--head`, `--pr-number`,
   `--changed-paths` (or computes from diff), `--diff`, `--events`,

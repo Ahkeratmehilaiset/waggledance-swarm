@@ -2,6 +2,7 @@
 
 **Status:** PRERELEASE candidate `v3.10.4-incremental-gap-replay-alpha`. Not GitHub Latest.
 **Released as:** prerelease only. `v3.8.0` remains GitHub Latest. `v3.10.3-runtime-gap-replay-alpha` remains the previous prerelease.
+**Release-line note:** release-line statements are as of 2026-05-06; the current release is in CHANGELOG.md.
 
 ## Why this phase exists
 

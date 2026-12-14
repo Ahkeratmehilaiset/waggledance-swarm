@@ -21,3 +21,6 @@ ops/windows/reboot/WaggleDanceSwarmAi.png binary
 # The reboot bundle carries an exact, hash-verified copy of the operator's
 # Codex prompt watcher. Never rewrite its bytes during checkout.
 ops/windows/reboot/Watch-CodexPrompts.ps1 binary
+
+# The capacity observer verifies the operator-declared pool map by raw SHA-256.
+ops/windows/reboot/wd-capacity-pools.json -text

@@ -1,6 +1,7 @@
 # Routing Hot-Path Efficiency — Findings & Implementation Candidates (2026-06-16)
 
 **Status:** producer-lane findings report (fable-5, non-gate identity).
+**Status note:** the §5 micro-benchmark landed in #1247; results in `ROUTING_HOTPATH_MICROBENCH_RESULTS_2026_06_16.md`.
 **Date:** 2026-06-16.
 **Author:** fable-5.
 **Task:** `fable-5/industrial-efficiency-benchmark-slice-20260616` (lead handoff

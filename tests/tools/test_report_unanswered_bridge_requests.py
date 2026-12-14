@@ -63,6 +63,19 @@ def _now() -> datetime:
     return datetime(2026, 6, 13, 12, 20, tzinfo=timezone.utc)
 
 
+@pytest.mark.parametrize("consumer", ["report", "notify"])
+def test_identical_retry_after_answer_does_not_reopen(consumer):
+    from tools.notify_unanswered_peer_messages import _open_requests_for_agent
+    from tools.report_unanswered_bridge_requests import _open_requests_by_target
+
+    request = _request()
+    events = [request, _answer(), dict(request)]
+    if consumer == "report":
+        assert not _open_requests_by_target(events=events, agent_filter=set())
+    else:
+        assert not _open_requests_for_agent(agent="claude-rco-1", events=events)
+
+
 def _events_file(path: Path, events: list[dict[str, object]]) -> Path:
     events_path = path / "events.jsonl"
     events_path.write_text(
@@ -180,6 +193,54 @@ def test_target_answer_closes_request() -> None:
     assert report["requests"] == []
 
 
+@pytest.mark.parametrize("wrong_digest", [False, True])
+def test_json_bound_reply_digest_has_exact_control(
+    tmp_path: Path, capsys, wrong_digest: bool
+) -> None:
+    """Kill MUTANT_DROP_REPORT_REPLY_DIGEST in the actual bound consumer."""
+    from tools.report_unanswered_bridge_requests import main
+
+    requester = {
+        "agent": "codex-tools-1", "agent_uuid": "tools-uuid",
+        "session_id": "tools-session", "run_id": "tools-run",
+    }
+    responder = {
+        "agent_uuid": "rco-uuid", "session_id": "rco-session", "run_id": "rco-run",
+    }
+    request = _request() | requester | {
+        "request_id": "bound-request-1", "request_digest": "right-digest",
+        "expected_responders": {"claude-rco-1": responder},
+    }
+    reply = _answer() | responder | {
+        "in_reply_to_request_id": request["request_id"],
+        "in_reply_to_request_digest": "wrong-digest" if wrong_digest else request["request_digest"],
+        "in_reply_to_requester": dict(requester),
+    }
+    events_path = _events_file(tmp_path, [request, reply])
+    exit_code = main([
+        "--bridge-root", str(tmp_path), "--events", str(events_path),
+        "--now", "2026-06-13T12:20:00Z", "--min-age-minutes", "0", "--json",
+    ])
+
+    assert exit_code == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True
+    assert report["decision"] == "unanswered_bridge_requests_report"
+    if wrong_digest:
+        assert report["unanswered_count"] == 1
+        assert report["by_agent"] == {"claude-rco-1": 1}
+        row = report["requests"][0]
+        assert row["task_id"] == request["task_id"]
+        assert row["target_agent"] == request["to"]
+        assert row["requester"] == request["agent"]
+        assert row["first_ts_utc"] == request["ts_utc"]
+        assert row["bridge_visible"] is True
+    else:
+        assert report["unanswered_count"] == 0
+        assert report["by_agent"] == {}
+        assert report["requests"] == []
+
+
 def test_requester_terminal_event_closes_request() -> None:
     report = report_unanswered_requests(
         events=[
@@ -193,7 +254,7 @@ def test_requester_terminal_event_closes_request() -> None:
     assert report["unanswered_count"] == 0
 
 
-def test_terminal_same_task_event_closes_obsolete_request_from_any_agent() -> None:
+def test_terminal_same_task_event_from_third_party_keeps_request_open() -> None:
     report = report_unanswered_requests(
         events=[
             _request(
@@ -213,10 +274,10 @@ def test_terminal_same_task_event_closes_obsolete_request_from_any_agent() -> No
         min_age_minutes=0,
     )
 
-    assert report["unanswered_count"] == 0
+    assert report["unanswered_count"] == 1
 
 
-def test_terminal_same_pr_event_closes_obsolete_request_from_any_agent() -> None:
+def test_terminal_same_pr_event_from_third_party_keeps_request_open() -> None:
     terminal = _answer(
         agent="codex-lead-1",
         task_id="different-closeout-task",
@@ -239,10 +300,10 @@ def test_terminal_same_pr_event_closes_obsolete_request_from_any_agent() -> None
         min_age_minutes=0,
     )
 
-    assert report["unanswered_count"] == 0
+    assert report["unanswered_count"] == 1
 
 
-def test_autonomous_merge_receipt_closes_obsolete_driver_ready_request() -> None:
+def test_third_party_merge_receipt_keeps_driver_ready_request_open() -> None:
     merge_receipt = _answer(
         agent="claude-rco-1",
         task_id="codex-tools-1/bridge-session-titlemap-hint-20260615",
@@ -265,10 +326,10 @@ def test_autonomous_merge_receipt_closes_obsolete_driver_ready_request() -> None
         min_age_minutes=0,
     )
 
-    assert report["unanswered_count"] == 0
+    assert report["unanswered_count"] == 1
 
 
-def test_prior_autonomous_merge_receipt_prevents_obsolete_driver_ready_reopen() -> None:
+def test_prior_merge_receipt_does_not_prevent_later_request() -> None:
     merge_receipt = _answer(
         agent="claude-rco-1",
         task_id="codex-tools-1/bridge-session-titlemap-hint-20260615",
@@ -293,6 +354,46 @@ def test_prior_autonomous_merge_receipt_prevents_obsolete_driver_ready_reopen() 
         min_age_minutes=0,
     )
 
+    assert report["unanswered_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "reply_ts",
+    ["2026-06-13T15:59:59+04:00", "2026-06-13T12:00:00Z"],
+)
+def test_answer_must_be_strictly_later_in_utc(reply_ts: str) -> None:
+    report = report_unanswered_requests(
+        events=[_request(), _answer(ts=reply_ts)],
+        now_utc=_now(),
+        min_age_minutes=0,
+    )
+    assert report["unanswered_count"] == 1
+
+
+def test_answer_appended_before_request_does_not_close_it() -> None:
+    report = report_unanswered_requests(
+        events=[
+            _answer(ts="2026-06-13T12:08:00Z"),
+            _request(ts="2026-06-13T12:00:00Z"),
+        ],
+        now_utc=_now(),
+        min_age_minutes=0,
+    )
+    assert report["unanswered_count"] == 1
+
+
+def test_requester_closed_message_withdraws_request() -> None:
+    report = report_unanswered_requests(
+        events=[
+            _request(),
+            {
+                **_request(ts="2026-06-13T12:08:00Z", status="closed"),
+                "type": "message",
+            },
+        ],
+        now_utc=_now(),
+        min_age_minutes=0,
+    )
     assert report["unanswered_count"] == 0
 
 

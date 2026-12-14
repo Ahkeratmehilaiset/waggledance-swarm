@@ -272,10 +272,20 @@ class TestCaseTrajectory:
             selected_capabilities=[
                 CapabilityContract("solve.constraints", CapabilityCategory.SOLVE),
             ],
-            verifier_result={"passed": False},
+            verifier_result={},
         )
         grade = ct.grade()
         assert grade == QualityGrade.SILVER
+
+    def test_grade_bronze_solver_rejected(self):
+        ct = CaseTrajectory(
+            selected_capabilities=[
+                CapabilityContract("solve.constraints", CapabilityCategory.SOLVE),
+            ],
+            verifier_result={"passed": False},
+        )
+        grade = ct.grade()
+        assert grade == QualityGrade.BRONZE
 
     def test_grade_silver_verifier_no_solver(self):
         ct = CaseTrajectory(

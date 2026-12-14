@@ -1,5 +1,7 @@
 # 06 — Rollback Procedure
 
+> **Status at v3.14.0 (2026-11-28):** v3.6.0-era git-flip template, superseded by `docs/architecture/STAGE2_CUTOVER_RFC.md` §6 (rollback is a control-plane row update, not a push to `main`); CLAUDE.md Rules 6 and 9 forbid direct pushes and force-pushes to `main`, so never run the commands in this file. This note approves nothing and executes nothing.
+
 Triggered if any step in `05_post_flip_verification.md` fails.
 
 ## Pre-rollback checks

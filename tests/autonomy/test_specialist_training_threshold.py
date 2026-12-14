@@ -34,7 +34,10 @@ def _make_case(grade: QualityGrade = QualityGrade.SILVER) -> CaseTrajectory:
                 category=CapabilityCategory.SOLVE,
             ),
         ],
-        verifier_result={"passed": True, "confidence": 0.8},
+        # A solver positive is training data only when independently
+        # confirmed; trainer admission sets aside one without that status.
+        verifier_result={"passed": True, "confidence": 0.8,
+                         "independent_check": "confirmed"},
         world_snapshot_before=WorldSnapshot(
             residuals={"hive1.temp": 0.5},
         ),

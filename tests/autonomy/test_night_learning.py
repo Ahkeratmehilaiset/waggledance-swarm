@@ -49,7 +49,9 @@ def _gold_case(desc: str = "gold test") -> CaseTrajectory:
         selected_capabilities=[
             CapabilityContract("solve.math", category=CapabilityCategory.SOLVE),
         ],
-        verifier_result={"passed": True, "confidence": 0.95},
+        # Independently confirmed: trainer admission sets aside a solver positive without it.
+        verifier_result={"passed": True, "confidence": 0.95,
+                         "independent_check": "confirmed"},
         profile="TEST",
     )
     case.grade()

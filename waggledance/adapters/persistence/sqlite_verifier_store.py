@@ -1,4 +1,4 @@
-"""SQLite persistence for VerifierResult â€” audit trail for verification outcomes.
+"""SQLite persistence for VerifierResult — audit trail for verification outcomes.
 
 Stores verifier results linked to action_id and capability_id for
 debugging, analysis, and trust score computation. Supports querying

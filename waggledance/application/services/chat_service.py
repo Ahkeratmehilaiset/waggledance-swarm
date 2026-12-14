@@ -254,19 +254,34 @@ def _encode_cache_entry(
     )
 
 
+def _reject_repeated_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """``object_pairs_hook``: a repeated decoded key makes the value invalid.
+
+    The plain parser keeps the last copy, so ``{"response": "a", ...,
+    "response": "b"}`` (or an escaped ``"\u0063onfidence"``) would smuggle
+    a second value past the checks below; it is rejected instead.
+    """
+    entry: dict[str, object] = {}
+    for name, value in pairs:
+        if name in entry:
+            raise ValueError("repeated key in cached value")
+        entry[name] = value
+    return entry
+
+
 def _decode_cache_entry(
     binding: _VerifiedCacheBinding, raw: object,
 ) -> dict[str, object] | None:
     """The entry when ``raw`` is exactly a valid value for ``binding``.
 
     Anything else (a legacy plain string, broken JSON, missing or extra
-    fields, another key, a non-finite or out-of-range confidence) is a miss:
-    it is never served and never echoed.
+    fields, a repeated key, another key, a non-finite or out-of-range
+    confidence) is a miss: it is never served and never echoed.
     """
     if not isinstance(raw, str):
         return None
     try:
-        entry = json.loads(raw)
+        entry = json.loads(raw, object_pairs_hook=_reject_repeated_keys)
     except (ValueError, RecursionError):
         return None
     if not isinstance(entry, dict) or set(entry) != _CACHE_VALUE_KEYS:

@@ -1903,6 +1903,79 @@ class TestContextSafeHotCache:
         assert result.cached is True
         assert result.confidence == float(confidence)
 
+    _CONFLICTING_FIELD_VALUES = {
+        "format": '"wd.chat_hot_cache.v2"',
+        "key": '"v3:' + "0" * 64 + '"',
+        "response": '"FORGED-ANSWER"',
+        "confidence": "1.0",
+        "origin_source": '"forged"',
+        "route_type": '"forged"',
+    }
+
+    @pytest.mark.parametrize("order", ["conflict_first", "conflict_last"])
+    @pytest.mark.parametrize(
+        ("field", "raw_key"),
+        [
+            ("format", '"format"'),
+            ("key", '"key"'),
+            ("response", '"response"'),
+            ("confidence", '"confidence"'),
+            ("confidence", r'"\u0063onfidence"'),  # JSON escape, decodes to "confidence"
+            ("origin_source", '"origin_source"'),
+            ("route_type", '"route_type"'),
+        ],
+        ids=[
+            "format", "key", "response", "confidence", "escaped_confidence",
+            "origin_source", "route_type",
+        ],
+    )
+    def test_repeated_json_key_in_cached_value_is_a_miss(
+        self, field, raw_key, order, mock_orchestrator, mock_memory_service, mock_config
+    ):
+        """A repeated (decoded) key is rejected whichever copy comes first."""
+        trusted = _TrustedCacheContext()
+        cache = MagicMock()
+        mock_orchestrator.handle_task.return_value = AgentResult(
+            agent_id="a1", response="fresh fallback", confidence=0.9,
+            latency_ms=10.0, source="llm",
+        )
+        svc = ChatService(
+            orchestrator=mock_orchestrator,
+            memory_service=mock_memory_service,
+            hot_cache=cache,
+            routing_policy_fn=select_route,
+            config=mock_config,
+            cache_context_resolver=trusted,
+        )
+        req = trusted.request("What is varroa?")
+        key, valid = svc.hot_cache_entry(
+            req, "stored answer", confidence=0.9, origin_source="llm", route_type="llm"
+        )
+        # Control: the untouched value is a hit with its own numbers.
+        cache.get.return_value = valid
+        control = asyncio.run(svc.handle(req))
+        assert control.cached is True
+        assert control.response == "stored answer" and control.confidence == 0.9
+
+        pair = raw_key + ":" + self._CONFLICTING_FIELD_VALUES[field]
+        assert valid.startswith("{") and valid.endswith("}")
+        raw = (
+            "{" + pair + "," + valid[1:]
+            if order == "conflict_first"
+            else valid[:-1] + "," + pair + "}"
+        )
+        assert field in json.loads(raw)  # the plain parser accepts it (last wins)
+        if raw_key.startswith('"\\'):
+            assert "\\u0063onfidence" in raw  # the escape reaches the parser
+        cache.get.return_value = raw
+
+        result = asyncio.run(svc.handle(req))
+        assert cache.get.call_args.args == (key,)
+        assert result.cached is False
+        assert result.response == "fresh fallback"
+        assert result.confidence == 0.9
+        assert "FORGED-ANSWER" not in json.dumps(result.route_stage_trace)
+
     def test_hit_keeps_stored_confidence(self, mock_memory_service, mock_config):
         trusted = _TrustedCacheContext()
         cache = MagicMock()

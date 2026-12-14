@@ -419,18 +419,18 @@ class Container:
                     raise
                 report = {
                     "receipt_count": 0,
-                    "verifier_report": verifier_report
-                    or {
+                    "verifier_report": {
                         "ok": False,
-                        "receipt_count": 0,
-                        "errors": [str(exc)],
+                        # The verifier inspected these receipts but accepted none.
+                        "receipt_count": verifier_report.get("receipt_count", 0),
+                        "errors": verifier_report.get("errors") or [str(exc)],
                     },
                 }
             verifier_report = report.get("verifier_report", {})
             return {
                 "receipt_count": int(report.get("receipt_count", 0) or 0),
                 "verifier_report": {
-                    "ok": bool(verifier_report.get("ok", False)),
+                    "ok": verifier_report.get("ok") is True,
                     "receipt_count": int(
                         verifier_report.get("receipt_count", 0) or 0
                     ),

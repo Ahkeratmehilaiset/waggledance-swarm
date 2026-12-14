@@ -28,7 +28,7 @@ def digest(path):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell")
-@pytest.mark.parametrize("case", ["check", "watch", "duplicate", "changed", "badpin", "missing"])
+@pytest.mark.parametrize("case", ["check", "watch", "duplicate", "changed", "badpin", "missing", "dotted", "dotdot", "hidden", "dot"])
 def test_cockpit(tmp_path, case):
     script = tmp_path / NAME
     app = tmp_path / "fake cockpit.py"
@@ -44,8 +44,9 @@ def test_cockpit(tmp_path, case):
     script.write_text(source, encoding="utf-8-sig")
     fleet = tmp_path / "wd-fleet.json"
     fleet.write_text(json.dumps({"handshake_root": str(tmp_path)}))
-    if case != "missing":
-        (tmp_path / "new-run").mkdir()
+    run_id = {"dotted": "restore.2026-12-14", "dotdot": "..", "hidden": ".x", "dot": "."}.get(case, "new-run")
+    if case in ("check", "watch", "duplicate", "changed", "badpin", "dotted"):
+        (tmp_path / run_id).mkdir()
     exe = Path(sys.executable)
     manifest = tmp_path / "deployment-manifest.json"
     manifest.write_text(json.dumps({
@@ -58,11 +59,14 @@ def test_cockpit(tmp_path, case):
     mock = "function Get-CimInstance { }"
     if case == "duplicate":
         mock = "function Get-CimInstance { [pscustomobject]@{CommandLine = $cockpit + ' --watch 30'} }"
-    command = f"{mock}; & ./{NAME} -ExpectedManifestHash {pin} -RunId new-run"
-    if case == "check":
+    command = f"{mock}; & ./{NAME} -ExpectedManifestHash {pin} -RunId {run_id}"
+    if case in ("check", "dotted", "dot", "dotdot", "hidden"):
         command += " -CheckOnly"
     run = subprocess.run([shutil.which("powershell.exe"), "-NoProfile", "-Command", command],
                          cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    if case in ("dot", "dotdot", "hidden"):
+        assert run.returncode != 0 and "ParameterArgumentValidationError" in run.stderr
+        return
     if case in ("changed", "badpin", "missing"):
         assert run.returncode != 0
         assert ("Missing fleet" if case == "missing" else "hash mismatch") in run.stderr
@@ -71,5 +75,5 @@ def test_cockpit(tmp_path, case):
         if case == "watch":
             assert "--watch|30|--horizon-mins|60|--no-auto-phase|--export-report|--handshakes|" + str(tmp_path / "new-run") in run.stdout
         else:
-            assert ("True" if case == "check" else "already running") in run.stdout
+            assert ("True" if case in ("check", "dotted") else "already running") in run.stdout
             assert "--export-report" not in run.stdout

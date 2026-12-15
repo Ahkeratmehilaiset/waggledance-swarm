@@ -51,6 +51,9 @@ try {
     $locks += Open-QuotaInput $cockpit '091527A709412D4C40D30E1658A53D12B0449203D471A26931EFEFA5C4E60A65'
     # Also respect a manually opened watch outside the mutex.
     foreach ($process in Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'") {
+        if ([string]::IsNullOrWhiteSpace($process.CommandLine)) {
+            throw 'Cannot exclude a manual quota watch: unreadable Python command line.'
+        }
         if ($process.CommandLine -match [regex]::Escape($cockpit) -and $process.CommandLine -match '\s--watch(?:\s|=)') {
             Write-Host 'Quota cockpit already running (manual watch).'
             return

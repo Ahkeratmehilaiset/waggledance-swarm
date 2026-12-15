@@ -28,7 +28,7 @@ def digest(path):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell")
-@pytest.mark.parametrize("case", ["check", "watch", "duplicate", "changed", "badpin", "missing", "dotted", "dotdot", "hidden", "dot"])
+@pytest.mark.parametrize("case", ["check", "watch", "duplicate", "unreadable", "denied", "changed", "badpin", "missing", "dotted", "dotdot", "hidden", "dot"])
 def test_cockpit(tmp_path, case):
     script = tmp_path / NAME
     app = tmp_path / "fake cockpit.py"
@@ -45,7 +45,7 @@ def test_cockpit(tmp_path, case):
     fleet = tmp_path / "wd-fleet.json"
     fleet.write_text(json.dumps({"handshake_root": str(tmp_path)}))
     run_id = {"dotted": "restore.2026-12-14", "dotdot": "..", "hidden": ".x", "dot": "."}.get(case, "new-run")
-    if case in ("check", "watch", "duplicate", "changed", "badpin", "dotted"):
+    if case in ("check", "watch", "duplicate", "unreadable", "denied", "changed", "badpin", "dotted"):
         (tmp_path / run_id).mkdir()
     exe = Path(sys.executable)
     manifest = tmp_path / "deployment-manifest.json"
@@ -59,6 +59,10 @@ def test_cockpit(tmp_path, case):
     mock = "function Get-CimInstance { }"
     if case == "duplicate":
         mock = "function Get-CimInstance { [pscustomobject]@{CommandLine = $cockpit + ' --watch 30'} }"
+    if case == "unreadable":
+        mock = "function Get-CimInstance { [pscustomobject]@{CommandLine = $null} }"
+    if case == "denied":
+        mock = "function Get-CimInstance { throw 'CIM denied' }"
     command = f"{mock}; & ./{NAME} -ExpectedManifestHash {pin} -RunId {run_id}"
     if case in ("check", "dotted", "dot", "dotdot", "hidden"):
         command += " -CheckOnly"
@@ -66,6 +70,11 @@ def test_cockpit(tmp_path, case):
                          cwd=tmp_path, capture_output=True, text=True, timeout=30)
     if case in ("dot", "dotdot", "hidden"):
         assert run.returncode != 0 and "ParameterArgumentValidationError" in run.stderr
+        return
+    if case in ("unreadable", "denied"):
+        assert run.returncode != 0
+        assert ("unreadable" if case == "unreadable" else "CIM denied") in run.stderr
+        assert "--export-report" not in run.stdout
         return
     if case in ("changed", "badpin", "missing"):
         assert run.returncode != 0

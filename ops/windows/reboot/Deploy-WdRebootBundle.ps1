@@ -1590,6 +1590,34 @@ if ($Auto -and -not (Test-WdWrapperAdministrator)) {
             -BundleRoot $wdBridgeBundleRoot `
             -ExpectedManifestHash $env:WD_REBOOT_EXPECTED_MANIFEST_HASH `
             -HostPath $elevationHost))
+    # Optional UI in the original limited session, only after successful Auto restore.
+    try {
+        $quotaName = 'start-wd-quota-cockpit.ps1'
+        $quotaPath = Join-Path $wdBridgeBundleRoot $quotaName
+        [void](Read-WdWrapperPinnedText $quotaPath $wdBridgeManifest.files.$quotaName)
+        $quotaParams = @{
+            ExpectedManifestHash = $env:WD_REBOOT_EXPECTED_MANIFEST_HASH
+            RunId = $targetParameters['RunId']
+        }
+        if (& $quotaPath @quotaParams -CheckOnly) {
+            $port = Get-WdWorkerLanePorts -Override @{}
+            $terminal = [string](& $port.ResolveApplication 'wt.exe')
+            if (!$terminal) {
+                Write-Warning 'Quota cockpit was not opened: Windows Terminal was not found.'
+                return
+            }
+            $quotaArgs = @(
+                '-w', 'wd-quota', 'new-tab', '--title', 'WD Quota', '--suppressApplicationTitle',
+                '-d', $wdBridgeBundleRoot, $elevationHost, '-NoProfile', '-File', $quotaPath,
+                '-ExpectedManifestHash', $quotaParams.ExpectedManifestHash, '-RunId', $quotaParams.RunId
+            )
+            & $port.StartTab $terminal (Join-WdWorkerTerminalArguments -Arguments $quotaArgs)
+            Write-Host 'Quota cockpit: window requested.'
+        }
+    }
+    catch {
+        Write-Warning ('Quota cockpit was not opened: ' + $_.Exception.Message)
+    }
     return
 }
 if ($Auto) {
@@ -2108,6 +2136,7 @@ foreach ($required in @(
         'WdWakeFleetRoster.ps1',
         'start-wd-worker-lane.ps1',
         'start-wd-mind-owner.ps1',
+        'start-wd-quota-cockpit.ps1',
         'wd-worker-lanes.json',
         'wd-worker-role-grok-build-1.md',
         'wd-worker-role-gemini-build-1.md',

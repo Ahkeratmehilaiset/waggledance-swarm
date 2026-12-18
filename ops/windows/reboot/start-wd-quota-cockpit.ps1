@@ -47,14 +47,16 @@ try {
 
     $python = $manifest.bridge_code_package.python_executable
     $locks += Open-QuotaInput $python $manifest.bridge_code_package.python_executable_sha256
-    $cockpit = Join-Path $HOME 'Downloads\wd-quota-cockpit\wd_quota_cockpit.py'
-    $locks += Open-QuotaInput $cockpit '091527A709412D4C40D30E1658A53D12B0449203D471A26931EFEFA5C4E60A65'
-    # Also respect a manually opened watch outside the mutex.
+    $cockpit = Join-Path $HOME 'Downloads\wd-quota-cockpit\wd_quota_cockpit_live.py'
+    $locks += Open-QuotaInput $cockpit 'AC7870F9090714D9A4502F4A9BDC7716A91AA000DFB0D16572A29474FA58E2DF'
+    # Respect manual watches of either version, including starts from the script folder.
+    $folder = [regex]::Escape((Split-Path -Parent $cockpit))
+    $scriptPattern = '(?:^|\s)"?(?:' + $folder + '\\|\.\\)?wd_quota_cockpit(?:_live)?\.py"?(?=\s|$)'
     foreach ($process in Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'") {
         if ([string]::IsNullOrWhiteSpace($process.CommandLine)) {
             throw 'Cannot exclude a manual quota watch: unreadable Python command line.'
         }
-        if ($process.CommandLine -match [regex]::Escape($cockpit) -and $process.CommandLine -match '\s--watch(?:\s|=)') {
+        if ($process.CommandLine.Replace('/', '\') -match $scriptPattern -and $process.CommandLine -match '\s"?--watch"?(?:\s|=)') {
             Write-Host 'Quota cockpit already running (manual watch).'
             return
         }

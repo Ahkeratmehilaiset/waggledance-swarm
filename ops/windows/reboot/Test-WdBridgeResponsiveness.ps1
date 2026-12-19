@@ -66,17 +66,30 @@ function Get-WdProbeIdentities {
     return $identities
 }
 
+function Get-WdProbeHistoryCount {
+    param([Parameter(Mandatory)] [string] $Path)
+
+    # A cold read validates the whole frozen prefix. Only request and reply
+    # rows are retained, so count all parsed rows instead of the filtered list.
+    $history = Read-BridgeReplyIndex -Path $Path -NoCache
+    if ($null -eq $history -or $null -eq $history.candidate_cursor -or
+        -not (Get-BridgeCursorValidation -Cursor $history.candidate_cursor).valid -or
+        $history.snapshot_length -isnot [int64] -or
+        $history.candidate_cursor.offset -ne $history.snapshot_length -or
+        $history.parsed_rows -isnot [int] -or $history.parsed_rows -lt 0 -or
+        (($history.parsed_rows -eq 0) -ne ($history.snapshot_length -eq 0))) {
+        throw 'Full bridge history failed validation: invalid or incomplete reply snapshot'
+    }
+    return $history.parsed_rows
+}
+
 function Invoke-WdBridgeResponsiveness {
     param([string] $Root, [string] $Directory, [string] $Bin, [string] $Report, [int] $Timeout)
     $identities = Get-WdProbeIdentities -Directory $Directory -Bin $Bin
-    . (Join-Path $Bin 'BridgeIncrementalReader.ps1')
-    . (Join-Path $Bin 'BridgeRequestContract.ps1')
+    . (Join-Path $Bin 'BridgeReplyIndex.ps1')
     $events = Join-Path $Root 'shared\events.jsonl'
     Write-Host '  Validating the complete retained bridge history before response probes...'
-    $history = Read-BridgeEventSnapshot -Path $events -MaxBytes 268435456
-    if ($history.status -notin @('OK','IDLE')) { throw "Full bridge history failed validation: $($history.reason)" }
-    $historyCount = @($history.rows).Count
-    $history = $null
+    $historyCount = Get-WdProbeHistoryCount -Path $events
     $baseline = Read-BridgeEventTail -Path $events -MaxLines 1
     if ($baseline.status -notin @('OK','IDLE')) { throw "Probe reader blocked: $($baseline.reason)" }
     $cursor = $baseline.candidate_cursor

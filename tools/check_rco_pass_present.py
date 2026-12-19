@@ -56,6 +56,7 @@ from tools.check_bridge_changes_requested import (  # noqa: E402
     APPROVAL_DISQUALIFYING_TOKENS as _BRIDGE_APPROVAL_DISQUALIFYING_TOKENS,
     INFORMATIONAL_FINDING_STATUSES,
     _author_task_id_aliases,
+    _read_events as _read_events,
     _is_blocking_status as _bridge_is_blocking_status,
     _is_clear_status as _bridge_is_clear_status,
     _is_rco_decision_block_status as _bridge_is_rco_decision_block_status,
@@ -1041,28 +1042,6 @@ def _summarize_event(event: Mapping[str, Any] | None) -> dict[str, Any] | None:
         "status": str(event.get("status", "")),
         "task_id": str(event.get("task_id", "")),
     }
-
-
-def _read_events(events_path: Path) -> list[dict[str, Any]]:
-    events: list[dict[str, Any]] = []
-    text = events_path.read_text(encoding="utf-8-sig")
-    for line_number, line in enumerate(text.splitlines(), start=1):
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"invalid JSON in bridge events at line {line_number}: {exc.msg}"
-            ) from exc
-        if event is None:
-            continue
-        if not isinstance(event, dict):
-            raise ValueError(
-                f"invalid bridge event at line {line_number}: event must be a JSON object"
-            )
-        events.append(event)
-    return events
 
 
 if __name__ == "__main__":

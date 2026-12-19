@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -109,7 +110,21 @@ class Log:
 
 
 def refused(view: tuple) -> bool:
-    return view[0] == 'refused' and REFUSED in view[1] and 'Exact request is absent' not in view[1]
+    if view[0] != 'refused':
+        return False
+    # pwsh on Linux wraps a single error across coloured, pipe-prefixed lines.
+    plain = re.sub(r'\x1b\[[0-9;]*m', '', view[1])
+    message = re.sub(r'\r?\n[ \t]*\|[ \t]*', ' ', plain)
+    return REFUSED in message and 'Exact request is absent' not in message
+
+
+def test_wrapped_refusal_preserves_reason_and_excludes_absent_request():
+    wrap = '\x1b[0m\n\x1b[36;1m     | \x1b[31;1m'
+    failure = 'pending/answered cannot be' + wrap + 'inferred'
+    assert refused(('refused', failure))
+    assert not refused(('refused', 'unrelated error'))
+    assert not refused(('refused', failure + '\nExact request is' + wrap + 'absent'))
+    assert not refused((1, 'answered', failure))
 
 
 @pytest.mark.parametrize('host', HOSTS)

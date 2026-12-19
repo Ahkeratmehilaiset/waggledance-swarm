@@ -18,12 +18,16 @@ CAPACITY_PROFILE = "bounded_v3_capacity_v1"
 FULL_PREFIX_PROFILE = "full_prefix_stream_v1"
 
 
-def _flat_owner_fixture(package, fixtures, tmp_path, monkeypatch, fault=None):
+def _flat_owner_fixture(package, fixtures, tmp_path, monkeypatch, fault=None, *, split=False):
     from datetime import datetime, timezone
-    case, codec, output, snapshot, bundle, deploy, narrow, run = _narrow_fixture(package, fixtures, tmp_path)
+    case, codec, output, snapshot, bundle, deploy, narrow, run = _narrow_fixture(
+        package, fixtures, tmp_path, split=split)
     controls = (snapshot['messages']['source_path'], snapshot['messages']['generation_path'],
                 'a' * 64, snapshot['roster_bytes'], snapshot['messages']['policy_bytes'])
-    monkeypatch.setattr(package, '_consumer_bundle_controls', lambda root, pin: controls)
+    def check_controls(root, pin, *, history=False):
+        assert history is split
+        return controls
+    monkeypatch.setattr(package, '_consumer_bundle_controls', check_controls)
     class Clock(datetime):
         value = datetime(2026, 1, 1, 0, 2, tzinfo=timezone.utc)
         @classmethod
@@ -216,8 +220,14 @@ def test_narrow_source_manifest_requires_complete_verified_build_and_external_an
                                      for hit in answer['results'])
 
 
-def _narrow_fixture(package, fixtures, tmp_path, *, generationless=False, rows=None):
+def _narrow_fixture(package, fixtures, tmp_path, *, generationless=False, rows=None, split=False):
     case = fixtures._semantic_case(reader, tmp_path, all_tasks=True)
+    if split and rows is None:
+        # Keep a screened-out record on each side as a non-selected integrity control.
+        rows = [json.loads(line) for line in Path(case['messages']['source_path']).read_bytes().splitlines()]
+        for pos, part in ((0, 'archive'), (-1, 'active')):
+            rows.insert(pos, fixtures._row('synthetic reviewer private', agent='claude-rco-1',
+                        agent_uuid=fixtures.ROSTER['claude-rco-1'], task_id=f'synthetic-review-{part}'))
     if rows is not None:
         source = fixtures._all_tasks_case(reader, tmp_path, rows)
         case.update(fixtures._snapshot(source, reader.rederive_complete_message_projection(**source)))
@@ -229,6 +239,28 @@ def _narrow_fixture(package, fixtures, tmp_path, *, generationless=False, rows=N
         case['messages']['generation_path'] = str(Path(case['messages']['source_path']).with_name('events.generation.json'))
         decision = json.loads(case['decision_bytes'])
         decision['source_prefix']['generation'] = None
+        case['decision_bytes'] = fixtures._raw(decision)
+        case['decision_sha256'] = reader._sha(case['decision_bytes'])
+        source = {key: case[key] for key in reader._INPUT_KEYS}
+        case.update(fixtures._snapshot(source, reader.rederive_complete_message_projection(**source)))
+    if split:
+        from waggledance.core import bridge_log_reader as bridge
+        messages = case['messages']
+        active = tmp_path / 'events.jsonl'
+        sidecar = tmp_path / 'events.generation.json'
+        raw = Path(messages['source_path']).read_bytes()
+        cut = sum(map(len, raw.splitlines(keepends=True)[:-2]))
+        digest = reader._sha(raw)
+        token = f'wd-history-v1-{cut}-{len(raw)}-{digest}'
+        (tmp_path / 'archive').mkdir()
+        (tmp_path / 'archive' / f'{digest}.jsonl').write_bytes(raw[:cut])
+        active.write_bytes(raw[cut:])
+        sidecar.write_bytes(fixtures._raw({'generation': token}))
+        with bridge._open_log(active) as stream:
+            cursor = bridge.BridgeCursor(len(raw), bridge._file_identity(stream), token)
+        messages.update(source_path=str(active), generation_path=str(sidecar), end_cursor=cursor)
+        decision = json.loads(case['decision_bytes'])
+        decision['source_prefix']['generation'] = token
         case['decision_bytes'] = fixtures._raw(decision)
         case['decision_sha256'] = reader._sha(case['decision_bytes'])
         source = {key: case[key] for key in reader._INPUT_KEYS}
@@ -317,7 +349,10 @@ def test_consumer_owner_is_default_off(package):
         package.create_consumer_source_owner()
 
 
-@pytest.mark.parametrize('fault', ['none', 'manifest', 'fleet', 'policy', 'code', 'wrong_origin'])
+@pytest.mark.parametrize('fault', [
+    'none', 'manifest', 'fleet', 'policy', 'code', 'wrong_origin',
+    'history_ok', 'history_missing', 'history_origin', 'history_bytes',
+])
 def test_consumer_bundle_controls_pin_own_code_fleet_and_policy(package, fixtures, tmp_path, monkeypatch, fault):
     from tools import wd_mind_absent_generation_prefix_readonly as absent
     from waggledance.core import bridge_log_reader as bridge
@@ -342,6 +377,11 @@ def test_consumer_bundle_controls_pin_own_code_fleet_and_policy(package, fixture
                (reader, 'tools-bootstrap/tools/wd_mind_content_query_readonly.py'),
                (absent, 'tools-bootstrap/tools/wd_mind_absent_generation_prefix_readonly.py'),
                (bridge, 'tools-bootstrap/waggledance/core/bridge_log_reader.py'))
+    history = fault.startswith('history_')
+    if history and fault != 'history_missing':
+        from tools import wd_mind_history_prefix_readonly as helper
+        modules += ((helper, 'tools-bootstrap/' + reader._HISTORY_CODE),)
+        monkeypatch.setattr(reader, '_pinned_dependency', lambda *args: helper)
     for module, relative in modules:
         data = Path(module.__file__).read_bytes()
         dest = bundle.joinpath(*relative.split('/'))
@@ -357,13 +397,15 @@ def test_consumer_bundle_controls_pin_own_code_fleet_and_policy(package, fixture
     elif fault == 'policy': (bundle / 'wd-mind-message-policy.json').write_bytes(b'{}')
     elif fault == 'code': (bundle / modules[0][1]).write_bytes(b'# altered')
     elif fault == 'wrong_origin': monkeypatch.setattr(package, '__file__', str(bundle / 'elsewhere.py'))
-    if fault == 'none':
-        controls = package._consumer_bundle_controls(str(bundle), pin)
+    elif fault == 'history_bytes': (bundle / modules[-1][1]).write_bytes(b'# altered')
+    elif fault == 'history_origin': monkeypatch.setattr(helper, '__file__', str(bundle / 'elsewhere.py'))
+    if fault in ('none', 'history_ok'):
+        controls = package._consumer_bundle_controls(str(bundle), pin, history=history)
         assert controls == (str(shared / 'events.jsonl'), str(shared / 'events.generation.json'),
                             reader._sha(fleet), case['roster_bytes'], policy)
     else:
         with pytest.raises((ValueError, OSError)):
-            package._consumer_bundle_controls(str(bundle), pin)
+            package._consumer_bundle_controls(str(bundle), pin, history=history)
 
 
 def test_consumer_owner_real_synthetic_bundle_chain(tmp_path):
@@ -2708,3 +2750,73 @@ def test_source_change_while_reconstructing_first_cell_stops_next_decoder(packag
     args["index_decoder"] = changing
     _refuses(package, args)
     assert len(codec.decoded) == 1
+
+
+def test_split_history_query_matches_intact_source(package, fixtures, tmp_path):
+    intact, divided = tmp_path / 'whole', tmp_path / 'split'
+    intact.mkdir()
+    divided.mkdir()
+    expected = _narrow_fixture(package, fixtures, intact)[-1]()
+    _, _, _, snapshot, _, _, narrow, run = _narrow_fixture(package, fixtures, divided, split=True)
+    actual = run()
+    assert actual['status'] == expected['status'] == 'ANSWER'
+    assert actual['results'] == expected['results']
+    cursor = snapshot['messages']['end_cursor']
+    cut = int(cursor.generation.split('-')[3])
+    entries = json.loads(narrow['manifest_bytes'])['entries']
+    offsets = [entries[hit['source_reference']['sha256']]['offset'] for hit in actual['results']]
+    assert min(offsets) < cut <= max(offsets)
+    with Path(snapshot['messages']['source_path']).open('ab') as stream:
+        stream.write(b'{"message":"later"}\n')
+    assert run() == actual
+    with pytest.raises(reader.ContentQueryRefused):
+        run('0' * 64)
+
+def test_split_history_budgets(package, fixtures, tmp_path, monkeypatch):
+    from tools.wd_mind_absent_generation_prefix_readonly import _SourceReadBudget as Budget
+
+    owner, proposals, snapshot, _ = _flat_owner_fixture(package, fixtures, tmp_path, monkeypatch, split=True)
+    end = snapshot['messages']['end_cursor'].offset
+    allowance = Budget(3 * end)
+    _, context, _ = reader._verified_complete(snapshot, source_budget=allowance)
+    assert allowance._remaining == 0
+    assert package._immutable_prefix(context, retain=False) is None
+    assert reader._sha(package._immutable_prefix(context)) == context['decision']['source_prefix']['sha256']
+    references = {item['source_event_sha256'] for item in proposals}
+    allowance = Budget(3 * end)
+    entries = reader._narrow_row_index(context, references, source_budget=allowance)
+    assert allowance._remaining == 0
+    total = 2 * end + sum(entry['length'] + bool(entry['offset']) for entry in entries.values())
+    request = dict(proposals=proposals, lane='codex-lead-1', scope='shared')
+    allowance = Budget(total)
+    assert owner.resolve(**request, source_budget=allowance)['results']
+    assert allowance._remaining == 0
+    with pytest.raises(package.SnapshotPackageRefused):
+        owner.resolve(**request, source_budget=Budget(total - 1))
+
+
+@pytest.mark.parametrize('archived', [False, True])
+def test_split_history_rejects_unselected_change(package, fixtures, tmp_path, archived):
+    _, _, _, snapshot, _, _, _, run = _narrow_fixture(package, fixtures, tmp_path, split=True)
+    path = (next((tmp_path / 'archive').glob('*.jsonl')) if archived
+            else Path(snapshot['messages']['source_path']))
+    raw = path.read_bytes()
+    hit = run()
+    assert hit['status'] == 'ANSWER'
+    assert reader._sha(reader._canonical(json.loads(raw.splitlines()[0]))) not in {
+        item['source_reference']['sha256'] for item in hit['results']}
+    with path.open('r+b') as handle:
+        handle.seek(raw.index(b'private'))
+        handle.write(b'P')
+    with pytest.raises(reader.ContentQueryRefused):
+        run()
+    path.write_bytes(raw)
+    assert run() == hit
+
+
+def test_split_history_module_pin_is_required(package, fixtures, tmp_path, monkeypatch):
+    _, _, _, _, _, _, _, run = _narrow_fixture(package, fixtures, tmp_path, split=True)
+    assert run()['status'] == 'ANSWER'
+    monkeypatch.setattr(reader, '_HISTORY_SHA256', '0' * 64)
+    with pytest.raises(reader.ContentQueryRefused):
+        run()

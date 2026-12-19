@@ -102,8 +102,8 @@ class _History:
 
 
 @contextmanager
-def open_history(source_path, generation_path, end_cursor, expected_prefix_sha256, *, source_budget=None):
-    """Provide bounded read, readline and seek. Charge source reads here only."""
+def _parts(source_path, generation_path, end_cursor, expected_prefix_sha256):
+    """Check both identities and the sidecar before and after each operation."""
     source, marker = Path(source_path), Path(generation_path)
     if (source.name != "events.jsonl" or marker != source.with_name("events.generation.json")
             or type(end_cursor) is not bridge.BridgeCursor or type(end_cursor.offset) is not int
@@ -142,13 +142,31 @@ def open_history(source_path, generation_path, end_cursor, expected_prefix_sha25
                 raise ValueError("history_archive")
             minimum = _check_file(source, active, end_cursor.file_identity, minimum, sealed=False)
 
+        fence()
+        yield sealed, active, cut, size, digest, extent, fence
+        fence()
+
+
+def check_history(source_path, generation_path, end_cursor, expected_prefix_sha256):
+    """Metadata fence only. Reading any rows still requires open_history."""
+    with _parts(source_path, generation_path, end_cursor, expected_prefix_sha256):
+        pass
+
+
+def open_history(source_path, generation_path, end_cursor, expected_prefix_sha256, *, source_budget=None):
+    """Return a context for bounded reads. Charge source reads here only."""
+    parts = _parts(source_path, generation_path, end_cursor, expected_prefix_sha256)
+    return _verified_history(parts, end_cursor, expected_prefix_sha256, source_budget)
+
+
+@contextmanager
+def _verified_history(parts, end_cursor, expected_prefix_sha256, source_budget):
+    with parts as (sealed, active, cut, size, digest, extent, fence):
         # A re-approved historical cursor may precede the cut. Only the
         # verifier reads through the original seal, never the exposed stream.
         verifier = _History(sealed, active, cut, extent, source_budget)
-        fence()
         verifier.verify(size, digest, end_cursor.offset, expected_prefix_sha256)
         fence()
         yield _History(sealed, active, cut, end_cursor.offset, source_budget)
         fence()
         verifier.verify(size, digest, end_cursor.offset, expected_prefix_sha256)
-        fence()

@@ -35,7 +35,7 @@ def digest(path):
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell")
 @pytest.mark.parametrize("case", [
     "check", "watch", "duplicate", "legacy", "relative", "lookalike", "oneshot",
-    "unreadable", "denied", "changed", "badpin", "missing", "dotted", "dotdot", "hidden", "dot",
+    "transient", "late_duplicate", "unreadable", "denied", "changed", "badpin", "missing", "dotted", "dotdot", "hidden", "dot",
 ])
 def test_cockpit(tmp_path, case):
     script = tmp_path / NAME
@@ -75,8 +75,20 @@ def test_cockpit(tmp_path, case):
     }.get(case)
     if process:
         mock = "function Get-CimInstance { [pscustomobject]@{CommandLine = '" + process.replace("'", "''") + "'} }"
-    if case == "unreadable":
-        mock = "function Get-CimInstance { [pscustomobject]@{CommandLine = $null} }"
+    if case in ("transient", "late_duplicate", "unreadable"):
+        # Simulate another Python process starting or exiting during inspection.
+        later = {
+            "transient": "",
+            "late_duplicate": "[pscustomobject]@{CommandLine = 'python .\\wd_quota_cockpit_live.py --watch 30'}",
+            "unreadable": "[pscustomobject]@{CommandLine = $null}",
+        }[case]
+        mock = (
+            "$global:scans = 0; function Start-Sleep { }; "
+            "function Get-CimInstance { $global:scans++; "
+            "if ($global:scans -gt 4) { throw 'unbounded retry' }; "
+            "if ($global:scans -lt 4) { [pscustomobject]@{CommandLine = $null}; return }; "
+            + later + " }"
+        )
     if case == "denied":
         mock = "function Get-CimInstance { throw 'CIM denied' }"
     command = f"{mock}; & ./{NAME} -ExpectedManifestHash {pin} -RunId {run_id}"
@@ -97,10 +109,10 @@ def test_cockpit(tmp_path, case):
         assert ("Missing fleet" if case == "missing" else "hash mismatch") in run.stderr
     else:
         assert run.returncode == 0, run.stderr
-        if case in ("watch", "lookalike", "oneshot"):
+        if case in ("watch", "lookalike", "oneshot", "transient"):
             assert "--watch|30|--horizon-mins|60|--no-auto-phase|--export-report|--handshakes|" + str(tmp_path / "new-run") in run.stdout
         else:
             assert ("True" if case in ("check", "dotted") else "already running") in run.stdout
-            if case == "legacy":
+            if case in ("legacy", "late_duplicate"):
                 assert "True" not in run.stdout
             assert "--export-report" not in run.stdout

@@ -52,14 +52,25 @@ try {
     # Respect manual watches of either version, including starts from the script folder.
     $folder = [regex]::Escape((Split-Path -Parent $cockpit))
     $scriptPattern = '(?:^|\s)"?(?:' + $folder + '\\|\.\\)?wd_quota_cockpit(?:_live)?\.py"?(?=\s|$)'
-    foreach ($process in Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'") {
-        if ([string]::IsNullOrWhiteSpace($process.CommandLine)) {
+    # A short-lived Python process can disappear during the sign-in scan.
+    # Keep the mutex and require a complete, readable scan before launching.
+    for ($scan = 1; $scan -le 4; $scan++) {
+        $unreadable = $false
+        foreach ($process in Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'") {
+            if ([string]::IsNullOrWhiteSpace($process.CommandLine)) {
+                $unreadable = $true
+                continue
+            }
+            if ($process.CommandLine.Replace('/', '\') -match $scriptPattern -and $process.CommandLine -match '\s"?--watch"?(?:\s|=)') {
+                Write-Host 'Quota cockpit already running (manual watch).'
+                return
+            }
+        }
+        if (!$unreadable) { break }
+        if ($scan -eq 4) {
             throw 'Cannot exclude a manual quota watch: unreadable Python command line.'
         }
-        if ($process.CommandLine.Replace('/', '\') -match $scriptPattern -and $process.CommandLine -match '\s"?--watch"?(?:\s|=)') {
-            Write-Host 'Quota cockpit already running (manual watch).'
-            return
-        }
+        Start-Sleep -Seconds 2
     }
     if ($CheckOnly) { return $true }
     & $python -I -B -X utf8 $cockpit --watch 30 --horizon-mins 60 --no-auto-phase --export-report --handshakes $handshakes

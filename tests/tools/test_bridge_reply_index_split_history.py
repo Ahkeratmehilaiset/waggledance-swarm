@@ -251,6 +251,44 @@ def test_missing_or_corrupt_part_refuses(tmp_path, host, fault):
 
 
 @pytest.mark.parametrize('host', HOSTS)
+@pytest.mark.parametrize('extra', [(), ('-NoCache',)], ids=['cold', 'no_cache'])
+def test_retained_change_after_initial_verification_refuses(tmp_path, host, extra):
+    log = Log(tmp_path / 'log', row(QUESTION) + row(REPLY)).split(len(row(QUESTION)))
+    # Place a same-length change exactly between the history check and the
+    # first active snapshot hash, without relying on process scheduling.
+    probe = tmp_path / 'probe.ps1'
+    probe.write_text(r"""param([switch]$NoCache)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $env:FIXTURE_BIN 'BridgeReplyIndex.ps1')
+$original = ${function:Assert-BridgeReplyHistoryDigest}
+$script:changed = $false
+function Assert-BridgeReplyHistoryDigest {
+    param($History, $Archive)
+    & $original $History $Archive
+    if (!$script:changed) {
+        $script:changed = $true
+        [IO.File]::Copy($env:FIXTURE_REPLACEMENT, $History.active, $true)
+    }
+}
+$shared = Join-Path $env:AGENT_BRIDGE_RUNTIME_ROOT 'shared'
+Read-BridgeReplyIndex -Path (Join-Path $shared 'events.jsonl') -CachePath (Join-Path $shared 'cache/reply-index.json') -NoCache:$NoCache
+""", encoding='utf-8')
+    replacement = tmp_path / 'replacement.jsonl'
+    replacement.write_bytes(row(dict(REPLY, status='modified')))
+    assert replacement.stat().st_size == log.active.stat().st_size
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(('WD_', 'AGENT_BRIDGE_', 'CLAUDE_CODE_', 'GIT_', 'PSModulePath'))}
+    env.update(AGENT_BRIDGE_RUNTIME_ROOT=str(log.root), FIXTURE_BIN=str(BIN),
+               FIXTURE_REPLACEMENT=str(replacement))
+    env[PIN] = log.pin
+    run = subprocess.run([host, '-NoProfile', '-NonInteractive', '-File', str(probe), *extra],
+                         capture_output=True, env=env, timeout=120)
+    assert log.active.read_bytes() == replacement.read_bytes()
+    assert run.returncode != 0 and b'Reply history digest differs' in run.stderr, run.stderr
+    assert not log.caches()
+
+
+@pytest.mark.parametrize('host', HOSTS)
 def test_ordinary_log_is_unchanged(tmp_path, host):
     data = row(QUESTION) + row(NOISE) + row(REPLY)
     plain = Log(tmp_path / 'plain', data)

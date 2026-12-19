@@ -367,6 +367,11 @@ function Read-BridgeReplyIndex {
             ($null -ne $history -and $historyAfter.generation -cne $history.generation)) {
             throw 'Reply history changed during snapshot; pending/answered cannot be inferred'
         }
+        # The retained bytes may have changed between the first digest and
+        # the snapshot's baseline hash. Recheck before publishing or caching.
+        if ($null -ne $history) {
+            Assert-BridgeReplyHistoryDigest $history $archive
+        }
         if ($null -ne $lock -and -not $unchanged) {
             $content=[ordered]@{schema='wd.reply-index.v1';parser_stamp=$parserStamp;path=[IO.Path]::GetFullPath($Path);complete=$true;
                 cursor=$snapshot.candidate_cursor;snapshot_length=$snapshot.snapshot_length;prefix_sha256=$prefixHash;

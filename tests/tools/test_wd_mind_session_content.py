@@ -109,6 +109,71 @@ def _resolve_split(resolver, frame):
                             lane='codex-lead-1', scope='shared', deadline_monotonic=time.monotonic()+60)
 
 
+@pytest.mark.parametrize('fault', [
+    'ok', 'changed_after', 'wrong_descriptor_pin', 'duplicate', 'missing_reader', 'missing_file',
+    'extra_path', 'wrong_schema', 'wrong_offset', 'partial', 'no_budget', 'conflicting_cursor',
+    'conflicting_digest', 'missing_digest', 'matching_pair', 'rejected_control', 'token_mismatch',
+])
+def test_manifest_history_selection(flat_consumer_case, monkeypatch, tmp_path, fault):
+    from dataclasses import replace
+    args, frame, _, _ = _split_session(flat_consumer_case, monkeypatch)
+    cursor = args.pop('history_cursor')
+    digest = args.pop('expected_history_prefix_sha256')
+    descriptor = dict(schema='wd.mind-history-prefix.v1', offset=cursor.offset,
+                      generation=cursor.generation, file_identity=cursor.file_identity, prefix_sha256=digest)
+    if fault == 'extra_path':
+        descriptor['source_path'] = 'untrusted'
+    if fault == 'wrong_schema':
+        descriptor['schema'] = 'unknown'
+    if fault == 'wrong_offset':
+        descriptor['offset'] = True
+    if fault == 'partial':
+        del descriptor['prefix_sha256']
+    if fault == 'token_mismatch':
+        descriptor['generation'] += 'x'
+    data = content._canonical(descriptor)
+    if fault == 'duplicate':
+        data = b'{"offset":2,' + data[1:]
+    path = tmp_path / 'wd-mind-history-prefix.json'
+    if fault != 'missing_file':
+        path.write_bytes(data)
+    files = {path.name: content._sha(data).upper()}
+    if fault != 'missing_reader':
+        files['tools-bootstrap/' + content._HISTORY_CODE] = content._HISTORY_SHA256
+    if fault == 'wrong_descriptor_pin':
+        files[path.name] = 'a' * 64
+    if fault == 'rejected_control':
+        files[path.name] = None
+    if fault == 'no_budget':
+        args['source_read_limit'] = None
+    if fault in ('conflicting_cursor', 'conflicting_digest', 'matching_pair', 'missing_digest'):
+        args['history_cursor'] = replace(cursor, offset=cursor.offset-1) if fault == 'conflicting_cursor' else cursor
+        if fault != 'missing_digest':
+            args['expected_history_prefix_sha256'] = '0'*64 if fault == 'conflicting_digest' else digest
+    monkeypatch.setattr(session, '_preflight_selected_resolver_code',
+                        lambda *_: session._selected_history_prefix(tmp_path, files))
+    if fault not in ('ok', 'changed_after', 'matching_pair'):
+        with pytest.raises(session.MindContentSessionRefused):
+            session.create_selected_row_resolver(**args)
+        return
+    resolver = session.create_selected_row_resolver(**args)
+    if fault == 'changed_after':
+        path.write_bytes(data + b' ')
+        with pytest.raises(session.MindContentSessionRefused):
+            _resolve_split(resolver, frame)
+        assert resolver._closed
+        return
+    result = _resolve_split(resolver, frame)
+    assert [row['source_event_sha256'] for row in result['results']] == [
+        item['source_event_sha256'] for item in frame['candidates']]
+    assert resolver._source_budget._remaining == 0
+
+
+def test_unlisted_history_descriptor_is_never_discovered(tmp_path):
+    (tmp_path / 'wd-mind-history-prefix.json').write_bytes(b'{}')
+    assert session._selected_history_prefix(tmp_path, {}) is None
+
+
 @pytest.mark.parametrize('position', ['before', 'at', 'after'])
 @pytest.mark.parametrize('short', [False, True])
 def test_split_session_budget(flat_consumer_case, monkeypatch, position, short):
@@ -344,7 +409,7 @@ def test_selected_preflight_loads_missing_module_with_uppercase_manifest(
                                     'wd_mind_content_snapshot_package',
                                     'wd_mind_full_runtime', 'wd_mind_retained_query', 'unchanged', 'pycache',
                                     'history', 'history_changed', 'history_missing', 'history_bad_pin',
-                                    'history_wrong_version'])
+                                    'history_wrong_version', 'history_descriptor', 'history_changed_descriptor'])
 def test_selected_resolver_refuses_changed_module_before_import(tmp_path, target):
     """A mismatched module cannot run its top-level code in a fresh interpreter."""
     source = Path(session.__file__).resolve().parent.parent
@@ -376,6 +441,12 @@ def test_selected_resolver_refuses_changed_module_before_import(tmp_path, target
     if target.startswith('history'):
         files['tools-bootstrap/' + history] = ('z' * 64 if target == 'history_bad_pin'
                                                else files['tools-bootstrap/' + history].upper())
+    if target in ('history_descriptor', 'history_changed_descriptor'):
+        descriptor = bundle / 'wd-mind-history-prefix.json'
+        data = content._canonical(dict(schema='wd.mind-history-prefix.v1', offset=8, file_identity='synthetic',
+                                       generation='wd-history-v1-2-8-' + 'a'*64, prefix_sha256='b'*64))
+        files[descriptor.name] = hashlib.sha256(data).hexdigest().upper()
+        descriptor.write_bytes(data if target == 'history_descriptor' else data.replace(b'"offset":8', b'"offset":9'))
     raw_manifest = json.dumps({'schema_version':1, 'files':files}).encode()
     (bundle / 'deployment-manifest.json').write_bytes(raw_manifest)
     sentinel = tmp_path / 'side-effect'
@@ -394,7 +465,8 @@ def test_selected_resolver_refuses_changed_module_before_import(tmp_path, target
         (root / history).unlink()
     elif target == 'history_changed':
         (root / history).write_bytes(b'# changed')
-    elif target not in ('unchanged', 'history', 'history_bad_pin', 'history_wrong_version'):
+    elif target not in ('unchanged', 'history', 'history_bad_pin', 'history_wrong_version',
+                        'history_descriptor', 'history_changed_descriptor'):
         victim = root / 'tools' / (target + '.py')
         victim.write_bytes(b'from pathlib import Path\nPath(' + repr(str(sentinel)).encode() +
                            b').write_text("unsafe")\n')
@@ -402,6 +474,17 @@ def test_selected_resolver_refuses_changed_module_before_import(tmp_path, target
 import hashlib, sys
 sys.path.insert(0, sys.argv[1])
 from tools import wd_bridge_mind_session as session
+if sys.argv[4] == 'history_descriptor':
+    cursor, digest = session._preflight_selected_resolver_code(sys.argv[2], sys.argv[3])
+    assert cursor.offset == 8 and cursor.file_identity == 'synthetic' and digest == 'b'*64
+    assert cursor.generation == 'wd-history-v1-2-8-' + 'a'*64
+elif sys.argv[4] == 'history_changed_descriptor':
+    try:
+        session._preflight_selected_resolver_code(sys.argv[2], sys.argv[3])
+    except ValueError as exc:
+        assert str(exc) == 'pin'
+    else:
+        raise AssertionError('changed descriptor was treated as absent')
 if sys.argv[4] in ('history_changed', 'history_missing', 'history_bad_pin', 'history_wrong_version'):
     try:
         session._preflight_selected_resolver_code(sys.argv[2], sys.argv[3])
@@ -751,6 +834,30 @@ def test_local_candidate_cli_rechecks_policy_after_candidate_query(flat_consumer
     assert code == 2 and out.getvalue() == b''
     assert err.getvalue() == b'{"error":"mind_session_content_refused","authority":"none"}\n'
     assert policy not in err.getvalue()
+
+
+@pytest.mark.parametrize('delay', ['policy', 'factory'])
+def test_local_candidate_expired_preparation_never_starts_query(monkeypatch, tmp_path, delay):
+    from tools import wd_mind_runtime_process as process
+    clock, calls = [0], []
+    monkeypatch.setattr(session, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    policy = b'{}'
+    def read(*args):
+        if delay == 'policy':
+            clock[0] = 11
+        return policy
+    def prepare(**kwargs):
+        calls.append('prepare')
+        clock[0] = 11
+        return SimpleNamespace(start=lambda: calls.append('start'))
+    monkeypatch.setattr(session, '_selected_pin_read', read)
+    monkeypatch.setattr(session, 'create_selected_row_resolver', lambda **kw: calls.append('resolve'))
+    monkeypatch.setattr(process, 'create_local_candidate_query', prepare)
+    out, err = io.BytesIO(), io.BytesIO()
+    code = session._local_candidate_entry(_local_client_args(tmp_path / 'policy.json', policy),
+                                          out, err, str(Path.cwd()), 'a'*64)
+    assert code == 2 and not out.getvalue()
+    assert calls == ([] if delay == 'policy' else ['resolve', 'prepare'])
 
 
 def test_local_candidate_cli_timeout_retains_work_without_kill(monkeypatch, tmp_path):

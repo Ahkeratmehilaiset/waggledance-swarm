@@ -773,6 +773,30 @@ def _preflight_selected_resolver_code(bundle_root, expected_manifest_sha256):
         except BaseException:
             sys.modules.pop(qualified, None)
             raise
+    return _selected_history_prefix(root, files)
+
+
+def _selected_history_prefix(root, files):
+    """Use only the optional descriptor in the independently pinned manifest."""
+    name = 'wd-mind-history-prefix.json'
+    if name not in files:
+        return None
+    from tools import wd_mind_content_query_readonly as reader
+    if _selected_manifest_file_pin(files, 'tools-bootstrap/' + reader._HISTORY_CODE) != reader._HISTORY_SHA256:
+        raise ValueError('history_module')
+    raw = _selected_pin_read(root / name, _selected_manifest_file_pin(files, name), 4096)
+    doc = json.loads(raw.decode('utf-8'), object_pairs_hook=_selected_unique_pairs,
+                     parse_constant=lambda _: (_ for _ in ()).throw(ValueError('constant')))
+    if (type(doc) is not dict or set(doc) != {'schema', 'offset', 'generation', 'file_identity', 'prefix_sha256'}
+            or doc['schema'] != 'wd.mind-history-prefix.v1' or type(doc['offset']) is not int
+            or type(doc['file_identity']) is not str or type(doc['generation']) is not str
+            or not reader._hex(doc['prefix_sha256'])):
+        raise ValueError('history_descriptor')
+    bridge, _ = reader._narrow_dependencies()
+    cursor = bridge.BridgeCursor(doc['offset'], doc['file_identity'], doc['generation'])
+    if bridge._validate_cursor(cursor) or not reader._is_history(cursor):
+        raise ValueError('history_cursor')
+    return cursor, doc['prefix_sha256']
 
 
 def _history_read_budget(reader, cursor, digest, limit):
@@ -824,7 +848,9 @@ class _SelectedRowResolver:
             self._lock.release()
 
     def _check_controls(self):
-        _preflight_selected_resolver_code(self._root, self._pin)
+        approved = _preflight_selected_resolver_code(self._root, self._pin)
+        if approved is not None and approved != (self._cursor, self._prefix_sha):
+            raise ValueError('history_changed')
         from tools import wd_mind_content_snapshot_package as package
         from tools import wd_mind_full_runtime as runtime
         _pin_flat_session(self._root, self._pin)
@@ -1024,8 +1050,9 @@ def create_selected_row_resolver(*, enabled=False, bundle_root=None, expected_ma
     All inputs are independent caller-supplied pins. Prefix and selected rows are
     rechecked for every call; sender identity and same-user ABA remain UNKNOWN.
     The caller owns this one-process state and any synchronous I/O deadlines.
-    A split requires an independently approved global cursor, its digest and
-    a bounded source allowance. Never derive them from the active tail.
+    Split history requires a bounded allowance and an approved global cursor
+    and digest, supplied directly or in the pinned manifest's optional
+    wd-mind-history-prefix.json. Never derive them from the active tail.
     """
     try:
         if (enabled is not True or type(bundle_root) is not str or not Path(bundle_root).is_absolute()
@@ -1036,15 +1063,22 @@ def create_selected_row_resolver(*, enabled=False, bundle_root=None, expected_ma
                 or type(expected_approval_reference_sha256) is not str or not _SHA256.fullmatch(expected_approval_reference_sha256)):
             raise ValueError('input')
         split = history_cursor is not None or expected_history_prefix_sha256 is not None
-        _preflight_selected_resolver_code(bundle_root, expected_manifest_sha256)
+        approved = _preflight_selected_resolver_code(bundle_root, expected_manifest_sha256)
         from tools import wd_mind_content_query_readonly as reader
         from tools import wd_mind_content_snapshot_package as package
         from tools import wd_mind_full_runtime as runtime
         _pin_flat_session(bundle_root, expected_manifest_sha256)
         _pin_selected_resolver_code(bundle_root, expected_manifest_sha256)
+        if approved is not None and not split:
+            history_cursor, expected_history_prefix_sha256 = approved
+            split = True
         if split:
+            # Explicit pins may confirm the pair, never override it or
+            # supply just one field. Validate types before comparing values.
             source_budget = _history_read_budget(reader, history_cursor, expected_history_prefix_sha256,
                                                  source_read_limit)
+            if approved is not None and (history_cursor, expected_history_prefix_sha256) != approved:
+                raise ValueError('history_conflict')
             controls = package._consumer_bundle_controls(bundle_root, expected_manifest_sha256, history=True)
         else:
             source_budget = None if source_read_limit is None else _SourceReadBudget(source_read_limit)
@@ -1716,6 +1750,9 @@ def _local_candidate_entry(argv, output, error, bundle_root, manifest_pin, contr
                 policy = _selected_pin_read(Path(args['--policy-path']), policy_pin, 65536)
                 if not policy:
                     raise ValueError('policy_empty')
+                with state['result_lock']:
+                    if state['abandoned'] or time.monotonic() >= deadline:
+                        raise ValueError('deadline')
                 try:
                     state['resolver'] = create_selected_row_resolver(enabled=True, bundle_root=bundle_root,
                         expected_manifest_sha256=manifest_pin, identifier_policy_bytes=policy,
@@ -1745,7 +1782,12 @@ def _local_candidate_entry(argv, output, error, bundle_root, manifest_pin, contr
                     question = None
                 query = runtime_process.create_local_candidate_query(enabled=True,
                     pipe_name=runtime_process.local_candidate_pipe_name(manifest_sha256=manifest_pin), request=request)
-                state['query'] = query
+                # Preparation can outlive the caller's wait. Do not start a
+                # query already known to be late. Retain ownership before start.
+                with state['result_lock']:
+                    if state['abandoned'] or time.monotonic() >= deadline:
+                        raise ValueError('deadline')
+                    state['query'] = query
                 query.start()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

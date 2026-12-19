@@ -815,6 +815,36 @@ function Test-WdBridgeCodeImports {
     return $report
 }
 
+function Get-WdBridgeHistoryPin {
+    # Deployment is the launcher's already anchored manifest. Never use a
+    # marker beside the mutable log as an independent approval.
+    param([string] $BundleRoot, $Deployment)
+
+    $name = 'wd-mind-history-prefix.json'
+    $entry = $Deployment.files.PSObject.Properties[$name]
+    if ($null -eq $entry) {
+        if ($null -ne $env:WD_BRIDGE_EXPECTED_HISTORY) { throw 'unexpected inherited history pin' }
+        return
+    }
+    $path = Join-Path $BundleRoot $name
+    [void](Assert-WdBridgeCodePathWithoutReparse -Path $path -TrustedRoot ([IO.Path]::GetPathRoot($path)) -ExpectedType Leaf)
+    if ((Get-Item -LiteralPath $path -Force).Length -gt 4096) { throw 'history descriptor size' }
+    $snapshot = Read-WdBridgeCodeJsonSnapshot -Path $path
+    if ($entry.Name -cne $name -or $entry.Value -isnot [string] -or
+        $snapshot.Hash -cne $entry.Value.ToUpperInvariant()) {
+        throw 'history descriptor hash differs'
+    }
+    $record = $snapshot.Object
+    if ($record.schema -isnot [string] -or $record.schema -cne 'wd.mind-history-prefix.v1' -or
+        $record.generation -isnot [string]) { throw 'history descriptor schema differs' }
+    $match = [regex]::Match($record.generation, '\Awd-history-v1-([1-9][0-9]{0,8})-([1-9][0-9]{0,8})-[0-9a-f]{64}\z')
+    if (!$match.Success -or [int]$match.Groups[1].Value -ge [int]$match.Groups[2].Value -or
+        [int]$match.Groups[2].Value -gt 640MB) { throw 'history descriptor generation differs' }
+    if ($null -ne $env:WD_BRIDGE_EXPECTED_HISTORY -and
+        $env:WD_BRIDGE_EXPECTED_HISTORY -cne $record.generation) { throw 'history pin conflict' }
+    return $record.generation
+}
+
 function Initialize-WdBridgeCodeContext {
     param(
         [Parameter(Mandatory)] [string] $BundleRoot,
@@ -852,6 +882,8 @@ function Initialize-WdBridgeCodeContext {
     $isolation = Get-WdBridgeCodeIsolationEnvironment `
         -Definition $package.Definition `
         -CodeRoot $integrity.CodeRoot
+    $historyPin = Get-WdBridgeHistoryPin -BundleRoot $BundleRoot -Deployment $Deployment
+    if ($historyPin) { $discovery['WD_BRIDGE_EXPECTED_HISTORY'] = $historyPin }
     $smoke = $null
     if (-not $SkipImportSmoke) {
         $smoke = Test-WdBridgeCodeImports `

@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta, timezone
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -28,6 +29,7 @@ from tools.idle_check import DEFAULT_EVENTS_PATH  # noqa: E402
 from tools.bridge_diff_privacy import find_diff_private_marker  # noqa: E402
 from tools.check_bridge_changes_requested import (  # noqa: E402
     RCO_RETRACTION_EVENT_TYPES as _BRIDGE_RCO_DECISION_EVENT_TYPES,
+    _history_text,
     _is_blocking_status as _bridge_is_blocking_status,
     _is_clear_status as _bridge_is_clear_status,
     _is_rco_decision_block_status as _bridge_is_rco_decision_block_status,
@@ -3539,7 +3541,7 @@ def _read_bridge_events(events_path: Path) -> list[dict[str, Any]]:
     if not events_path.exists():
         raise _invalid("missing_events", f"missing bridge events file: {events_path}")
     try:
-        text = events_path.read_bytes().decode("utf-8-sig", errors="strict")
+        text = _history_text(events_path)
     except UnicodeError as exc:
         raise _invalid(
             "invalid_events",
@@ -3550,6 +3552,8 @@ def _read_bridge_events(events_path: Path) -> list[dict[str, Any]]:
             "invalid_events",
             f"bridge events file could not be read: {exc.__class__.__name__}",
         ) from exc
+    except ValueError as exc:
+        raise _invalid("invalid_events", "invalid bridge history") from exc
     events: list[dict[str, Any]] = []
     for line_no, line in enumerate(text.splitlines(), 1):
         if not line.strip():
@@ -3601,6 +3605,12 @@ def _strict_json_loads(
     if type(text) is not str:
         raise _invalid(decision, f"{context}: JSON input must be text")
 
+    def finite_float(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("non-finite JSON number")
+        return number
+
     def reject_constant(value: str) -> object:
         raise ValueError(f"non-standard JSON constant: {value}")
 
@@ -3608,9 +3618,10 @@ def _strict_json_loads(
         return json.loads(
             text,
             parse_constant=reject_constant,
+            parse_float=finite_float,
             object_pairs_hook=_reject_duplicate_json_object_keys,
         )
-    except (json.JSONDecodeError, ValueError) as exc:
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         message = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
         raise _invalid(decision, f"{context}: {message}") from exc
 

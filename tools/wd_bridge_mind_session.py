@@ -781,22 +781,8 @@ def _selected_history_prefix(root, files):
     name = 'wd-mind-history-prefix.json'
     if name not in files:
         return None
-    from tools import wd_mind_content_query_readonly as reader
-    if _selected_manifest_file_pin(files, 'tools-bootstrap/' + reader._HISTORY_CODE) != reader._HISTORY_SHA256:
-        raise ValueError('history_module')
-    raw = _selected_pin_read(root / name, _selected_manifest_file_pin(files, name), 4096)
-    doc = json.loads(raw.decode('utf-8'), object_pairs_hook=_selected_unique_pairs,
-                     parse_constant=lambda _: (_ for _ in ()).throw(ValueError('constant')))
-    if (type(doc) is not dict or set(doc) != {'schema', 'offset', 'generation', 'file_identity', 'prefix_sha256'}
-            or doc['schema'] != 'wd.mind-history-prefix.v1' or type(doc['offset']) is not int
-            or type(doc['file_identity']) is not str or type(doc['generation']) is not str
-            or not reader._hex(doc['prefix_sha256'])):
-        raise ValueError('history_descriptor')
-    bridge, _ = reader._narrow_dependencies()
-    cursor = bridge.BridgeCursor(doc['offset'], doc['file_identity'], doc['generation'])
-    if bridge._validate_cursor(cursor) or not reader._is_history(cursor):
-        raise ValueError('history_cursor')
-    return cursor, doc['prefix_sha256']
+    from tools import wd_mind_full_runtime as runtime
+    return runtime._manifest_history_prefix(root, files, read_pin=_selected_pin_read)
 
 
 def _history_read_budget(reader, cursor, digest, limit):

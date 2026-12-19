@@ -1115,6 +1115,37 @@ def prepare_manifest_bound_owner(*, enabled=False, policy_anchor: _TrustedManife
     return output
 
 
+def _manifest_history_prefix(root, files, *, read_pin=prefix._read_pinned):
+    """Both query paths use the same pair from a separately pinned manifest."""
+    name = 'wd-mind-history-prefix.json'
+    if name not in files:
+        return None
+    module_pin = files.get('tools-bootstrap/' + reader._HISTORY_CODE)
+    if type(module_pin) is not str or module_pin.lower() != reader._HISTORY_SHA256:
+        raise ValueError('history_module')
+    pin = files[name]
+    if type(pin) is not str or not re.fullmatch(r'[0-9A-Fa-f]{64}', pin):
+        raise ValueError('history_pin')
+    raw = read_pin(root / name, pin.lower(), 4096)
+    doc = json.loads(raw.decode('utf-8'), object_pairs_hook=prefix._unique_object,
+                     parse_constant=reader._bad_constant)
+    if (type(doc) is not dict or set(doc) != {'schema', 'offset', 'generation', 'file_identity', 'prefix_sha256'}
+            or doc['schema'] != 'wd.mind-history-prefix.v1' or type(doc['offset']) is not int
+            or type(doc['file_identity']) is not str or type(doc['generation']) is not str
+            or not reader._hex(doc['prefix_sha256'])):
+        raise ValueError('history_descriptor')
+    bridge, _ = reader._narrow_dependencies()
+    cursor = bridge.BridgeCursor(doc['offset'], doc['file_identity'], doc['generation'])
+    if bridge._validate_cursor(cursor) or not reader._is_history(cursor):
+        raise ValueError('history_cursor')
+    return cursor, doc['prefix_sha256']
+
+
+def _assembly_inputs(bundle, manifest):
+    controls = _bundle_inputs(bundle, manifest)
+    return controls, _manifest_history_prefix(bundle, startup._deployment_files(bundle, manifest))
+
+
 class _HistoryQueryBinding:
     """No owner, export, cache, refresh or immutable checkpoint capabilities."""
     __slots__ = ('__snapshot', '__controls', '__args')
@@ -1127,10 +1158,12 @@ class _HistoryQueryBinding:
         try:
             args = self.__args
             bundle = Path(args['bundle_root'])
-            if _bundle_inputs(bundle, args['expected_manifest_sha256']) != self.__controls:
+            if _assembly_inputs(bundle, args['expected_manifest_sha256']) != self.__controls:
                 raise ValueError('bundle_changed')
             startup._bind_history_source(**args)
             reader._verified_complete(self.__snapshot)
+            if _assembly_inputs(bundle, args['expected_manifest_sha256']) != self.__controls:
+                raise ValueError('bundle_changed')
             return dict(self.__snapshot, messages=dict(self.__snapshot['messages']))
         except Exception:
             pass
@@ -1144,8 +1177,8 @@ def assemble_full_runtime(*, enabled=False, bundle_root=None, expected_manifest_
 
     The caller must obtain the policy bytes and its approved SHA independently
     of the owner export. A matching caller-supplied pair alone is not evidence
-    of approval or of a trusted parent channel. For split history the caller
-    must independently pin both the global cursor and the exact prefix digest.
+    of approval or of a trusted parent channel. For split history an approved
+    manifest can supply the cursor and digest. Explicit pins must agree.
     That opt-in returns a query-only binding and cannot start an owner.
     """
     result = None
@@ -1169,7 +1202,7 @@ def assemble_full_runtime(*, enabled=False, bundle_root=None, expected_manifest_
         tag = hmac.new(key, identifier, hashlib.sha256).hexdigest()
         reader._load_identifier_policy(identifier, key, tag, allow_empty_v2=True)
         bundle = Path(bundle_root)
-        controls = _bundle_inputs(bundle, expected_manifest_sha256)
+        controls, approved = _assembly_inputs(bundle, expected_manifest_sha256)
         source_limit = reader._max_eager_source_bytes()
         try:
             memory_limit = _owner_source_capacity(diagnose=True)
@@ -1181,10 +1214,15 @@ def assemble_full_runtime(*, enabled=False, bundle_root=None, expected_manifest_
             over_budget = True
             raise _OwnerMemoryBudgetRefused()
         split = history_cursor is not None or expected_history_prefix_sha256 is not None
+        if approved is not None and not split:
+            history_cursor, expected_history_prefix_sha256 = approved
+            split = True
         if split:
             if (type(history_cursor) is not bridge.BridgeCursor or bridge._validate_cursor(history_cursor)
                     or not reader._is_history(history_cursor) or not reader._hex(expected_history_prefix_sha256)):
                 raise ValueError('history_binding')
+            if approved is not None and (history_cursor, expected_history_prefix_sha256) != approved:
+                raise ValueError('history_conflict')
             if history_cursor.offset > min(source_limit, memory_limit):
                 over_budget = True
                 raise ValueError('history_budget')
@@ -1239,12 +1277,14 @@ def assemble_full_runtime(*, enabled=False, bundle_root=None, expected_manifest_
         projection_bytes = reader._serialized(projection)
         snapshot = dict(inputs, projection_bytes=projection_bytes, projection_sha256=sha(projection_bytes))
         reader._verified_complete(snapshot)
-        if _bundle_inputs(bundle, expected_manifest_sha256) != controls:
+        if _assembly_inputs(bundle, expected_manifest_sha256) != (controls, approved):
             raise ValueError('bundle_changed')
         bind(**args)
         reader._verified_complete(snapshot)
+        if split and _assembly_inputs(bundle, expected_manifest_sha256) != (controls, approved):
+            raise ValueError('bundle_changed')
         if split:
-            result = _HistoryQueryBinding(snapshot, controls, args)
+            result = _HistoryQueryBinding(snapshot, (controls, approved), args)
         else:
             result = _PrivateBinding(snapshot, bundle, expected_manifest_sha256, controls, args,
                                      expected_identifier_policy_sha256)

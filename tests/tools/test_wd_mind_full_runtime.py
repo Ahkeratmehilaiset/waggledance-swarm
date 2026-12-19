@@ -2950,6 +2950,10 @@ def synthetic_bundle(tmp_path):
 
 
 @pytest.mark.parametrize("fault", [
+    "manifest_shorter", "changed_removed", "changed_during_query",
+    "manifest_only", "manifest_match", "manifest_incomplete", "manifest_conflict",
+    "manifest_duplicate", "manifest_bad_pin", "manifest_extra", "manifest_missing",
+    "manifest_bool", "manifest_large", "changed_descriptor", "manifest_memory",
     "ok", "missing_pin", "absent_cursor", "absent_digest", "wrong_digest", "wrong_identity",
     "wrong_generation", "memory", "changed_archive", "changed_marker", "changed_policy",
     "changed_active", "changed_code", "changed_fleet", "before_cut", "default",
@@ -2961,6 +2965,12 @@ def test_split_query_only(synthetic_bundle, fault):
     if fault != "missing_pin":
         manifest = bundle / "deployment-manifest.json"
         doc = json.loads(manifest.read_bytes())
+        if fault == "manifest_only":
+            for name in ("wd_bridge_mind_session", "wd_bridge_mind_lane_read", "wd_mind_retained_query"):
+                relative = f"tools-bootstrap/tools/{name}.py"
+                data = (ROOT / f"tools/{name}.py").read_bytes()
+                (bundle / relative).write_bytes(data)
+                doc["files"][relative] = hashlib.sha256(data).hexdigest()
         relative = "tools-bootstrap/" + reader._HISTORY_CODE
         data = (ROOT / reader._HISTORY_CODE).read_bytes().replace(b"\r\n", b"\n")
         assert hashlib.sha256(data).hexdigest() == reader._HISTORY_SHA256
@@ -3003,6 +3013,34 @@ cursor = bridge.BridgeCursor(end, identity + 'x' if fault == 'wrong_identity' el
                              generation + 'x' if fault == 'wrong_generation' else generation)
 pin = hashlib.sha256(raw[:end]).hexdigest()
 args = dict(history_cursor=cursor, expected_history_prefix_sha256=pin)
+if fault.startswith('manifest_') or fault in ('changed_descriptor', 'changed_removed', 'changed_during_query'):
+    descriptor = pathlib.Path(root) / 'wd-mind-history-prefix.json'
+    obj = dict(schema='wd.mind-history-prefix.v1', offset=end, file_identity=identity,
+               generation=generation, prefix_sha256=pin)
+    if fault == 'manifest_extra': obj['path'] = 'other'
+    if fault == 'manifest_bool': obj['offset'] = True
+    if fault == 'manifest_conflict':
+        # Valid shorter prefix, whereas explicit arguments name the whole history.
+        obj.update(offset=cut, prefix_sha256=hashlib.sha256(raw[:cut]).hexdigest())
+    data = json.dumps(obj).encode()
+    if fault == 'manifest_duplicate': data = b'{"offset":1,' + data[1:]
+    if fault == 'manifest_large': data += b' ' * 4096
+    if fault != 'manifest_missing': descriptor.write_bytes(data)
+    path = pathlib.Path(root) / 'deployment-manifest.json'
+    doc = json.loads(path.read_bytes())
+    doc['files'][descriptor.name] = '0'*64 if fault == 'manifest_bad_pin' else hashlib.sha256(data).hexdigest().upper()
+    path.write_bytes(json.dumps(doc).encode())
+    manifest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if fault == 'manifest_only':
+        from tools import wd_bridge_mind_session as session
+        pair = session._preflight_selected_resolver_code(root, manifest)
+        assert pair == (cursor, pin)
+    if fault == 'manifest_shorter':
+        args.update(history_cursor=bridge.BridgeCursor(cut, identity, generation),
+                    expected_history_prefix_sha256=hashlib.sha256(raw[:cut]).hexdigest())
+    if fault == 'manifest_incomplete': del args['history_cursor']
+    if fault in ('manifest_only', 'manifest_memory'): args.clear()
+    if fault == 'manifest_memory': runtime._owner_source_capacity = lambda **kw: end - 1
 if fault == 'absent_digest': del args['expected_history_prefix_sha256']
 if fault == 'absent_cursor': del args['history_cursor']
 if fault == 'default': args.clear()
@@ -3028,6 +3066,15 @@ target = {'changed_archive':archive, 'changed_marker':marker, 'changed_active':s
           'changed_code':pathlib.Path(root)/'tools-bootstrap'/reader._HISTORY_CODE,
           'changed_policy':pathlib.Path(root)/'wd-mind-message-policy.json',
           'changed_fleet':pathlib.Path(root)/'wd-fleet.json'}.get(fault)
+if fault == 'changed_descriptor': descriptor.write_bytes(data + b' ')
+if fault == 'changed_removed': descriptor.unlink()
+if fault == 'changed_during_query':
+    verify = reader._verified_complete
+    def changed(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        descriptor.write_bytes(data + b' ')
+        return result
+    reader._verified_complete = changed
 if target:
     target.write_bytes(b' ' + target.read_bytes()[1:])
 elif fault == 'changed_cut':
@@ -3066,9 +3113,9 @@ print(report['status'])
     proc = run_owned([sys.executable, "-I", "-B", "-", str(bundle), case["digest"], str(case["source"]), fault],
                      cwd=bundle, input=code, capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
-    expected = ("MATCH" if fault in ("ok", "before_cut") else
+    expected = ("MATCH" if fault in ("ok", "before_cut", "manifest_only", "manifest_match") else
                 "recheck_refused" if fault.startswith("changed_") else
-                "_OwnerMemoryBudgetRefused" if fault == "memory" else "FullRuntimeRefused")
+                "_OwnerMemoryBudgetRefused" if fault in ("memory", "manifest_memory") else "FullRuntimeRefused")
     assert proc.stdout.strip() == expected
 
 

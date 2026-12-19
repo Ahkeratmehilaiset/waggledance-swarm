@@ -69,6 +69,132 @@ def _located_candidates(flat_consumer_case, monkeypatch):
     return resolver, frame, snapshot, clock
 
 
+def _split_session(case, monkeypatch, *, seal_extra=False, after_seal=False):
+    from waggledance.core import bridge_log_reader as bridge
+    old, frame, snapshot, _ = _located_candidates(case, monkeypatch)
+    package = case[0]
+    source = Path(old._controls[0])
+    raw = source.read_bytes()
+    cut = len(raw.splitlines(keepends=True)[0])
+    sealed = raw + (b'{}\n' if seal_extra else b'')
+    prefix = raw + (b'{}\n' if after_seal else b'')
+    digest = content._sha(sealed)
+    token = f'wd-history-v1-{cut}-{len(sealed)}-{digest}'
+    active = source.with_name('events.jsonl')
+    sidecar = source.with_name('events.generation.json')
+    archive = active.parent / 'archive' / f'{digest}.jsonl'
+    archive.parent.mkdir()
+    archive.write_bytes(raw[:cut])
+    active.write_bytes((prefix if after_seal else sealed)[cut:])
+    sidecar.write_bytes(content._canonical({'generation': token}))
+    with bridge._open_log(active) as stream:
+        cursor = bridge.BridgeCursor(len(prefix), bridge._file_identity(stream), token)
+    def controls(*args, history=False):
+        assert history
+        return (str(active), str(sidecar), *old._controls[2:])
+    monkeypatch.setattr(package, '_consumer_bundle_controls', controls)
+    policy = snapshot['identifier_policy_binding'][0]
+    rows = sum(item['source_length'] + int(item['source_offset'] > 0) for item in frame['candidates'])
+    args = dict(enabled=True, bundle_root=old._root, expected_manifest_sha256=old._pin,
+                identifier_policy_bytes=policy, expected_identifier_policy_sha256=content._sha(policy),
+                expected_approval_reference_sha256='c' * 64, history_cursor=cursor,
+                expected_history_prefix_sha256=content._sha(prefix),
+                source_read_limit=10 * max(len(prefix), len(sealed)) + 2 * rows)
+    old.close()
+    return args, frame, active, archive
+
+
+def _resolve_split(resolver, frame):
+    return resolver.resolve(ipc_bytes=content._canonical(frame), expected_nonce='1'*64,
+                            lane='codex-lead-1', scope='shared', deadline_monotonic=time.monotonic()+60)
+
+
+@pytest.mark.parametrize('position', ['before', 'at', 'after'])
+@pytest.mark.parametrize('short', [False, True])
+def test_split_session_budget(flat_consumer_case, monkeypatch, position, short):
+    args, frame, active, _ = _split_session(flat_consumer_case, monkeypatch,
+        seal_extra=position=='before', after_seal=position=='after')
+    args['source_read_limit'] -= int(short)
+    resolver = session.create_selected_row_resolver(**args)
+    with active.open('ab') as stream:
+        stream.write(b'{}\n')
+    if short:
+        with pytest.raises(session.MindContentSessionRefused):
+            _resolve_split(resolver, frame)
+        assert resolver._closed
+    else:
+        result = _resolve_split(resolver, frame)
+        assert [row['source_event_sha256'] for row in result['results']] == [
+            item['source_event_sha256'] for item in frame['candidates']]
+        assert resolver._source_budget._remaining == 0
+        with pytest.raises(session.MindContentSessionRefused):
+            _resolve_split(resolver, frame)
+
+
+@pytest.mark.parametrize('fault', ['missing_cursor', 'missing_hash', 'bad_hash', 'identity', 'no_budget',
+                                   'too_small', 'sealed_suffix', 'archive', 'marker'])
+def test_split_session_refuses(flat_consumer_case, monkeypatch, fault):
+    from dataclasses import replace
+    args, frame, active, archive = _split_session(flat_consumer_case, monkeypatch, seal_extra=True)
+    if fault in ('sealed_suffix', 'archive', 'marker'):
+        resolver = session.create_selected_row_resolver(**args)
+        if fault == 'sealed_suffix':
+            active.write_bytes(active.read_bytes()[:-3] + b'[]\n')
+        elif fault == 'archive':
+            archive.write_bytes(b'!' + archive.read_bytes()[1:])
+        else:
+            active.with_name('events.generation.json').unlink()
+        with pytest.raises(session.MindContentSessionRefused):
+            _resolve_split(resolver, frame)
+        assert resolver._closed
+        return
+    if fault == 'missing_cursor':
+        del args['history_cursor']
+    elif fault == 'missing_hash':
+        del args['expected_history_prefix_sha256']
+    elif fault == 'bad_hash':
+        args['expected_history_prefix_sha256'] = '0' * 64
+    elif fault == 'identity':
+        args['history_cursor'] = replace(args['history_cursor'], file_identity='wrong')
+    elif fault == 'no_budget':
+        del args['source_read_limit']
+    elif fault == 'too_small':
+        args['source_read_limit'] = 10 * args['history_cursor'].offset
+        monkeypatch.setattr(content, '_open_split', lambda *_: pytest.fail('read before budget check'))
+    with pytest.raises(session.MindContentSessionRefused):
+        session.create_selected_row_resolver(**args)
+
+
+def test_split_session_short_cursor_charges_full_seal(flat_consumer_case, monkeypatch):
+    from dataclasses import replace
+    args, _, _, archive = _split_session(flat_consumer_case, monkeypatch)
+    row = archive.read_bytes()
+    args.update(history_cursor=replace(args['history_cursor'], offset=len(row)),
+                expected_history_prefix_sha256=content._sha(row), source_read_limit=1 + 4 * len(row))
+    monkeypatch.setattr(content, '_open_split', lambda *_: pytest.fail('must refuse before scanning'))
+    with pytest.raises(session._SelectedSourcePrefixBudgetRefused):
+        session.create_selected_row_resolver(**args)
+
+
+def test_split_session_never_promotes_active_tail(flat_consumer_case, monkeypatch):
+    package, *_ = flat_consumer_case
+    args, _, active, archive = _split_session(flat_consumer_case, monkeypatch)
+    # Equal-sized rows make the local end a valid but wrong global boundary.
+    raw = b'{}\n' * 2
+    digest = content._sha(raw)
+    active.write_bytes(raw[3:])
+    archive.with_name(digest + '.jsonl').write_bytes(raw[:3])
+    active.with_name('events.generation.json').write_bytes(content._canonical({
+        'generation': f'wd-history-v1-3-6-{digest}'}))
+    check = package._consumer_bundle_controls
+    monkeypatch.setattr(package, '_consumer_bundle_controls', lambda *a: check(*a, history=True))
+    del args['history_cursor'], args['expected_history_prefix_sha256']
+    args['source_read_limit'] = session._STARTUP_SOURCE_READ_LIMIT
+    monkeypatch.setattr(content, '_narrow_fence', lambda *_: pytest.fail('active tail accepted'))
+    with pytest.raises(session.MindContentSessionRefused):
+        session.create_selected_row_resolver(**args)
+
+
 def test_selected_row_resolver_reads_and_rescreens_synthetic_local_source(flat_consumer_case, monkeypatch):
     resolver, frame, _, _ = _located_candidates(flat_consumer_case, monkeypatch)
     started = time.monotonic()

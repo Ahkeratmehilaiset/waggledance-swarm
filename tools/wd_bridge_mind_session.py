@@ -775,6 +775,30 @@ def _preflight_selected_resolver_code(bundle_root, expected_manifest_sha256):
             raise
 
 
+def _history_read_budget(reader, cursor, digest, limit):
+    """Three checks and two row reads, each verifying the whole seal twice.
+
+    No active-tail discovery. The caller supplies both independent pins. The
+    two actual selections (including boundary bytes) debit this same counter.
+    """
+    bridge, prefix = reader._narrow_dependencies()
+    if (type(cursor) is not bridge.BridgeCursor or bridge._validate_cursor(cursor)
+            or type(cursor.offset) is not int or cursor.offset <= 0
+            or type(cursor.file_identity) is not str or type(cursor.generation) is not str
+            or len(cursor.generation) > 128 or type(digest) is not str or not _SHA256.fullmatch(digest)
+            or type(limit) is not int or not 0 < limit <= _STARTUP_SOURCE_READ_LIMIT):
+        raise ValueError('history_binding')
+    match = re.fullmatch(r'wd-history-v1-([1-9][0-9]*)-([1-9][0-9]*)-[0-9a-f]{64}', cursor.generation)
+    if not match or int(match[1]) >= int(match[2]):
+        raise ValueError('history_generation')
+    extent = max(cursor.offset, int(match[2]))
+    if extent > _MAX_STARTUP_PREFIX_BYTES or 10 * extent > limit:
+        raise _SelectedSourcePrefixBudgetRefused('source_prefix_budget')
+    if cursor.offset > reader._max_eager_source_bytes():
+        raise _SelectedEagerSourceBudgetRefused('SOURCE_BUDGET')
+    return prefix._SourceReadBudget(limit)
+
+
 class _SelectedRowResolver:
     """Process-local source verifier. Pipe peers supply locations, never text or pins."""
     __slots__ = ('_root', '_pin', '_policy_sha', '_approval_sha', '_controls', '_runtime_controls',
@@ -805,7 +829,9 @@ class _SelectedRowResolver:
         from tools import wd_mind_full_runtime as runtime
         _pin_flat_session(self._root, self._pin)
         _pin_selected_resolver_code(self._root, self._pin)
-        if (package._consumer_bundle_controls(self._root, self._pin) != self._controls
+        from tools import wd_mind_content_query_readonly as reader
+        kwargs = {'history': True} if reader._is_history(self._cursor) else {}
+        if (package._consumer_bundle_controls(self._root, self._pin, **kwargs) != self._controls
                 or runtime._bundle_inputs(Path(self._root), self._pin) != self._runtime_controls):
             raise ValueError('controls_changed')
         runtime.create_operator_pinned_policy_anchor(enabled=True, bundle_root=self._root,
@@ -824,24 +850,38 @@ class _SelectedRowResolver:
                 'policy':reader._message_policy(policy, None, roster), 'roster':roster,
                 'private':self._private}
 
+    def _check_source(self, context):
+        from tools import wd_mind_content_query_readonly as reader
+        if reader._is_history(self._cursor):
+            with reader._open_split(context, self._source_budget):
+                pass  # Both checks must finish before any result is returned.
+        else:
+            from tools import wd_mind_retained_query as retained
+            if self._source_budget is not None:
+                self._source_budget.reserve(self._cursor.offset)
+            retained._source_check(context)
+
     def _selected(self, context, candidates, lane, scope, when):
         from tools import wd_mind_content_query_readonly as reader
         bridge, absent = reader._narrow_dependencies()
-        source, sidecar = Path(context['messages']['source_path']), Path(context['messages']['generation_path'])
         policy, cursor = context['policy'], self._cursor
         results = []
-        with bridge._open_log(source) as stream:
-            reader._narrow_fence(stream, source, sidecar, cursor, bridge, absent)
+        # Use the resolver's approved cursor for both the stream and row bounds.
+        messages = context['messages']
+        if messages.get('end_cursor', cursor) != cursor:
+            raise ValueError('source_cursor')
+        bound = dict(context, messages=dict(messages, end_cursor=cursor))
+        with reader._narrow_stream(bound, bridge, absent, self._source_budget) as (stream, budget):
             for item in candidates:
                 offset, size, index = item['source_offset'], item['source_length'], item['chunk_index']
                 if offset + size > cursor.offset:
                     raise ValueError('row_boundary')
                 if offset > 0:
                     stream.seek(offset - 1)
-                    if _bounded_source_read(stream, self._source_budget, 1) != b'\n':
+                    if _bounded_source_read(stream, budget, 1) != b'\n':
                         raise ValueError('row_boundary')
                 stream.seek(offset)
-                line = _bounded_source_read(stream, self._source_budget, size)
+                line = _bounded_source_read(stream, budget, size)
                 if len(line) != size or not line.endswith(b'\n') or b'\n' in line[:-1]:
                     raise ValueError('row_length')
                 rows = bridge._parse_rows(line, starts_at_zero=(offset == 0))
@@ -880,7 +920,6 @@ class _SelectedRowResolver:
                                  'event_time_utc_floor':record['time_utc'], 'source_agent':fields['agent'],
                                  'event_age_seconds_upper_bound':math.ceil(age)}, reader._sha(line),
                                 reader._utc(row['ts_utc'])))
-            reader._narrow_fence(stream, source, sidecar, cursor, bridge, absent)
         return results
 
     def resolve(self, *, ipc_bytes=None, expected_nonce=None, lane=None, scope=None, deadline_monotonic=None):
@@ -926,13 +965,10 @@ class _SelectedRowResolver:
                 if time.monotonic() >= deadline_monotonic:
                     raise _SelectedReadDeadline()
             self._check_controls(); deadline()
-            from tools import wd_mind_retained_query as retained
             context = self._context()
             if lane not in context['roster']:
                 raise ValueError('lane')
-            if self._source_budget is not None:
-                self._source_budget.reserve(self._cursor.offset)
-            retained._source_check(context); deadline()
+            self._check_source(context); deadline()
             first = self._selected(context, candidates, lane, scope, datetime.now(timezone.utc)); deadline()
             self._check_controls(); deadline()
             self._check_controls(); deadline()
@@ -946,9 +982,7 @@ class _SelectedRowResolver:
             # comparison. Transient same-user ABA and mutation after the last
             # check are not detectable in this scheme.
             self._check_controls(); deadline()
-            if self._source_budget is not None:
-                self._source_budget.reserve(self._cursor.offset)
-            retained._source_check(context); deadline()
+            self._check_source(context); deadline()
             self._check_controls(); deadline()
             # The final hash can be slow. Include the remaining call budget in
             # the reported ages; UTC jumps and post-check delays remain unknown.
@@ -983,12 +1017,15 @@ class _SelectedRowResolver:
 
 def create_selected_row_resolver(*, enabled=False, bundle_root=None, expected_manifest_sha256=None,
                                  identifier_policy_bytes=None, expected_identifier_policy_sha256=None,
-                                 expected_approval_reference_sha256=None, source_read_limit=None):
+                                 expected_approval_reference_sha256=None, source_read_limit=None,
+                                 history_cursor=None, expected_history_prefix_sha256=None):
     """Capture a locally pinned LF-complete prefix without deriving a projection or vectors.
 
     All inputs are independent caller-supplied pins. Prefix and selected rows are
     rechecked for every call; sender identity and same-user ABA remain UNKNOWN.
     The caller owns this one-process state and any synchronous I/O deadlines.
+    A split requires an independently approved global cursor, its digest and
+    a bounded source allowance. Never derive them from the active tail.
     """
     try:
         if (enabled is not True or type(bundle_root) is not str or not Path(bundle_root).is_absolute()
@@ -998,14 +1035,20 @@ def create_selected_row_resolver(*, enabled=False, bundle_root=None, expected_ma
                 or not hmac.compare_digest(hashlib.sha256(identifier_policy_bytes).hexdigest(), expected_identifier_policy_sha256)
                 or type(expected_approval_reference_sha256) is not str or not _SHA256.fullmatch(expected_approval_reference_sha256)):
             raise ValueError('input')
-        source_budget = None if source_read_limit is None else _SourceReadBudget(source_read_limit)
+        split = history_cursor is not None or expected_history_prefix_sha256 is not None
         _preflight_selected_resolver_code(bundle_root, expected_manifest_sha256)
         from tools import wd_mind_content_query_readonly as reader
         from tools import wd_mind_content_snapshot_package as package
         from tools import wd_mind_full_runtime as runtime
         _pin_flat_session(bundle_root, expected_manifest_sha256)
         _pin_selected_resolver_code(bundle_root, expected_manifest_sha256)
-        controls = package._consumer_bundle_controls(bundle_root, expected_manifest_sha256)
+        if split:
+            source_budget = _history_read_budget(reader, history_cursor, expected_history_prefix_sha256,
+                                                 source_read_limit)
+            controls = package._consumer_bundle_controls(bundle_root, expected_manifest_sha256, history=True)
+        else:
+            source_budget = None if source_read_limit is None else _SourceReadBudget(source_read_limit)
+            controls = package._consumer_bundle_controls(bundle_root, expected_manifest_sha256)
         runtime_controls = runtime._bundle_inputs(Path(bundle_root), expected_manifest_sha256)
         if (type(controls) is not tuple or len(controls) != 5 or type(runtime_controls) is not tuple
                 or len(runtime_controls) != 3 or reader._sha(runtime_controls[0]) != controls[2]
@@ -1018,6 +1061,13 @@ def create_selected_row_resolver(*, enabled=False, bundle_root=None, expected_ma
         key = os.urandom(32)
         private = reader._load_identifier_policy(identifier_policy_bytes, key,
             hmac.new(key, identifier_policy_bytes, hashlib.sha256).hexdigest(), allow_empty_v2=True)
+        if split:
+            result = _SelectedRowResolver(bundle_root, expected_manifest_sha256,
+                expected_identifier_policy_sha256, expected_approval_reference_sha256, controls,
+                runtime_controls, history_cursor, expected_history_prefix_sha256, private, source_budget)
+            result._check_source(result._context())
+            result._check_controls()
+            return result
         source, sidecar = Path(controls[0]), Path(controls[1])
         bridge, absent = reader._narrow_dependencies()
         # The tail reader may read one extra byte to check the leading boundary.
@@ -1030,7 +1080,7 @@ def create_selected_row_resolver(*, enabled=False, bundle_root=None, expected_ma
                 or type(tail.file_identity) is not str or not tail.file_identity):
             raise ValueError('source_tail')
         cursor = bridge.BridgeCursor(tail.end_offset, tail.file_identity, tail.generation)
-        if bridge._validate_cursor(cursor):
+        if bridge._validate_cursor(cursor) or reader._is_history(cursor):
             raise ValueError('source_cursor')
         if source_budget is not None:
             # This single startup query needs one initial and three retained
@@ -1056,10 +1106,7 @@ def create_selected_row_resolver(*, enabled=False, bundle_root=None, expected_ma
         result = _SelectedRowResolver(bundle_root, expected_manifest_sha256,
             expected_identifier_policy_sha256, expected_approval_reference_sha256, controls,
             runtime_controls, cursor, digest.hexdigest(), private, source_budget)
-        from tools import wd_mind_retained_query as retained
-        if source_budget is not None:
-            source_budget.reserve(cursor.offset)
-        retained._source_check(result._context())
+        result._check_source(result._context())
         result._check_controls()
         return result
     except (_SelectedSourcePrefixBudgetRefused, _SelectedEagerSourceBudgetRefused):

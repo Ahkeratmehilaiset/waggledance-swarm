@@ -41,7 +41,7 @@ TOOLS = (
 )
 # No direct WD_* environment reader in the seven declared modules at INSPECTED_REVISION.
 # A new reader fails conformance until its (module, flag) pair is registered.
-WD_FLAGS = ()
+WD_FLAGS = (("tools/check_bridge_changes_requested.py", "WD_BRIDGE_EXPECTED_HISTORY"),)
 
 
 def _text(root, relative):

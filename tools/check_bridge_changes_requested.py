@@ -914,7 +914,6 @@ def _summarize_event(event: Mapping[str, Any] | None) -> dict[str, Any] | None:
 # One cold cut. The launcher must independently pin the complete original
 # byte sequence, including the part retained in events.jsonl. Never infer
 # trust from an archive directory or a generation document by itself.
-_HISTORY_PIN = "WD_BRIDGE_EXPECTED_HISTORY"
 _HISTORY_TOKEN = re.compile(r"wd-history-v1-([1-9][0-9]*)-([1-9][0-9]*)-([0-9a-f]{64})")
 
 
@@ -977,7 +976,7 @@ def _history_part(path: Path, expected_size: int | None = None) -> bytes:
 def _history_text(events_path: Path) -> str:
     marker = events_path.with_name("events.generation.json")
     generation = _generation(marker)
-    pin = os.environ.get(_HISTORY_PIN)
+    pin = os.environ.get("WD_BRIDGE_EXPECTED_HISTORY")
     if pin is None and not generation.startswith("wd-history-"):
         text = events_path.read_text(encoding="utf-8-sig")
     else:

@@ -75,6 +75,8 @@ def build_source_fixture(tmp_path, registry, omitted=()):
 
 @pytest.fixture
 def source_fixture(tmp_path, registry):
+    # Synthetic modules contain no environment readers until a test adds one.
+    registry.WD_FLAGS = ()
     return build_source_fixture(tmp_path, registry)
 
 
@@ -89,6 +91,11 @@ def test_repository_registry_is_current(registry):
     """CI checks the complete real checkout, not a hand-picked fixture subset."""
     result = registry.check_repository(REPOSITORY)
     assert result["ok"], result["errors"]
+    assert {
+        "module": "tools/check_bridge_changes_requested.py",
+        "flag": "WD_BRIDGE_EXPECTED_HISTORY",
+        "evidence": "from_code_not_observed",
+    } in result["wd_flags"]
 
 
 def test_contract_declared_set_has_exact_path_bytes(registry, source_fixture):

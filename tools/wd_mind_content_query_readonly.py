@@ -15,6 +15,7 @@ runtime authority and installed delivery are separate unproven boundaries.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import datetime as dt
 import asyncio
 import hashlib
@@ -663,6 +664,9 @@ _DECISION_KEYS = frozenset(("schema", "decision", "projection_schema", "scope", 
                            "message_module_sha256", "doc_module_sha256", "nonreview_policy_sha256", "roster_sha256",
                            "message_policy_sha256", "doc_policy_sha256", "source_prefix", "message_projection_schema",
                            "review_signal_excluded", "approved_tasks_sha256", "identifier_policy_hmac"))
+# Required only for an explicitly approved split, preserving intact bundles.
+_HISTORY_CODE = "tools/wd_mind_history_prefix_readonly.py"
+_HISTORY_SHA256 = "8e0aadbcaa73584cc171adbd488140f6e950fda40561eb7048ac18637820a68d"
 _REQUIRED_CODE = {
     "tools/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "tools/wd_bridge_mind.py": "8555bd3fda512078ba61e3638af7f17ba3de55be11e126f6a7740ae140a67211",
@@ -763,7 +767,7 @@ def _pinned_dependency(name, relative, entrypoints):
     races. There is no reload or fallback to an unverified alternate module.
     """
     expected = (Path(__file__).resolve().parents[1] / relative).resolve()
-    digest = _REQUIRED_CODE[relative]
+    digest = _HISTORY_SHA256 if relative == _HISTORY_CODE else _REQUIRED_CODE[relative]
     if not hmac.compare_digest(_sha(_bounded_source_bytes(expected)), digest):
         raise ValueError("dependency_changed")
     spec = importlib.util.find_spec(name)
@@ -1118,7 +1122,15 @@ def _projection(context, *, complete_records=False, source_budget=None):
                                 ("read_prefix_rows", "read_complete_prefix_rows"))
     source, policy = context["messages"], context["policy"]
     all_tasks = policy.get("task_scope") == "all_tasks"
-    if all_tasks and complete_records and source["end_cursor"].generation is None:
+    if _is_history(source["end_cursor"]):
+        if not (all_tasks and complete_records):
+            raise ValueError("history_scope")
+        _, absent = _narrow_dependencies()
+        with _open_split(context, source_budget) as stream:
+            digest, rows = absent._scan(stream, source["end_cursor"].offset, None)
+        if not hmac.compare_digest(digest, context["decision"]["source_prefix"]["sha256"]):
+            raise ValueError("history_projection")
+    elif all_tasks and complete_records and source["end_cursor"].generation is None:
         absent = _pinned_dependency("tools.wd_mind_absent_generation_prefix_readonly",
                                     "tools/wd_mind_absent_generation_prefix_readonly.py",
                                     ("read_complete_generationless_prefix_rows",))
@@ -2526,8 +2538,57 @@ def _narrow_dependencies():
     return bridge, absent
 
 
+def _is_history(cursor):
+    token = getattr(cursor, 'generation', None)
+    return isinstance(token, str) and token.startswith('wd-history-')
+
+
+def _history_binding(context):
+    _narrow_dependencies()
+    history = _pinned_dependency('tools.wd_mind_history_prefix_readonly', _HISTORY_CODE,
+                                 ('open_history', 'check_history'))
+    source = context['messages']
+    return history, (source['source_path'], source['generation_path'], source['end_cursor'],
+                     context['decision']['source_prefix']['sha256'])
+
+
+def _open_split(context, budget=None):
+    history, args = _history_binding(context)
+    return history.open_history(*args, source_budget=budget)
+
+
+def _check_narrow_source(context):
+    messages = context['messages']
+    cursor = messages['end_cursor']
+    if _is_history(cursor):
+        history, args = _history_binding(context)
+        history.check_history(*args)
+        return
+    bridge, absent = _narrow_dependencies()
+    source, sidecar = Path(messages['source_path']), Path(messages['generation_path'])
+    with bridge._open_log(source) as stream:
+        _narrow_fence(stream, source, sidecar, cursor, bridge, absent)
+
+
+@contextmanager
+def _narrow_stream(context, bridge, absent, budget):
+    messages = context['messages']
+    cursor = messages['end_cursor']
+    if _is_history(cursor):
+        with _open_split(context, budget) as stream:
+            yield stream, None  # The split stream charges both files and both verification passes.
+        return
+    source, sidecar = Path(messages['source_path']), Path(messages['generation_path'])
+    with bridge._open_log(source) as stream:
+        _narrow_fence(stream, source, sidecar, cursor, bridge, absent)
+        yield stream, budget
+        _narrow_fence(stream, source, sidecar, cursor, bridge, absent)
+
+
 def _narrow_fence(stream, source, sidecar, cursor, bridge, absent):
     """Fence the frozen prefix's identity, minimum length and generation."""
+    if _is_history(cursor):
+        raise ValueError('history_requires_both_parts')
     absent._plain(source, directory=False)
     if cursor.generation is None:
         if sidecar != source.with_name('events.generation.json'):
@@ -2551,17 +2612,14 @@ def _narrow_fence(stream, source, sidecar, cursor, bridge, absent):
 def _narrow_row_index(context, references, *, source_budget=None):
     """Scan and hash the entire prefix during build; retain only row locations."""
     bridge, absent = _narrow_dependencies()
-    source = Path(context['messages']['source_path'])
-    sidecar = Path(context['messages']['generation_path'])
     cursor = context['messages']['end_cursor']
     expected = context['decision']['source_prefix']['sha256']
     entries, digest, offset = {}, hashlib.sha256(), 0
-    with bridge._open_log(source) as stream:
-        _narrow_fence(stream, source, sidecar, cursor, bridge, absent)
+    with _narrow_stream(context, bridge, absent, source_budget) as (stream, budget):
         while offset < cursor.offset:
             remaining = cursor.offset - offset
             line = absent._budgeted_read(stream, min(remaining, 4 * 1024 * 1024) + 1,
-                                         source_budget, line=True)
+                                         budget, line=True)
             if (not line or len(line) > remaining or len(line) > 4 * 1024 * 1024
                     or not line.endswith(b'\n')):
                 raise ValueError('row_bounds')
@@ -2573,7 +2631,6 @@ def _narrow_row_index(context, references, *, source_budget=None):
                 entries[ref] = {'offset': offset, 'length': len(line), 'raw_sha256': _sha(line)}
             digest.update(line)
             offset += len(line)
-        _narrow_fence(stream, source, sidecar, cursor, bridge, absent)
     if offset != cursor.offset or not hmac.compare_digest(digest.hexdigest(), expected) or set(entries) != references:
         raise ValueError('source_index_mismatch')
     return entries
@@ -2685,10 +2742,7 @@ class _NarrowReadGate:
                     raise ValueError('entry_bounds')
             self._coverage = ((id(self._projection_raw), id(self._manifest_raw), cursor.offset)
                               if cacheable_manifest else None)
-        bridge, absent = _narrow_dependencies()
-        source, sidecar = Path(context['messages']['source_path']), Path(context['messages']['generation_path'])
-        with bridge._open_log(source) as stream:
-            _narrow_fence(stream, source, sidecar, cursor, bridge, absent)
+        _check_narrow_source(context)
         report = {'status': 'MATCH', 'projection_sha256': digest, 'decision_sha256': context['decision_sha256'],
                   'source_prefix': dict(context['decision']['source_prefix']), 'doc_commit': None,
                   'operator_scope_authorization': 'UNKNOWN', 'required_release_task_list_sha256': None}
@@ -2705,11 +2759,9 @@ class _NarrowReadGate:
             key = (_sha(record['provenance']['event_ref'].encode()), _sha(record['record_id'].encode()))
             matches.setdefault(key, []).append(record)
         bridge, absent = _narrow_dependencies()
-        source, sidecar = Path(context['messages']['source_path']), Path(context['messages']['generation_path'])
         cursor, policy = context['messages']['end_cursor'], context['policy']
         output, seen = [], set()
-        with bridge._open_log(source) as stream:
-            _narrow_fence(stream, source, sidecar, cursor, bridge, absent)
+        with _narrow_stream(context, bridge, absent, source_budget) as (stream, budget):
             for item in results:
                 if (type(item) is not dict or set(item) != {'ref_sha256', 'doc_id_sha256', 'ref_kind', 'canonical_event'}
                         or not _hex(item['ref_sha256']) or not _hex(item['doc_id_sha256'])
@@ -2726,10 +2778,10 @@ class _NarrowReadGate:
                 entry = manifest['entries'][ref]
                 if entry['offset']:
                     stream.seek(entry['offset'] - 1)
-                    if absent._budgeted_read(stream, 1, source_budget) != b'\n':
+                    if absent._budgeted_read(stream, 1, budget) != b'\n':
                         raise ValueError('line_start')
                 stream.seek(entry['offset'])
-                line = absent._budgeted_read(stream, entry['length'], source_budget)
+                line = absent._budgeted_read(stream, entry['length'], budget)
                 if (len(line) != entry['length'] or not line.endswith(b'\n') or b'\n' in line[:-1]
                         or not hmac.compare_digest(_sha(line), entry['raw_sha256'])):
                     raise ValueError('row_changed')
@@ -2757,7 +2809,6 @@ class _NarrowReadGate:
                         'sha256': ref, 'kind': 'sha256_of_canonical_event_json',
                         'verified': 'MATCH_SELECTED_ROW', 'sender_authentication': 'UNKNOWN'}))
                     seen.add(key)
-            _narrow_fence(stream, source, sidecar, cursor, bridge, absent)
         return output
 
     def resolve(self, results, query_utc, snapshot):

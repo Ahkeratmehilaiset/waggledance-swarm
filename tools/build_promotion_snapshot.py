@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools.check_bridge_changes_requested import _history_text  # noqa: E402
 from tools.check_promotion_eligible import (  # noqa: E402
     DEFAULT_EVENTS_PATH,
     DEFAULT_RCO_AGENTS,
@@ -618,14 +619,14 @@ def _normalize_checks(raw: object) -> list[dict[str, str]]:
 
 def _read_events_fail_closed(path: Path) -> list[dict[str, Any]]:
     try:
-        text = path.read_text(encoding="utf-8", errors="strict")
+        text = _history_text(path, strip_bom=False)
     except FileNotFoundError as exc:
         raise PromotionSnapshotError("bridge events file not found") from exc
     except UnicodeError as exc:
         raise PromotionSnapshotError(
             "bridge events file is not valid UTF-8"
         ) from exc
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise PromotionSnapshotError(
             "bridge events file could not be read"
         ) from exc

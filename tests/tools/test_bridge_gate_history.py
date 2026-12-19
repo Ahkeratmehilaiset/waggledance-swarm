@@ -160,3 +160,56 @@ def test_reserved_marker_without_pin_blocks(tmp_path, monkeypatch):
     (tmp_path / "events.generation.json").write_bytes(b'{"generation":"wd-history-v2-unknown"}')
     with pytest.raises(ValueError):
         veto._read_events(active)
+
+
+def test_active_growth_after_snapshot_is_visible_next_read(tmp_path, monkeypatch):
+    _, active, _ = setup_split(tmp_path, monkeypatch, row("rco_pass"), b"null\n")
+    original = veto.os.fdopen
+
+    def append_during_read(descriptor, *args, **kwargs):
+        stream = original(descriptor, *args, **kwargs)
+        if veto.os.path.samestat(veto.os.fstat(descriptor), active.stat()):
+            read = stream.read
+
+            def with_append(*args, **kwargs):
+                stream.read = read
+                with active.open("ab") as writer:
+                    writer.write(row("changes_requested"))
+                return read(*args, **kwargs)
+
+            stream.read = with_append
+        return stream
+
+    with monkeypatch.context() as m:
+        m.setattr(veto.os, "fdopen", append_during_read)
+        events = veto._read_events(active)
+    assert [event["status"] for event in events] == ["rco_pass"]
+    assert [event["status"] for event in veto._read_events(active)] == [
+        "rco_pass", "changes_requested",
+    ]
+
+
+def test_partial_after_new_veto_refuses_verdict(tmp_path, monkeypatch):
+    _, active, _ = setup_split(tmp_path, monkeypatch, row("rco_pass"), b"null\n")
+    with active.open("ab") as writer:
+        writer.write(row("changes_requested") + b'{"status":')
+    with pytest.raises(ValueError, match="incomplete"):
+        veto._read_events(active)
+
+
+def test_wrong_marker_blocks_both_clis(tmp_path, monkeypatch, capsys):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    _, active, marker = setup_split(shared, monkeypatch, row("rco_pass"), b"null\n")
+    marker.write_bytes(b'{"generation":"old-v2"}')
+    monkeypatch.setattr(veto, "check_accepted_queue_complete", lambda **kw: {
+        "ok": True, "complete": True,
+    })
+    for gate, options in [
+        (veto, ["--from-agent", AUTHOR, "--bridge-root", str(tmp_path)]),
+        (approval, ["--head", HEAD, "--author-agent", AUTHOR, "--events", str(active)]),
+    ]:
+        assert gate.main(["--task-id", TASK, "--json", *options]) == 2
+        result = json.loads(capsys.readouterr().out)
+        assert result["ok"] is False
+        assert result["decision"] == "invalid_events_file"

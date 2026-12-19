@@ -938,15 +938,34 @@ def _history_part(path: Path, expected_size: int | None = None) -> bytes:
     if expected_size is not None and info.st_size != expected_size:
         raise ValueError("wrong bridge archive size")
     identity = _canonical_history_identity(path)
-    with os.fdopen(_open_bound_canonical_leaf(path, identity), "rb") as stream:
-        data = stream.read()
-        end = os.fstat(stream.fileno())
+    # Only the sealed archive may deny writers. For the live file take a
+    # finite snapshot and check the original bytes again if it grew.
+    archive = expected_size is not None
+    if archive:
+        descriptor = _open_bound_canonical_leaf(path, identity)
+    else:
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags)
+    with os.fdopen(descriptor, "rb") as stream:
+        start = os.fstat(descriptor)
+        if not start.st_ino or not os.path.samestat(info, start) or start.st_nlink != 1:
+            raise ValueError("bridge history moved before read")
+        data = stream.read(start.st_size)
+        end = os.fstat(descriptor)
+        if not archive and end.st_size > start.st_size:
+            stream.seek(0)
+            if stream.read(start.st_size) != data:
+                raise ValueError("bridge history rewritten during append")
+        final = path.lstat()
         if (
-            not os.path.samestat(info, end)
-            or info.st_size != len(data)
-            or end.st_size != len(data)
-            or info.st_mtime_ns != end.st_mtime_ns
-            or end.st_nlink != 1
+            not os.path.samestat(start, final)
+            or _stat_is_reparse(final)
+            or len(data) != start.st_size
+            or end.st_size < start.st_size
+            or final.st_size < end.st_size
+            or (end.st_size == start.st_size and start.st_mtime_ns != end.st_mtime_ns)
+            or (archive and (final.st_size != expected_size or info.st_mtime_ns != final.st_mtime_ns))
+            or final.st_nlink != 1
             or _canonical_history_identity(path) != identity
         ):
             raise ValueError("bridge history changed during read")

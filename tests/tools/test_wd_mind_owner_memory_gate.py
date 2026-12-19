@@ -76,6 +76,10 @@ def test_startup_reports_unavailable_meter(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime.reader, "_load_identifier_policy", lambda *args, **kwargs: {})
     adapter = _local_adapter()
     adapter._bundle = str(tmp_path)
+    # Reach the memory meter through the real optional history-descriptor lookup.
+    manifest = b'{"schema_version":1,"files":{}}'
+    (tmp_path / 'deployment-manifest.json').write_bytes(manifest)
+    adapter._manifest = runtime.reader._sha(manifest)
     adapter._policy_sha = runtime.reader._sha(adapter._policy)
     try:
         adapter.start()

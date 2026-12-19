@@ -83,6 +83,52 @@ def _check_packaged_code(bundle: Path, manifest_sha256: str) -> None:
         prefix._read_pinned(expected, pin, 8 * 1024 * 1024)
 
 
+def _bind_history_source(*, bundle_root, expected_manifest_sha256, cursor, expected_prefix_sha256):
+    """Private query-only path. Never derive either caller pin from the active tail."""
+    result = None
+    try:
+        bundle = Path(bundle_root)
+        if (type(bundle_root) is not str or not bundle.is_absolute() or '..' in bundle.parts
+                or type(cursor) is not bridge.BridgeCursor or bridge._validate_cursor(cursor)
+                or type(cursor.generation) is not str or type(expected_prefix_sha256) is not str
+                or not re.fullmatch('[0-9a-f]{64}', expected_prefix_sha256)):
+            raise ValueError('input')
+
+        def check():
+            _check_packaged_code(bundle, expected_manifest_sha256)
+            files = _deployment_files(bundle, expected_manifest_sha256)
+            relative = 'tools-bootstrap/tools/wd_mind_content_query_readonly.py'
+            query = sys.modules.get('tools.wd_mind_content_query_readonly')
+            path = bundle / relative
+            if not _same_path(Path(query.__file__), path):
+                raise ValueError('reader_origin')
+            prefix._read_pinned(path, files[relative], 8 * 1024 * 1024)
+            history_path = 'tools-bootstrap/' + query._HISTORY_CODE
+            if not hmac.compare_digest(files[history_path].lower(), query._HISTORY_SHA256):
+                raise ValueError('history_pin')
+            prefix._read_pinned(bundle / history_path, files[history_path], 8 * 1024 * 1024)
+            return query, prefix._deployment_source(bundle_root, expected_manifest_sha256)
+
+        reader, controls = check()
+        source, sidecar, fleet_pin = controls
+        history = reader._pinned_dependency('tools.wd_mind_history_prefix_readonly',
+                                            reader._HISTORY_CODE, ('open_history', 'check_history'))
+        token = history._TOKEN.fullmatch(cursor.generation)
+        if not token or max(cursor.offset, int(token[2])) > reader._max_eager_source_bytes():
+            raise ValueError('history_size')
+        budget = prefix._SourceReadBudget(2 * max(cursor.offset, int(token[2])))
+        with history.open_history(source, sidecar, cursor, expected_prefix_sha256, source_budget=budget):
+            if check() != (reader, controls):
+                raise ValueError('changed_binding')
+        result = StartupSourceBinding(str(bundle), expected_manifest_sha256.lower(), fleet_pin,
+                                      str(source), str(sidecar), cursor, expected_prefix_sha256)
+    except Exception:
+        pass
+    if result is None:
+        raise StartupSourceRefused('mind_startup_source_refused') from None
+    return result
+
+
 def bind_startup_source(*, enabled=False, bundle_root=None, expected_manifest_sha256=None,
                         source_path=None, generation_path=None, cursor=None,
                         expected_prefix_sha256=None):

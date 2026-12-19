@@ -181,6 +181,12 @@ def _immutable_prefix(context, *, retain=True):
         raise ValueError("invalid_retain")
     messages, anchor = context["messages"], context["decision"]["source_prefix"]
     cursor = messages["end_cursor"]
+    if reader._is_history(cursor):
+        with reader._open_split(context) as stream:
+            data = stream.read(cursor.offset) if retain else None
+            if retain and not hmac.compare_digest(reader._sha(data), anchor["sha256"]):
+                raise ValueError("history_prefix")
+            return data
     source, sidecar = Path(messages["source_path"]), Path(messages["generation_path"])
     bridge = reader._pinned_dependency("waggledance.core.bridge_log_reader",
         "waggledance/core/bridge_log_reader.py", ("_open_log", "_file_identity", "_read_generation"))
@@ -697,7 +703,13 @@ def build_narrow_source_manifest(*, enabled=False, snapshot=None, descriptor_byt
     return output
 
 
-def _consumer_bundle_controls(bundle_root, manifest_pin):
+def _consumer_source_controls(bundle_root, manifest_pin, snapshot):
+    if reader._is_history(snapshot['messages']['end_cursor']):
+        return _consumer_bundle_controls(bundle_root, manifest_pin, history=True)
+    return _consumer_bundle_controls(bundle_root, manifest_pin)
+
+
+def _consumer_bundle_controls(bundle_root, manifest_pin, *, history=False):
     """Read code, fleet and policy from one independently pinned bundle."""
     bridge, absent = reader._narrow_dependencies()
     root = Path(bundle_root)
@@ -714,6 +726,16 @@ def _consumer_bundle_controls(bundle_root, manifest_pin):
                (reader, 'tools-bootstrap/tools/wd_mind_content_query_readonly.py'),
                (absent, 'tools-bootstrap/tools/wd_mind_absent_generation_prefix_readonly.py'),
                (bridge, 'tools-bootstrap/waggledance/core/bridge_log_reader.py'))
+    if history:
+        relative = 'tools-bootstrap/' + reader._HISTORY_CODE
+        # Deploy-WdRebootBundle emits uppercase file digests. Only normalize
+        # this manifest-owned value, never the caller's independent anchor.
+        pin = files.get(relative)
+        if type(pin) is not str or not pin.isascii() or pin.lower() != reader._HISTORY_SHA256:
+            raise ValueError('history_module')
+        helper = reader._pinned_dependency('tools.wd_mind_history_prefix_readonly', reader._HISTORY_CODE,
+                                           ('open_history', 'check_history'))
+        modules += ((helper, relative),)
     for module, relative in modules:
         path = root.joinpath(*relative.split('/'))
         origin = getattr(module, '__file__', None)
@@ -770,7 +792,7 @@ class _ConsumerSourceOwner:
     def resolve(self, *, proposals, lane, scope, source_budget=None):
         output = None
         try:
-            if (_consumer_bundle_controls(self._root, self._pin) != self._controls
+            if (_consumer_source_controls(self._root, self._pin, self._snapshot) != self._controls
                     or lane not in reader._roster(reader._pinned(self._controls[3], self._snapshot['roster_sha256']))
                     or scope not in ('own', 'shared')
                     or type(proposals) is not list or not 1 <= len(proposals) <= 3):
@@ -807,7 +829,7 @@ class _ConsumerSourceOwner:
                     raise ValueError('stale')
                 hits.append({'text': item['stored_text'], 'source_event_sha256': source_ref,
                              'event_time_utc_floor': record['time_utc'], 'source_agent': record['meta']['agent']})
-            if _consumer_bundle_controls(self._root, self._pin) != self._controls:
+            if _consumer_source_controls(self._root, self._pin, self._snapshot) != self._controls:
                 raise ValueError('controls_changed')
             if type(self._gate) is _ConsumerFlatGate:
                 self._gate._check_delivery_binding()
@@ -840,8 +862,8 @@ def create_consumer_source_owner(*, enabled=False, bundle_root=None, expected_ma
     try:
         if enabled is not True or type(bundle_root) is not str or type(snapshot) is not dict:
             raise ValueError('input')
-        controls = _consumer_bundle_controls(bundle_root, expected_manifest_sha256)
         frozen = dict(snapshot, messages=dict(snapshot['messages']))
+        controls = _consumer_source_controls(bundle_root, expected_manifest_sha256, frozen)
         source, sidecar, _, roster, policy = controls
         if (os.path.normcase(os.path.abspath(frozen['messages']['source_path'])) != os.path.normcase(os.path.abspath(source))
                 or os.path.normcase(os.path.abspath(frozen['messages']['generation_path'])) != os.path.normcase(os.path.abspath(sidecar))
@@ -853,7 +875,7 @@ def create_consumer_source_owner(*, enabled=False, bundle_root=None, expected_ma
         values = {'descriptor_sha256': descriptor_sha256, 'memory_sha256': memory_sha256}
         gate = _ConsumerOwnedGate(bundle_root, expected_manifest_sha256, values, built['manifest_bytes'])
         gate.verify_snapshot(frozen)
-        if _consumer_bundle_controls(bundle_root, expected_manifest_sha256) != controls:
+        if _consumer_source_controls(bundle_root, expected_manifest_sha256, frozen) != controls:
             raise ValueError('controls_changed')
         output = _ConsumerSourceOwner(bundle_root, expected_manifest_sha256, controls, frozen, gate)
     except Exception:
@@ -987,10 +1009,7 @@ class _ConsumerFlatGate(reader._NarrowReadGate):
                     or entry['offset'] < 0 or not 0 < entry['length'] <= 4 * 1024 * 1024
                     or entry['offset'] + entry['length'] > cursor.offset or not reader._hex(entry['raw_sha256'])):
                 raise ValueError('row_bounds')
-        bridge, absent = reader._narrow_dependencies()
-        source, sidecar = Path(context['messages']['source_path']), Path(context['messages']['generation_path'])
-        with bridge._open_log(source) as stream:
-            reader._narrow_fence(stream, source, sidecar, cursor, bridge, absent)
+        reader._check_narrow_source(context)
         report = {'status':'MATCH', 'projection_sha256':digest, 'decision_sha256':context['decision_sha256'],
                   'source_prefix':dict(context['decision']['source_prefix']), 'doc_commit':None,
                   'operator_scope_authorization':'UNKNOWN', 'required_release_task_list_sha256':None}
@@ -1010,11 +1029,11 @@ def create_consumer_flat_source_owner(*, enabled=False, bundle_root=None, expect
     try:
         if enabled is not True or type(bundle_root) is not str or type(snapshot) is not dict:
             raise ValueError('input')
-        controls = _consumer_bundle_controls(bundle_root, expected_manifest_sha256)
+        frozen = dict(snapshot, messages=dict(snapshot['messages']))
+        controls = _consumer_source_controls(bundle_root, expected_manifest_sha256, frozen)
         encoder = _consumer_flat_encoder(bundle_root, expected_manifest_sha256)
         if encoder_binding_bytes != encoder:
             raise ValueError('encoder_binding')
-        frozen = dict(snapshot, messages=dict(snapshot['messages']))
         source, sidecar, _, roster, policy = controls
         if (os.path.normcase(os.path.abspath(frozen['messages']['source_path'])) != os.path.normcase(os.path.abspath(source))
                 or os.path.normcase(os.path.abspath(frozen['messages']['generation_path'])) != os.path.normcase(os.path.abspath(sidecar))
@@ -1042,7 +1061,7 @@ def create_consumer_flat_source_owner(*, enabled=False, bundle_root=None, expect
         gate = _ConsumerFlatGate(bundle_root, expected_manifest_sha256, reader._canonical(source_map), flat_manifest_bytes, flat_manifest_sha256,
                                  ids, vectors, encoder)
         gate.verify_snapshot(frozen)
-        if (_consumer_bundle_controls(bundle_root, expected_manifest_sha256) != controls
+        if (_consumer_source_controls(bundle_root, expected_manifest_sha256, frozen) != controls
                 or _consumer_flat_encoder(bundle_root, expected_manifest_sha256) != encoder):
             raise ValueError('controls_changed')
         output = _ConsumerSourceOwner(bundle_root, expected_manifest_sha256, controls, frozen, gate)

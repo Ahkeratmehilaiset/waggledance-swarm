@@ -135,6 +135,15 @@ def source_fixture(tmp_path, monkeypatch):
             'cursor': cursor, 'expected_prefix_sha256': hashlib.sha256(raw).hexdigest()}
 
 
+def test_standard_binding_never_accepts_a_history_cursor(source_fixture):
+    from tools import wd_mind_startup_content as startup
+    cursor = source_fixture['cursor']
+    token = f"wd-history-v1-1-{cursor.offset}-{source_fixture['expected_prefix_sha256']}"
+    source_fixture['cursor'] = bridge.BridgeCursor(cursor.offset, cursor.file_identity, token)
+    with pytest.raises(startup.StartupSourceRefused):
+        startup.bind_startup_source(enabled=True, **source_fixture)
+
+
 def bind(values):
     module = importlib.import_module('tools.wd_mind_startup_content')
     return module.bind_startup_source(enabled=True, **values)

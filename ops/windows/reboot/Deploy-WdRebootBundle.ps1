@@ -351,6 +351,29 @@ function Assert-WdMindRuntimeRecords {
         'stdlib' -cnotin $roles -or 'dll' -cnotin $roles)) { throw 'Mind interpreter role set differs' }
 }
 
+function Assert-WdMindRuntimeHistoryPrefix {
+    param($Value)
+    # Query-only input. The Python reader still verifies the actual split and
+    # bytes. Never discover a prefix, open a live log or infer approval here.
+    Assert-WdMindRuntimeKeys $Value @('schema', 'offset', 'generation', 'file_identity', 'prefix_sha256')
+    # Match the startup reader's eager source budget (10 GiB / 16).
+    $limit = 640MB
+    if (($Value.offset -isnot [int] -and $Value.offset -isnot [long]) -or
+        $Value.offset -le 0 -or $Value.offset -gt $limit -or
+        $Value.file_identity -isnot [string] -or $Value.file_identity -cnotmatch '\Awindows-v1:[0-9a-f]{8}:[0-9a-f]{16}\z' -or
+        $Value.prefix_sha256 -isnot [string] -or $Value.prefix_sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+        $Value.generation -isnot [string]) {
+        throw 'Mind history prefix binding differs'
+    }
+    $token = [regex]::Match($Value.generation, '\Awd-history-v1-([1-9][0-9]{0,8})-([1-9][0-9]{0,8})-([0-9a-f]{64})\z')
+    if (-not $token.Success) { throw 'Mind history generation differs' }
+    $sealedSize = [int]$token.Groups[2].Value
+    if ([int]$token.Groups[1].Value -ge $sealedSize -or $sealedSize -gt $limit -or
+        ($Value.offset -eq $sealedSize -and $Value.prefix_sha256 -cne $token.Groups[3].Value)) {
+        throw 'Mind history seal differs'
+    }
+}
+
 function Read-WdMindRuntimeDescriptorSet {
     param([string] $Path, [string] $SourceCommit, [string] $WorkerSha256, [switch] $WithMindWorkers)
     if ($Path -ceq '') { return $null }
@@ -361,7 +384,8 @@ function Read-WdMindRuntimeDescriptorSet {
     $document = ConvertFrom-Json -InputObject $outer.Text -ErrorAction Stop
     Assert-WdMindRuntimeKeys $document @('schema', 'source_commit', 'files')
     if ($document.schema -isnot [string] -or $document.source_commit -isnot [string] -or
-        $document.schema -cnotin @('wd.mind-runtime-descriptor-set.v1', 'wd.mind-runtime-descriptor-set.v2') -or
+        $document.schema -cnotin @('wd.mind-runtime-descriptor-set.v1', 'wd.mind-runtime-descriptor-set.v2',
+                                   'wd.mind-runtime-descriptor-set.v3') -or
         $document.source_commit -cne $SourceCommit) {
         throw 'Mind descriptor set source binding differs'
     }
@@ -371,11 +395,17 @@ function Read-WdMindRuntimeDescriptorSet {
         'wd-mind-e5-encoder-binding.json' = 'wd.mind-memory-encoder-binding.v1'
     }
     $limits = @(8388608, 1048576, 65536)
-    $v2 = $document.schema -ceq 'wd.mind-runtime-descriptor-set.v2'
-    if ($v2) {
+    $withHistory = $document.schema -ceq 'wd.mind-runtime-descriptor-set.v3'
+    $withLocation = $withHistory -or $document.schema -ceq 'wd.mind-runtime-descriptor-set.v2'
+    if ($withLocation) {
         $schemas['wd-mind-runtime-location.json'] = 'wd.mind-runtime-location.v1'
         $schemas['wd-mind-message-policy.json'] = 'wd.mind-content-policy.v3'
         $limits += @(16384, 65536)
+    }
+    if ($withHistory) {
+        if ($outer.Text -cnotmatch '\A[ \t\r\n]*\{') { throw 'Mind descriptor set object required' }
+        $schemas['wd-mind-history-prefix.json'] = 'wd.mind-history-prefix.v1'
+        $limits += 4096
     }
     Assert-WdMindRuntimeKeys $document.files @($schemas.Keys)
     $snapshots = [ordered]@{}; $parsed = @{}; $index = 0
@@ -389,10 +419,13 @@ function Read-WdMindRuntimeDescriptorSet {
         $snapshot = Read-WdMindRuntimeFileSnapshot -Path (Join-Path (Split-Path -Parent $outer.Path) $name) -Limit $limits[$index]
         $index++
         if ($snapshot.Hash -cne $pin.sha256) { throw 'Mind descriptor hash mismatch' }
+        # ConvertFrom-Json can unwrap a singleton top-level array.
+        if ($withHistory -and $snapshot.Text -cnotmatch '\A[ \t\r\n]*\{') { throw 'Mind descriptor object required' }
         $value = ConvertFrom-Json -InputObject $snapshot.Text -ErrorAction Stop
         if ($value.schema -isnot [string] -or $value.schema -cne $schemas[$name]) { throw 'Mind descriptor payload schema differs' }
         $snapshots[$name] = $snapshot; $parsed[$name] = $value
     }
+    if ($withHistory) { Assert-WdMindRuntimeHistoryPrefix $parsed['wd-mind-history-prefix.json'] }
     $runtime = $parsed['wd-mind-runtime-manifest.json']
     Assert-WdMindRuntimeKeys $runtime @('schema', 'generation', 'revision', 'files')
     if ($runtime.generation -isnot [string] -or $runtime.revision -isnot [string] -or
@@ -425,7 +458,7 @@ function Read-WdMindRuntimeDescriptorSet {
             $policy.dim -ne 384) { throw 'Mind encoder policy differs' }
     }
     $result = [pscustomobject]@{ Outer = $outer; Files = $snapshots }
-    if ($v2) {
+    if ($withLocation) {
         $location = $parsed['wd-mind-runtime-location.json']
         Assert-WdMindRuntimeKeys $location @('schema', 'source_commit', 'runtime_root', 'interpreter_root',
             'runtime_manifest_sha256', 'interpreter_identity_sha256', 'encoder_binding_sha256')
@@ -2041,6 +2074,13 @@ if ($MindRuntimeDescriptorSetPath -cne '') {
     }
     $mindRuntimeDescriptors = Read-WdMindRuntimeDescriptorSet -Path $MindRuntimeDescriptorSetPath `
         -SourceCommit $head -WorkerSha256 ([string]$sourceHashes[$workerName]).ToLowerInvariant() -WithMindWorkers:$withMindWorkers
+    if ($mindRuntimeDescriptors.Files.Contains('wd-mind-history-prefix.json')) {
+        $readerName = 'tools-bootstrap/tools/wd_mind_history_prefix_readonly.py'
+        if (-not $sourceHashes.Contains($readerName) -or
+            $sourceHashes[$readerName] -ine '8e0aadbcaa73584cc171adbd488140f6e950fda40561eb7048ac18637820a68d') {
+            throw 'Mind history reader differs from exact source package'
+        }
+    }
 }
 $mindPolicyApproval = New-WdMindPolicyApprovalDescriptor -PolicyPath $MindIdentifierPolicyPath `
     -ApprovalReferenceSha256 $MindApprovalReferenceSha256

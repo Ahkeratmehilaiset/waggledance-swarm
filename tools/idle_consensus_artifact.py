@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools.check_bridge_changes_requested import _history_text  # noqa: E402
 from tools.idle_check import DEFAULT_EVENTS_PATH
 from tools.verify_magma_receipt import verify_manifest
 from waggledance.core.autonomy_growth.counterfactual_replay import (
@@ -1467,7 +1468,14 @@ def _read_events(path: Path) -> list[dict[str, Any]]:
             },
         )
     events: list[dict[str, Any]] = []
-    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    try:
+        text = _history_text(path, strip_bom=False)
+    except (OSError, ValueError) as exc:
+        raise ArtifactError(
+            "unreadable bridge history",
+            {"decision": "invalid_events", "errors": ["invalid bridge history"], "exit_code": 2},
+        ) from exc
+    for line_no, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         try:

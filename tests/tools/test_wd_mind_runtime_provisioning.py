@@ -19,6 +19,8 @@ IDENTITY = "wd-mind-interpreter-identity.json"
 ENCODER = "wd-mind-e5-encoder-binding.json"
 LOCATION = "wd-mind-runtime-location.json"
 MESSAGE_POLICY = "wd-mind-message-policy.json"
+HISTORY = "wd-mind-history-prefix.json"
+HISTORY_CODE = "tools-bootstrap/tools/wd_mind_history_prefix_readonly.py"
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows installer contract")
 
 
@@ -60,7 +62,7 @@ def _fixture(tmp_path, documents=None, raw=None, outer_change=None, version=1):
     return path
 
 
-def _probe(tmp_path, path, *, mutate="", omit=False, redirect=False, main=False, redirect_root=False, enable_guardian=False, enable_fast=False, shell=POWERSHELL):
+def _probe(tmp_path, path, *, mutate="", omit=False, redirect=False, main=False, redirect_root=False, enable_guardian=False, enable_fast=False, shell=POWERSHELL, history_hash=None):
     # Load only the actual helper definitions and the actual StageOnly output
     # block. Git, wheel staging, install, processes and runtime assets stay out.
     script = tmp_path / "probe.ps1"
@@ -92,6 +94,7 @@ def _probe(tmp_path, path, *, mutate="", omit=False, redirect=False, main=False,
         + (f" $head='{COMMIT}';$MindRuntimeDescriptorSetPath={_quote('' if omit else path)}\n"
            f" $toolsBootstrapSource={_quote(ROOT / '.agent-bridge/bin')};$materializationRoot={_quote(tmp_path)}\n"
            f" $hashes['tools-bootstrap/tools/wd_mind_e5_worker.py']='{WORKER.upper()}'\n"
+           + (f" $hashes['{HISTORY_CODE}']={_quote(history_hash)}\n" if history_hash else "") +
            " $sourceHashes=$hashes;$sourcePaths=$paths;$mindRuntimeDescriptors=$null\n"
            " $entry=@($ast.FindAll({param($n)$n -is [Management.Automation.Language.IfStatementAst] -and $n.Extent.Text.StartsWith(\"if (`$MindRuntimeDescriptorSetPath -cne '')\")},$true))\n"
            " if($entry.Count -ne 1){throw 'MAIN_READ_MISSING'};. ([scriptblock]::Create($entry[0].Extent.Text))\n"
@@ -446,3 +449,96 @@ def test_runtime_location_v2_preserves_explicit_policy_allowlist(tmp_path):
     policy = json.loads(Path(result["paths"][MESSAGE_POLICY]).read_bytes())
     assert policy["removed_source_refs"] == ["1" * 64]
     assert policy["approved_source_refs"] == ["2" * 64]
+
+
+def _history_documents(tmp_path):
+    docs = _location_documents(tmp_path)
+    docs[HISTORY] = {
+        "schema": "wd.mind-history-prefix.v1", "offset": 10,
+        "generation": "wd-history-v1-9-10-" + "c" * 64,
+        "file_identity": "windows-v1:00b88d3a:0000000000000001", "prefix_sha256": "c" * 64,
+    }
+    return docs
+
+
+def _reader_hash():
+    # The bundle archives Git blobs, independent of checkout line endings.
+    module = ROOT / HISTORY_CODE.removeprefix("tools-bootstrap/")
+    return hashlib.sha256(module.read_bytes().replace(b"\r\n", b"\n")).hexdigest().upper()
+
+
+@pytest.mark.parametrize("shell", [POWERSHELL, shutil.which("pwsh")], ids=["windows-powershell", "pwsh"])
+def test_history_descriptor_stage(tmp_path, shell):
+    if not shell:
+        pytest.skip("PowerShell Core is unavailable")
+    docs = _history_documents(tmp_path)
+    path = _fixture(tmp_path, docs, version=3)
+    run, result = _probe(tmp_path, path, main=True, shell=shell, history_hash=_reader_hash())
+    assert run.returncode == 0, result
+    raw = (tmp_path / HISTORY).read_bytes()
+    assert Path(result["paths"][HISTORY]).read_bytes() == raw
+    assert result["manifest"]["files"][HISTORY] == hashlib.sha256(raw).hexdigest().upper()
+    assert set(result["hashes"]) == {*docs, HISTORY_CODE, "tools-bootstrap/tools/wd_mind_e5_worker.py"}
+
+
+@pytest.mark.parametrize("offset", [2, 9, 11])
+def test_history_offset_independent_of_split(tmp_path, offset):
+    docs = _history_documents(tmp_path)
+    docs[HISTORY].update(offset=offset, prefix_sha256="b" * 64)
+    path = _fixture(tmp_path, docs, version=3)
+    run, result = _probe(tmp_path, path, main=True, history_hash=_reader_hash())
+    assert run.returncode == 0, result
+
+
+@pytest.mark.parametrize("shell", [POWERSHELL, shutil.which("pwsh")], ids=["windows-powershell", "pwsh"])
+@pytest.mark.parametrize("fault", [
+    "bool", "float", "string", "zero", "huge", "digest_list", "upper", "newline", "identity",
+    "cut", "extent", "seal", "array", "duplicate", "extra", "too_large", "missing", "legacy",
+    "wrong_location", "missing_reader", "wrong_reader", "changed", "bad_hash", "collision",
+])
+def test_history_refused_before_staging(tmp_path, shell, fault):
+    if not shell:
+        pytest.skip("PowerShell Core is unavailable")
+    docs = _history_documents(tmp_path)
+    doc = docs[HISTORY]
+    reader = _reader_hash()
+    raw = {}
+    mutate = ""
+    if fault in ("bool", "float", "string", "zero", "huge"):
+        doc["offset"] = {"bool": True, "float": 10.0, "string": "10", "zero": 0, "huge": 640 * 1024**2 + 1}[fault]
+    elif fault == "digest_list":
+        doc["prefix_sha256"] = [doc["prefix_sha256"]]
+    elif fault == "upper":
+        doc["prefix_sha256"] = "C" * 64
+    elif fault == "newline":
+        doc["prefix_sha256"] += "\n"
+    elif fault == "identity":
+        doc["file_identity"] = "windows-v1:1:2"
+    elif fault in ("cut", "extent"):
+        doc["generation"] = "wd-history-v1-" + ("10-9-" if fault == "cut" else "9-671088641-") + "c" * 64
+    elif fault == "seal":
+        doc["prefix_sha256"] = "b" * 64
+    elif fault == "array":
+        raw[HISTORY] = json.dumps([doc]).encode()
+    elif fault == "duplicate":
+        raw[HISTORY] = b'{"offset":2,' + json.dumps(doc).encode()[1:]
+    elif fault == "extra":
+        doc["path"] = "untrusted"
+    elif fault == "too_large":
+        raw[HISTORY] = json.dumps(doc).encode().ljust(4097)
+    elif fault == "missing":
+        del docs[HISTORY]
+    elif fault == "wrong_location":
+        docs[LOCATION]["source_commit"] = "b" * 40
+    elif fault in ("missing_reader", "wrong_reader"):
+        reader = None if fault == "missing_reader" else "a" * 64
+    elif fault == "changed":
+        mutate = f"[IO.File]::AppendAllText({_quote(tmp_path / HISTORY)}, ' ')"
+    elif fault == "collision":
+        mutate = f"$hashes['{HISTORY}']='existing'"
+    path = _fixture(tmp_path, docs, raw=raw, version=2 if fault == "legacy" else 3)
+    if fault == "bad_hash":
+        (tmp_path / HISTORY).write_bytes(b"{}")
+    run, result = _probe(tmp_path, path, main=True, shell=shell, history_hash=reader, mutate=mutate)
+    assert run.returncode == 23 and not result["stage_exists"], result
+    assert "Mind " in result["reason"], result

@@ -1372,3 +1372,69 @@ def test_wrapper_fixture_queue_shape_never_reaches_the_live_publication_mutex(
         bridge_root=absent_root, drain_script=missing_helper)
     assert twin["decision"] == "accepted_queue_absent", twin
     assert calls == ["queue_publication_mutex"], calls
+
+
+@pytest.mark.skipif(not HAS_BRIDGE_PYTHON or not PWSH, reason="Windows bundle fixture")
+@pytest.mark.parametrize("shell", sorted({PS, PWSH}))
+def test_launcher_delivers_only_manifest_bound_history(tmp_path, monkeypatch, shell):
+    monkeypatch.setitem(globals(), "PWSH", shell)
+    monkeypatch.delenv("PSModulePath", raising=False)
+    bundle = _stage_fake_bundle(tmp_path)
+    token = "wd-history-v1-9-17-" + "a" * 64
+    name = "wd-mind-history-prefix.json"
+    descriptor = bundle / name
+    descriptor.write_text(json.dumps({
+        "schema": "wd.mind-history-prefix.v1", "generation": token,
+        "offset": 17, "prefix_sha256": "a" * 64,
+        "file_identity": "windows-v1:12345678:0123456789abcdef",
+    }), encoding="utf-8")
+    manifest = json.loads((bundle / "deployment-manifest.json").read_bytes())
+    manifest["files"][name] = hashlib.sha256(descriptor.read_bytes()).hexdigest().upper()
+    (bundle / "deployment-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    script = f"""
+$ErrorActionPreference = 'Stop'
+$root = '{str(bundle).replace("'", "''")}'
+. (Join-Path $root 'BridgeCodeContext.ps1')
+$deployment = (Read-WdBridgeCodeJsonSnapshot (Join-Path $root 'deployment-manifest.json')).Object
+$env:WD_BRIDGE_EXPECTED_HISTORY = $null
+$argsMap = @{{
+    BundleRoot=$root; Deployment=$deployment; DefinitionPath=(Join-Path $root 'bridge-code-files.json')
+    PythonExecutable='{BRIDGE_PYTHON}'; Generation=('0'*40); RuntimeRoot=(Join-Path $root 'runtime')
+    SkipImportSmoke=$true
+}}
+$listed = $deployment.files
+$deployment.files = [pscustomobject]@{{}}
+if ($null -ne (Get-WdBridgeHistoryPin $root $deployment)) {{ throw 'unexpected pin' }}
+$env:WD_BRIDGE_EXPECTED_HISTORY = 'old'
+try {{ Get-WdBridgeHistoryPin $root $deployment; throw 'accepted stale pin' }}
+catch {{ if ($_.Exception.Message -notmatch 'unexpected inherited history pin') {{ throw }} }}
+$env:WD_BRIDGE_EXPECTED_HISTORY = $null
+$deployment.files = $listed
+$deployment.files.'{name}' = $deployment.files.'{name}'.ToLowerInvariant()
+$context = Initialize-WdBridgeCodeContext @argsMap
+if ($env:WD_BRIDGE_EXPECTED_HISTORY -cne '{token}' -or
+    $context.discovery_environment['WD_BRIDGE_EXPECTED_HISTORY'] -cne '{token}') {{ throw 'history not exported' }}
+$env:WD_BRIDGE_EXPECTED_HISTORY = 'different'
+try {{ Initialize-WdBridgeCodeContext @argsMap | Out-Null; throw 'accepted conflict' }}
+catch {{ if ($_.Exception.Message -notmatch 'history pin conflict') {{ throw }} }}
+$env:WD_BRIDGE_EXPECTED_HISTORY = $null
+[IO.File]::AppendAllText((Join-Path $root '{name}'), ' ')
+try {{ Initialize-WdBridgeCodeContext @argsMap | Out-Null; throw 'accepted tampering' }}
+catch {{ if ($_.Exception.Message -notmatch 'history descriptor hash') {{ throw }} }}
+if ($env:WD_BRIDGE_EXPECTED_HISTORY) {{ throw 'leaked history' }}
+foreach ($bad in @('wd-history-v1-17-17-', 'wd-history-v1-1-671088641-')) {{
+    $file = Join-Path $root '{name}'
+    $content = @{{schema='wd.mind-history-prefix.v1';generation=($bad + ('a'*64))}}
+    [IO.File]::WriteAllText($file, ($content | ConvertTo-Json -Compress))
+    $deployment.files.'{name}' = (Get-FileHash $file).Hash
+    try {{ Get-WdBridgeHistoryPin $root $deployment; throw 'accepted bounds' }}
+    catch {{ if ($_.Exception.Message -notmatch 'history descriptor generation') {{ throw }} }}
+}}
+[IO.File]::WriteAllText($file, ('x'*4097))
+try {{ Get-WdBridgeHistoryPin $root $deployment; throw 'accepted oversize' }}
+catch {{ if ($_.Exception.Message -notmatch 'history descriptor size') {{ throw }} }}
+Write-Output 'verified'
+"""
+    result = _run_pwsh(script, env={"WD_REBOOT_EXPECTED_MANIFEST_HASH": _manifest_anchor(bundle)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip().endswith("verified")

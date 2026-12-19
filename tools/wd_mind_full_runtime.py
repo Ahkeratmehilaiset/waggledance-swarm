@@ -1115,13 +1115,38 @@ def prepare_manifest_bound_owner(*, enabled=False, policy_anchor: _TrustedManife
     return output
 
 
+class _HistoryQueryBinding:
+    """No owner, export, cache, refresh or immutable checkpoint capabilities."""
+    __slots__ = ('__snapshot', '__controls', '__args')
+    authority = 'none'
+
+    def __init__(self, snapshot, controls, args):
+        self.__snapshot, self.__controls, self.__args = snapshot, controls, args
+
+    def snapshot_for_query(self):
+        try:
+            args = self.__args
+            bundle = Path(args['bundle_root'])
+            if _bundle_inputs(bundle, args['expected_manifest_sha256']) != self.__controls:
+                raise ValueError('bundle_changed')
+            startup._bind_history_source(**args)
+            reader._verified_complete(self.__snapshot)
+            return dict(self.__snapshot, messages=dict(self.__snapshot['messages']))
+        except Exception:
+            pass
+        raise FullRuntimeRefused('mind_full_runtime_refused') from None
+
+
 def assemble_full_runtime(*, enabled=False, bundle_root=None, expected_manifest_sha256=None,
-                          identifier_policy_bytes=None, expected_identifier_policy_sha256=None):
+                          identifier_policy_bytes=None, expected_identifier_policy_sha256=None,
+                          history_cursor=None, expected_history_prefix_sha256=None):
     """Build a private snapshot using a separately anchored identifier policy.
 
     The caller must obtain the policy bytes and its approved SHA independently
     of the owner export. A matching caller-supplied pair alone is not evidence
-    of approval or of a trusted parent channel.
+    of approval or of a trusted parent channel. For split history the caller
+    must independently pin both the global cursor and the exact prefix digest.
+    That opt-in returns a query-only binding and cannot start an owner.
     """
     result = None
     over_budget = memory_limited = meter_unavailable = False
@@ -1155,26 +1180,39 @@ def assemble_full_runtime(*, enabled=False, bundle_root=None, expected_manifest_
         if memory_limit <= 0:
             over_budget = True
             raise _OwnerMemoryBudgetRefused()
-        try:
-            observed = prefix.observe_prefix(enabled=True, bundle_root=bundle_root,
-                expected_manifest_sha256=expected_manifest_sha256, scope='full_prefix_v1',
-                max_prefix_bytes=min(source_limit, memory_limit))
-        except prefix._ObservedPrefixBudgetRefused as exc:
-            over_budget = type(exc) is prefix._ObservedPrefixBudgetRefused
-            raise
-        meta = dict(observed.metadata)
-        observed = None  # Unscreened events are never returned or logged.
-        if (meta['manifest_sha256'] != expected_manifest_sha256 or meta['generation'] != 'UNKNOWN'
-                or meta['sidecar_observation'] != 'ABSENT_AT_CHECKS'):
-            raise ValueError('observation')
-        source, sidecar, fleet_pin = prefix._deployment_source(bundle_root, expected_manifest_sha256)
-        if not hmac.compare_digest(meta['fleet_sha256'], fleet_pin):
-            raise ValueError('fleet')
-        cursor = bridge.BridgeCursor(meta['end_offset'], meta['file_identity'], None)
-        args = dict(enabled=True, bundle_root=bundle_root, expected_manifest_sha256=expected_manifest_sha256,
-                    source_path=str(source), generation_path=str(sidecar), cursor=cursor,
-                    expected_prefix_sha256=meta['prefix_sha256'])
-        bound = startup.bind_startup_source(**args)
+        split = history_cursor is not None or expected_history_prefix_sha256 is not None
+        if split:
+            if (type(history_cursor) is not bridge.BridgeCursor or bridge._validate_cursor(history_cursor)
+                    or not reader._is_history(history_cursor) or not reader._hex(expected_history_prefix_sha256)):
+                raise ValueError('history_binding')
+            if history_cursor.offset > min(source_limit, memory_limit):
+                over_budget = True
+                raise ValueError('history_budget')
+            args = dict(bundle_root=bundle_root, expected_manifest_sha256=expected_manifest_sha256,
+                        cursor=history_cursor, expected_prefix_sha256=expected_history_prefix_sha256)
+            bind = startup._bind_history_source
+        else:
+            try:
+                observed = prefix.observe_prefix(enabled=True, bundle_root=bundle_root,
+                    expected_manifest_sha256=expected_manifest_sha256, scope='full_prefix_v1',
+                    max_prefix_bytes=min(source_limit, memory_limit))
+            except prefix._ObservedPrefixBudgetRefused as exc:
+                over_budget = type(exc) is prefix._ObservedPrefixBudgetRefused
+                raise
+            meta = dict(observed.metadata)
+            observed = None  # Unscreened events are never returned or logged.
+            if (meta['manifest_sha256'] != expected_manifest_sha256 or meta['generation'] != 'UNKNOWN'
+                    or meta['sidecar_observation'] != 'ABSENT_AT_CHECKS'):
+                raise ValueError('observation')
+            source, sidecar, fleet_pin = prefix._deployment_source(bundle_root, expected_manifest_sha256)
+            if not hmac.compare_digest(meta['fleet_sha256'], fleet_pin):
+                raise ValueError('fleet')
+            cursor = bridge.BridgeCursor(meta['end_offset'], meta['file_identity'], None)
+            args = dict(enabled=True, bundle_root=bundle_root, expected_manifest_sha256=expected_manifest_sha256,
+                        source_path=str(source), generation_path=str(sidecar), cursor=cursor,
+                        expected_prefix_sha256=meta['prefix_sha256'])
+            bind = startup.bind_startup_source
+        bound = bind(**args)
         scope = reader._ALL_TASK_SCOPE_BYTES
         nonreview = reader._canonical({'schema': 'wd.q4-non-review-policy.v2', 'task_scope': 'all_tasks'})
         roster_bytes, message_policy = controls[1], controls[2]
@@ -1184,7 +1222,7 @@ def assemble_full_runtime(*, enabled=False, bundle_root=None, expected_manifest_
                         scope=reader._ALL_TASK_ROUTE_SCOPE, nonreview_policy_sha256=sha(nonreview),
                         roster_sha256=sha(roster_bytes), message_policy_sha256=sha(message_policy),
                         doc_policy_sha256=None, source_prefix={'sha256': bound.prefix_sha256,
-                            'offset': bound.cursor.offset, 'generation': None},
+                            'offset': bound.cursor.offset, 'generation': bound.cursor.generation},
                         message_projection_schema=reader._ALL_TASK_MESSAGE_SCHEMA,
                         review_signal_excluded=False, approved_tasks_sha256=sha(scope),
                         identifier_policy_hmac=tag)
@@ -1203,10 +1241,13 @@ def assemble_full_runtime(*, enabled=False, bundle_root=None, expected_manifest_
         reader._verified_complete(snapshot)
         if _bundle_inputs(bundle, expected_manifest_sha256) != controls:
             raise ValueError('bundle_changed')
-        startup.bind_startup_source(**args)
+        bind(**args)
         reader._verified_complete(snapshot)
-        result = _PrivateBinding(snapshot, bundle, expected_manifest_sha256, controls, args,
-                                 expected_identifier_policy_sha256)
+        if split:
+            result = _HistoryQueryBinding(snapshot, controls, args)
+        else:
+            result = _PrivateBinding(snapshot, bundle, expected_manifest_sha256, controls, args,
+                                     expected_identifier_policy_sha256)
     except KeyboardInterrupt:
         cancelled_type, result = KeyboardInterrupt, None
     except GeneratorExit:

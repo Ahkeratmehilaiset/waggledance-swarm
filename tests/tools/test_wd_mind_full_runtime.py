@@ -2949,6 +2949,129 @@ def synthetic_bundle(tmp_path):
             'model_root':model_root, 'interpreter_root':interpreter_root}
 
 
+@pytest.mark.parametrize("fault", [
+    "ok", "missing_pin", "absent_cursor", "absent_digest", "wrong_digest", "wrong_identity",
+    "wrong_generation", "memory", "changed_archive", "changed_marker", "changed_policy",
+    "changed_active", "changed_code", "changed_fleet", "before_cut", "default",
+    "changed_cut", "changed_rollback", "changed_identity", "wrong_manifest_pin",
+])
+def test_split_query_only(synthetic_bundle, fault):
+    case = synthetic_bundle
+    bundle = case["bundle"]
+    if fault != "missing_pin":
+        manifest = bundle / "deployment-manifest.json"
+        doc = json.loads(manifest.read_bytes())
+        relative = "tools-bootstrap/" + reader._HISTORY_CODE
+        data = (ROOT / reader._HISTORY_CODE).read_bytes().replace(b"\r\n", b"\n")
+        assert hashlib.sha256(data).hexdigest() == reader._HISTORY_SHA256
+        (bundle / relative).write_bytes(data)
+        doc["files"][relative] = "0"*64 if fault == "wrong_manifest_pin" else reader._HISTORY_SHA256.upper()
+        manifest.write_bytes(canonical(doc))
+        case["digest"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    code = r"""
+import hashlib, json, pathlib, sys
+root, manifest, source, fault = sys.argv[1:]
+sys.path.insert(0, root + '/tools-bootstrap')
+from tools import wd_mind_full_runtime as runtime
+from tools import wd_mind_content_query_readonly as reader
+from waggledance.core import bridge_log_reader as bridge
+source = pathlib.Path(source)
+raw = source.read_bytes()
+rows = raw.splitlines(keepends=True)
+cut = sum(map(len, rows[:2]))
+end = len(rows[0]) if fault == 'before_cut' else len(raw)
+digest = hashlib.sha256(raw).hexdigest()
+generation = f'wd-history-v1-{cut}-{len(raw)}-{digest}'
+policy = b'{"identifiers":[],"schema":"wd.mind-identifier-policy.v2"}'
+def assemble(**kwargs):
+    return runtime.assemble_full_runtime(enabled=True, bundle_root=root, expected_manifest_sha256=manifest,
+        identifier_policy_bytes=policy, expected_identifier_policy_sha256=hashlib.sha256(policy).hexdigest(),
+        **kwargs)
+if fault == 'ok':
+    intact = assemble()
+    original = intact.snapshot_for_query()
+    original_projection, _, _ = reader._verified_complete(original)
+archive = source.parent / 'archive' / (digest + '.jsonl')
+archive.parent.mkdir()
+archive.write_bytes(raw[:cut])
+source.write_bytes(raw[cut:])
+marker = source.with_name('events.generation.json')
+marker.write_text(json.dumps({'generation': generation}), encoding='utf8')
+with bridge._open_log(source) as stream:
+    identity = bridge._file_identity(stream)
+cursor = bridge.BridgeCursor(end, identity + 'x' if fault == 'wrong_identity' else identity,
+                             generation + 'x' if fault == 'wrong_generation' else generation)
+pin = hashlib.sha256(raw[:end]).hexdigest()
+args = dict(history_cursor=cursor, expected_history_prefix_sha256=pin)
+if fault == 'absent_digest': del args['expected_history_prefix_sha256']
+if fault == 'absent_cursor': del args['history_cursor']
+if fault == 'default': args.clear()
+if fault == 'wrong_digest': args['expected_history_prefix_sha256'] = '0'*64
+if fault == 'memory': runtime._owner_source_capacity = lambda **kw: end - 1
+if fault == 'ok':
+    try:
+        intact.snapshot_for_query()
+    except runtime.FullRuntimeRefused:
+        pass
+    else:
+        raise AssertionError('intact binding survived split')
+try:
+    binding = assemble(**args)
+except runtime.FullRuntimeRefused as exc:
+    print(type(exc).__name__)
+    sys.exit(0)
+assert not isinstance(binding, runtime._PrivateBinding)
+assert binding.authority == 'none' and not hasattr(binding, '_immutable_checkpoint')
+with source.open('ab') as stream:
+    stream.write(rows[0])
+target = {'changed_archive':archive, 'changed_marker':marker, 'changed_active':source,
+          'changed_code':pathlib.Path(root)/'tools-bootstrap'/reader._HISTORY_CODE,
+          'changed_policy':pathlib.Path(root)/'wd-mind-message-policy.json',
+          'changed_fleet':pathlib.Path(root)/'wd-fleet.json'}.get(fault)
+if target:
+    target.write_bytes(b' ' + target.read_bytes()[1:])
+elif fault == 'changed_cut':
+    cut = len(rows[0])
+    archive.write_bytes(raw[:cut])
+    source.write_bytes(raw[cut:] + rows[0])
+    marker.write_text(json.dumps({'generation': f'wd-history-v1-{cut}-{len(raw)}-{digest}'}), encoding='utf8')
+elif fault == 'changed_rollback':
+    marker.unlink()
+    source.write_bytes(raw + rows[0])
+elif fault == 'changed_identity':
+    previous = source.rename(source.with_suffix('.previous'))
+    source.write_bytes(previous.read_bytes())
+try:
+    snapshot = binding.snapshot_for_query()
+except runtime.FullRuntimeRefused:
+    print('recheck_refused')
+    sys.exit(0)
+projection, _, report = reader._verified_complete(snapshot)
+assert report['source_prefix'] == dict(sha256=pin, offset=end, generation=generation)
+assert snapshot['messages']['end_cursor'] == cursor
+if fault == 'ok':
+    # Each assembly intentionally uses a fresh, random identifier policy key.
+    for view in (original_projection, projection):
+        del view['messages']['identifier_policy_hmac']
+    assert original_projection == projection
+    old, new = (json.loads(value['decision_bytes']) for value in (original, snapshot))
+    assert old['source_prefix'].pop('generation') is None
+    assert new['source_prefix'].pop('generation') == generation
+    for decision in old, new:
+        del decision['identifier_policy_hmac']
+    assert old == new
+assert len(projection['messages']['records']) == 1
+print(report['status'])
+"""
+    proc = run_owned([sys.executable, "-I", "-B", "-", str(bundle), case["digest"], str(case["source"]), fault],
+                     cwd=bundle, input=code, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    expected = ("MATCH" if fault in ("ok", "before_cut") else
+                "recheck_refused" if fault.startswith("changed_") else
+                "_OwnerMemoryBudgetRefused" if fault == "memory" else "FullRuntimeRefused")
+    assert proc.stdout.strip() == expected
+
+
 def invoke(case, scenario='normal'):
     if scenario.startswith(('package_direct_', 'refresh_real_')):
         # Synthetic operator pins: the approval descriptor is part of the

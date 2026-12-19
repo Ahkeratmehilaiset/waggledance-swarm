@@ -23,6 +23,7 @@ from waggledance.core.bridge_event_schema import AGENT_ID_PATTERN
 from waggledance.core.bridge_identity_registry import load_bridge_identity_registry
 from waggledance.core.bridge_request_contract import terminal_status_negated
 from waggledance.core.work_queue import TASK_ID_PATTERN, resolve_bridge_root
+from tools.check_bridge_changes_requested import _history_text  # noqa: E402
 from tools.bridge_next_action import (
     _event_agent,
     _event_recipients,
@@ -269,7 +270,11 @@ def _read_events(
     events: list[dict[str, Any]] = []
     invalid = 0
     waivers = dict(waived_line_sha256 or {})
-    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    try:
+        text = _history_text(path, strip_bom=False)
+    except OSError as exc:
+        raise ValueError(f"unreadable bridge history: {path}") from exc
+    for line_no, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         try:

@@ -41,13 +41,14 @@ def replay(request, tmp_path):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("WD_", "AGENT_BRIDGE_"))}
     env["AGENT_BRIDGE_RUNTIME_ROOT"] = str(root)
 
-    def run(row, *, bulk=False, dry=False, split_during_scan=False):
+    def run(row, *, bulk=False, dry=False, during_scan=None, commit=False, retry=False):
         spool = root / "spool"
         ready = spool if bulk else spool / "accepted-v1" / "ready"
         ready.mkdir(parents=True, exist_ok=True)
         leaf = "failed-append-test.jsonl" if bulk else "bridge-wal-v1-" + "c" * 32 + ".jsonl"
         wal = ready / leaf
-        wal.write_bytes(row)
+        if not retry:
+            wal.write_bytes(row)
         args = ["-LegacyBulk"] if bulk else [
             "-AcceptedWalLeaf", wal.name, "-ExpectedWalSha256", hashlib.sha256(row).hexdigest()
         ]
@@ -63,26 +64,30 @@ def replay(request, tmp_path):
             "-BridgeRoot", str(root), *args,
         ]
         hook = tmp_path / "scanning"
-        if split_during_scan:
+        if during_scan:
             env["AGENT_BRIDGE_TEST_CANONICAL_SCAN_READY"] = str(hook)
         with subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True) as proc:
             try:
-                if split_during_scan:
+                if during_scan:
                     deadline = time.monotonic() + 30
                     while not hook.exists() and proc.poll() is None and time.monotonic() < deadline:
                         time.sleep(0.05)
                     assert hook.exists()
-                    marker = shared / "events.generation.json"
-                    marker.write_text(json.dumps({"generation": TOKEN}))
-                    before[marker] = marker.read_bytes()
+                    changed = during_scan()
+                    before[changed] = changed.read_bytes()
                     hook.with_suffix(".release").touch()
                 stdout, stderr = proc.communicate(timeout=45)
             finally:
                 if proc.poll() is None:
                     proc.kill()
         result = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
-        assert snapshot() == before, result
+        if commit:
+            assert result.returncode == 0, result.stderr
+            assert not wal.exists()
+            assert (ready.parent / "replayed" / leaf).read_bytes() == row
+        else:
+            assert snapshot() == before, result
         return result
 
     return shared, env, run
@@ -101,7 +106,7 @@ def test_plain_then_split(replay, row, expected):
     events.write_bytes(TAIL)
     env["WD_BRIDGE_EXPECTED_HISTORY"] = TOKEN
     split = run(row, dry=True)
-    assert split.returncode != 0 and "unsafe replay" in split.stderr, split
+    assert split.returncode == 0 and expected in split.stdout, split.stderr
 
 
 @pytest.mark.parametrize("case", [
@@ -121,7 +126,7 @@ def test_refuse_before_mutation(replay, case):
         )
     if case not in {"missing-pin", "archive-only", "invalid"}:
         env["WD_BRIDGE_EXPECTED_HISTORY"] = TOKEN
-    result = run(NEW, bulk=case in {"archive-only", "missing-archive"})
+    result = run(NEW, bulk=case == "archive-only")
     assert result.returncode != 0 and "unsafe replay" in result.stderr, result
 
 
@@ -136,7 +141,13 @@ def test_legacy_generation_and_empty_archive(replay):
 def test_split_marker_appearing_while_scan_unlocked(replay):
     shared, _, run = replay
     (shared / "events.jsonl").write_bytes(TAIL)
-    result = run(NEW, split_during_scan=True)
+
+    def add_marker():
+        marker = shared / "events.generation.json"
+        marker.write_text(json.dumps({"generation": TOKEN}))
+        return marker
+
+    result = run(NEW, during_scan=add_marker)
     assert result.returncode != 0 and "unsafe replay" in result.stderr, result
 
 
@@ -147,4 +158,100 @@ def test_multiply_linked_marker_is_unknown(replay):
     marker.write_text('{"generation":"legacy-1"}')
     os.link(marker, shared / "alias")
     result = run(NEW)
+    assert result.returncode != 0 and "unsafe replay" in result.stderr, result
+
+
+def _seal(shared, env, prefix=FIRST, retained=TAIL):
+    digest = hashlib.sha256(prefix + retained).hexdigest()
+    pin = f"wd-history-v1-{len(prefix)}-{len(prefix + retained)}-{digest}"
+    env["WD_BRIDGE_EXPECTED_HISTORY"] = pin
+    (shared / "events.generation.json").write_text(json.dumps({"generation": pin}))
+    (shared / "events.jsonl").write_bytes(retained)
+    archive = shared / "archive" / f"{digest}.jsonl"
+    archive.write_bytes(prefix)
+    return archive
+
+
+@pytest.mark.parametrize("row", [FIRST, TAIL, NEW], ids=["archive", "retained", "new"])
+def test_split_commit_and_retry(replay, row):
+    shared, env, run = replay
+    archive = _seal(shared, env)
+    run(row, commit=True)
+    assert archive.read_bytes() == FIRST
+    assert (shared / "events.jsonl").read_bytes() == TAIL + (NEW if row == NEW else b"")
+    retry = run(row, retry=True)
+    assert retry.returncode == 0 and "already delivered" in retry.stdout, retry.stderr
+
+
+def test_append_delta_and_immutable_inputs(replay):
+    shared, env, run = replay
+    archive = _seal(shared, env)
+    events = shared / "events.jsonl"
+
+    def append():
+        for path in (archive, shared / "events.generation.json"):
+            with pytest.raises(PermissionError):
+                path.open("ab").close()
+        with events.open("ab") as stream:
+            stream.write(NEW)
+        return events
+
+    run(NEW, during_scan=append, commit=True)
+    assert events.read_bytes() == TAIL + NEW
+
+
+def test_active_rewrite_outside_tail_anchor(replay):
+    shared, env, run = replay
+    _seal(shared, env, retained=TAIL * 100)
+    events = shared / "events.jsonl"
+
+    def replace_start():
+        with events.open("r+b") as stream:
+            stream.write(FIRST)
+        return events
+
+    result = run(NEW, during_scan=replace_start)
+    assert result.returncode != 0 and "unsafe replay" in result.stderr, result
+
+
+@pytest.mark.parametrize("case", [
+    "cut", "size", "retained", "truncated", "torn", "missing-active", "bulk", "archive-link",
+])
+def test_bad_split_never_repairs_or_archives(replay, case):
+    shared, env, run = replay
+    prefix = FIRST[:-1] if case == "cut" else FIRST
+    retained = TAIL[:-1] if case == "size" else TAIL
+    archive = _seal(shared, env, prefix, retained)
+    events = shared / "events.jsonl"
+    if case == "size":
+        events.write_bytes(TAIL)
+    elif case == "retained":
+        events.write_bytes(FIRST)
+    elif case == "truncated":
+        archive.write_bytes(FIRST[:-2])
+    elif case == "torn":
+        events.write_bytes(TAIL + NEW[:20])
+    elif case == "missing-active":
+        events.unlink()
+    elif case == "archive-link":
+        os.link(archive, shared / "alias")
+    result = run(NEW, bulk=case == "bulk")
+    assert result.returncode != 0, result
+
+
+def test_after_seal_rows_are_keys_but_not_part_of_digest(replay):
+    shared, env, run = replay
+    _seal(shared, env)
+    events = shared / "events.jsonl"
+    events.write_bytes(TAIL + NEW)
+    run(NEW, commit=True)
+    assert events.read_bytes() == TAIL + NEW
+
+
+def test_retry_cannot_claim_delivery_without_canonical_key(replay):
+    shared, env, run = replay
+    _seal(shared, env)
+    run(NEW, commit=True)
+    (shared / "events.jsonl").write_bytes(TAIL)
+    result = run(NEW, retry=True)
     assert result.returncode != 0 and "unsafe replay" in result.stderr, result

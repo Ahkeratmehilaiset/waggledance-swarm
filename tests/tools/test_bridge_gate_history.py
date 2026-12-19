@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: BUSL-1.1
+"""Both RCO gates must see the same pre-cut bytes and subsequent decisions."""
+import hashlib
+import json
+
+import pytest
+
+from tools import check_bridge_changes_requested as veto
+from tools import check_rco_pass_present as approval
+
+PIN = "WD_BRIDGE_EXPECTED_HISTORY"
+HEAD = "a" * 40
+AUTHOR = "codex-lead-1"
+TASK = "test/gate-history"
+
+
+def row(status):
+    return json.dumps({
+        "ts_utc": "2026-01-01T00:00:00Z",
+        "agent": "claude-rco-1",
+        "agent_uuid": "2b2f6ff9-06c2-4ec8-b526-f10071ce7103",
+        "task_id": TASK,
+        "type": "decision",
+        "status": status,
+        "payload": {"exact_head": HEAD},
+    }).encode() + b"\r\n"
+
+
+def setup_split(path, monkeypatch, prefix, tail):
+    digest = hashlib.sha256(prefix + tail).hexdigest()
+    pin = f"wd-history-v1-{len(prefix)}-{len(prefix)+len(tail)}-{digest}"
+    monkeypatch.setenv(PIN, pin)
+    marker = path / "events.generation.json"
+    marker.write_text(json.dumps({"generation": pin}), encoding="utf-8")
+    (path / "archive").mkdir()
+    part = path / "archive" / f"{digest}.jsonl"
+    part.write_bytes(prefix)
+    active = path / "events.jsonl"
+    active.write_bytes(tail)
+    return part, active, marker
+
+
+@pytest.mark.parametrize("reader", [veto._read_events, approval._read_events])
+def test_unrotated_history_unchanged(tmp_path, monkeypatch, reader):
+    monkeypatch.delenv(PIN, raising=False)
+    path = tmp_path / "events.jsonl"
+    path.write_bytes(b"\xef\xbb\xbfnull\n{}")
+    assert reader(path) == [{}]
+    (tmp_path / "events.generation.json").write_bytes(b'{"generation":"old-v2"}')
+    assert reader(path) == [{}]
+
+
+@pytest.mark.parametrize("first,second", [
+    ("changes_requested", "seen"),
+    ("changes_requested", "changes_requested_resolved"),
+    ("rco_pass", "changes_requested"),
+    ("rco_pass", "seen"),
+])
+def test_split_verdict_matches_unsplit(tmp_path, monkeypatch, first, second):
+    monkeypatch.delenv(PIN, raising=False)
+    whole = tmp_path / "whole.jsonl"
+    prefix, tail = row(first), row(second)
+    whole.write_bytes(prefix + tail)
+    expected = veto._read_events(whole)
+    _, active, _ = setup_split(tmp_path, monkeypatch, prefix, tail)
+    for reader in (veto._read_events, approval._read_events):
+        events = reader(active)
+        assert events == expected
+        assert veto.check_bridge_clear_to_merge(
+            events=events, task_id=TASK, merging_agent=AUTHOR,
+        )["clear_to_merge"] == veto.check_bridge_clear_to_merge(
+            events=expected, task_id=TASK, merging_agent=AUTHOR,
+        )["clear_to_merge"]
+        assert approval.check_rco_pass_present(
+            events=events, task_id=TASK, author_agent=AUTHOR, head=HEAD,
+        ) == approval.check_rco_pass_present(
+            events=expected, task_id=TASK, author_agent=AUTHOR, head=HEAD,
+        )
+    active.write_bytes(tail + row("changes_requested"))
+    assert not veto.check_bridge_clear_to_merge(
+        events=veto._read_events(active), task_id=TASK, merging_agent=AUTHOR,
+    )["clear_to_merge"]
+
+
+@pytest.mark.parametrize("damage", [
+    "no_pin", "no_marker", "mismatch", "missing", "overlap", "gap", "rewrite",
+    "partial", "wrong_boundary", "empty_tail", "malformed_marker",
+])
+def test_incomplete_history_is_not_a_verdict(tmp_path, monkeypatch, damage):
+    prefix, tail = row("changes_requested"), row("rco_pass")
+    if damage == "wrong_boundary":
+        prefix, tail = prefix[:-2], prefix[-2:] + tail
+    part, active, marker = setup_split(tmp_path, monkeypatch, prefix, tail)
+    if damage == "no_pin":
+        monkeypatch.delenv(PIN)
+    elif damage == "no_marker":
+        marker.unlink()
+    elif damage == "mismatch":
+        monkeypatch.setenv(PIN, "wrong")
+    elif damage == "missing":
+        part.unlink()
+    elif damage == "overlap":
+        active.write_bytes(prefix + tail)
+    elif damage == "gap":
+        active.write_bytes(tail[1:] + b" ")
+    elif damage == "rewrite":
+        part.write_bytes(prefix.replace(b"requested", b"withdrawn"))
+    elif damage == "partial":
+        active.write_bytes(tail + b"{}")
+    elif damage == "empty_tail":
+        active.write_bytes(b"")
+    elif damage == "malformed_marker":
+        marker.write_bytes(b"{")
+    for reader in (veto._read_events, approval._read_events):
+        with pytest.raises(ValueError):
+            reader(active)
+
+
+def test_approval_then_new_veto(tmp_path, monkeypatch):
+    _, active, _ = setup_split(tmp_path, monkeypatch, row("rco_pass"), b"null\n")
+
+    def verdict():
+        return approval.check_rco_pass_present(
+            events=approval._read_events(active), task_id=TASK, author_agent=AUTHOR, head=HEAD,
+        )
+
+    assert verdict()["ok"] is True
+    with active.open("ab") as stream:
+        stream.write(row("changes_requested"))
+    assert verdict()["decision"] == "vetoed_after_pass"
+
+
+@pytest.mark.parametrize("linked", ["archive", "tail", "marker"])
+def test_split_refuses_shared_leaf(tmp_path, monkeypatch, linked):
+    part, active, marker = setup_split(tmp_path, monkeypatch, row("rco_pass"), b"{}\n")
+    (tmp_path / "alias").hardlink_to({"archive": part, "tail": active, "marker": marker}[linked])
+    with pytest.raises(ValueError):
+        veto._read_events(active)
+
+
+def test_refuse_generation_transition(tmp_path, monkeypatch):
+    _, active, marker = setup_split(tmp_path, monkeypatch, row("rco_pass"), b"{}\n")
+    read_part = veto._history_part
+
+    def change_generation(path, *args):
+        data = read_part(path, *args)
+        if path == active:
+            marker.unlink()
+        return data
+
+    monkeypatch.setattr(veto, "_history_part", change_generation)
+    with pytest.raises(ValueError, match="generation changed"):
+        veto._read_events(active)
+
+
+def test_reserved_marker_without_pin_blocks(tmp_path, monkeypatch):
+    monkeypatch.delenv(PIN, raising=False)
+    active = tmp_path / "events.jsonl"
+    active.write_bytes(b"{}\n")
+    (tmp_path / "events.generation.json").write_bytes(b'{"generation":"wd-history-v2-unknown"}')
+    with pytest.raises(ValueError):
+        veto._read_events(active)
+
+
+def test_active_growth_after_snapshot_is_visible_next_read(tmp_path, monkeypatch):
+    _, active, _ = setup_split(tmp_path, monkeypatch, row("rco_pass"), b"null\n")
+    original = veto.os.fdopen
+
+    def append_during_read(descriptor, *args, **kwargs):
+        stream = original(descriptor, *args, **kwargs)
+        if veto.os.path.samestat(veto.os.fstat(descriptor), active.stat()):
+            read = stream.read
+
+            def with_append(*args, **kwargs):
+                stream.read = read
+                with active.open("ab") as writer:
+                    writer.write(row("changes_requested"))
+                return read(*args, **kwargs)
+
+            stream.read = with_append
+        return stream
+
+    with monkeypatch.context() as m:
+        m.setattr(veto.os, "fdopen", append_during_read)
+        events = veto._read_events(active)
+    assert [event["status"] for event in events] == ["rco_pass"]
+    assert [event["status"] for event in veto._read_events(active)] == [
+        "rco_pass", "changes_requested",
+    ]
+
+
+def test_partial_after_new_veto_refuses_verdict(tmp_path, monkeypatch):
+    _, active, _ = setup_split(tmp_path, monkeypatch, row("rco_pass"), b"null\n")
+    with active.open("ab") as writer:
+        writer.write(row("changes_requested") + b'{"status":')
+    with pytest.raises(ValueError, match="incomplete"):
+        veto._read_events(active)
+
+
+def test_wrong_marker_blocks_both_clis(tmp_path, monkeypatch, capsys):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    _, active, marker = setup_split(shared, monkeypatch, row("rco_pass"), b"null\n")
+    marker.write_bytes(b'{"generation":"old-v2"}')
+    monkeypatch.setattr(veto, "check_accepted_queue_complete", lambda **kw: {
+        "ok": True, "complete": True,
+    })
+    for gate, options in [
+        (veto, ["--from-agent", AUTHOR, "--bridge-root", str(tmp_path)]),
+        (approval, ["--head", HEAD, "--author-agent", AUTHOR, "--events", str(active)]),
+    ]:
+        assert gate.main(["--task-id", TASK, "--json", *options]) == 2
+        result = json.loads(capsys.readouterr().out)
+        assert result["ok"] is False
+        assert result["decision"] == "invalid_events_file"

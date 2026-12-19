@@ -36,9 +36,12 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import sys
 from typing import Any, Mapping, Sequence
 
@@ -57,11 +60,15 @@ from waggledance.core.work_queue import resolve_bridge_root  # noqa: E402
 # narrower-than-real-set trap that produced #1387). BLOCK_BY_TYPE = {finding,
 # blocked}; RCO_GATED_TYPES = {finding} (a finding vetoes only from a recognized
 # RCO). The recognized-RCO set is single-sourced from the RCO-pass verifier.
+from waggledance.core.bridge_log_reader import _GenerationError, _read_generation  # noqa: E402
 from tools.bridge_event_taxonomy import (  # noqa: E402
     BLOCK_BY_TYPE as _TAXONOMY_BLOCK_BY_TYPE,
     RCO_GATED_TYPES as _TAXONOMY_RCO_GATED_TYPES,
 )
 from tools.bridge_accepted_queue_preflight import (  # noqa: E402
+    _canonical_history_identity,
+    _open_bound_canonical_leaf,
+    _stat_is_reparse,
     check_accepted_queue_complete,
 )
 
@@ -904,11 +911,105 @@ def _summarize_event(event: Mapping[str, Any] | None) -> dict[str, Any] | None:
     }
 
 
+# One cold cut. The launcher must independently pin the complete original
+# byte sequence, including the part retained in events.jsonl. Never infer
+# trust from an archive directory or a generation document by itself.
+_HISTORY_TOKEN = re.compile(r"wd-history-v1-([1-9][0-9]*)-([1-9][0-9]*)-([0-9a-f]{64})")
+
+
+def _generation(marker: Path) -> str:
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        return ""
+    if not stat.S_ISREG(info.st_mode) or _stat_is_reparse(info) or info.st_nlink != 1:
+        raise ValueError("invalid bridge history marker")
+    try:
+        return _read_generation(marker)
+    except _GenerationError as exc:
+        raise ValueError("unreadable bridge history marker") from exc
+
+
+def _history_part(path: Path, expected_size: int | None = None) -> bytes:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or _stat_is_reparse(info) or info.st_nlink != 1:
+        raise ValueError("invalid bridge history part")
+    if expected_size is not None and info.st_size != expected_size:
+        raise ValueError("wrong bridge archive size")
+    identity = _canonical_history_identity(path)
+    # Only the sealed archive may deny writers. For the live file take a
+    # finite snapshot and check the original bytes again if it grew.
+    archive = expected_size is not None
+    if archive:
+        descriptor = _open_bound_canonical_leaf(path, identity)
+    else:
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags)
+    with os.fdopen(descriptor, "rb") as stream:
+        start = os.fstat(descriptor)
+        if not start.st_ino or not os.path.samestat(info, start) or start.st_nlink != 1:
+            raise ValueError("bridge history moved before read")
+        data = stream.read(start.st_size)
+        end = os.fstat(descriptor)
+        if not archive and end.st_size > start.st_size:
+            stream.seek(0)
+            if stream.read(start.st_size) != data:
+                raise ValueError("bridge history rewritten during append")
+        final = path.lstat()
+        if (
+            not os.path.samestat(start, final)
+            or _stat_is_reparse(final)
+            or len(data) != start.st_size
+            or end.st_size < start.st_size
+            or final.st_size < end.st_size
+            or (end.st_size == start.st_size and start.st_mtime_ns != end.st_mtime_ns)
+            or (archive and (final.st_size != expected_size or info.st_mtime_ns != final.st_mtime_ns))
+            or final.st_nlink != 1
+            or _canonical_history_identity(path) != identity
+        ):
+            raise ValueError("bridge history changed during read")
+    if not data.endswith(b"\n"):
+        raise ValueError("incomplete bridge history row")
+    return data
+
+
+def _history_text(events_path: Path) -> str:
+    marker = events_path.with_name("events.generation.json")
+    generation = _generation(marker)
+    pin = os.environ.get("WD_BRIDGE_EXPECTED_HISTORY")
+    if pin is None and not generation.startswith("wd-history-"):
+        text = events_path.read_text(encoding="utf-8-sig")
+    else:
+        match = _HISTORY_TOKEN.fullmatch(generation)
+        if not match or pin != generation or events_path.name != "events.jsonl":
+            raise ValueError("missing or inconsistent bridge history pin")
+        cut, size = int(match[1]), int(match[2])
+        digest = match[3]
+        if cut >= size:
+            raise ValueError("bridge history requires a retained suffix")
+        active = events_path.absolute()
+        prefix = _history_part(active.parent / "archive" / f"{digest}.jsonl", cut)
+        tail = _history_part(active)
+        retained = size - cut
+        if retained > len(tail) or tail[retained - 1] != 10:
+            raise ValueError("incomplete retained bridge history")
+        observed = hashlib.sha256(prefix)
+        observed.update(memoryview(tail)[:retained])
+        if observed.hexdigest() != digest:
+            raise ValueError("bridge history digest mismatch")
+        text = prefix.decode("utf-8-sig") + tail.decode("utf-8")
+    if _generation(marker) != generation:
+        raise ValueError("bridge generation changed during read")
+    return text
+
+
 def _read_events(events_path: Path) -> list[dict[str, Any]]:
+    try:
+        text = _history_text(events_path)
+    except OSError as exc:
+        raise ValueError("unreadable bridge history") from exc
     events: list[dict[str, Any]] = []
-    for line_number, line in enumerate(
-        events_path.read_text(encoding="utf-8-sig").splitlines(), start=1
-    ):
+    for line_number, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
         try:

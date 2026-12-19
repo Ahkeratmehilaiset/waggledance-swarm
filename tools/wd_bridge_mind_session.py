@@ -729,7 +729,12 @@ def _preflight_selected_resolver_code(bundle_root, expected_manifest_sha256):
             if (len(paths) != 1 or os.path.normcase(os.path.abspath(paths[0])) !=
                     os.path.normcase(os.path.abspath(expected_dir))):
                 raise ValueError('package_path')
-    for name in ('wd_mind_content_query_readonly', 'wd_mind_content_snapshot_package',
+    # A legacy single-file bundle may predate the optional history reader.
+    # If listed, verify it in both phases, even before a query selects a split.
+    history = 'wd_mind_history_prefix_readonly'
+    history_path = f'tools-bootstrap/tools/{history}.py'
+    optional = (history,) if history_path in files else ()
+    for name in (*optional, 'wd_mind_content_query_readonly', 'wd_mind_content_snapshot_package',
                  'wd_mind_full_runtime', 'wd_mind_retained_query', 'wd_mind_runtime_process',
                  'wd_mind_absent_generation_prefix_readonly', 'wd_mind_startup_content',
                  'bridge_compact_view', 'wd_bridge_mind_lane_read', 'wd_bridge_mind'):
@@ -742,10 +747,14 @@ def _preflight_selected_resolver_code(bundle_root, expected_manifest_sha256):
     parent = sys.modules.get('tools')
     if parent is None:
         raise ValueError('package_missing')
-    for name in ('wd_mind_absent_generation_prefix_readonly', 'wd_mind_content_query_readonly',
+    for name in ('wd_mind_absent_generation_prefix_readonly', 'wd_mind_content_query_readonly', *optional,
                  'wd_mind_startup_content', 'wd_mind_content_snapshot_package',
                  'wd_mind_full_runtime', 'wd_mind_retained_query', 'wd_mind_runtime_process'):
         qualified = 'tools.' + name
+        if name == history:
+            reader = sys.modules['tools.wd_mind_content_query_readonly']
+            if _selected_manifest_file_pin(files, history_path) != reader._HISTORY_SHA256:
+                raise ValueError('history_module')
         if qualified in sys.modules:
             if getattr(parent, name, None) is not sys.modules[qualified]:
                 raise ValueError('module_binding')

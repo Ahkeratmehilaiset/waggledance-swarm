@@ -728,7 +728,10 @@ def _consumer_bundle_controls(bundle_root, manifest_pin, *, history=False):
                (bridge, 'tools-bootstrap/waggledance/core/bridge_log_reader.py'))
     if history:
         relative = 'tools-bootstrap/' + reader._HISTORY_CODE
-        if files.get(relative) != reader._HISTORY_SHA256:
+        # Deploy-WdRebootBundle emits uppercase file digests. Only normalize
+        # this manifest-owned value, never the caller's independent anchor.
+        pin = files.get(relative)
+        if type(pin) is not str or not pin.isascii() or pin.lower() != reader._HISTORY_SHA256:
             raise ValueError('history_module')
         helper = reader._pinned_dependency('tools.wd_mind_history_prefix_readonly', reader._HISTORY_CODE,
                                            ('open_history', 'check_history'))

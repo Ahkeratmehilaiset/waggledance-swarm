@@ -351,7 +351,7 @@ def test_consumer_owner_is_default_off(package):
 
 @pytest.mark.parametrize('fault', [
     'none', 'manifest', 'fleet', 'policy', 'code', 'wrong_origin',
-    'history_ok', 'history_missing', 'history_origin', 'history_bytes',
+    'history_ok', 'history_uppercase', 'history_missing', 'history_origin', 'history_bytes', 'history_wrong',
 ])
 def test_consumer_bundle_controls_pin_own_code_fleet_and_policy(package, fixtures, tmp_path, monkeypatch, fault):
     from tools import wd_mind_absent_generation_prefix_readonly as absent
@@ -389,6 +389,10 @@ def test_consumer_bundle_controls_pin_own_code_fleet_and_policy(package, fixture
         dest.write_bytes(data)
         files[relative] = reader._sha(data)
         monkeypatch.setattr(module, '__file__', str(dest))
+    if fault == 'history_uppercase':
+        files = {name: pin.upper() for name, pin in files.items()}
+    elif fault == 'history_wrong':
+        files['tools-bootstrap/' + reader._HISTORY_CODE] = '0' * 64
     raw = reader._canonical({'schema_version': 1, 'files': files})
     (bundle / 'deployment-manifest.json').write_bytes(raw)
     pin = reader._sha(raw)
@@ -399,7 +403,7 @@ def test_consumer_bundle_controls_pin_own_code_fleet_and_policy(package, fixture
     elif fault == 'wrong_origin': monkeypatch.setattr(package, '__file__', str(bundle / 'elsewhere.py'))
     elif fault == 'history_bytes': (bundle / modules[-1][1]).write_bytes(b'# altered')
     elif fault == 'history_origin': monkeypatch.setattr(helper, '__file__', str(bundle / 'elsewhere.py'))
-    if fault in ('none', 'history_ok'):
+    if fault in ('none', 'history_ok', 'history_uppercase'):
         controls = package._consumer_bundle_controls(str(bundle), pin, history=history)
         assert controls == (str(shared / 'events.jsonl'), str(shared / 'events.generation.json'),
                             reader._sha(fleet), case['roster_bytes'], policy)

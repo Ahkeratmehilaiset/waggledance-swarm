@@ -125,7 +125,7 @@ def test_selected_row_resolver_requires_manifest_pinned_prefix_code(tmp_path, mo
     'tools-bootstrap/waggledance/__init__.py',
     'tools-bootstrap/waggledance/core/__init__.py',
     *(f'tools-bootstrap/tools/{name}.py' for name in (
-        'wd_mind_content_query_readonly', 'wd_mind_content_snapshot_package',
+        'wd_mind_content_query_readonly', 'wd_mind_content_snapshot_package', 'wd_mind_history_prefix_readonly',
         'wd_mind_full_runtime', 'wd_mind_retained_query', 'wd_mind_runtime_process',
         'wd_mind_absent_generation_prefix_readonly', 'wd_mind_startup_content',
         'bridge_compact_view', 'wd_bridge_mind_lane_read', 'wd_bridge_mind')),
@@ -216,7 +216,9 @@ def test_selected_preflight_loads_missing_module_with_uppercase_manifest(
 
 @pytest.mark.parametrize('target', ['wd_mind_content_query_readonly',
                                     'wd_mind_content_snapshot_package',
-                                    'wd_mind_full_runtime', 'wd_mind_retained_query', 'unchanged', 'pycache'])
+                                    'wd_mind_full_runtime', 'wd_mind_retained_query', 'unchanged', 'pycache',
+                                    'history', 'history_changed', 'history_missing', 'history_bad_pin',
+                                    'history_wrong_version'])
 def test_selected_resolver_refuses_changed_module_before_import(tmp_path, target):
     """A mismatched module cannot run its top-level code in a fresh interpreter."""
     source = Path(session.__file__).resolve().parent.parent
@@ -230,6 +232,9 @@ def test_selected_resolver_refuses_changed_module_before_import(tmp_path, target
              'tools/wd_mind_absent_generation_prefix_readonly.py',
              'tools/wd_mind_startup_content.py', 'waggledance/__init__.py',
              'waggledance/core/__init__.py', 'waggledance/core/bridge_log_reader.py']
+    history = 'tools/wd_mind_history_prefix_readonly.py'
+    if target.startswith('history'):
+        names.append(history)
     files = {}
     for name in names:
         raw = (source / name).read_bytes()
@@ -237,6 +242,14 @@ def test_selected_resolver_refuses_changed_module_before_import(tmp_path, target
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(raw)
         files['tools-bootstrap/' + name] = hashlib.sha256(raw).hexdigest()
+    if target == 'history_wrong_version':
+        # The file and deployment agree with each other, but not with the query reader.
+        raw = (root / history).read_bytes() + b'\n# different version\n'
+        (root / history).write_bytes(raw)
+        files['tools-bootstrap/' + history] = hashlib.sha256(raw).hexdigest()
+    if target.startswith('history'):
+        files['tools-bootstrap/' + history] = ('z' * 64 if target == 'history_bad_pin'
+                                               else files['tools-bootstrap/' + history].upper())
     raw_manifest = json.dumps({'schema_version':1, 'files':files}).encode()
     (bundle / 'deployment-manifest.json').write_bytes(raw_manifest)
     sentinel = tmp_path / 'side-effect'
@@ -251,7 +264,11 @@ def test_selected_resolver_refuses_changed_module_before_import(tmp_path, target
         py_compile.compile(str(victim), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
         victim.write_bytes(original)
         os.utime(victim, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
-    elif target != 'unchanged':
+    elif target == 'history_missing':
+        (root / history).unlink()
+    elif target == 'history_changed':
+        (root / history).write_bytes(b'# changed')
+    elif target not in ('unchanged', 'history', 'history_bad_pin', 'history_wrong_version'):
         victim = root / 'tools' / (target + '.py')
         victim.write_bytes(b'from pathlib import Path\nPath(' + repr(str(sentinel)).encode() +
                            b').write_text("unsafe")\n')
@@ -259,9 +276,17 @@ def test_selected_resolver_refuses_changed_module_before_import(tmp_path, target
 import hashlib, sys
 sys.path.insert(0, sys.argv[1])
 from tools import wd_bridge_mind_session as session
-if sys.argv[4] in ('unchanged', 'pycache'):
+if sys.argv[4] in ('history_changed', 'history_missing', 'history_bad_pin', 'history_wrong_version'):
+    try:
+        session._preflight_selected_resolver_code(sys.argv[2], sys.argv[3])
+    except (ValueError, OSError):
+        assert 'tools.wd_mind_history_prefix_readonly' not in sys.modules
+    else:
+        raise AssertionError('history dependency mismatch not detected by preflight')
+if sys.argv[4] in ('unchanged', 'pycache', 'history'):
     session._preflight_selected_resolver_code(sys.argv[2], sys.argv[3])
     assert 'tools.wd_mind_retained_query' in sys.modules
+    assert ('tools.wd_mind_history_prefix_readonly' in sys.modules) == (sys.argv[4] == 'history')
 try:
     session.create_selected_row_resolver(enabled=True, bundle_root=sys.argv[2],
         expected_manifest_sha256=sys.argv[3], identifier_policy_bytes=b'{}',

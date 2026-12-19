@@ -1048,10 +1048,12 @@ function Add-BridgeSealedHistoryKeys {
         if ([BitConverter]::ToString($sha.Hash).Replace('-', '').ToLowerInvariant() -cne $History.Digest) {
             throw 'unsafe replay: sealed history digest mismatch'
         }
+        # Avoid per-byte PowerShell parameter validation on this large buffer.
+        $sha.Initialize()
+        $History.ActiveHash = [BitConverter]::ToString($sha.ComputeHash($Active))
     } finally {
         $sha.Dispose()
     }
-    $History.ActiveHash = Get-BridgeSha256Hex -Bytes $Active
     Add-BridgeCanonicalKeysFromBytes -Bytes $prefix -Label 'sealed archive' -Keys $Keys
 }
 
@@ -1063,7 +1065,14 @@ function Assert-BridgeReplayHistoryStable {
     # The normal tail anchor cannot detect same-length changes farther back.
     # Read through the independent active handle to avoid scan-buffer reuse.
     [byte[]]$current = Read-BridgeExactStreamRange -Stream $ActiveLease.Stream -Offset 0 -Length $Snapshot.Length -Label 'active history recheck'
-    if ((Get-BridgeSha256Hex -Bytes $current) -cne $History.ActiveHash) {
+    # This full recheck runs under AppendV1. Hash the bytes directly as above.
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $activeHash = [BitConverter]::ToString($sha.ComputeHash($current))
+    } finally {
+        $sha.Dispose()
+    }
+    if ($activeHash -cne $History.ActiveHash) {
         throw 'unsafe replay: active history changed during scan'
     }
 }

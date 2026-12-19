@@ -9,6 +9,9 @@
     it under spool/accepted-v1/replayed/. It never enumerates the legacy spool
     root. Legacy bulk replay remains available only with -LegacyBulk.
 
+    Both modes refuse split or unverified history, even for new WALs.
+    Quiesce and drain before splitting a log.
+
     Order note: replayed events append at the CURRENT tail, so their ts_utc
     is older than surrounding events. Readers in this repo select by
     task_id/latest-signal, not by file position alone; the original
@@ -114,6 +117,58 @@ function ConvertTo-BridgeNativeLongPath {
         if ($stem -match '^(?i:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])$') { return $Path }
     }
     '\\?\' + $Path
+}
+
+function Assert-BridgeUnsplitReplayHistory {
+    param([Parameter(Mandatory)] [string] $EventsPath)
+
+    # The canonical key set covers only the active file. A history pin alone
+    # cannot make replay safe. Check under AppendV1 on both sides of the scan.
+    if ($null -ne [Environment]::GetEnvironmentVariable('WD_BRIDGE_EXPECTED_HISTORY')) {
+        throw 'unsafe replay: pinned split history requires archive-aware deduplication'
+    }
+    $canonical = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EventsPath)
+    $shared = [IO.Path]::GetDirectoryName($canonical)
+    foreach ($leaf in 'events.generation.json', 'archive') {
+        $path = [IO.Path]::Combine($shared, $leaf)
+        try {
+            $attributes = [IO.File]::GetAttributes($path)
+        } catch [IO.FileNotFoundException] {
+            continue
+        } catch [IO.DirectoryNotFoundException] {
+            continue
+        }
+        if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'unsafe replay: unexpected history reparse point'
+        }
+        if ($leaf -eq 'archive') {
+            # An empty archive directory is also used by ordinary unsplit logs.
+            foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($path)) {
+                if ([IO.Path]::GetFileName($entry) -match '^[0-9a-f]{64}\.jsonl\z') {
+                    throw 'unsafe replay: unbound history archive'
+                }
+            }
+        } else {
+            . (Join-Path $PSScriptRoot 'BridgeLogReader.ps1')
+            # Keep the marker stable while the bounded reader opens it by name.
+            $stream = [IO.File]::OpenRead($path)
+            try {
+                if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+                    Initialize-BridgeTargetedReplayNative
+                    $info = Get-BridgeTargetedHandleInformation -Handle $stream.SafeFileHandle
+                    if ($info.NumberOfLinks -ne 1) {
+                        throw 'unsafe replay: multiply linked history marker'
+                    }
+                }
+                $marker = Read-BridgeGenerationToken -Path $path
+            } finally {
+                $stream.Dispose()
+            }
+            if ($marker.status -ne 'OK' -or $marker.generation -match '^wd-history-') {
+                throw 'unsafe replay: invalid or split history marker'
+            }
+        }
+    }
 }
 
 function Assert-BridgeTargetedPlainPath {
@@ -2049,6 +2104,8 @@ try {
         return
     }
 
+    Assert-BridgeUnsplitReplayHistory -EventsPath $eventsPath
+
     # Initial AppendV1 ownership covers exact accepted-target selection or
     # explicit legacy discovery/recovery plus canonical snapshot capture. The
     # accepted branch contains no spool enumeration.
@@ -2272,6 +2329,7 @@ try {
         }
     }
 
+    Assert-BridgeUnsplitReplayHistory -EventsPath $eventsPath
     [void](Repair-BridgeTornTailIfBound `
         -Path $eventsPath -WalRecords $bindingRecords.ToArray() `
         -QuarantineDir $quarantineDir `
@@ -2330,6 +2388,7 @@ try {
         Write-Output 'spool replay skipped: dirty abandoned AppendV1 ownership after scan; no spool changes'
         return
     }
+    Assert-BridgeUnsplitReplayHistory -EventsPath $eventsPath
     if ($targetedReplay) {
         Assert-TargetedSpoolUnchanged `
             -Wal $targetRecord -ExpectedSha256 $ExpectedWalSha256

@@ -974,12 +974,21 @@ def _history_part(path: Path, expected_size: int | None = None) -> bytes:
     return data
 
 
-def _history_text(events_path: Path) -> str:
+def _history_text(
+    events_path: Path, *, strip_bom: bool = True, missing_legacy_ok: bool = False,
+) -> str:
+    """Verify history once, leaving each caller's strict JSON policy intact."""
+    encoding = "utf-8-sig" if strip_bom else "utf-8"
     marker = events_path.with_name("events.generation.json")
     generation = _generation(marker)
     pin = os.environ.get(_HISTORY_PIN)
     if pin is None and not generation.startswith("wd-history-"):
-        text = events_path.read_text(encoding="utf-8-sig")
+        try:
+            text = events_path.read_text(encoding=encoding)
+        except FileNotFoundError:
+            if not missing_legacy_ok or generation:
+                raise
+            text = ""
     else:
         match = _HISTORY_TOKEN.fullmatch(generation)
         if not match or pin != generation or events_path.name != "events.jsonl":
@@ -998,7 +1007,7 @@ def _history_text(events_path: Path) -> str:
         observed.update(memoryview(tail)[:retained])
         if observed.hexdigest() != digest:
             raise ValueError("bridge history digest mismatch")
-        text = prefix.decode("utf-8-sig") + tail.decode("utf-8")
+        text = prefix.decode(encoding) + tail.decode("utf-8")
     if _generation(marker) != generation:
         raise ValueError("bridge generation changed during read")
     return text

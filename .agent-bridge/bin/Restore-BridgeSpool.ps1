@@ -9,6 +9,10 @@
     it under spool/accepted-v1/replayed/. It never enumerates the legacy spool
     root. Legacy bulk replay remains available only with -LegacyBulk.
 
+    Split history requires a targeted WAL and an independent
+    WD_BRIDGE_EXPECTED_HISTORY pin. Bulk replay and torn-tail repair
+    remain unavailable on split logs.
+
     Order note: replayed events append at the CURRENT tail, so their ts_utc
     is older than surrounding events. Readers in this repo select by
     task_id/latest-signal, not by file position alone; the original
@@ -114,6 +118,58 @@ function ConvertTo-BridgeNativeLongPath {
         if ($stem -match '^(?i:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])$') { return $Path }
     }
     '\\?\' + $Path
+}
+
+function Assert-BridgeUnsplitReplayHistory {
+    param([Parameter(Mandatory)] [string] $EventsPath)
+
+    # The canonical key set covers only the active file. A history pin alone
+    # cannot make replay safe. Check under AppendV1 on both sides of the scan.
+    if ($null -ne [Environment]::GetEnvironmentVariable('WD_BRIDGE_EXPECTED_HISTORY')) {
+        throw 'unsafe replay: pinned split history requires archive-aware deduplication'
+    }
+    $canonical = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EventsPath)
+    $shared = [IO.Path]::GetDirectoryName($canonical)
+    foreach ($leaf in 'events.generation.json', 'archive') {
+        $path = [IO.Path]::Combine($shared, $leaf)
+        try {
+            $attributes = [IO.File]::GetAttributes($path)
+        } catch [IO.FileNotFoundException] {
+            continue
+        } catch [IO.DirectoryNotFoundException] {
+            continue
+        }
+        if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'unsafe replay: unexpected history reparse point'
+        }
+        if ($leaf -eq 'archive') {
+            # An empty archive directory is also used by ordinary unsplit logs.
+            foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($path)) {
+                if ([IO.Path]::GetFileName($entry) -match '^[0-9a-f]{64}\.jsonl\z') {
+                    throw 'unsafe replay: unbound history archive'
+                }
+            }
+        } else {
+            . (Join-Path $PSScriptRoot 'BridgeLogReader.ps1')
+            # Keep the marker stable while the bounded reader opens it by name.
+            $stream = [IO.File]::OpenRead($path)
+            try {
+                if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+                    Initialize-BridgeTargetedReplayNative
+                    $info = Get-BridgeTargetedHandleInformation -Handle $stream.SafeFileHandle
+                    if ($info.NumberOfLinks -ne 1) {
+                        throw 'unsafe replay: multiply linked history marker'
+                    }
+                }
+                $marker = Read-BridgeGenerationToken -Path $path
+            } finally {
+                $stream.Dispose()
+            }
+            if ($marker.status -ne 'OK' -or $marker.generation -match '^wd-history-') {
+                throw 'unsafe replay: invalid or split history marker'
+            }
+        }
+    }
 }
 
 function Assert-BridgeTargetedPlainPath {
@@ -932,18 +988,109 @@ function Assert-BridgeTargetedCanonicalInformation {
     }
 }
 
+function Open-BridgeReplayHistory {
+    param([string] $Pin, [string] $Shared, [string] $ResolvedShared, $DirectoryLeases)
+
+    $marker = $archive = $null
+    try {
+        if ($Pin -cnotmatch '\Awd-history-v1-([1-9][0-9]*)-([1-9][0-9]*)-([0-9a-f]{64})\z') {
+            throw 'invalid independent history pin'
+        }
+        $cut = [int64]$Matches[1]
+        $size = [int64]$Matches[2]
+        $digest = $Matches[3]
+        if ($cut -ge $size) { throw 'history must retain a nonempty prefix' }
+
+        # Deny writes and replacement through the replay decision. The active
+        # log retains its normal sharing mode so writers can append during scan.
+        $markerPath = Join-Path $Shared 'events.generation.json'
+        $marker = Open-BridgeTargetedCanonicalLease -Path $markerPath -Immutable -ExpectedParentResolvedPath $ResolvedShared
+        . (Join-Path $PSScriptRoot 'BridgeLogReader.ps1')
+        $token = Read-BridgeGenerationToken -Path $markerPath
+        if ($token.status -cne 'OK' -or $token.generation -cne $Pin) {
+            throw 'history marker does not match independent pin'
+        }
+        $folder = Join-Path $Shared 'archive'
+        $DirectoryLeases.Add((Open-BridgeTargetedDirectoryLease -Path $folder -Label 'history archive'))
+        $archive = Open-BridgeTargetedCanonicalLease -Path (Join-Path $folder "$digest.jsonl") -Immutable -ExpectedParentResolvedPath (Join-Path $ResolvedShared 'archive')
+        if ($archive.Stream.Length -ne $cut) { throw 'wrong archive length' }
+        $history = [pscustomobject]@{
+            Marker = $marker
+            Archive = $archive
+            Cut = $cut
+            Retained = $size - $cut
+            Digest = $digest
+            ActiveHash = ''
+        }
+        $marker = $archive = $null
+        return $history
+    } catch {
+        throw "unsafe replay: $($_.Exception.Message)"
+    } finally {
+        if ($marker) { $marker.Stream.Dispose() }
+        if ($archive) { $archive.Stream.Dispose() }
+    }
+}
+
+function Add-BridgeSealedHistoryKeys {
+    param($History, [byte[]] $Active, $Keys)
+
+    if ($History.Retained -gt $Active.Length -or $Active[$History.Retained - 1] -ne 10) {
+        throw 'unsafe replay: incomplete retained history'
+    }
+    [byte[]]$prefix = Read-BridgeExactStreamRange -Stream $History.Archive.Stream -Offset 0 -Length $History.Cut -Label 'sealed archive'
+    if ($prefix[-1] -ne 10) { throw 'unsafe replay: cut inside a row' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        [void]$sha.TransformBlock($prefix, 0, $prefix.Length, $null, 0)
+        [void]$sha.TransformBlock($Active, 0, $History.Retained, $null, 0)
+        [void]$sha.TransformFinalBlock([byte[]]@(), 0, 0)
+        if ([BitConverter]::ToString($sha.Hash).Replace('-', '').ToLowerInvariant() -cne $History.Digest) {
+            throw 'unsafe replay: sealed history digest mismatch'
+        }
+        # Avoid per-byte PowerShell parameter validation on this large buffer.
+        $sha.Initialize()
+        $History.ActiveHash = [BitConverter]::ToString($sha.ComputeHash($Active))
+    } finally {
+        $sha.Dispose()
+    }
+    Add-BridgeCanonicalKeysFromBytes -Bytes $prefix -Label 'sealed archive' -Keys $Keys
+}
+
+function Assert-BridgeReplayHistoryStable {
+    param($History, $Snapshot, $ActiveLease)
+
+    Assert-BridgeTargetedCanonicalLeaseUnchanged -Lease $History.Marker
+    Assert-BridgeTargetedCanonicalLeaseUnchanged -Lease $History.Archive
+    # The normal tail anchor cannot detect same-length changes farther back.
+    # Read through the independent active handle to avoid scan-buffer reuse.
+    [byte[]]$current = Read-BridgeExactStreamRange -Stream $ActiveLease.Stream -Offset 0 -Length $Snapshot.Length -Label 'active history recheck'
+    # This full recheck runs under AppendV1. Hash the bytes directly as above.
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $activeHash = [BitConverter]::ToString($sha.ComputeHash($current))
+    } finally {
+        $sha.Dispose()
+    }
+    if ($activeHash -cne $History.ActiveHash) {
+        throw 'unsafe replay: active history changed during scan'
+    }
+}
+
 function Open-BridgeTargetedCanonicalLease {
     param(
         [Parameter(Mandatory)] [string] $Path,
         [switch] $AllowMissing,
+        [switch] $Immutable,
         [string] $ExpectedParentResolvedPath = ''
     )
 
     Initialize-BridgeTargetedReplayNative
+    $share = if ($Immutable) { 1 } else { 3 }
     $handle = [WaggleDance.BridgeTargetedReplayNative]::CreateFileW(
         (ConvertTo-BridgeNativeLongPath $Path),
         [uint32]2147483648,
-        [uint32]3,
+        [uint32]$share,
         [IntPtr]::Zero,
         [uint32]3,
         [uint32]2097152,
@@ -1768,13 +1915,14 @@ function Invoke-BridgeCanonicalScanTestHook {
 }
 
 function Get-BridgeCanonicalKeys {
-    param([Parameter(Mandatory)] $Snapshot)
+    param([Parameter(Mandatory)] $Snapshot, $History = $null)
 
     $keys = New-Object 'System.Collections.Generic.HashSet[string]'
     if (-not [bool]$Snapshot.Exists) { return ,$keys }
     [byte[]]$bytes = Read-BridgeExactStreamRange `
         -Stream $Snapshot.Stream -Offset 0 -Length ([int64]$Snapshot.Length) `
         -Label 'canonical bridge snapshot'
+    if ($History) { Add-BridgeSealedHistoryKeys -History $History -Active $bytes -Keys $keys }
     Add-BridgeCanonicalKeysFromBytes `
         -Bytes $bytes -Label 'canonical bridge log' -Keys $keys
     return ,$keys
@@ -2013,6 +2161,8 @@ $appendMutex = $null
 $appendAcquired = $false
 $appendDirtyAbandoned = $false
 $canonicalSnapshot = $null
+$history = $null
+$alreadyDelivered = $false
 $targetedSpoolLease = $null
 $targetedCanonicalLease = $null
 $targetedSharedResolvedPath = ''
@@ -2048,6 +2198,10 @@ try {
         Write-Output 'spool replay skipped: dirty abandoned AppendV1 ownership; no changes'
         return
     }
+
+    $pin = [Environment]::GetEnvironmentVariable('WD_BRIDGE_EXPECTED_HISTORY')
+    $split = $targetedReplay -and $null -ne $pin
+    if (-not $split) { Assert-BridgeUnsplitReplayHistory -EventsPath $eventsPath }
 
     # Initial AppendV1 ownership covers exact accepted-target selection or
     # explicit legacy discovery/recovery plus canonical snapshot capture. The
@@ -2117,16 +2271,21 @@ try {
             if ($archivedRecord.Rows.Count -ne 1) {
                 throw 'archived accepted-v1 WAL must contain exactly one event row'
             }
-            Write-Output "accepted WAL already delivered: $AcceptedWalLeaf"
-            return
+            if (-not $split) {
+                Write-Output "accepted WAL already delivered: $AcceptedWalLeaf"
+                return
+            }
+            $alreadyDelivered = $true
+            $targetFile = $archivedFile
+        } else {
+            Assert-BridgeTargetedPlainPath `
+                -Path $targetFullPath -Label 'accepted WAL'
+            $targetFile = Get-Item -LiteralPath $targetFullPath -Force -ErrorAction Stop
+            if ($targetFile.Name -cne $AcceptedWalLeaf) {
+                throw 'accepted WAL path did not resolve to the requested case-exact leaf'
+            }
+            $targetedSpoolLease = Open-BridgeTargetedSpoolLease -Path $targetFullPath
         }
-        Assert-BridgeTargetedPlainPath `
-            -Path $targetFullPath -Label 'accepted WAL'
-        $targetFile = Get-Item -LiteralPath $targetFullPath -Force -ErrorAction Stop
-        if ($targetFile.Name -cne $AcceptedWalLeaf) {
-            throw 'accepted WAL path did not resolve to the requested case-exact leaf'
-        }
-        $targetedSpoolLease = Open-BridgeTargetedSpoolLease -Path $targetFullPath
         $actualWalSha256 = Get-BridgeSha256Hex -Bytes $targetedSpoolLease.Bytes
         if ($actualWalSha256 -cne $ExpectedWalSha256) {
             throw (
@@ -2146,7 +2305,7 @@ try {
         $finalRecords.Add($targetRecord)
 
         $preexistingArchivePath = Join-Path $archiveDir $AcceptedWalLeaf
-        if (Test-Path -LiteralPath $preexistingArchivePath -PathType Leaf) {
+        if (-not $alreadyDelivered -and (Test-Path -LiteralPath $preexistingArchivePath -PathType Leaf)) {
             Assert-BridgeTargetedPlainPath `
                 -Path $archiveDir -Label 'accepted-v1 replayed directory' -Directory
             $targetedDirectoryLeases.Add((Open-BridgeTargetedDirectoryLease `
@@ -2171,7 +2330,7 @@ try {
 
         $sharedDir = Split-Path -Parent $eventsPath
         if (
-            -not $DryRun -and
+            -not $split -and -not $DryRun -and
             -not (Test-Path -LiteralPath $sharedDir -PathType Container)
         ) {
             [void](New-Item -ItemType Directory -Path $sharedDir)
@@ -2184,7 +2343,13 @@ try {
             }
             $targetedSharedResolvedPath = [string]$sharedLeaseSet.ResolvedPath
         }
-        if (-not $DryRun -and -not (Test-Path -LiteralPath $eventsPath)) {
+        if ($split) {
+            if (-not $targetedSharedResolvedPath -or -not (Test-Path -LiteralPath $eventsPath -PathType Leaf)) {
+                throw 'unsafe replay: missing active split history'
+            }
+            $history = Open-BridgeReplayHistory -Pin $pin -Shared $sharedDir `
+                -ResolvedShared $targetedSharedResolvedPath -DirectoryLeases $targetedDirectoryLeases
+        } elseif (-not $DryRun -and -not (Test-Path -LiteralPath $eventsPath)) {
             $canonicalCreateStream = $null
             try {
                 $canonicalCreateStream = Open-BridgeTargetedCanonicalMutationStream `
@@ -2197,7 +2362,7 @@ try {
             }
         }
         $targetedCanonicalLease = Open-BridgeTargetedCanonicalLease `
-            -Path $eventsPath -AllowMissing:$DryRun.IsPresent `
+            -Path $eventsPath -AllowMissing:($DryRun.IsPresent -and -not $split) `
             -ExpectedParentResolvedPath $targetedSharedResolvedPath
         if (-not $DryRun -and $null -eq $targetedCanonicalLease) {
             throw 'targeted canonical log could not be established'
@@ -2272,11 +2437,15 @@ try {
         }
     }
 
-    [void](Repair-BridgeTornTailIfBound `
-        -Path $eventsPath -WalRecords $bindingRecords.ToArray() `
-        -QuarantineDir $quarantineDir `
-        -RequirePlainQuarantine:$targetedReplay `
-        -TargetedCanonicalLease $targetedCanonicalLease)
+    # A split log must validate in full before any mutation. Never repair it.
+    if (-not $split) {
+        Assert-BridgeUnsplitReplayHistory -EventsPath $eventsPath
+        [void](Repair-BridgeTornTailIfBound `
+            -Path $eventsPath -WalRecords $bindingRecords.ToArray() `
+            -QuarantineDir $quarantineDir `
+            -RequirePlainQuarantine:$targetedReplay `
+            -TargetedCanonicalLease $targetedCanonicalLease)
+    }
 
     if ($targetedReplay) {
         Assert-TargetedSpoolUnchanged `
@@ -2299,7 +2468,7 @@ try {
     # no-delete/shared-write handle fixes file identity while allowing live
     # writers to append. Strict decoding failures leave every spool unchanged.
     Invoke-BridgeCanonicalScanTestHook
-    $existingKeys = Get-BridgeCanonicalKeys -Snapshot $canonicalSnapshot
+    $existingKeys = Get-BridgeCanonicalKeys -Snapshot $canonicalSnapshot -History $history
 
     # Re-enter AppendV1 before observing the post-snapshot tail or changing any
     # canonical/spool path. Writers that completed during the scan are folded
@@ -2330,6 +2499,11 @@ try {
         Write-Output 'spool replay skipped: dirty abandoned AppendV1 ownership after scan; no spool changes'
         return
     }
+    if ($split) {
+        Assert-BridgeReplayHistoryStable -History $history -Snapshot $canonicalSnapshot -ActiveLease $targetedCanonicalLease
+    } else {
+        Assert-BridgeUnsplitReplayHistory -EventsPath $eventsPath
+    }
     if ($targetedReplay) {
         Assert-TargetedSpoolUnchanged `
             -Wal $targetRecord -ExpectedSha256 $ExpectedWalSha256
@@ -2343,6 +2517,13 @@ try {
     if ($targetedReplay -and $null -ne $targetedCanonicalLease) {
         Assert-BridgeTargetedCanonicalLeaseUnchanged `
             -Lease $targetedCanonicalLease
+    }
+    if ($alreadyDelivered) {
+        if (-not $existingKeys.Contains([string]$targetRecord.Rows[0].Key)) {
+            throw 'unsafe replay: delivered WAL absent from verified history'
+        }
+        Write-Output "accepted WAL already delivered: $AcceptedWalLeaf"
+        return
     }
 
     $recordsToProcess = New-Object 'System.Collections.Generic.List[object]'
@@ -2453,6 +2634,10 @@ try {
         $replayed, $deduped, $failed, $DryRun.IsPresent
     )
 } finally {
+    if ($history) {
+        $history.Archive.Stream.Dispose()
+        $history.Marker.Stream.Dispose()
+    }
     if ($null -ne $canonicalSnapshot -and $null -ne $canonicalSnapshot.Stream) {
         $canonicalSnapshot.Stream.Dispose()
     }

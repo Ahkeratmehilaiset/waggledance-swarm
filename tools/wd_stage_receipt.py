@@ -10,7 +10,8 @@ in-memory ephemeral rehearsal key. The private key is discarded. accepted
 means the measured bytes, the evidence files, and the git blobs are
 self-consistent. It is not an operator identity, not an authentication of
 who ran the measurement, and not authority for a gate. An unsigned record
-stays intermediate.
+stays intermediate. The caller must supply a private offline scratch
+directory. The path check is a name and reparse check, not an ACL assurance.
 """
 from __future__ import annotations
 
@@ -562,14 +563,58 @@ def _reserved_scratch_component(path: str) -> bool:
     return any(part in _RESERVED_SCRATCH_COMPONENTS for part in components)
 
 
+def _colon_after_drive(path: str) -> bool:
+    """True when a colon appears after the drive prefix."""
+    return path.replace("/", "\\").find(":", 2) != -1
+
+
+def _nonplain_chain(path: str) -> bool:
+    """True when the path or a parent is a reparse point, or cannot be stated."""
+    current = Path(path)
+    while True:
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            info = None
+        except OSError:
+            return True
+        if info is not None and (
+            stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+        ):
+            return True
+        if current.parent == current:
+            return False
+        current = current.parent
+
+
 def scratch_is_private(path: object) -> bool:
-    """True only for an absolute disposable directory on C: outside live stores."""
+    """True for a caller-supplied absolute C: path that passes the name checks.
+
+    The caller must supply a private offline directory. This is not an ACL
+    assurance. A colon after the drive, a reserved path part, a short name,
+    or a reparse point on the path or a parent is refused. Reserved parts are
+    checked on the input and on the resolved final path.
+    """
     if not isinstance(path, str) or not path or not Path(path).is_absolute():
         return False
-    resolved = str(Path(path))
-    if not resolved[:2].upper() == "C:":
+    if _colon_after_drive(path):
         return False
-    return not (_reserved_scratch_component(path) or _reserved_scratch_component(resolved))
+    lexical = str(Path(path))
+    if lexical[:2].upper() != "C:" or _colon_after_drive(lexical):
+        return False
+    if _reserved_scratch_component(path) or _reserved_scratch_component(lexical):
+        return False
+    if _nonplain_chain(path):
+        return False
+    try:
+        final = os.path.realpath(path)
+    except OSError:
+        return False
+    if final[:2].upper() != "C:" or _colon_after_drive(final):
+        return False
+    if _reserved_scratch_component(final) or _nonplain_chain(final):
+        return False
+    return True
 
 
 def path_is_ambiguous(path: object) -> str | None:
@@ -681,11 +726,11 @@ def validate_offline_evidence(payload: Mapping) -> dict:
     if not isinstance(payload, Mapping) or payload.get("live_deploy") is True or payload.get("allow_live_deploy") is True:
         return _refused("live_refused")
     scratch = payload.get("scratch_root")
-    if not scratch_is_private(scratch):
-        return _refused("scratch_refused")
     ambiguous = path_is_ambiguous(scratch)
     if ambiguous is not None:
         return _refused(ambiguous)
+    if not scratch_is_private(scratch):
+        return _refused("scratch_refused")
     root = Path(scratch)
     repo_text = payload.get("repo")
     if path_is_ambiguous(repo_text) is not None or not isinstance(repo_text, str):
@@ -1084,11 +1129,11 @@ def execute_disposable_stage(payload: Mapping) -> dict:
     if not isinstance(payload, Mapping) or payload.get("live_deploy") is True or payload.get("allow_live_deploy") is True:
         return _refused("live_refused")
     scratch = payload.get("scratch_root")
-    if not scratch_is_private(scratch):
-        return _refused("scratch_refused")
     ambiguous = path_is_ambiguous(scratch)
     if ambiguous is not None:
         return _refused(ambiguous)
+    if not scratch_is_private(scratch):
+        return _refused("scratch_refused")
     runner = payload.get("provenance_runner", _run_provenance)
     if not callable(runner):
         return _intermediate("versions_missing")
@@ -1208,6 +1253,9 @@ def run_disposable_stage(payload: Mapping) -> dict:
     if not isinstance(payload, Mapping) or payload.get("live_deploy") is True or payload.get("allow_live_deploy") is True:
         return _refused("live_refused")
     scratch = payload.get("scratch_root")
+    ambiguous = path_is_ambiguous(scratch)
+    if ambiguous is not None:
+        return _refused(ambiguous)
     if not scratch_is_private(scratch):
         return _refused("scratch_refused")
     if isinstance(payload.get("repo"), str):

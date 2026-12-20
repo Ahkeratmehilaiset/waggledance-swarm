@@ -4,8 +4,10 @@
     Offline disposable StageOnly measurement and evidence validator.
 
 .DESCRIPTION
-    Checks that the scratch directory is a private C: path with no short-name
-    alias. With -Measure it first hashes the caller-supplied interpreter pin
+    The caller must supply a private offline scratch directory. The check is
+    not an ACL assurance. It refuses a colon after the drive, a reserved path
+    part on the input and on the resolved final path, a short name, and a
+    reparse point on the path or a parent. With -Measure it first hashes the caller-supplied interpreter pin
     and each pinned binary: three Pythons, System32 Windows PowerShell, an
     absolute pwsh, and the signer. A mismatch stops before any directory is
     created and before the deploy script starts. It then requires a clean
@@ -38,6 +40,52 @@ function Test-NoShortName([string]$Text) {
     if ($Text.Contains("~")) { throw "scratch_refused" }
 }
 
+function Test-NoExtraColon([string]$Text) {
+    if ($Text.Replace("/", "\").IndexOf(":", 2) -ge 0) { throw "scratch_refused" }
+}
+
+function Test-PlainExistingChain([string]$Start) {
+    $current = $Start
+    while ($true) {
+        try {
+            $exists = [System.IO.Directory]::Exists($current) -or [System.IO.File]::Exists($current)
+            if ($exists) {
+                $attrs = [System.IO.File]::GetAttributes($current)
+                if ($attrs -band [System.IO.FileAttributes]::ReparsePoint) { throw "scratch_refused" }
+            }
+        } catch [System.Management.Automation.RuntimeException] {
+            if ($_.Exception.Message -eq "scratch_refused") { throw }
+            throw "scratch_refused"
+        } catch {
+            throw "scratch_refused"
+        }
+        $trimmed = $current.TrimEnd("\")
+        $parent = [System.IO.Path]::GetDirectoryName($trimmed)
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $trimmed) { break }
+        $current = $parent
+    }
+}
+
+function Get-FinalScratchPath([string]$Full) {
+    if (-not ([System.IO.Directory]::Exists($Full) -or [System.IO.File]::Exists($Full))) {
+        return $Full
+    }
+    try {
+        if ([System.IO.Directory]::Exists($Full)) {
+            $info = New-Object System.IO.DirectoryInfo $Full
+        } else {
+            $info = New-Object System.IO.FileInfo $Full
+        }
+        $method = $info.GetType().GetMethod("ResolveLinkTarget", [type[]]@([bool]))
+        if ($null -eq $method) { return $Full }
+        $resolved = $info.ResolveLinkTarget($true)
+        if ($null -eq $resolved) { return $Full }
+        return [string]$resolved.FullName
+    } catch {
+        throw "scratch_refused"
+    }
+}
+
 function Test-ReservedScratch([string]$Text) {
     Test-NoShortName $Text
     foreach ($part in ($Text.Replace("/", "\") -split "\\")) {
@@ -53,12 +101,22 @@ function Test-ReservedScratch([string]$Text) {
 }
 
 function Test-PrivateScratch([string]$Root) {
+    Test-NoExtraColon $Root
     Test-ReservedScratch $Root
     $full = [System.IO.Path]::GetFullPath($Root)
+    Test-NoExtraColon $full
     Test-ReservedScratch $full
     if (-not $full.StartsWith("C:\", [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "scratch_refused"
     }
+    $final = Get-FinalScratchPath $full
+    Test-NoExtraColon $final
+    Test-ReservedScratch $final
+    if (-not $final.StartsWith("C:\", [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "scratch_refused"
+    }
+    Test-PlainExistingChain $full
+    Test-PlainExistingChain $final
     return $full
 }
 
@@ -75,12 +133,7 @@ function Test-PlainDirectoryChain([string]$Start) {
 }
 
 function Test-NewAuditScratch([string]$Root, [string]$Repo) {
-    Test-ReservedScratch $Root
-    $full = [System.IO.Path]::GetFullPath($Root)
-    Test-ReservedScratch $full
-    if (-not $full.StartsWith("C:\", [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "scratch_refused"
-    }
+    $full = Test-PrivateScratch $Root
     $parent = [System.IO.Path]::GetDirectoryName($full)
     if (-not $parent) { throw "scratch_refused" }
     $parentFull = [System.IO.Path]::GetFullPath($parent)

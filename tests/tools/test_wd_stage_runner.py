@@ -206,6 +206,23 @@ def test_private_scratch_rejects_live_and_off_drive(tmp_path):
     assert scratch_is_private(r"C:\fake\wd-reboot-bundles.\stage") is False
     assert scratch_is_private(r"C:\ok\stage") is True
     assert scratch_is_private("C:\\") is True
+    assert scratch_is_private(r"C:\fake\stage::$INDEX_ALLOCATION\bin") is False
+    assert scratch_is_private(r"C:\fake\stage:$I30:\bin") is False
+    plain = tmp_path / "plain-stage"
+    assert scratch_is_private(str(plain)) is True
+    target = tmp_path / "store" / ".agent-bridge"
+    target.mkdir(parents=True)
+    link = tmp_path / "alias"
+    created = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert created.returncode == 0, created.stderr
+    assert scratch_is_private(str(target)) is False
+    assert scratch_is_private(str(link)) is False
+    assert scratch_is_private(str(link / "spool")) is False
 
 
 def test_wrapper_refuses_reserved_scratch_aliases(tmp_path):
@@ -219,6 +236,8 @@ def test_wrapper_refuses_reserved_scratch_aliases(tmp_path):
         r"C:\fake\.agent-bridge \spool",
         r"C:\fake\wd-reboot-bundles.",
         r"C:\fake\WD-REB~1\x",
+        r"C:\fake\stage::$INDEX_ALLOCATION\bin",
+        r"C:\fake\stage:$I30:\bin",
     )
     for scratch in aliases:
         completed = subprocess.run(
@@ -233,6 +252,41 @@ def test_wrapper_refuses_reserved_scratch_aliases(tmp_path):
         )
         assert completed.returncode != 0, scratch
         assert "scratch_refused" in completed.stderr, scratch
+    target = tmp_path / "store" / ".agent-bridge"
+    target.mkdir(parents=True)
+    link = tmp_path / "alias"
+    created = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert created.returncode == 0, created.stderr
+    for scratch in (str(link), str(link / "spool"), str(target)):
+        completed = subprocess.run(
+            [
+                _pwsh(), "-NoProfile", "-File", str(RUNNER),
+                "-ScratchRoot", scratch,
+                "-PayloadPath", str(payload),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert completed.returncode != 0, scratch
+        assert "scratch_refused" in completed.stderr, scratch
+    plain = tmp_path / "plain-stage"
+    accepted = subprocess.run(
+        [
+            _pwsh(), "-NoProfile", "-File", str(RUNNER),
+            "-ScratchRoot", str(plain),
+            "-PayloadPath", str(payload),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert "scratch_refused" not in accepted.stderr
 
 
 def test_inert_rehearsal_stays_unsigned_without_a_repo(tmp_path):

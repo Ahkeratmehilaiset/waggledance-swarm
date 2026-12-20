@@ -355,7 +355,11 @@ def classify_archive(
     * the newest listed segment still present at the start of the active file
       (sealing stopped before the active file was started again).
 
-    Every other difference is ``refuse``. Names that are neither digest-named
+    Every other difference is ``refuse``. An active file that is absent, or
+    is not a plain file, is refused whenever a manifest exists or the archive
+    holds any segment or ``.part`` file: sealed history without its active
+    file is never called consistent. Only a Bridge with no manifest and no
+    such file may lack an active file (nothing has been written yet). Names that are neither digest-named
     segments nor their ``.part`` files are reported as foreign and do not
     change the status.
     """
@@ -433,6 +437,18 @@ def classify_archive(
         else:
             foreign.append(name)
 
+    try:
+        _plain_file(active_path)
+        active_ok = True
+    except (SegmentChainError, FileNotFoundError):
+        active_ok = False
+    if not active_ok and (manifest is not None or present or faulted or removable or refuse):
+        refuse = True
+        reasons.append("active file is absent or not a plain file")
+    elif not active_ok and os.path.lexists(active_path):
+        refuse = True
+        reasons.append("active file is absent or not a plain file")
+
     for digest in wanted:
         if digest not in present and digest not in faulted:
             refuse = True
@@ -441,10 +457,7 @@ def classify_archive(
     active_reset = 0
     if entries and not refuse:
         newest = entries[-1]
-        try:
-            head, read = _hash_prefix(active_path, newest["bytes"])
-        except FileNotFoundError:
-            head, read = "", 0
+        head, read = _hash_prefix(active_path, newest["bytes"])
         if read == newest["bytes"] and head == newest["sha256"]:
             active_reset = newest["bytes"]
             reasons.append("newest listed segment is still at the start of the active file")

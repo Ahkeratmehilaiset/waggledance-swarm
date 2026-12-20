@@ -560,3 +560,53 @@ def test_read_refuses_a_change_seen_between_check_and_read(
     monkeypatch.setattr(chain.os, "fstat", lambda handle: Later(real(handle)))
     with pytest.raises(SegmentChainError, match="changed during read"):
         chain.read_verified_segment(entry, path)
+
+
+# --- the active file itself (review of pull request 2323) -------------------
+
+
+def test_missing_active_file_is_refused_when_a_manifest_exists(tmp_path: Path) -> None:
+    manifest, archive, active = _layout(tmp_path, 2, SEGMENTS[2])
+    active.unlink()
+    state = chain.classify_archive(manifest, archive, active)
+    assert state.status == chain.STATUS_REFUSE
+    assert "active file is absent or not a plain file" in state.reasons
+    assert state.active_reset_bytes == 0 and state.removable == ()
+
+
+def test_missing_active_file_is_refused_even_without_an_archive_folder(tmp_path: Path) -> None:
+    state = chain.classify_archive(_manifest(1), tmp_path / "archive", tmp_path / "events.jsonl")
+    assert state.status == chain.STATUS_REFUSE
+    assert "active file is absent or not a plain file" in state.reasons
+
+
+def test_active_that_is_a_folder_is_refused(tmp_path: Path) -> None:
+    manifest, archive, active = _layout(tmp_path, 1, b"")
+    active.unlink()
+    active.mkdir()
+    assert chain.classify_archive(manifest, archive, active).status == chain.STATUS_REFUSE
+    assert chain.classify_archive(None, tmp_path / "none", active).status == chain.STATUS_REFUSE
+
+
+def test_missing_active_without_manifest(tmp_path: Path) -> None:
+    active = tmp_path / "events.jsonl"
+    archive = tmp_path / "archive"
+    # Nothing written yet: no manifest, no archive, no active file.
+    assert chain.classify_archive(None, archive, active).status == chain.STATUS_CONSISTENT
+    archive.mkdir()
+    (archive / "events-before-20260712.jsonl").write_bytes(b"old\n")
+    assert chain.classify_archive(None, archive, active).status == chain.STATUS_CONSISTENT
+    # Any segment or part file without an active file is refused.
+    (archive / ("0" * 64 + ".jsonl.part")).write_bytes(b"")
+    state = chain.classify_archive(None, archive, active)
+    assert state.status == chain.STATUS_REFUSE and state.removable == ()
+
+
+def test_empty_and_interrupted_cases_are_kept(tmp_path: Path) -> None:
+    manifest, archive, active = _layout(tmp_path, 1, b"")
+    assert chain.classify_archive(manifest, archive, active).status == chain.STATUS_CONSISTENT
+    active.write_bytes(SEGMENTS[0] + SEGMENTS[1])
+    state = chain.classify_archive(manifest, archive, active)
+    assert state.status == chain.STATUS_RECOVERABLE
+    assert state.active_reset_bytes == len(SEGMENTS[0])
+    assert active.read_bytes()[state.active_reset_bytes:] == SEGMENTS[1]

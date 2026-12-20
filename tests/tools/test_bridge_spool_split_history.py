@@ -255,3 +255,22 @@ def test_retry_cannot_claim_delivery_without_canonical_key(replay):
     (shared / "events.jsonl").write_bytes(TAIL)
     result = run(NEW, retry=True)
     assert result.returncode != 0 and "unsafe replay" in result.stderr, result
+
+
+def test_targeted_native_setup_precedes_publication(replay, tmp_path):
+    """Check a fresh process at the boundary, before either publication wait."""
+    script = tmp_path / "bin" / "Restore-BridgeSpool.ps1"
+    text = script.read_text(encoding="utf-8-sig")
+    wait = "try { $publicationAcquired = $publicationMutex.WaitOne(10000) }"
+    assert text.count(wait) == 2
+    guard = """
+    if (-not ('WaggleDance.BridgeTargetedReplayNative' -as [type]) -or
+        -not ('WaggleDance.BridgeAppendV1Native' -as [type])) {
+        throw 'cold native setup still inside publication fence'
+    }
+    """
+    script.write_text(text.replace(wait, guard + wait, 1), encoding="utf-8-sig")
+    shared, env, run = replay
+    _seal(shared, env)
+    run(NEW, commit=True)
+    assert (shared / "events.jsonl").read_bytes() == TAIL + NEW

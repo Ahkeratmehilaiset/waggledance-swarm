@@ -259,66 +259,6 @@ function Close-BridgeQueuePublicationFence {
     $Mutex.Dispose()
 }
 
-$publicationMutex = $null
-$publicationAcquired = $false
-$publicationDirtyAbandoned = $false
-if ($targetedReplay -and -not $DryRun) {
-    try {
-        $publicationMutex = New-BridgeV1Mutex `
-            -Name 'Global\WaggleDanceBridgeAcceptedQueuePublicationV1' `
-            -Purpose QueuePublication
-        if ($null -eq $publicationMutex) {
-            throw 'accepted queue publication mutex construction returned null'
-        }
-        try { $publicationAcquired = $publicationMutex.WaitOne(10000) }
-        catch [System.Threading.AbandonedMutexException] {
-            $publicationAcquired = $true
-            $publicationDirtyAbandoned = $true
-        }
-    } catch {
-        if ($null -ne $publicationMutex) { $publicationMutex.Dispose() }
-        throw "could not acquire accepted queue publication fence: $($_.Exception.Message)"
-    }
-    if (-not $publicationAcquired -or $publicationDirtyAbandoned) {
-        Close-BridgeQueuePublicationFence `
-            -Mutex $publicationMutex -Acquired $publicationAcquired
-        $publicationMutex = $null
-        if ($publicationDirtyAbandoned) {
-            throw 'accepted-target replay deferred: queue publication ownership was abandoned'
-        }
-        throw 'accepted-target replay deferred: queue publication fence is busy'
-    }
-}
-
-$replayMutex = $null
-$replayAcquired = $false
-try {
-    $replayMutex = New-BridgeV1Mutex `
-        -Name 'Global\WaggleDanceBridgeSpoolReplayV1' -Purpose SpoolReplay
-    if ($null -eq $replayMutex) {
-        throw 'bridge spool replay mutex construction returned null'
-    }
-    try { $replayAcquired = $replayMutex.WaitOne(0) }
-    catch [System.Threading.AbandonedMutexException] { $replayAcquired = $true }
-} catch {
-    if ($null -ne $replayMutex) { $replayMutex.Dispose() }
-    Close-BridgeQueuePublicationFence `
-        -Mutex $publicationMutex -Acquired $publicationAcquired
-    $publicationMutex = $null
-    throw "could not acquire bridge spool replay mutex: $($_.Exception.Message)"
-}
-if (-not $replayAcquired) {
-    if ($null -ne $replayMutex) { $replayMutex.Dispose() }
-    Close-BridgeQueuePublicationFence `
-        -Mutex $publicationMutex -Acquired $publicationAcquired
-    $publicationMutex = $null
-    if ($targetedReplay) {
-        throw 'accepted-target replay deferred: spool replay mutex is busy'
-    }
-    Write-Output 'spool replay already running; exiting without changes'
-    return
-}
-
 function Invoke-BridgeTransactionalAppend {
     param(
         [Parameter(Mandatory)] [string] $Path,
@@ -2155,6 +2095,73 @@ function Clear-BridgeHiddenAttribute {
             ($attributes -band (-bnot [System.IO.FileAttributes]::Hidden))
         )
     }
+}
+
+# Compile the Windows handle helpers before blocking accepted writers.
+# Keep all file opens and replay decisions under the original lock order.
+if ($targetedReplay -and -not $DryRun) {
+    Initialize-BridgeTargetedReplayNative
+    Initialize-BridgeAppendV1Native
+}
+
+$publicationMutex = $null
+$publicationAcquired = $false
+$publicationDirtyAbandoned = $false
+if ($targetedReplay -and -not $DryRun) {
+    try {
+        $publicationMutex = New-BridgeV1Mutex `
+            -Name 'Global\WaggleDanceBridgeAcceptedQueuePublicationV1' `
+            -Purpose QueuePublication
+        if ($null -eq $publicationMutex) {
+            throw 'accepted queue publication mutex construction returned null'
+        }
+        try { $publicationAcquired = $publicationMutex.WaitOne(10000) }
+        catch [System.Threading.AbandonedMutexException] {
+            $publicationAcquired = $true
+            $publicationDirtyAbandoned = $true
+        }
+    } catch {
+        if ($null -ne $publicationMutex) { $publicationMutex.Dispose() }
+        throw "could not acquire accepted queue publication fence: $($_.Exception.Message)"
+    }
+    if (-not $publicationAcquired -or $publicationDirtyAbandoned) {
+        Close-BridgeQueuePublicationFence `
+            -Mutex $publicationMutex -Acquired $publicationAcquired
+        $publicationMutex = $null
+        if ($publicationDirtyAbandoned) {
+            throw 'accepted-target replay deferred: queue publication ownership was abandoned'
+        }
+        throw 'accepted-target replay deferred: queue publication fence is busy'
+    }
+}
+
+$replayMutex = $null
+$replayAcquired = $false
+try {
+    $replayMutex = New-BridgeV1Mutex `
+        -Name 'Global\WaggleDanceBridgeSpoolReplayV1' -Purpose SpoolReplay
+    if ($null -eq $replayMutex) {
+        throw 'bridge spool replay mutex construction returned null'
+    }
+    try { $replayAcquired = $replayMutex.WaitOne(0) }
+    catch [System.Threading.AbandonedMutexException] { $replayAcquired = $true }
+} catch {
+    if ($null -ne $replayMutex) { $replayMutex.Dispose() }
+    Close-BridgeQueuePublicationFence `
+        -Mutex $publicationMutex -Acquired $publicationAcquired
+    $publicationMutex = $null
+    throw "could not acquire bridge spool replay mutex: $($_.Exception.Message)"
+}
+if (-not $replayAcquired) {
+    if ($null -ne $replayMutex) { $replayMutex.Dispose() }
+    Close-BridgeQueuePublicationFence `
+        -Mutex $publicationMutex -Acquired $publicationAcquired
+    $publicationMutex = $null
+    if ($targetedReplay) {
+        throw 'accepted-target replay deferred: spool replay mutex is busy'
+    }
+    Write-Output 'spool replay already running; exiting without changes'
+    return
 }
 
 $appendMutex = $null

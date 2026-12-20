@@ -274,3 +274,35 @@ def test_targeted_native_setup_precedes_publication(replay, tmp_path):
     _seal(shared, env)
     run(NEW, commit=True)
     assert (shared / "events.jsonl").read_bytes() == TAIL + NEW
+
+
+def test_split_rewrite_after_unlocked_scan(replay, tmp_path):
+    """A same-size rewrite after key collection must block WAL retirement."""
+    shared, env, run = replay
+    events = shared / "events.jsonl"
+    original = TAIL * 100
+    _seal(shared, env, retained=original)
+    script = tmp_path / "bin" / "Restore-BridgeSpool.ps1"
+    text = script.read_text(encoding="utf-8-sig")
+    hook = "    Invoke-BridgeCanonicalScanTestHook"
+    scan = "    $existingKeys = Get-BridgeCanonicalKeys -Snapshot $canonicalSnapshot -History $history"
+    assert text.count(hook + "\n" + scan) == 1
+    # Move the existing private fixture barrier past the initial prefix read.
+    guard = """
+    if ($publicationAcquired -or $appendAcquired -or -not $replayAcquired) {
+        throw 'wrong ownership during split history scan'
+    }
+    """
+    script.write_text(text.replace(hook + "\n" + scan, guard + scan + "\n" + hook),
+                      encoding="utf-8-sig")
+
+    def rewrite():
+        assert len(FIRST) == len(TAIL) and len(original) - len(TAIL) > 4096
+        with events.open("r+b") as stream:
+            stream.write(FIRST)
+        return events
+
+    result = run(NEW, during_scan=rewrite)
+    assert result.returncode != 0
+    assert "active history changed during scan" in result.stderr
+    assert events.read_bytes() == FIRST + original[len(TAIL):]

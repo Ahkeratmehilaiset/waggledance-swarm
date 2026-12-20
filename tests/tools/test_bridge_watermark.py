@@ -79,3 +79,52 @@ def test_out_of_order_delivery_does_not_close_a_hole():
 def test_bad_counter_refused(args):
     with pytest.raises(ValueError):
         wm.Sequence(*args)
+
+
+@pytest.mark.parametrize("failure", ["", "mixed", "unknown", "gap", "new", "stale", "fence"])
+def test_sequence_witness_under_two_fences(tmp_path, failure):
+    from contextlib import contextmanager
+
+    generation = "a" * 64
+    generation_dir = tmp_path / "spool" / "sequence-v1" / generation
+    generation_dir.mkdir(parents=True)
+    if failure == "mixed":
+        (generation_dir.parent / ("b" * 64)).mkdir()
+    held = []
+    calls = []
+
+    @contextmanager
+    def fence(name):
+        held.append(name)
+        try:
+            if name == "append" and failure == "fence":
+                raise TimeoutError
+            yield
+        finally:
+            assert held.pop() == name
+
+    def inspect(root, pin, *, inventory_complete):
+        assert held == ["publish", "append"]
+        assert (root, pin, inventory_complete) == (tmp_path, generation, True)
+        calls.append("inspect")
+        if failure == "gap":
+            return None
+        return 4 if failure == "new" and len(calls) > 1 else 3
+
+    def capture():
+        assert held == ["publish", "append"]
+        return snapshot(generation=generation, unknown=int(failure == "unknown"),
+                        heartbeat_ns=1 if failure == "stale" else 50)
+
+    def history(cut):
+        assert not held
+        yield b"a\nb\n"
+
+    result = wm.shadow_sequence_read(tmp_path, capture, history, pin=generation,
+        expected_identity="id", epoch=1, minimum_sequence=3, now_ns=lambda: 60,
+        max_age_ns=15, publication=lambda: fence("publish"), append=lambda: fence("append"),
+        inspect=inspect)
+    assert result.observed is (not failure)
+    assert not held and not result.authorized
+    if not failure:
+        assert calls == ["inspect", "inspect"]

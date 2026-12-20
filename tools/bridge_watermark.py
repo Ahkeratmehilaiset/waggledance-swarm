@@ -128,3 +128,44 @@ def shadow_read(capture: Callable[[], Snapshot],
         return Shadow(True, before.accepted, total, hashlib.sha256(encoded).hexdigest())
     except (OSError, ValueError, RuntimeError, TypeError, OverflowError, StopIteration):
         return Shadow()
+
+
+def shadow_sequence_read(root, capture, history, *, pin, expected_identity, epoch,
+                         minimum_sequence, now_ns, max_age_ns, publication=None,
+                         append=None, inspect=None) -> Shadow:
+    """Compare the writer journal with independently bound canonical cuts.
+
+    The producer of capture must check actual lease ownership, the queue
+    inventory (including legacy writers), and the logical source binding.
+    No history scan, WAL replay or repair occurs under these two locks.
+    Until all writers are upgraded this remains a shadow measurement only.
+    """
+    try:
+        if publication is None or append is None:
+            from tools import bridge_accepted_queue_preflight as queue
+            publication = queue._bridge_queue_publication_lease
+            append = queue._bridge_append_mutex_lease
+        if inspect is None:
+            from tools.bridge_writer_sequence import observed_sequence as inspect
+    except ImportError:
+        return Shadow()
+
+    def fenced():
+        with publication(), append():
+            cut = capture()
+            if (type(cut) is not Snapshot or type(pin) is not str
+                    or not re.fullmatch("[0-9a-f]{64}", pin)
+                    or cut.generation != pin or cut.unknown or cut.pending or cut.ready
+                    or cut.accepted != cut.delivered):
+                raise ValueError("unverified inventory")
+            directory = root / "spool" / "sequence-v1"
+            if {item.name for item in directory.iterdir()} != {pin}:
+                raise ValueError("mixed ingress generations")
+            frontier = inspect(root, pin, inventory_complete=True)
+            if not _number(frontier) or frontier != cut.accepted:
+                raise ValueError("journal mismatch")
+            return cut
+
+    return shadow_read(fenced, history, pin=pin, expected_identity=expected_identity,
+                       epoch=epoch, minimum_sequence=minimum_sequence,
+                       now_ns=now_ns, max_age_ns=max_age_ns)

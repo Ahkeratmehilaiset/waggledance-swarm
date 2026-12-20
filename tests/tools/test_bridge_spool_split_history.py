@@ -5,8 +5,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 
@@ -276,12 +278,7 @@ def test_targeted_native_setup_precedes_publication(replay, tmp_path):
     assert (shared / "events.jsonl").read_bytes() == TAIL + NEW
 
 
-def test_split_rewrite_after_unlocked_scan(replay, tmp_path):
-    """A same-size rewrite after key collection must block WAL retirement."""
-    shared, env, run = replay
-    events = shared / "events.jsonl"
-    original = TAIL * 100
-    _seal(shared, env, retained=original)
+def _pause_after_split_scan(tmp_path):
     script = tmp_path / "bin" / "Restore-BridgeSpool.ps1"
     text = script.read_text(encoding="utf-8-sig")
     hook = "    Invoke-BridgeCanonicalScanTestHook"
@@ -295,6 +292,16 @@ def test_split_rewrite_after_unlocked_scan(replay, tmp_path):
     """
     script.write_text(text.replace(hook + "\n" + scan, guard + scan + "\n" + hook),
                       encoding="utf-8-sig")
+    return text
+
+
+def test_split_rewrite_after_unlocked_scan(replay, tmp_path):
+    """A same-size rewrite after key collection must block WAL retirement."""
+    shared, env, run = replay
+    events = shared / "events.jsonl"
+    original = TAIL * 100
+    _seal(shared, env, retained=original)
+    _pause_after_split_scan(tmp_path)
 
     def rewrite():
         assert len(FIRST) == len(TAIL) and len(original) - len(TAIL) > 4096
@@ -357,3 +364,71 @@ try {
          str(BIN / "Restore-BridgeSpool.ps1")],
         check=True, timeout=45,
     )
+
+
+@pytest.mark.parametrize("outcome", ["abandoned", "busy"])
+def test_split_publication_reacquire_failure(replay, tmp_path, outcome):
+    """Refuse a dirty or busy publication fence without retiring the WAL."""
+    import ctypes
+    from ctypes import wintypes
+
+    shared, env, run = replay
+    _seal(shared, env)
+    text = _pause_after_split_scan(tmp_path)
+    match = re.search(r"'(Local\\Replay-[a-f0-9]{32}AcceptedQueuePublicationV1)'", text)
+    assert match and "Global\\WaggleDanceBridge" not in text
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k.OpenMutexW.restype = wintypes.HANDLE
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.ReleaseMutex.argtypes = k.CloseHandle.argtypes = [wintypes.HANDLE]
+    ready, finish = threading.Event(), threading.Event()
+    errors = []
+
+    def own_publication():
+        # SYNCHRONIZE and MUTEX_MODIFY_STATE on the private fixture only.
+        handle = k.OpenMutexW(0x100001, False, match.group(1))
+        if not handle:
+            errors.append(ctypes.WinError(ctypes.get_last_error()))
+            ready.set()
+            return
+        try:
+            rc = k.WaitForSingleObject(handle, 1000)
+            if rc != 0:
+                errors.append(rc)
+            ready.set()
+            if rc == 0 and outcome == "busy":
+                if not finish.wait(60):
+                    errors.append("release timeout")
+                if not k.ReleaseMutex(handle):
+                    errors.append("release failed")
+            # Exiting as owner abandons the mutex. Replay still has its own handle.
+        finally:
+            k.CloseHandle(handle)
+
+    thread = threading.Thread(target=own_publication)
+
+    def occupy():
+        thread.start()
+        assert ready.wait(8) and not errors, errors
+        if outcome == "abandoned":
+            thread.join(8)
+            assert not thread.is_alive()
+        assert (shared / "events.jsonl").read_bytes() == TAIL
+        return shared / "events.jsonl"
+
+    try:
+        result = run(NEW, during_scan=occupy)
+    finally:
+        finish.set()
+        if thread.ident is not None:
+            thread.join(8)
+    assert not thread.is_alive() and not errors, errors
+    assert result.returncode != 0
+    assert f"publication {outcome} after scan" in result.stderr, result.stderr
+    assert (shared / "events.jsonl").read_bytes() == TAIL
+    # Retry the same untouched WAL only after the refusal.
+    env.pop("AGENT_BRIDGE_TEST_CANONICAL_SCAN_READY", None)
+    run(NEW, commit=True, retry=True)
+    assert (shared / "events.jsonl").read_bytes() == TAIL + NEW

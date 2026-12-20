@@ -1310,19 +1310,25 @@ def mirror_liveness_event(
                         lane_path=lane_path,
                         event_sha256=record["event_sha256"],
                     )
-                if (
-                    existing["sequence"] is not None
-                    and record["sequence"] is not None
-                    and record["sequence"] < existing["sequence"]
-                ):
-                    return MirrorOutcome(
-                        mirrored=False,
-                        status="refused",
-                        reason="sequence_regression",
-                        lane=lane,
-                        lane_path=lane_path,
-                        event_sha256=record["event_sha256"],
-                    )
+                if existing["sequence"] is not None:
+                    if record["sequence"] is None:
+                        return MirrorOutcome(
+                            mirrored=False,
+                            status="refused",
+                            reason="sequence_downgrade",
+                            lane=lane,
+                            lane_path=lane_path,
+                            event_sha256=record["event_sha256"],
+                        )
+                    if record["sequence"] < existing["sequence"]:
+                        return MirrorOutcome(
+                            mirrored=False,
+                            status="refused",
+                            reason="sequence_regression",
+                            lane=lane,
+                            lane_path=lane_path,
+                            event_sha256=record["event_sha256"],
+                        )
 
         payload_bytes = (_canonical_json(record) + "\n").encode("utf-8")
         tmp_path = lanes_dir / f".{lane}.json.tmp.{os.getpid()}.{uuid.uuid4().hex}"
@@ -1660,6 +1666,14 @@ def audit_jsonl_to_shadow(
         shadow_dir,
         forbidden_paths=(source_path, source_path.parent),
     )
+    if resolved_shadow.exists():
+        try:
+            with os.scandir(resolved_shadow) as entries:
+                has_entries = next(entries, None) is not None
+        except OSError as exc:
+            raise ShadowNamespaceError("shadow_dir_unreadable") from exc
+        if has_entries:
+            raise ShadowNamespaceError("shadow_dir_not_empty")
     eval_now = _coerce_now_utc(now_utc)
 
     sha_before, bytes_before = _hash_readonly_file(source_path)
@@ -1671,6 +1685,8 @@ def audit_jsonl_to_shadow(
     refused_count = 0
     refused_bytes = 0
     refused_by_reason: dict[str, int] = {}
+    scan_digest = hashlib.sha256()
+    scan_bytes = 0
 
     flags = os.O_RDONLY | (os.O_BINARY if hasattr(os, "O_BINARY") else 0)
     fd = os.open(source_path, flags)
@@ -1680,6 +1696,10 @@ def audit_jsonl_to_shadow(
             if total_lines > MAX_AUDIT_LINES:
                 raise HeartbeatShadowError("source_jsonl_too_many_lines")
             line_len = len(raw_line)
+            scan_bytes += line_len
+            if scan_bytes > MAX_AUDIT_BYTES:
+                raise HeartbeatShadowError("source_jsonl_oversized")
+            scan_digest.update(raw_line)
             parsed = parse_event_json_line(raw_line)
             if isinstance(parsed, CandidateClassification):
                 refused_count += 1
@@ -1714,8 +1734,14 @@ def audit_jsonl_to_shadow(
                     refused_by_reason.get(outcome.reason, 0) + 1
                 )
 
+    sha_scan = scan_digest.hexdigest()
     sha_after, bytes_after = _hash_readonly_file(source_path)
-    if sha_before != sha_after or bytes_before != bytes_after:
+    if (
+        sha_before != sha_after
+        or bytes_before != bytes_after
+        or sha_scan != sha_before
+        or scan_bytes != bytes_before
+    ):
         raise HeartbeatShadowError("source_jsonl_mutated_during_audit")
 
     report = build_shadow_liveness_report(

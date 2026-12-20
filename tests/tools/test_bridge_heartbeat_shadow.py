@@ -856,3 +856,185 @@ def test_cli_subcommands_end_to_end(tmp_path: Path) -> None:
     assert rep_proc.returncode == 0, rep_proc.stderr
     rep = json.loads(rep_proc.stdout)
     assert rep["counts"]["fresh_usable_lanes"] == 1
+
+
+def test_audit_jsonl_refuses_populated_shadow_dir_and_is_repeatable_on_fresh_dirs(
+    tmp_path: Path,
+) -> None:
+    """Rerunning audit_jsonl_to_shadow into a populated dir fails closed; fresh dirs match identically."""
+    source_jsonl = tmp_path / "input" / "copy.jsonl"
+    source_jsonl.parent.mkdir()
+    rows = [
+        _liveness_event(ts_utc=f"2026-12-20T15:39:{40 + i}.0000000Z")
+        for i in range(3)
+    ]
+    source_jsonl.write_bytes(b"".join(json.dumps(row).encode("utf-8") + b"\n" for row in rows))
+
+    first_dir = tmp_path / "shadow-one"
+    first = shadow.audit_jsonl_to_shadow(
+        source_jsonl=source_jsonl,
+        shadow_dir=first_dir,
+        expected_generation=GEN_A,
+        opt_in=True,
+        now_utc=NOW_STR,
+    )
+    assert first["stats"]["admitted_count"] == 3
+    assert first["stats"]["projected_canonical_byte_savings_pct"] == 100.0
+    assert first["stats"]["projected_global_lock_acquisitions_saved"] == 3
+
+    # Re-running into the already-populated output dir must fail closed (no 100% -> 33.333% drift).
+    with pytest.raises(shadow.ShadowNamespaceError) as exc_info:
+        shadow.audit_jsonl_to_shadow(
+            source_jsonl=source_jsonl,
+            shadow_dir=first_dir,
+            expected_generation=GEN_A,
+            opt_in=True,
+            now_utc=NOW_STR,
+        )
+    assert exc_info.value.reason == "shadow_dir_not_empty"
+
+    # Pre-existing unrelated file in an existing shadow_dir also fails closed.
+    dirty_dir = tmp_path / "shadow-dirty"
+    dirty_dir.mkdir()
+    (dirty_dir / "leftover.txt").write_text("stale\n", encoding="utf-8")
+    with pytest.raises(shadow.ShadowNamespaceError) as dirty_exc:
+        shadow.audit_jsonl_to_shadow(
+            source_jsonl=source_jsonl,
+            shadow_dir=dirty_dir,
+            expected_generation=GEN_A,
+            opt_in=True,
+            now_utc=NOW_STR,
+        )
+    assert dirty_exc.value.reason == "shadow_dir_not_empty"
+
+    # An existing but empty shadow_dir is accepted and produces identical deterministic stats.
+    second_dir = tmp_path / "shadow-two"
+    second_dir.mkdir()
+    second = shadow.audit_jsonl_to_shadow(
+        source_jsonl=source_jsonl,
+        shadow_dir=second_dir,
+        expected_generation=GEN_A,
+        opt_in=True,
+        now_utc=NOW_STR,
+    )
+    assert second["stats"] == first["stats"]
+
+
+def test_sequence_omitted_after_sequenced_event_refuses_downgrade_and_preserves_high_water(
+    tmp_path: Path,
+) -> None:
+    """In the same generation, seq 10 -> omitted -> 9 refuses both and keeps baseline 10 intact."""
+    shadow_dir = tmp_path / "shadow-seq"
+    kw = dict(
+        shadow_dir=shadow_dir,
+        opt_in=True,
+        expected_generation=GEN_A,
+        writer_generation=GEN_A,
+        now_utc=NOW_STR,
+    )
+
+    def _seq_event(sec_offset: int, seq: int | None) -> dict:
+        payload = {} if seq is None else {"schema": shadow.PAYLOAD_SCHEMA, "sequence": seq}
+        return _liveness_event(
+            ts_utc=f"2026-12-20T15:39:{40 + sec_offset}.0000000Z",
+            payload=payload,
+        )
+
+    first = shadow.mirror_liveness_event(_seq_event(0, 10), **kw)
+    assert first.mirrored is True
+
+    omitted = shadow.mirror_liveness_event(_seq_event(1, None), **kw)
+    assert omitted.mirrored is False
+    assert omitted.status == "refused"
+    assert omitted.reason == "sequence_downgrade"
+
+    lower = shadow.mirror_liveness_event(_seq_event(2, 9), **kw)
+    assert lower.mirrored is False
+    assert lower.status == "refused"
+    assert lower.reason == "sequence_regression"
+
+    # Baseline 10 is still preserved; higher sequence 11 advances cleanly.
+    higher = shadow.mirror_liveness_event(_seq_event(3, 11), **kw)
+    assert higher.mirrored is True
+
+    # A new generation cleanly resets the sequence baseline.
+    new_gen = shadow.mirror_liveness_event(
+        _seq_event(4, None),
+        shadow_dir=shadow_dir,
+        opt_in=True,
+        expected_generation=GEN_B,
+        writer_generation=GEN_B,
+        now_utc=NOW_STR,
+    )
+    assert new_gen.mirrored is True
+
+
+def test_cli_audit_jsonl_refuses_populated_shadow_dir_with_exit_3(tmp_path: Path) -> None:
+    script = Path(shadow.__file__).resolve()
+    source_jsonl = tmp_path / "input" / "copy.jsonl"
+    source_jsonl.parent.mkdir()
+    source_jsonl.write_bytes((json.dumps(_liveness_event()) + "\n").encode("utf-8"))
+    shadow_dir = tmp_path / "shadow-cli-audit"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("AGENT_BRIDGE_", "WD_"))
+    }
+    cmd = [
+        sys.executable,
+        str(script),
+        "audit-jsonl",
+        "--opt-in-shadow",
+        "--source-jsonl",
+        str(source_jsonl),
+        "--shadow-dir",
+        str(shadow_dir),
+        "--generation",
+        GEN_A,
+        "--now-utc",
+        NOW_STR,
+    ]
+    first = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+    assert first.returncode == 0, first.stderr
+    second = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+    assert second.returncode == 3
+    assert json.loads(second.stderr)["error"] == "shadow_dir_not_empty"
+
+
+def test_audit_jsonl_refuses_in_scan_aba_raw_byte_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ABA swap (A -> B -> A) where before/after hashes match still fails closed via in-scan SHA-256."""
+    source_jsonl = tmp_path / "input" / "aba.jsonl"
+    source_jsonl.parent.mkdir()
+    bytes_a = (json.dumps(_liveness_event(message="alpha")) + "\n").encode("utf-8")
+    bytes_b = (json.dumps(_liveness_event(message="bravo")) + "\n").encode("utf-8")
+    assert len(bytes_a) == len(bytes_b) and bytes_a != bytes_b
+    source_jsonl.write_bytes(bytes_a)
+
+    orig_hash = shadow._hash_readonly_file
+    hash_calls = 0
+
+    def aba_hash(path: Path) -> tuple[str, int]:
+        nonlocal hash_calls
+        hash_calls += 1
+        if hash_calls == 1:
+            result = orig_hash(path)
+            # Swap file contents to B right after the before-hash, before the scan opens it.
+            path.write_bytes(bytes_b)
+            return result
+        # Restore file contents to A right before the after-hash so before == after (ABA).
+        path.write_bytes(bytes_a)
+        return orig_hash(path)
+
+    monkeypatch.setattr(shadow, "_hash_readonly_file", aba_hash)
+    with pytest.raises(shadow.HeartbeatShadowError) as exc_info:
+        shadow.audit_jsonl_to_shadow(
+            source_jsonl=source_jsonl,
+            shadow_dir=tmp_path / "shadow-aba",
+            expected_generation=GEN_A,
+            opt_in=True,
+            now_utc=NOW_STR,
+        )
+    assert exc_info.value.reason == "source_jsonl_mutated_during_audit"
+    assert hash_calls == 2

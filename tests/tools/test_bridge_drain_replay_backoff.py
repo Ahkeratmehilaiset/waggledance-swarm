@@ -430,6 +430,7 @@ def test_MUT_BACKOFF_SKIP_COUNTS_AS_HEALTHY_is_caught(tmp_path: Path, engine: st
         _assert_backoff_cycle(engine, tmp_path, bin_dir)
 
 
+@NATIVE_DRAIN
 @pytest.mark.parametrize("engine", SHELLS)
 def test_split_scan_allows_writer_while_serializing_replay(tmp_path, engine):
     import ctypes

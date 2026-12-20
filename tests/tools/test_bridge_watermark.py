@@ -104,7 +104,9 @@ def test_sequence_witness_under_two_fences(tmp_path, failure):
             assert held.pop() == name
 
     def inspect(root, pin, *, inventory_complete):
-        assert held == ["publish", "append"]
+        # This walks the sequence journal and hashes replayed WALs.
+        # Ingress and canonical publication must remain possible.
+        assert not held
         assert (root, pin, inventory_complete) == (tmp_path, generation, True)
         calls.append("inspect")
         if failure == "gap":
@@ -128,3 +130,33 @@ def test_sequence_witness_under_two_fences(tmp_path, failure):
     assert not held and not result.authorized
     if not failure:
         assert calls == ["inspect", "inspect"]
+
+
+@pytest.mark.parametrize("drift", ["last", "middle", "none"])
+def test_sequence_witness_closes_after_last_inventory_scan(tmp_path, drift):
+    from contextlib import nullcontext
+    generation = "c" * 64
+    (tmp_path / "spool" / "sequence-v1" / generation).mkdir(parents=True)
+    operations = []
+
+    def capture():
+        operations.append("cut")
+        n = len(operations)
+        changed = (drift == "last" and n == 7) or (drift == "middle" and n == 3)
+        return snapshot(generation=generation, ready=int(changed))
+
+    def inspect(*args, **kwargs):
+        operations.append("journal")
+        return 3
+
+    def history(cut):
+        operations.append("history")
+        yield b"a\nb\n"
+
+    result = wm.shadow_sequence_read(tmp_path, capture, history, pin=generation,
+        expected_identity="id", epoch=1, minimum_sequence=3, now_ns=lambda: 60,
+        max_age_ns=15, publication=nullcontext, append=nullcontext, inspect=inspect)
+    assert result.observed is (drift == "none")
+    assert not result.authorized
+    if drift == "none":
+        assert operations == ["cut", "journal", "cut", "history", "cut", "journal", "cut"]

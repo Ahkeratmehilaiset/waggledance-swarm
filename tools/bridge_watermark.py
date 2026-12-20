@@ -150,7 +150,7 @@ def shadow_sequence_read(root, capture, history, *, pin, expected_identity, epoc
     except ImportError:
         return Shadow()
 
-    def fenced():
+    def short_cut():
         with publication(), append():
             cut = capture()
             if (type(cut) is not Snapshot or type(pin) is not str
@@ -158,13 +158,25 @@ def shadow_sequence_read(root, capture, history, *, pin, expected_identity, epoc
                     or cut.generation != pin or cut.unknown or cut.pending or cut.ready
                     or cut.accepted != cut.delivered):
                 raise ValueError("unverified inventory")
-            directory = root / "spool" / "sequence-v1"
-            if {item.name for item in directory.iterdir()} != {pin}:
-                raise ValueError("mixed ingress generations")
-            frontier = inspect(root, pin, inventory_complete=True)
-            if not _number(frontier) or frontier != cut.accepted:
-                raise ValueError("journal mismatch")
             return cut
+
+    def fenced():
+        # Inspect the potentially large archive outside BOTH writer locks.
+        # Contiguous, generation-scoped counters cannot advance and revert.
+        # Bind the scan at both ends even for the final post-history cut.
+        first = short_cut()
+        directory = root / "spool" / "sequence-v1"
+        if {item.name for item in directory.iterdir()} != {pin}:
+            raise ValueError("mixed ingress generations")
+        frontier = inspect(root, pin, inventory_complete=True)
+        if not _number(frontier) or frontier != first.accepted:
+            raise ValueError("journal mismatch")
+        last = short_cut()
+        if (first != last or not all(_number(v) for v in (
+                first.accepted, first.delivered, first.ready, first.pending, first.unknown,
+                first.epoch, first.eof, first.heartbeat_ns))):
+            raise ValueError("unstable journal cut")
+        return last
 
     return shadow_read(fenced, history, pin=pin, expected_identity=expected_identity,
                        epoch=epoch, minimum_sequence=minimum_sequence,

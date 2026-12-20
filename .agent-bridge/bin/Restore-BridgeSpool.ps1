@@ -390,15 +390,16 @@ function Get-BridgeSha256Hex {
 }
 
 function Test-BridgeBytesEqual {
-    param(
-        [Parameter(Mandatory)] [byte[]] $Left,
-        [Parameter(Mandatory)] [byte[]] $Right
-    )
-    if ($Left.Length -ne $Right.Length) { return $false }
-    for ($index = 0; $index -lt $Left.Length; $index++) {
-        if ($Left[$index] -ne $Right[$index]) { return $false }
+    # Windows PowerShell checks every element of mandatory array parameters.
+    # Preserve the nonempty contract before taking the exact comparison path.
+    [CmdletBinding()]
+    param([byte[]] $Left, [byte[]] $Right)
+    if ($null -eq $Left -or $null -eq $Right -or !$Left.Length -or !$Right.Length) {
+        throw 'cannot compare null or empty replay bytes'
     }
-    return $true
+    if ($Left.Length -ne $Right.Length) { return $false }
+    # Compare every matching byte without a PowerShell loop under publication.
+    return [System.Linq.Enumerable]::SequenceEqual($Left, $Right)
 }
 
 function Test-BridgeBytesStartWith {

@@ -316,6 +316,58 @@ def test_split_rewrite_after_unlocked_scan(replay, tmp_path):
 
 
 @pytest.mark.parametrize("shell_name", ["powershell", "pwsh"])
+def test_wal_byte_equality(shell_name, tmp_path):
+    shell = shutil.which(shell_name)
+    if not shell:
+        pytest.skip(f"{shell_name} unavailable")
+    probe = tmp_path / "compare.ps1"
+    probe.write_text(
+        r"""
+param([string] $Source)
+$ErrorActionPreference = 'Stop'
+$tokens = $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tokens, [ref]$errors)
+if ($errors) { throw $errors[0] }
+$definition = $ast.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $_.Name -eq 'Test-BridgeBytesEqual'
+}
+. ([scriptblock]::Create($definition.Extent.Text))
+foreach ($invalid in @($null, [byte[]]::new(0))) {
+    foreach ($side in @('Left', 'Right')) {
+        $pair = @{Left = [byte[]]@(1); Right = [byte[]]@(1)}
+        $pair[$side] = $invalid
+        $refused = $false
+        try { Test-BridgeBytesEqual @pair } catch { $refused = $true }
+        if (-not $refused) { throw "invalid $side accepted" }
+    }
+}
+foreach ($length in @(1, 71, 65537)) {
+    $left = [byte[]]::new($length)
+    [Random]::new(2324).NextBytes($left)
+    $right = $left.Clone()
+    if ((Test-BridgeBytesEqual $left $right) -isnot [bool]) { throw 'not boolean' }
+    if (-not (Test-BridgeBytesEqual $left $right)) { throw 'equal bytes rejected' }
+    foreach ($index in @(0, ($length -shr 1), ($length - 1))) {
+        $right[$index] = $left[$index] -bxor 1
+        if (Test-BridgeBytesEqual $left $right) { throw "missed mismatch at $index" }
+        $right[$index] = $left[$index]
+    }
+    $longer = [byte[]]::new($length + 1)
+    $left.CopyTo($longer, 0)
+    if (Test-BridgeBytesEqual $left $longer) { throw 'prefix accepted' }
+}
+""",
+        encoding="utf-8-sig",
+    )
+    subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-File", str(probe),
+         str(BIN / "Restore-BridgeSpool.ps1")],
+        check=True, timeout=45,
+    )
+
+
+@pytest.mark.parametrize("shell_name", ["powershell", "pwsh"])
 def test_split_prefix_hash_bounds(shell_name, tmp_path):
     shell = shutil.which(shell_name)
     if not shell:

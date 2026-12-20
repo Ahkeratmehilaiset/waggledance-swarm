@@ -20,6 +20,7 @@ from tools.wd_agy_capacity import (
     collect_gemini_usage,
     normalize_usage,
     parse_agy_stream_init,
+    parse_agy_transcript_model,
     parse_agy_usage_bytes,
     read_usage_json,
 )
@@ -888,3 +889,130 @@ def test_contained_gemini_releases_every_handle_after_success_and_timeout(
         pids = [int(p.read_text()) for p in folder.glob("gc-*.pid")]
         assert len(pids) == 3
         assert not any(_win32_is_pid_alive(pid) for pid in pids)
+
+
+def test_parse_agy_transcript_model_reads_latest_completed_turn_and_leaves_effort_null() -> None:
+    start = datetime(2026, 12, 19, 19, 10, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 20, 4, 30, 0, tzinfo=timezone.utc)
+    raw = "\n".join([
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                    "created_at": "2026-12-19T18:00:00Z", "model": "stale-pre-start-model"}),
+        json.dumps({"type": "USER_INPUT", "source": "USER", "status": "DONE",
+                    "created_at": "2026-12-19T19:10:12Z", "content": "hi"}),
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                    "created_at": "2026-12-19T19:10:20Z", "model": "gemini-4-neon-medium"}),
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "RUNNING",
+                    "created_at": "2026-12-20T04:20:00Z", "model": "ignored-incomplete"}),
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                    "created_at": "2026-12-20T04:25:21Z", "model": "claude-opus-5-5"}),
+    ]) + "\n"
+    profile = parse_agy_transcript_model(raw, started_at=start, now=now)
+    assert set(profile.keys()) == PROFILE_SCHEMA_KEYS
+    assert profile["model"] == "claude-opus-5-5"
+    assert profile["effort"] is None
+    assert profile["source"] == "agy:transcript_planner_response"
+    assert profile["observed_at"] == "2026-12-20T04:25:21Z"
+    assert profile["freshness"] == "fresh"
+    assert profile["reason"] == "effort_not_separately_reported"
+
+
+def test_parse_agy_transcript_model_fails_closed_on_prestart_future_and_conflict() -> None:
+    start = datetime(2026, 12, 19, 19, 10, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 20, 4, 30, 0, tzinfo=timezone.utc)
+
+    # Pre-start rows only -> missing
+    pre_only = json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                           "created_at": "2026-12-19T19:09:59Z", "model": "gemini-4-neon-medium"}) + "\n"
+    res = parse_agy_transcript_model(pre_only, started_at=start, now=now)
+    assert res["model"] is None and res["freshness"] == "unknown" and res["reason"] == "transcript_model_missing"
+
+    # Future timestamp -> fails closed
+    future = json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                         "created_at": "2026-12-20T04:30:01Z", "model": "gemini-4-neon-medium"}) + "\n"
+    res = parse_agy_transcript_model(future, started_at=start, now=now)
+    assert res["model"] is None and res["freshness"] == "unknown" and res["reason"] == "future_transcript_timestamp"
+
+    # Conflicting models at same latest timestamp -> fails closed
+    conflict = "\n".join([
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                    "created_at": "2026-12-20T04:25:21Z", "model": "gemini-4-neon-medium"}),
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                    "created_at": "2026-12-20T04:25:21Z", "model": "claude-opus-5-5"}),
+    ]) + "\n"
+    res = parse_agy_transcript_model(conflict, started_at=start, now=now)
+    assert res["model"] is None and res["freshness"] == "unknown" and res["reason"] == "conflicting_transcript_models"
+
+    # Duplicate JSON keys -> rejected via _loads_strict
+    dup = '{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-12-20T04:25:21Z","model":"a","model":"b"}\n'
+    res = parse_agy_transcript_model(dup, started_at=start, now=now)
+    assert res["model"] is None and res["freshness"] == "unknown" and res["reason"] == "transcript_json_invalid"
+
+
+def test_parse_agy_transcript_model_fails_closed_on_malformed_tail_and_preserves_bounded_tail(tmp_path: Path) -> None:
+    from tools.wd_agy_capacity import _read_plain_bounded_file
+
+    start = datetime(2026, 12, 19, 19, 10, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 20, 4, 30, 0, tzinfo=timezone.utc)
+    valid_row = json.dumps({
+        "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+        "created_at": "2026-12-19T19:10:20Z", "model": "gemini-4-neon-medium",
+    })
+
+    # Malformed tail after a valid row must fail closed (never return stale earlier model).
+    for bad_tail in (
+        "{broken_tail",
+        '{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-12-20T04:25:21Z","model":"a","model":"b"}',
+        '["non-object-row"]',
+    ):
+        res = parse_agy_transcript_model(f"{valid_row}\n{bad_tail}\n", started_at=start, now=now)
+        assert res["model"] is None and res["freshness"] == "unknown" and res["reason"] == "transcript_json_invalid"
+
+    # Bounded tail read still drops a partial leading line cleanly and accepts valid newer tail.
+    tr_file = tmp_path / "transcript.jsonl"
+    padding = json.dumps({"type": "USER_INPUT", "source": "USER", "status": "DONE",
+                          "created_at": "2026-12-19T19:10:05Z", "content": "x" * 200}) + "\n"
+    tr_file.write_text(padding * 4 + valid_row + "\n", encoding="utf-8")
+    bounded = _read_plain_bounded_file(tr_file, max_bytes=350)
+    assert bounded is not None
+    ok = parse_agy_transcript_model(bounded, started_at=start, now=now)
+    assert ok["freshness"] == "fresh" and ok["model"] == "gemini-4-neon-medium"
+
+    # Malformed newer line inside bounded tail still fails closed.
+    tr_file.write_text(padding * 4 + valid_row + "\n{truncated_newer_row\n", encoding="utf-8")
+    bounded_bad = _read_plain_bounded_file(tr_file, max_bytes=350)
+    assert bounded_bad is not None
+    bad = parse_agy_transcript_model(bounded_bad, started_at=start, now=now)
+    assert bad["model"] is None and bad["freshness"] == "unknown" and bad["reason"] == "transcript_json_invalid"
+
+
+def test_parse_agy_transcript_model_splits_jsonl_on_lf_only_preserving_raw_u2028() -> None:
+    start = datetime(2026, 12, 19, 19, 10, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 20, 4, 30, 0, tzinfo=timezone.utc)
+    user_u2028 = json.dumps(
+        {
+            "type": "USER_INPUT",
+            "source": "USER",
+            "status": "DONE",
+            "created_at": "2026-12-19T19:10:12Z",
+            "content": "before\u2028middle\u2029after",
+        },
+        ensure_ascii=False,
+    )
+    model_row = json.dumps(
+        {
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "created_at": "2026-12-19T19:10:20Z",
+            "model": "gemini-4-neon-medium",
+        },
+        ensure_ascii=False,
+    )
+    ok = parse_agy_transcript_model(f"{user_u2028}\n{model_row}\n", started_at=start, now=now)
+    assert ok["freshness"] == "fresh"
+    assert ok["model"] == "gemini-4-neon-medium"
+    assert ok["effort"] is None
+
+    # Malformed row after a valid U+2028-containing transcript still fails closed.
+    bad = parse_agy_transcript_model(f"{user_u2028}\n{model_row}\n{{broken\n", started_at=start, now=now)
+    assert bad["model"] is None and bad["freshness"] == "unknown" and bad["reason"] == "transcript_json_invalid"

@@ -160,3 +160,36 @@ def test_sequence_witness_closes_after_last_inventory_scan(tmp_path, drift):
     assert not result.authorized
     if drift == "none":
         assert operations == ["cut", "journal", "cut", "history", "cut", "journal", "cut"]
+
+
+@pytest.mark.parametrize("case", ["veto", "other", "pr", "invalid", "drift", "double", "lag", "new"])
+def test_whole_stream_task_veto_with_final_fence(tmp_path, case):
+    from contextlib import nullcontext
+    import json
+    generation = "c" * 64
+    (tmp_path / "spool" / "sequence-v1" / generation).mkdir(parents=True)
+    event = dict(agent="claude-rco-1", type="finding",
+                 task_id="other" if case in {"other", "pr"} else "lane/work",
+                 payload={"pr_number": 2322} if case == "pr" else {},
+                 status="changes_requested")
+    raw = json.dumps(event).encode() + b'\n{"agent":"later"}\n'
+    if case == "invalid":
+        raw += b"[1]\n"
+    if case == "double":
+        raw += b'{"agent":"a","agent":"b"}\n'
+    count = 0
+
+    def capture():
+        nonlocal count
+        count += 1
+        return snapshot(generation=generation, eof=len(raw), prefix_sha256=hashlib.sha256(raw).hexdigest(),
+                        pending=int(case == "lag"), ready=int(case == "drift" and count == 4))
+
+    result = wm.task_observation(tmp_path, capture, lambda _: (raw[:17], raw[17:-1], raw[-1:]),
+        task_id="lane/work", pr_number=2322, author_agent="lane", merging_agent="lead",
+        head="1"*40, pin=generation, expected_identity="id", epoch=1, minimum_sequence=3,
+        now_ns=lambda: 60, max_age_ns=15, publication=nullcontext, append=nullcontext,
+        inspect=lambda *a, **kw: 4 if case == "new" else 3)
+    assert result.authorized is False
+    assert result.state == {"veto": "veto", "other": "observed", "pr": "veto"}.get(case, "pending")
+    assert bool(result.digest) == (result.state != "pending")

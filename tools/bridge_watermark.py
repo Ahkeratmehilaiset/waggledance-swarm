@@ -181,3 +181,76 @@ def shadow_sequence_read(root, capture, history, *, pin, expected_identity, epoc
     return shadow_read(fenced, history, pin=pin, expected_identity=expected_identity,
                        epoch=epoch, minimum_sequence=minimum_sequence,
                        now_ns=now_ns, max_age_ns=max_age_ns)
+
+
+@dataclass(frozen=True)
+class TaskObservation:
+    state: str = "pending"
+    digest: str | None = None
+    authorized: bool = field(default=False, init=False)
+
+
+def task_observation(root, capture, history, *, task_id, pr_number, author_agent,
+                     merging_agent, head, **context) -> TaskObservation:
+    """Compare the real task veto policy on a complete, stable logical stream.
+
+    The producer supplies verified history in logical order. Preserve the
+    gate's task aliases, PR references and all reviewers' outstanding vetoes.
+    Compute the decision *inside* the observation so ingress during evaluation
+    invalidates the answer. No approvals are created or carried by this digest.
+    """
+    from tools.check_bridge_changes_requested import _event_matches_scope, check_bridge_clear_to_merge
+
+    if (not all(type(v) is str and v.strip() == v and v for v in
+                (task_id, author_agent, merging_agent, head))
+            or not re.fullmatch("[0-9a-f]{40}", head)
+            or not _number(pr_number) or not pr_number):
+        return TaskObservation()
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("ambiguous event")
+        return obj
+
+    def invalid(_):
+        raise ValueError("invalid number")
+
+    decision = None
+
+    def examine(cut):
+        nonlocal decision
+        rows = []
+        partial = bytearray()
+        for chunk in history(cut):
+            yield chunk  # Validated and hashed before the parser consumes it.
+            start = 0
+            while (end := chunk.find(b"\n", start)) != -1:
+                partial.extend(chunk[start:end])
+                row = json.loads(partial.decode("utf-8"), object_pairs_hook=unique,
+                                 parse_constant=invalid)
+                if type(row) is not dict:
+                    raise ValueError("invalid event")
+                if _event_matches_scope(row, task_id=task_id, author_agent=author_agent,
+                                        pr_number=pr_number):
+                    rows.append(row)
+                partial.clear()
+                start = end + 1
+            partial.extend(chunk[start:])
+        if partial:
+            raise ValueError("incomplete task history")
+        decision = check_bridge_clear_to_merge(
+            events=rows, task_id=task_id, pr_number=pr_number,
+            merging_agent=merging_agent, author_agent=author_agent)
+
+    try:
+        seen = shadow_sequence_read(root, capture, examine, **context)
+        if (not seen.observed or not decision or decision.get("ok") is not True
+                or decision.get("decision") not in ("clear", "blocked")):
+            return TaskObservation()
+        state = "veto" if decision["decision"] == "blocked" else "observed"
+        token = json.dumps(["wd.task-shadow.v1", seen.digest, task_id, pr_number,
+                            author_agent, merging_agent, head, state], separators=(",", ":"))
+        return TaskObservation(state, hashlib.sha256(token.encode("ascii")).hexdigest())
+    except (RecursionError, KeyError, AttributeError):
+        return TaskObservation()

@@ -946,3 +946,40 @@ def test_parse_agy_transcript_model_fails_closed_on_prestart_future_and_conflict
     dup = '{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-12-20T04:25:21Z","model":"a","model":"b"}\n'
     res = parse_agy_transcript_model(dup, started_at=start, now=now)
     assert res["model"] is None and res["freshness"] == "unknown" and res["reason"] == "transcript_json_invalid"
+
+
+def test_parse_agy_transcript_model_fails_closed_on_malformed_tail_and_preserves_bounded_tail(tmp_path: Path) -> None:
+    from tools.wd_agy_capacity import _read_plain_bounded_file
+
+    start = datetime(2026, 12, 19, 19, 10, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 20, 4, 30, 0, tzinfo=timezone.utc)
+    valid_row = json.dumps({
+        "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+        "created_at": "2026-12-19T19:10:20Z", "model": "gemini-4-neon-medium",
+    })
+
+    # Malformed tail after a valid row must fail closed (never return stale earlier model).
+    for bad_tail in (
+        "{broken_tail",
+        '{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-12-20T04:25:21Z","model":"a","model":"b"}',
+        '["non-object-row"]',
+    ):
+        res = parse_agy_transcript_model(f"{valid_row}\n{bad_tail}\n", started_at=start, now=now)
+        assert res["model"] is None and res["freshness"] == "unknown" and res["reason"] == "transcript_json_invalid"
+
+    # Bounded tail read still drops a partial leading line cleanly and accepts valid newer tail.
+    tr_file = tmp_path / "transcript.jsonl"
+    padding = json.dumps({"type": "USER_INPUT", "source": "USER", "status": "DONE",
+                          "created_at": "2026-12-19T19:10:05Z", "content": "x" * 200}) + "\n"
+    tr_file.write_text(padding * 4 + valid_row + "\n", encoding="utf-8")
+    bounded = _read_plain_bounded_file(tr_file, max_bytes=350)
+    assert bounded is not None
+    ok = parse_agy_transcript_model(bounded, started_at=start, now=now)
+    assert ok["freshness"] == "fresh" and ok["model"] == "gemini-4-neon-medium"
+
+    # Malformed newer line inside bounded tail still fails closed.
+    tr_file.write_text(padding * 4 + valid_row + "\n{truncated_newer_row\n", encoding="utf-8")
+    bounded_bad = _read_plain_bounded_file(tr_file, max_bytes=350)
+    assert bounded_bad is not None
+    bad = parse_agy_transcript_model(bounded_bad, started_at=start, now=now)
+    assert bad["model"] is None and bad["freshness"] == "unknown" and bad["reason"] == "transcript_json_invalid"

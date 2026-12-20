@@ -224,7 +224,6 @@ def parse_agy_transcript_model(
     latest_dt: datetime | None = None
     latest_model: str | None = None
     conflicting = False
-    saw_malformed = False
 
     for line in text.splitlines():
         stripped = line.strip()
@@ -233,10 +232,13 @@ def parse_agy_transcript_model(
         try:
             obj = _loads_strict(stripped)
         except ValueError:
-            saw_malformed = True
-            continue
+            return _transcript_profile_result(
+                model=None, observed_at=now_iso, freshness="unknown", reason="transcript_json_invalid",
+            )
         if type(obj) is not dict:
-            continue
+            return _transcript_profile_result(
+                model=None, observed_at=now_iso, freshness="unknown", reason="transcript_json_invalid",
+            )
         if obj.get("type") != "PLANNER_RESPONSE" or obj.get("source") != "MODEL" or obj.get("status") != "DONE":
             continue
         created_dt = _parse_iso_utc(obj.get("created_at"))
@@ -272,7 +274,7 @@ def parse_agy_transcript_model(
             model=None,
             observed_at=now_iso,
             freshness="unknown",
-            reason="transcript_json_invalid" if saw_malformed else "transcript_model_missing",
+            reason="transcript_model_missing",
         )
     return _transcript_profile_result(
         model=latest_model,

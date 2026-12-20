@@ -631,21 +631,85 @@ def _largest_valid_manifest() -> dict:
             "total_rows": chain.MAX_ENTRIES * chain.MAX_SEGMENT_BYTES}
 
 
-def test_largest_valid_manifest_round_trips() -> None:
+def test_oversized_manifest_is_refused_on_write() -> None:
+    # Valid in every field, yet wider than the bound: it must not be written.
     manifest = _largest_valid_manifest()
+    assert chain.validate_manifest(manifest) is manifest
+    with pytest.raises(SegmentChainError, match="bound"):
+        chain.dump_manifest(manifest)
+
+
+def test_reported_case_is_refused_when_built() -> None:
+    # 4096 one-row segments with microsecond offset times: 1,114,277 bytes.
+    segments = [
+        json.dumps({"ts_utc": "2026-12-20T00:00:00.123456+00:00", "n": number}).encode() + b"\n"
+        for number in range(chain.MAX_ENTRIES)
+    ]
+    with pytest.raises(SegmentChainError, match="bound"):
+        chain.build_manifest(segments)
+    # The same segments under the bound are built, written and read back.
+    manifest = chain.build_manifest(segments[:3000])
     raw = chain.dump_manifest(manifest)
     assert len(raw) <= chain.MAX_MANIFEST_BYTES
     assert chain.parse_manifest(raw) == manifest
 
 
-def test_many_real_segments_with_long_times_round_trip() -> None:
-    # The reported case: 4096 one-row segments with microsecond offset times.
-    segments = [
-        json.dumps({"ts_utc": "2026-12-20T00:00:00.123456+00:00", "n": number}).encode() + b"\n"
-        for number in range(chain.MAX_ENTRIES)
-    ]
-    manifest = chain.build_manifest(segments)
-    assert chain.parse_manifest(chain.dump_manifest(manifest)) == manifest
+def _canonical(manifest: dict) -> bytes:
+    return json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def _manifest_of(entries: list) -> dict:
+    return {"schema": chain.MANIFEST_SCHEMA, "entries": entries, "head": entries[-1]["chain"],
+            "total_bytes": len(entries), "total_rows": len(entries)}
+
+
+_BASE_TIME = "9" * 40
+
+
+def _manifest_exactly_at_the_bound() -> dict:
+    """As many 40-character-time entries as fit, then times grown to land on it."""
+    def entries_of(count: int) -> list[dict]:
+        items, previous = [], None
+        for number in range(count):
+            digest = hashlib.sha256(str(number).encode()).hexdigest()
+            previous = chain.chain_digest(previous, digest)
+            items.append({"sha256": digest, "bytes": 1, "rows": 1, "first_ts_utc": _BASE_TIME,
+                          "last_ts_utc": _BASE_TIME, "chain": previous})
+        return items
+
+    def size_of(items: list) -> int:
+        return len(_canonical(_manifest_of(items)))
+
+    count = chain.MAX_MANIFEST_BYTES // (size_of(entries_of(2)) - size_of(entries_of(1)))
+    while size_of(entries_of(count)) > chain.MAX_MANIFEST_BYTES:
+        count -= 1
+    entries = entries_of(count)
+    assert count < chain.MAX_ENTRIES
+    slack = chain.MAX_MANIFEST_BYTES - size_of(entries)
+    index = 0
+    while slack:
+        gain = min(slack, chain.MAX_TIME_CHARS - len(_BASE_TIME))
+        entries[index]["first_ts_utc"] = _BASE_TIME + "9" * gain
+        slack -= gain
+        index += 1
+    return _manifest_of(entries)
+
+
+def test_real_bound_exact_and_one_above() -> None:
+    exact = _manifest_exactly_at_the_bound()
+    raw = chain.dump_manifest(exact)
+    assert len(raw) == chain.MAX_MANIFEST_BYTES
+    assert chain.parse_manifest(raw) == exact
+    # One byte more: one time grown by one character.
+    above = copy.deepcopy(exact)
+    assert above["entries"][-1]["last_ts_utc"] == _BASE_TIME
+    above["entries"][-1]["last_ts_utc"] = _BASE_TIME + "9"
+    assert chain.validate_manifest(above) is above
+    assert len(_canonical(above)) == chain.MAX_MANIFEST_BYTES + 1
+    with pytest.raises(SegmentChainError, match="bound"):
+        chain.dump_manifest(above)
+    with pytest.raises(SegmentChainError, match="bound"):
+        chain.parse_manifest(_canonical(above))
 
 
 def test_dump_and_build_refuse_what_parse_would_refuse(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -41,9 +41,11 @@ MANIFEST_SCHEMA = "wd.bridge-segment-chain.v1"
 CHAIN_DOMAIN = b"wd-chain-v1"
 LF = b"\n"
 
-# A full manifest of MAX_ENTRIES entries with times of MAX_TIME_CHARS is about
-# 1.4 MiB, so every manifest that validates can be written and read back.
-MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+# One bound for writing and reading: build and dump refuse any manifest whose
+# canonical bytes exceed it, so nothing can be written that parse would refuse.
+# It is reached before MAX_ENTRIES when entries are wide (about 3600 entries
+# with 32-character times).
+MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_ENTRIES = 4096
 MAX_TIME_CHARS = 64
 MAX_SEGMENT_BYTES = 1024 * 1024 * 1024

@@ -20,6 +20,7 @@ from tools.wd_agy_capacity import (
     collect_gemini_usage,
     normalize_usage,
     parse_agy_stream_init,
+    parse_agy_transcript_model,
     parse_agy_usage_bytes,
     read_usage_json,
 )
@@ -888,3 +889,60 @@ def test_contained_gemini_releases_every_handle_after_success_and_timeout(
         pids = [int(p.read_text()) for p in folder.glob("gc-*.pid")]
         assert len(pids) == 3
         assert not any(_win32_is_pid_alive(pid) for pid in pids)
+
+
+def test_parse_agy_transcript_model_reads_latest_completed_turn_and_leaves_effort_null() -> None:
+    start = datetime(2026, 12, 19, 19, 10, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 20, 4, 30, 0, tzinfo=timezone.utc)
+    raw = "\n".join([
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                    "created_at": "2026-12-19T18:00:00Z", "model": "stale-pre-start-model"}),
+        json.dumps({"type": "USER_INPUT", "source": "USER", "status": "DONE",
+                    "created_at": "2026-12-19T19:10:12Z", "content": "hi"}),
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                    "created_at": "2026-12-19T19:10:20Z", "model": "gemini-4-neon-medium"}),
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "RUNNING",
+                    "created_at": "2026-12-20T04:20:00Z", "model": "ignored-incomplete"}),
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                    "created_at": "2026-12-20T04:25:21Z", "model": "claude-opus-5-5"}),
+    ]) + "\n"
+    profile = parse_agy_transcript_model(raw, started_at=start, now=now)
+    assert set(profile.keys()) == PROFILE_SCHEMA_KEYS
+    assert profile["model"] == "claude-opus-5-5"
+    assert profile["effort"] is None
+    assert profile["source"] == "agy:transcript_planner_response"
+    assert profile["observed_at"] == "2026-12-20T04:25:21Z"
+    assert profile["freshness"] == "fresh"
+    assert profile["reason"] == "effort_not_separately_reported"
+
+
+def test_parse_agy_transcript_model_fails_closed_on_prestart_future_and_conflict() -> None:
+    start = datetime(2026, 12, 19, 19, 10, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 20, 4, 30, 0, tzinfo=timezone.utc)
+
+    # Pre-start rows only -> missing
+    pre_only = json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                           "created_at": "2026-12-19T19:09:59Z", "model": "gemini-4-neon-medium"}) + "\n"
+    res = parse_agy_transcript_model(pre_only, started_at=start, now=now)
+    assert res["model"] is None and res["freshness"] == "unknown" and res["reason"] == "transcript_model_missing"
+
+    # Future timestamp -> fails closed
+    future = json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                         "created_at": "2026-12-20T04:30:01Z", "model": "gemini-4-neon-medium"}) + "\n"
+    res = parse_agy_transcript_model(future, started_at=start, now=now)
+    assert res["model"] is None and res["freshness"] == "unknown" and res["reason"] == "future_transcript_timestamp"
+
+    # Conflicting models at same latest timestamp -> fails closed
+    conflict = "\n".join([
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                    "created_at": "2026-12-20T04:25:21Z", "model": "gemini-4-neon-medium"}),
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                    "created_at": "2026-12-20T04:25:21Z", "model": "claude-opus-5-5"}),
+    ]) + "\n"
+    res = parse_agy_transcript_model(conflict, started_at=start, now=now)
+    assert res["model"] is None and res["freshness"] == "unknown" and res["reason"] == "conflicting_transcript_models"
+
+    # Duplicate JSON keys -> rejected via _loads_strict
+    dup = '{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-12-20T04:25:21Z","model":"a","model":"b"}\n'
+    res = parse_agy_transcript_model(dup, started_at=start, now=now)
+    assert res["model"] is None and res["freshness"] == "unknown" and res["reason"] == "transcript_json_invalid"

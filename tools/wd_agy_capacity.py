@@ -35,11 +35,20 @@ from typing import Any, Callable
 PROVIDER = "gemini"
 USAGE_SOURCE = "agy:usage"
 STREAM_INIT_SOURCE = "agy:stream_json_init"
+TRANSCRIPT_OBSERVED_SOURCE = "agy:transcript_planner_response"
 GEMINI_GROUP_NAME = "Gemini Models"
 
 _LOG_PREFIX = rb"I(\d{4}) (\d{2}:\d{2}:\d{2}\.\d{6}) +\d+ "
 _SERVER_STARTED = re.compile(_LOG_PREFIX + rb"server\.go:\d+\] Starting language server process with pid (\d+)")
 _SELECTED_OVERRIDE = re.compile(_LOG_PREFIX + rb"model_config_manager\.go:\d+\] Propagating selected model override to backend:(.*)")
+_CONVERSATION_BOUND = re.compile(
+    _LOG_PREFIX
+    + rb"(?:server\.go:\d+\] (?:Created conversation|GetConversationDetail: found conversation"
+    + rb"|Starting conversation update stream for|Sending user message to conversation)"
+    + rb"|conversation_manager\.go:\d+\] (?:Streaming conversation|Forwarding user message to conversation)) "
+    + rb"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?: .*)?"
+)
+_MAX_TRANSCRIPT_BYTES = 2 * 1024 * 1024
 
 
 def _log_time(record, start):
@@ -119,6 +128,261 @@ def read_native_profile(pid, started_at, *, now=None):
                                     effort=None, observed_at=observed.isoformat(), source="agy:selected_model_override")
                                if label else None)
         return profile
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def _is_plain_dir_chain(directory: Path) -> bool:
+    for component in (*reversed(directory.parents), directory):
+        info = component.lstat()
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            return False
+    return True
+
+
+def _read_plain_bounded_file(path: Path, *, max_bytes: int) -> bytes | None:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & 0x400:
+        return None
+    with path.open("rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            return None
+        if info.st_size <= max_bytes:
+            data = stream.read(info.st_size)
+        else:
+            stream.seek(info.st_size - max_bytes)
+            data = stream.read(max_bytes).partition(b"\n")[2]
+        if os.fstat(stream.fileno()).st_size < info.st_size or not os.path.samestat(info, path.lstat()):
+            return None
+    if not data.endswith(b"\n"):
+        return None
+    return data
+
+
+def _transcript_profile_result(
+    *,
+    model: str | None,
+    observed_at: str,
+    freshness: str,
+    reason: str,
+) -> dict[str, Any]:
+    return {
+        "model": model,
+        "effort": None,
+        "source": TRANSCRIPT_OBSERVED_SOURCE,
+        "observed_at": observed_at,
+        "freshness": freshness,
+        "reason": reason,
+    }
+
+
+def parse_agy_transcript_model(
+    raw: bytes | str,
+    *,
+    started_at: datetime,
+    now: datetime,
+    max_bytes: int = _MAX_TRANSCRIPT_BYTES,
+) -> dict[str, Any]:
+    """Parse captured Antigravity ``transcript.jsonl`` NDJSON for observed model readback.
+
+    Accepts only completed ``PLANNER_RESPONSE`` rows (``source == "MODEL"``,
+    ``status == "DONE"``) whose ``created_at`` lies in ``[started_at, now]``.
+    Never promotes requested model overrides and always keeps ``effort`` as ``None``.
+    """
+    start_utc = _aware_utc(started_at)
+    now_utc = _aware_utc(now)
+    now_iso = _format_utc(now_utc)
+    if start_utc > now_utc:
+        return _transcript_profile_result(
+            model=None, observed_at=now_iso, freshness="unknown", reason="invalid_time_window",
+        )
+    if type(max_bytes) is not int or max_bytes <= 0 or max_bytes > _MAX_TRANSCRIPT_BYTES:
+        raise ValueError("max_bytes must be a positive integer within _MAX_TRANSCRIPT_BYTES")
+
+    if isinstance(raw, (bytes, bytearray)):
+        if len(raw) > max_bytes:
+            return _transcript_profile_result(
+                model=None, observed_at=now_iso, freshness="unknown", reason="transcript_payload_too_large",
+            )
+        try:
+            text = bytes(raw).decode("utf-8")
+        except UnicodeDecodeError:
+            return _transcript_profile_result(
+                model=None, observed_at=now_iso, freshness="unknown", reason="transcript_invalid_utf8",
+            )
+    elif type(raw) is str:
+        if len(raw.encode("utf-8")) > max_bytes:
+            return _transcript_profile_result(
+                model=None, observed_at=now_iso, freshness="unknown", reason="transcript_payload_too_large",
+            )
+        text = raw
+    else:
+        return _transcript_profile_result(
+            model=None, observed_at=now_iso, freshness="unknown", reason="transcript_invalid_input",
+        )
+
+    latest_dt: datetime | None = None
+    latest_model: str | None = None
+    conflicting = False
+    saw_malformed = False
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = _loads_strict(stripped)
+        except ValueError:
+            saw_malformed = True
+            continue
+        if type(obj) is not dict:
+            continue
+        if obj.get("type") != "PLANNER_RESPONSE" or obj.get("source") != "MODEL" or obj.get("status") != "DONE":
+            continue
+        created_dt = _parse_iso_utc(obj.get("created_at"))
+        if created_dt is None:
+            return _transcript_profile_result(
+                model=None, observed_at=now_iso, freshness="unknown", reason="invalid_transcript_timestamp",
+            )
+        if created_dt > now_utc:
+            return _transcript_profile_result(
+                model=None, observed_at=now_iso, freshness="unknown", reason="future_transcript_timestamp",
+            )
+        if created_dt < start_utc:
+            continue
+        model_id = obj.get("model")
+        if not _is_valid_model_id(model_id):
+            return _transcript_profile_result(
+                model=None, observed_at=now_iso, freshness="unknown", reason="invalid_transcript_model",
+            )
+        if latest_dt is None or created_dt > latest_dt:
+            latest_dt = created_dt
+            latest_model = model_id
+            conflicting = False
+        elif created_dt == latest_dt and model_id != latest_model:
+            latest_model = None
+            conflicting = True
+
+    if conflicting:
+        return _transcript_profile_result(
+            model=None, observed_at=now_iso, freshness="unknown", reason="conflicting_transcript_models",
+        )
+    if latest_dt is None or latest_model is None:
+        return _transcript_profile_result(
+            model=None,
+            observed_at=now_iso,
+            freshness="unknown",
+            reason="transcript_json_invalid" if saw_malformed else "transcript_model_missing",
+        )
+    return _transcript_profile_result(
+        model=latest_model,
+        observed_at=_format_utc(latest_dt),
+        freshness="fresh",
+        reason="effort_not_separately_reported",
+    )
+
+
+def read_native_observed_model(pid, started_at, *, now=None):
+    """Return observed runtime model from the bound agy process's own transcript.jsonl.
+
+    Binds ``pid`` and ``started_at`` via the process's ``cli-*.log`` to its active
+    conversation UUID, then reads only completed ``PLANNER_RESPONSE`` records from
+    ``brain/<conversation_id>/.system_generated/logs/transcript.jsonl``.
+    Never promotes ``agy:selected_model_override`` to observed model.
+    """
+    if type(pid) is not int or pid <= 0 or not isinstance(started_at, str):
+        return None
+    try:
+        start = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+        if start.utcoffset() is None:
+            return None
+        start = start.astimezone(timezone.utc)
+        now_utc = _aware_utc(now) if now is not None else datetime.now(timezone.utc)
+        if start > now_utc:
+            return None
+        root = Path.home() / ".gemini" / "antigravity-cli"
+        log_dir = root / "log"
+        if not _is_plain_dir_chain(log_dir):
+            return None
+
+        matched = False
+        conversation_id = None
+        conv_observed_at = None
+        for seconds in range(4):
+            stamp = (start + timedelta(seconds=seconds)).astimezone()
+            path = log_dir / stamp.strftime("cli-%Y%m%d_%H%M%S.log")
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & 0x400:
+                return None
+            with path.open("rb") as stream:
+                if not os.path.samestat(info, os.fstat(stream.fileno())):
+                    return None
+                if info.st_size <= 2 * 1024 * 1024:
+                    data = stream.read(info.st_size)
+                else:
+                    header = stream.read(64 * 1024).rpartition(b"\n")[0]
+                    stream.seek(info.st_size - 256 * 1024)
+                    tail = stream.read(256 * 1024).partition(b"\n")[2]
+                    starts = [
+                        line for line in header.splitlines()
+                        if _SERVER_STARTED.fullmatch(line) or _CONVERSATION_BOUND.fullmatch(line)
+                    ]
+                    data = b"\n".join([*starts, tail])
+                if os.fstat(stream.fileno()).st_size < info.st_size or not os.path.samestat(info, path.lstat()):
+                    return None
+            if not data.endswith(b"\n"):
+                return None
+            own_log = False
+            for line in data.splitlines():
+                record = _SERVER_STARTED.fullmatch(line)
+                if record:
+                    if own_log:
+                        return None
+                    if int(record[3]) != pid:
+                        break
+                    if matched or not start <= _log_time(record, start) < start + timedelta(seconds=4):
+                        return None
+                    matched = own_log = True
+                    continue
+                record = _CONVERSATION_BOUND.fullmatch(line) if own_log else None
+                if record:
+                    observed = _log_time(record, start)
+                    if not start <= observed <= now_utc:
+                        return None
+                    cid = record[3].decode("ascii")
+                    if conv_observed_at is None or observed > conv_observed_at:
+                        conv_observed_at = observed
+                        conversation_id = cid
+                    elif observed == conv_observed_at and cid != conversation_id:
+                        return None
+
+        if not matched or not conversation_id:
+            return None
+
+        transcript_dir = root / "brain" / conversation_id / ".system_generated" / "logs"
+        if not _is_plain_dir_chain(transcript_dir):
+            return None
+        transcript_path = transcript_dir / "transcript.jsonl"
+        raw = _read_plain_bounded_file(transcript_path, max_bytes=_MAX_TRANSCRIPT_BYTES)
+        if raw is None:
+            return None
+
+        profile = parse_agy_transcript_model(raw, started_at=start, now=now_utc)
+        if profile["freshness"] != "fresh" or not profile["model"]:
+            return None
+        return {
+            "provider": PROVIDER,
+            "native_pid": pid,
+            "conversation_id": conversation_id,
+            "model": profile["model"],
+            "effort": None,
+            "observed_at": profile["observed_at"],
+            "source": TRANSCRIPT_OBSERVED_SOURCE,
+            "reason": profile["reason"],
+        }
     except (OSError, ValueError, OverflowError):
         return None
 

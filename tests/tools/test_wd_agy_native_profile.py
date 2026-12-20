@@ -54,3 +54,60 @@ def test_growing_log_requires_override_in_bounded_tail(worker_log):
         stream.write(b'I1207 08:32:39.123456  9 model_config_manager.go:375] '
                      b'Propagating selected model override to backend: label="Gemini 4 Neon (High)"\n')
     assert agy.read_native_profile(22768, start.isoformat(), now=now)["model"] == "Gemini 4 Neon (High)"
+
+
+def test_native_observed_model_never_promotes_requested_override(worker_log):
+    start, _path = worker_log
+    now = start + timedelta(minutes=5)
+    # Log has only selected_model_override and no bound conversation/transcript.
+    assert agy.read_native_profile(22768, start.isoformat(), now=now)["model"] == "Gemini 4 Neon (High)"
+    assert agy.read_native_observed_model(22768, start.isoformat(), now=now) is None
+
+
+def test_native_observed_model_binds_pid_to_transcript_and_fails_closed(worker_log):
+    import json
+
+    start, path = worker_log
+    now = start + timedelta(minutes=10)
+    conv_id = "aec914d8-5d9f-4738-9361-3c4e141ce457"
+    with path.open("ab") as stream:
+        stream.write(
+            f"I1207 08:32:27.100000  405 server.go:1555] Created conversation {conv_id} (backend=BACKEND_TYPE_UNSPECIFIED)\n".encode("utf-8")
+        )
+
+    # Conversation bound in cli log, but transcript.jsonl missing -> None (no override promotion)
+    assert agy.read_native_observed_model(22768, start.isoformat(), now=now) is None
+
+    tr_dir = path.parent.parent / "brain" / conv_id / ".system_generated" / "logs"
+    tr_dir.mkdir(parents=True)
+    tr_path = tr_dir / "transcript.jsonl"
+    turn_ts = (start + timedelta(seconds=30)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    tr_path.write_text(
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                    "created_at": turn_ts, "model": "gemini-4-neon-medium"}) + "\n",
+        encoding="utf-8",
+    )
+
+    observed = agy.read_native_observed_model(22768, start.isoformat(), now=now)
+    assert observed == {
+        "provider": "gemini",
+        "native_pid": 22768,
+        "conversation_id": conv_id,
+        "model": "gemini-4-neon-medium",
+        "effort": None,
+        "observed_at": turn_ts,
+        "source": "agy:transcript_planner_response",
+        "reason": "effort_not_separately_reported",
+    }
+
+    # Wrong PID or wrong start time -> fail closed
+    assert agy.read_native_observed_model(99999, start.isoformat(), now=now) is None
+    assert agy.read_native_observed_model(22768, (start - timedelta(days=1)).isoformat(), now=now) is None
+
+    # Conflicting models at same latest timestamp -> fail closed
+    with tr_path.open("a", encoding="utf-8") as stream:
+        stream.write(
+            json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                        "created_at": turn_ts, "model": "claude-opus-5-5"}) + "\n"
+        )
+    assert agy.read_native_observed_model(22768, start.isoformat(), now=now) is None

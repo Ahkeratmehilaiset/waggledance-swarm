@@ -6,8 +6,11 @@ A pass measures a clean commit, git blob ids, a 3 GiB floor that the caller
 cannot lower, a positive peak, and the five required interpreter versions.
 Evidence is a SHA-256 of the file bytes. A 40-hex git id is not evidence.
 Caller booleans are ignored. The only signature this module can create is an
-in-memory ephemeral rehearsal key. The private key is discarded, and the
-signature is not an operator identity. An unsigned record stays intermediate.
+in-memory ephemeral rehearsal key. The private key is discarded. accepted
+means the measured bytes, the evidence files, and the git blobs are
+self-consistent. It is not an operator identity, not an authentication of
+who ran the measurement, and not authority for a gate. An unsigned record
+stays intermediate.
 """
 from __future__ import annotations
 
@@ -539,6 +542,8 @@ def scratch_is_private(path: object) -> bool:
     resolved = str(Path(path))
     if not resolved[:2].upper() == "C:":
         return False
+    if "~" in path or "~" in resolved:
+        return False
     lowered = resolved.lower()
     banned = ("wd-reboot-bundles", "\\.agent-bridge\\")
     return not any(part in lowered for part in banned)
@@ -546,7 +551,7 @@ def scratch_is_private(path: object) -> bool:
 
 def path_is_ambiguous(path: object) -> str | None:
     """Refuse a drive root, a reparse point, or a path that is not absolute."""
-    if not isinstance(path, str) or not path:
+    if not isinstance(path, str) or not path or "~" in path:
         return "path_ambiguous"
     candidate = Path(path)
     if not candidate.is_absolute():
@@ -590,14 +595,22 @@ def head_blobs(repo: Path, head: str, paths: list[str]) -> dict[str, str] | None
 
 
 def write_exclusive(path: Path, text: str) -> str | None:
-    """Create a new file. An existing or shared output is refused."""
+    """Create a new file and write every byte. An existing output is refused."""
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    data = text.encode("utf-8")
     try:
         handle = os.open(path, flags)
     except FileExistsError:
         return "output_not_exclusive"
     try:
-        os.write(handle, text.encode("utf-8"))
+        view = memoryview(data)
+        while len(view):
+            written = os.write(handle, view)
+            if written <= 0:
+                return "write_incomplete"
+            view = view[written:]
     finally:
         os.close(handle)
     return None
@@ -715,8 +728,11 @@ def validate_offline_evidence(payload: Mapping) -> dict:
     try:
         manifest = json.loads(measured["manifest"].decode("utf-8"))
         manifest_pin = manifest["files"][names["launcher"]]
+        source_commit = manifest["source_commit"]
     except (UnicodeError, json.JSONDecodeError, KeyError, TypeError):
         return _intermediate("scope_missing", record)
+    if not isinstance(source_commit, str) or source_commit != expected["HEAD"]:
+        return _intermediate("manifest_source", record)
     launcher_digest = None
     evidence = record.get("evidence")
     if isinstance(evidence, list):
@@ -813,25 +829,51 @@ def ephemeral_signature(body: bytes) -> dict | None:
     }
 
 
-# Interpreter paths are not compiled into this module. The caller supplies a
-# pin document and the SHA-256 of that document. Both are checked, and each
-# named binary is hashed, before any interpreter process starts. Arguments
-# stay fixed: -V, then an identity probe. There is no launcher or PATH fallback.
+# No executable path is compiled into this module. The caller supplies a pin
+# document and the SHA-256 of that document. The document and every named
+# binary are hashed before any interpreter or shell process starts. Python
+# identity probes use -I. Shells are absolute paths from the pin. Windows
+# PowerShell must be the System32 binary. There is no bare name and no PATH fallback.
 _PIN_SCHEMA = "wd.stage-interpreter-pin.v1"
 _PYTHON_NAMES = ("python-3.11", "python-3.12", "python-3.13")
+_SHELL_NAMES = ("powershell-5.1", "powershell-7")
 _PYTHON_VERSION_ARGS = ("-V",)
-_PYTHON_IDENTITY_ARGS = ("-c", "import sys; print(sys.executable)")
-_POWERSHELL_COMMANDS = (
-    ("powershell-5.1", ("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()")),
-    ("powershell-7", ("pwsh.exe", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()")),
-)
+_PYTHON_IDENTITY_ARGS = ("-I", "-c", "import sys; print(sys.executable)")
+_SHELL_VERSION_ARGS = ("-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()")
+_SYSTEM32_POWERSHELL_SUFFIX = os.path.normcase(r"\System32\WindowsPowerShell\v1.0\powershell.exe")
 
 
-def load_interpreter_pin(path: object, expected_sha256: object) -> dict[str, tuple[str, str]] | None:
-    """Hash the pin document and each absolute interpreter before any process.
+def _pinned_file(entry: object) -> tuple[str, str] | None:
+    """Hash one absolute file from a pin entry. Nothing is executed."""
+    if not isinstance(entry, dict) or set(entry) != {"path", "sha256"}:
+        return None
+    raw_path = entry.get("path")
+    digest = entry.get("sha256")
+    if not isinstance(digest, str) or _HEX64.fullmatch(digest) is None:
+        return None
+    if path_is_ambiguous(raw_path) is not None or not isinstance(raw_path, str):
+        return None
+    binary = Path(raw_path)
+    if binary.is_symlink() or not binary.is_file():
+        return None
+    try:
+        file_digest = sha256_hex(binary.read_bytes())
+    except OSError:
+        return None
+    if file_digest != digest.lower():
+        return None
+    return str(binary), digest.lower()
 
-    A mismatch, a missing file, a symlink, or an unexpected shape returns
-    None. Nothing is executed.
+
+def _is_system32_powershell(path: str) -> bool:
+    return os.path.normcase(os.path.abspath(path)).endswith(_SYSTEM32_POWERSHELL_SUFFIX)
+
+
+def load_interpreter_pin(path: object, expected_sha256: object) -> dict | None:
+    """Hash the pin document and each absolute binary before any process.
+
+    A mismatch, a missing file, a symlink, a short name, or an unexpected
+    shape returns None. Nothing is executed.
     """
     if not isinstance(expected_sha256, str) or _HEX64.fullmatch(expected_sha256) is None:
         return None
@@ -850,42 +892,48 @@ def load_interpreter_pin(path: object, expected_sha256: object) -> dict[str, tup
         document = json.loads(data.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError):
         return None
-    if not isinstance(document, dict) or document.get("schema") != _PIN_SCHEMA:
+    if not isinstance(document, dict) or set(document) != {"schema", "interpreters", "shells", "signer"}:
+        return None
+    if document.get("schema") != _PIN_SCHEMA:
         return None
     interpreters = document.get("interpreters")
+    shells = document.get("shells")
     if not isinstance(interpreters, dict) or set(interpreters) != set(_PYTHON_NAMES):
         return None
-    pins: dict[str, tuple[str, str]] = {}
+    if not isinstance(shells, dict) or set(shells) != set(_SHELL_NAMES):
+        return None
+    pinned_interpreters: dict[str, tuple[str, str]] = {}
     for name in _PYTHON_NAMES:
-        entry = interpreters[name]
-        if not isinstance(entry, dict) or set(entry) != {"path", "sha256"}:
+        pinned = _pinned_file(interpreters[name])
+        if pinned is None:
             return None
-        raw_path = entry.get("path")
-        digest = entry.get("sha256")
-        if not isinstance(digest, str) or _HEX64.fullmatch(digest) is None:
+        pinned_interpreters[name] = pinned
+    pinned_shells: dict[str, tuple[str, str]] = {}
+    for name in _SHELL_NAMES:
+        pinned = _pinned_file(shells[name])
+        if pinned is None:
             return None
-        if path_is_ambiguous(raw_path) is not None or not isinstance(raw_path, str):
-            return None
-        binary = Path(raw_path)
-        if binary.is_symlink() or not binary.is_file():
-            return None
-        try:
-            file_digest = sha256_hex(binary.read_bytes())
-        except OSError:
-            return None
-        if file_digest != digest.lower():
-            return None
-        pins[name] = (str(binary), digest.lower())
-    return pins
+        pinned_shells[name] = pinned
+    if not _is_system32_powershell(pinned_shells["powershell-5.1"][0]):
+        return None
+    signer = _pinned_file(document.get("signer"))
+    if signer is None:
+        return None
+    return {"interpreters": pinned_interpreters, "shells": pinned_shells, "signer": signer}
 
 
-def provenance_commands(pins: Mapping[str, tuple[str, str]]) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    """Fixed -V commands for the three pinned binaries, then the two shells."""
+def provenance_commands(pins: Mapping) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Fixed commands for the pinned binaries. No bare executable names."""
+    interpreters = pins["interpreters"]
+    shells = pins["shells"]
     commands = [
-        (name, (pins[name][0],) + _PYTHON_VERSION_ARGS)
+        (name, (interpreters[name][0],) + _PYTHON_VERSION_ARGS)
         for name in _PYTHON_NAMES
     ]
-    commands.extend(_POWERSHELL_COMMANDS)
+    commands.extend(
+        (name, (shells[name][0],) + _SHELL_VERSION_ARGS)
+        for name in _SHELL_NAMES
+    )
     return tuple(commands)
 
 
@@ -919,9 +967,9 @@ def _same_executable(left: str, right: str) -> bool:
     return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
 
 
-def _python_binary_ok(name: str, command: tuple[str, ...], pins: Mapping[str, tuple[str, str]]) -> bool:
-    """Version command, file hash, and sys.executable must all name the pinned binary."""
-    expected_path, expected_digest = pins[name]
+def _python_binary_ok(name: str, command: tuple[str, ...], interpreters: Mapping[str, tuple[str, str]]) -> bool:
+    """Version command, file hash, and an isolated identity probe must match."""
+    expected_path, expected_digest = interpreters[name]
     if command != (expected_path,) + _PYTHON_VERSION_ARGS:
         return False
     candidate = Path(expected_path)
@@ -939,16 +987,27 @@ def _python_binary_ok(name: str, command: tuple[str, ...], pins: Mapping[str, tu
     return _same_executable(identity.strip(), expected_path)
 
 
-def bind_provenance(pins: Mapping[str, tuple[str, str]]):
+def bind_provenance(pins: Mapping):
     """Return a runner that accepts only the fixed commands for these pins."""
     commands = provenance_commands(pins)
     allowed = dict(commands)
+    interpreters = pins["interpreters"]
+    shells = pins["shells"]
 
     def runner(name: str, command: tuple[str, ...]) -> str | None:
         if command != allowed.get(name):
             return None
-        if name in pins and not _python_binary_ok(name, command, pins):
+        if name in interpreters and not _python_binary_ok(name, command, interpreters):
             return None
+        if name in shells:
+            expected_path, expected_digest = shells[name]
+            candidate = Path(expected_path)
+            try:
+                digest = sha256_hex(candidate.read_bytes())
+            except OSError:
+                return None
+            if digest != expected_digest or candidate.is_symlink():
+                return None
         return _run_fixed(command[0], command[1:])
 
     runner.commands = commands  # type: ignore[attr-defined]
@@ -967,7 +1026,9 @@ def _run_provenance(name: str, command: tuple[str, ...]) -> str | None:
 
 _INJECTED_COMMANDS = tuple(
     (name, ("pinned-by-caller",) + _PYTHON_VERSION_ARGS) for name in _PYTHON_NAMES
-) + _POWERSHELL_COMMANDS
+) + tuple(
+    (name, ("pinned-by-caller",) + _SHELL_VERSION_ARGS) for name in _SHELL_NAMES
+)
 
 
 def capture_provenance(root: Path, runner) -> dict[str, str] | None:
@@ -1015,6 +1076,10 @@ def execute_disposable_stage(payload: Mapping) -> dict:
         )
         if pins is None:
             return _intermediate("version_unverified")
+        if not _same_executable(sys.executable, pins["signer"][0]):
+            return _intermediate("signer_unpinned")
+        if not sys.flags.ignore_environment or not sys.flags.no_user_site:
+            return _intermediate("signer_ambient")
         runner = bind_provenance(pins)
     root = Path(scratch)
     repo_text = payload.get("repo")
@@ -1051,8 +1116,11 @@ def execute_disposable_stage(payload: Mapping) -> dict:
     try:
         manifest = json.loads(bodies["manifest"].decode("utf-8"))
         pin = manifest["files"][names["launcher"]]
+        source_commit = manifest["source_commit"]
     except (UnicodeError, json.JSONDecodeError, KeyError, TypeError):
         return _intermediate("scope_missing")
+    if not isinstance(source_commit, str) or source_commit != head:
+        return _intermediate("manifest_source")
     if not isinstance(pin, str) or sha256_hex(bodies["launcher"]) != pin.lower():
         return _intermediate("tamper_not_rejected")
     versions = capture_provenance(root, runner)

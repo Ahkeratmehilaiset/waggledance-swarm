@@ -4,17 +4,22 @@
     Offline disposable StageOnly measurement and evidence validator.
 
 .DESCRIPTION
-    Checks that the scratch directory is a private C: path. With -Measure it
-    first hashes the caller-supplied interpreter pin and each pinned binary.
-    A mismatch stops before any directory is created and before the deploy
-    script starts. It then requires a clean exact source HEAD, a deploy script
-    inside that repo, and a scratch path that does not exist yet under a
-    private audit root. Only then does it create the scratch and run
-    Deploy-WdRebootBundle.ps1 -StageOnly into it, using the same switches as
-    the zstageH rehearsal. It then asks tools.wd_stage_receipt --execute to
-    sign the measured r5 receipt and validate it. Without -Measure it only
-    validates a receipt that is already on disk. It does not accept an
-    arbitrary stage command and does not set a module search path.
+    Checks that the scratch directory is a private C: path with no short-name
+    alias. With -Measure it first hashes the caller-supplied interpreter pin
+    and each pinned binary: three Pythons, System32 Windows PowerShell, an
+    absolute pwsh, and the signer. A mismatch stops before any directory is
+    created and before the deploy script starts. It then requires a clean
+    exact source HEAD, a deploy script inside that repo, and a scratch path
+    that does not exist yet under a private audit root whose parents are
+    plain directories. Only then does it create that one new empty directory
+    and run the pinned pwsh on Deploy-WdRebootBundle.ps1 -StageOnly into it.
+    The deploy child has a bounded timeout. On expiry the process tree is
+    killed and the result is StageOnly_timeout. The signer is then started
+    with -E -s -B -m so it does not read the process environment or the user site. accepted
+    means the measured bytes are self-consistent. It is not an identity and
+    not authority for a gate. Without -Measure it only validates a receipt
+    that is already on disk. It does not accept an arbitrary stage command
+    and does not set a module search path.
 #>
 [CmdletBinding()]
 param(
@@ -22,13 +27,21 @@ param(
     [Parameter(Mandatory)][string]$PayloadPath,
     [string]$Python = "python",
     [string]$OutPath = "",
+    [ValidateRange(1, 900)]
+    [int]$DeployTimeoutSeconds = 900,
     [switch]$Measure
 )
 
 $ErrorActionPreference = "Stop"
 
+function Test-NoShortName([string]$Text) {
+    if ($Text.Contains("~")) { throw "scratch_refused" }
+}
+
 function Test-PrivateScratch([string]$Root) {
+    Test-NoShortName $Root
     $full = [System.IO.Path]::GetFullPath($Root)
+    Test-NoShortName $full
     if (-not $full.StartsWith("C:\", [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "scratch_refused"
     }
@@ -39,14 +52,29 @@ function Test-PrivateScratch([string]$Root) {
     return $full
 }
 
+function Test-PlainDirectoryChain([string]$Start) {
+    $current = [System.IO.Path]::GetFullPath($Start)
+    while ($true) {
+        if (-not [System.IO.Directory]::Exists($current)) { throw "scratch_refused" }
+        $attrs = [System.IO.File]::GetAttributes($current)
+        if ($attrs -band [System.IO.FileAttributes]::ReparsePoint) { throw "scratch_refused" }
+        $parent = [System.IO.Path]::GetDirectoryName($current.TrimEnd("\"))
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $current) { break }
+        $current = $parent
+    }
+}
+
 function Test-NewAuditScratch([string]$Root, [string]$Repo) {
+    Test-NoShortName $Root
     $full = [System.IO.Path]::GetFullPath($Root)
+    Test-NoShortName $full
     if (-not $full.StartsWith("C:\", [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "scratch_refused"
     }
     $parent = [System.IO.Path]::GetDirectoryName($full)
     if (-not $parent) { throw "scratch_refused" }
     $parentFull = [System.IO.Path]::GetFullPath($parent)
+    Test-NoShortName $parentFull
     $lowerParent = $parentFull.ToLowerInvariant()
     $lowerFull = $full.ToLowerInvariant()
     $underAudit = $lowerParent.EndsWith("\.codex-audit") -or $lowerParent.Contains("\.codex-audit\")
@@ -55,6 +83,7 @@ function Test-NewAuditScratch([string]$Root, [string]$Repo) {
         if ($lowerFull.Contains($part) -or $lowerParent.Contains($part)) { throw "scratch_refused" }
     }
     if (-not (Test-Path -LiteralPath $parentFull -PathType Container)) { throw "scratch_refused" }
+    Test-PlainDirectoryChain $parentFull
     if (Test-Path -LiteralPath $full) { throw "scratch_refused" }
     $repoFull = [System.IO.Path]::GetFullPath($Repo).TrimEnd("\")
     $scratchNorm = $full.TrimEnd("\")
@@ -72,10 +101,11 @@ function Test-NewAuditScratch([string]$Root, [string]$Repo) {
 
 function Test-PlainFile([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
-    if ($Path.Contains("..")) { return $false }
+    if ($Path.Contains("..") -or $Path.Contains("~")) { return $false }
     if (-not [System.IO.Path]::IsPathRooted($Path)) { return $false }
     try {
         $full = [System.IO.Path]::GetFullPath($Path)
+        if ($full.Contains("~")) { return $false }
         if (-not [System.IO.File]::Exists($full)) { return $false }
         $attrs = [System.IO.File]::GetAttributes($full)
     } catch {
@@ -84,6 +114,28 @@ function Test-PlainFile([string]$Path) {
     if ($attrs -band [System.IO.FileAttributes]::Directory) { return $false }
     if ($attrs -band [System.IO.FileAttributes]::ReparsePoint) { return $false }
     return $true
+}
+
+function Test-ExactNames($Object, [string[]]$Required) {
+    if ($null -eq $Object) { return $false }
+    $names = @($Object.PSObject.Properties.Name)
+    if ($names.Count -ne $Required.Count) { return $false }
+    foreach ($name in $Required) {
+        if ($names -notcontains $name) { return $false }
+    }
+    return $true
+}
+
+function Get-PinnedFile($Entry) {
+    if (-not (Test-ExactNames $Entry @("path", "sha256"))) { throw "version_unverified" }
+    $digest = ([string]$Entry.sha256).ToLowerInvariant()
+    if ($digest -notmatch '^[0-9a-f]{64}$') { throw "version_unverified" }
+    $binary = [string]$Entry.path
+    if (-not (Test-PlainFile $binary)) { throw "version_unverified" }
+    $binaryFull = [System.IO.Path]::GetFullPath($binary)
+    $fileHash = (Get-FileHash -LiteralPath $binaryFull -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($fileHash -cne $digest) { throw "version_unverified" }
+    return $binaryFull
 }
 
 function Test-InterpreterPin($Payload) {
@@ -96,21 +148,49 @@ function Test-InterpreterPin($Payload) {
     if ($pinHash -cne $expected) { throw "version_unverified" }
     $doc = Get-Content -LiteralPath $pinFull -Raw -Encoding UTF8 | ConvertFrom-Json
     if ([string]$doc.schema -ne "wd.stage-interpreter-pin.v1") { throw "version_unverified" }
-    if ($null -eq $doc.interpreters) { throw "version_unverified" }
-    $names = @($doc.interpreters.PSObject.Properties.Name)
-    $required = @("python-3.11", "python-3.12", "python-3.13")
-    if ($names.Count -ne $required.Count) { throw "version_unverified" }
-    foreach ($name in $required) {
-        if ($names -notcontains $name) { throw "version_unverified" }
-        $entry = $doc.interpreters.PSObject.Properties[$name].Value
-        $digest = ([string]$entry.sha256).ToLowerInvariant()
-        if ($digest -notmatch '^[0-9a-f]{64}$') { throw "version_unverified" }
-        $binary = [string]$entry.path
-        if (-not (Test-PlainFile $binary)) { throw "version_unverified" }
-        $binaryFull = [System.IO.Path]::GetFullPath($binary)
-        $fileHash = (Get-FileHash -LiteralPath $binaryFull -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($fileHash -cne $digest) { throw "version_unverified" }
+    if (-not (Test-ExactNames $doc @("schema", "interpreters", "shells", "signer"))) {
+        throw "version_unverified"
     }
+    if (-not (Test-ExactNames $doc.interpreters @("python-3.11", "python-3.12", "python-3.13"))) {
+        throw "version_unverified"
+    }
+    if (-not (Test-ExactNames $doc.shells @("powershell-5.1", "powershell-7"))) {
+        throw "version_unverified"
+    }
+    foreach ($name in @("python-3.11", "python-3.12", "python-3.13")) {
+        [void](Get-PinnedFile $doc.interpreters.PSObject.Properties[$name].Value)
+    }
+    $windowsPowerShell = Get-PinnedFile $doc.shells.PSObject.Properties["powershell-5.1"].Value
+    $suffix = "\System32\WindowsPowerShell\v1.0\powershell.exe"
+    if (-not $windowsPowerShell.EndsWith($suffix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "version_unverified"
+    }
+    $pwsh = Get-PinnedFile $doc.shells.PSObject.Properties["powershell-7"].Value
+    $signer = Get-PinnedFile $doc.signer
+    return @{ Signer = $signer; Pwsh = $pwsh }
+}
+
+function Test-SamePath([string]$Left, [string]$Right) {
+    if ([string]::IsNullOrWhiteSpace($Left) -or [string]::IsNullOrWhiteSpace($Right)) { return $false }
+    $leftFull = [System.IO.Path]::GetFullPath($Left)
+    $rightFull = [System.IO.Path]::GetFullPath($Right)
+    return $leftFull.Equals($rightFull, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function New-ExclusiveDirectory([string]$Path) {
+    if (-not ("WdStageNative" -as [type])) {
+        $source = "using System; using System.Runtime.InteropServices; " +
+            "public static class WdStageNative { " +
+            "[DllImport(`"kernel32.dll`", CharSet = CharSet.Unicode, SetLastError = true)] " +
+            "public static extern bool CreateDirectory(string lpPathName, IntPtr lpSecurityAttributes); }"
+        Add-Type -TypeDefinition $source
+    }
+    $created = [WdStageNative]::CreateDirectory($Path, [IntPtr]::Zero)
+    if (-not $created) { throw "scratch_refused" }
+    $entries = [System.IO.Directory]::GetFileSystemEntries($Path)
+    if ($entries.Length -ne 0) { throw "scratch_refused" }
+    $attrs = [System.IO.File]::GetAttributes($Path)
+    if ($attrs -band [System.IO.FileAttributes]::ReparsePoint) { throw "scratch_refused" }
 }
 
 function Assert-CleanExactHead([string]$Repo, [string]$Expected) {
@@ -123,6 +203,16 @@ function Assert-CleanExactHead([string]$Repo, [string]$Expected) {
     if (-not [string]::IsNullOrEmpty($porcelain)) { throw "git_unverified" }
 }
 
+function Stop-StageProcessTree([System.Diagnostics.Process]$Process) {
+    $taskkill = Join-Path $env:SystemRoot "System32\taskkill.exe"
+    if (Test-Path -LiteralPath $taskkill -PathType Leaf) {
+        & $taskkill /F /T /PID $Process.Id | Out-Null
+    } else {
+        try { $Process.Kill() } catch { }
+    }
+    try { [void]$Process.WaitForExit(10000) } catch { }
+}
+
 $scratch = Test-PrivateScratch $ScratchRoot
 $repo = Split-Path $PSScriptRoot -Parent
 $payload = Get-Content -LiteralPath $PayloadPath -Raw -Encoding UTF8
@@ -131,11 +221,18 @@ $payloadObject | Add-Member -NotePropertyName scratch_root -NotePropertyValue $s
 if ($OutPath) {
     $payloadObject | Add-Member -NotePropertyName output_path -NotePropertyValue $OutPath -Force
 }
+$stagePwsh = $null
 if ($Measure) {
     if ($payloadObject.live_deploy -eq $true -or $payloadObject.allow_live_deploy -eq $true) {
         throw "live_refused"
     }
-    Test-InterpreterPin $payloadObject
+    $pinned = Test-InterpreterPin $payloadObject
+    if ($Python -eq "python") {
+        $Python = $pinned.Signer
+    } elseif (-not (Test-SamePath $Python $pinned.Signer)) {
+        throw "signer_unpinned"
+    }
+    $stagePwsh = $pinned.Pwsh
     $measuredRepo = [string]$payloadObject.repo
     $expectedHead = [string]$payloadObject.expected_head
     if (-not $measuredRepo -or -not $expectedHead) { throw "git_unverified" }
@@ -153,18 +250,16 @@ if ($Measure) {
     $commitFree = [int64]$mem.CommitLimit - [int64]$mem.CommittedBytes
     if ($free -lt 3GB -or $commitFree -lt 3GB) { throw "low memory" }
     $probe = New-Object System.Diagnostics.ProcessStartInfo
-    if ($probe.PSObject.Properties.Match("ArgumentList").Count -eq 0) { throw "scratch_refused" }
-    [void][System.IO.Directory]::CreateDirectory($scratch)
+    if ($probe.PSObject.Properties.Match("ArgumentList").Count -eq 0) { throw "argument_list_unavailable" }
+    New-ExclusiveDirectory $scratch
     $machine = Join-Path $scratch "stage-machine"
     $store = Join-Path $machine "bundles"
     [void][System.IO.Directory]::CreateDirectory($machine)
     [void][System.IO.Directory]::CreateDirectory($store)
     $outLog = Join-Path $machine "out.txt"
     $errLog = Join-Path $machine "err.txt"
-    $stageExe = if ($PSVersionTable.PSVersion.Major -ge 7) { "pwsh.exe" } else { "powershell.exe" }
-    $stageExePath = (Get-Command -Name $stageExe -CommandType Application | Select-Object -First 1).Source
     $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo.FileName = $stageExePath
+    $proc.StartInfo.FileName = $stagePwsh
     $proc.StartInfo.UseShellExecute = $false
     $proc.StartInfo.CreateNoWindow = $true
     $proc.StartInfo.WorkingDirectory = $machine
@@ -181,7 +276,12 @@ if ($Measure) {
     $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
     $stderrTask = $proc.StandardError.ReadToEndAsync()
     $peak = [int64]0
+    $deadline = [DateTime]::UtcNow.AddSeconds($DeployTimeoutSeconds)
     while (-not $proc.HasExited) {
+        if ([DateTime]::UtcNow -ge $deadline) {
+            Stop-StageProcessTree $proc
+            throw "StageOnly_timeout"
+        }
         $proc.Refresh()
         if ($proc.PeakWorkingSet64 -gt $peak) { $peak = [int64]$proc.PeakWorkingSet64 }
         Start-Sleep -Milliseconds 50
@@ -219,7 +319,7 @@ if ($Measure) {
     $payloadObject | Add-Member -NotePropertyName peak_working_set_bytes -NotePropertyValue $peak -Force
 }
 $encoded = $payloadObject | ConvertTo-Json -Depth 30 -Compress
-$moduleArgs = @("-B", "-m", "tools.wd_stage_receipt")
+$moduleArgs = @("-E", "-s", "-B", "-m", "tools.wd_stage_receipt")
 if ($Measure) { $moduleArgs += "--execute" }
 Push-Location $repo
 try {

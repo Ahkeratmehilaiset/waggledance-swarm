@@ -2,7 +2,9 @@
 """Inert disposable StageOnly executor. No deploy and no live installer."""
 from __future__ import annotations
 
+import functools
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -15,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from tools.wd_stage_receipt import (  # noqa: E402
     RAM_FLOOR_BYTES,
+    _PYTHON_IDENTITY_ARGS,
     _run_provenance,
     attach_verified_signature,
     bind_provenance,
@@ -27,6 +30,12 @@ from tools.wd_stage_receipt import (  # noqa: E402
     scratch_is_private,
     sha256_hex,
     validate_offline_evidence,
+    write_exclusive,
+)
+
+pytestmark = pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="StageOnly runner is Windows-only",
 )
 
 COMMIT = "9961be3dc783c82223402124d7a8376d191e2d87"
@@ -36,6 +45,17 @@ RUNNER = Path(__file__).resolve().parents[2] / "tools" / "Invoke-WdStageReceipt.
 
 def _verifier_present() -> bool:
     return ephemeral_signature(b"measured") is not None
+
+
+def _isolated_verifier(python: str) -> bool:
+    """True when that interpreter can verify without its user site or environment."""
+    probe = subprocess.run(
+        [python, "-E", "-s", "-c", "import cryptography"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return probe.returncode == 0
 
 
 def _placeholder_signature(body: bytes) -> dict:
@@ -56,14 +76,54 @@ def _signature_for_fixture(body: bytes) -> dict:
     return signature
 
 
+def _is_plain_file(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if getattr(info, "st_file_attributes", 0) & 0x400:
+        return False
+    return info.st_size > 0
+
+
+@functools.lru_cache(maxsize=1)
 def _pwsh() -> str:
-    """Return pwsh when it is installed. Windows without it fails; other hosts skip."""
+    """Return a plain pwsh.exe. Windows without one fails; other hosts skip."""
+    candidates = [Path(r"C:\Program Files\PowerShell\7\pwsh.exe")]
     found = shutil.which("pwsh")
     if found:
-        return found
+        probe = subprocess.run(
+            [found, "-NoProfile", "-NonInteractive", "-Command", "(Get-Process -Id $PID).Path"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        reported = probe.stdout.strip().strip('"')
+        if reported:
+            candidates.insert(0, Path(reported))
+        candidates.append(Path(found))
+    for candidate in candidates:
+        if _is_plain_file(candidate):
+            return str(candidate)
     if sys.platform == "win32":
-        pytest.fail("pwsh is required to run the StageOnly wrapper on Windows")
+        pytest.fail("a plain pwsh.exe is required to run the StageOnly wrapper")
     pytest.skip("pwsh is absent, so the Windows wrapper process checks are not run")
+
+
+def _plain_signer() -> Path:
+    """A python.exe that is a real file, so the pin can hash it."""
+    candidates = [Path(sys.executable)]
+    if shutil.which("python"):
+        candidates.append(Path(shutil.which("python")))
+    local = Path(r"C:\Python\project2\.codex-audit\zero-wait-603d6bd3\local-python")
+    for name in ("v3.13", "plain3.13", "plain3.12", "plain3.11"):
+        candidates.append(local / name / "Scripts" / "python.exe")
+    for candidate in candidates:
+        if _is_plain_file(candidate):
+            return candidate
+    pytest.fail("a plain signer python.exe is required")
 
 
 def _reparse(link: Path, target: Path) -> None:
@@ -131,6 +191,8 @@ def test_private_scratch_rejects_live_and_off_drive(tmp_path):
     assert scratch_is_private(r"D:\scratch") is False
     assert scratch_is_private(r"C:\Python\wd-reboot-bundles\stage") is False
     assert scratch_is_private(r"C:\Python\project2-master\.agent-bridge\spool") is False
+    assert scratch_is_private(r"C:\Python\WD-REB~1\x") is False
+    assert scratch_is_private(r"C:\Python\project2-master\AGENT-~1\spool") is False
     assert scratch_is_private("C:\\") is True
 
 
@@ -219,14 +281,15 @@ def _measured_payload(tmp_path: Path) -> dict:
     launcher = b"start-all\n"
     external = b"external-pin\n"
     pin = sha256_hex(launcher)
-    manifest = json.dumps({"files": {"start-wd-all.ps1": pin}}, sort_keys=True).encode("utf-8")
+    head = _git(repo, "rev-parse", "HEAD")
+    manifest = _manifest_bytes(pin, head)
     (root / "deployment-manifest.json").write_bytes(manifest)
     (root / "start-wd-all.ps1").write_bytes(launcher)
     (root / "external.bin").write_bytes(external)
     return {
         "scratch_root": str(root),
         "repo": str(repo),
-        "expected_head": _git(repo, "rev-parse", "HEAD"),
+        "expected_head": head,
         "expected_base": base,
         "free_ram_bytes": RAM_FLOOR_BYTES,
         "commit_available_bytes": RAM_FLOOR_BYTES,
@@ -274,7 +337,8 @@ def _offline_stage(tmp_path: Path, name: str = "scratch") -> tuple[dict, dict, b
     launcher = b"start-all\n"
     external = b"external-pin\n"
     pin = sha256_hex(launcher)
-    manifest = json.dumps({"files": {"start-wd-all.ps1": pin}}, sort_keys=True).encode("utf-8")
+    head = _git(repo, "rev-parse", "HEAD")
+    manifest = _manifest_bytes(pin, head)
     (root / "deployment-manifest.json").write_bytes(manifest)
     (root / "start-wd-all.ps1").write_bytes(launcher)
     (root / "external.bin").write_bytes(external)
@@ -291,7 +355,7 @@ def _offline_stage(tmp_path: Path, name: str = "scratch") -> tuple[dict, dict, b
         "schema": "wd.stage-receipt.v2",
         "status": "pass",
         "reasons": [],
-        "commit": _git(repo, "rev-parse", "HEAD"),
+        "commit": head,
         "base": base,
         "dirty": False,
         "blobs": {"tracked.txt": _git(repo, "rev-parse", "HEAD:tracked.txt")},
@@ -402,6 +466,10 @@ def test_blob_subset_is_refused(tmp_path):
     subprocess.run(["git", "-C", str(repo), "commit", "-m", "extra"], check=True, capture_output=True, text=True)
     head = _git(repo, "rev-parse", "HEAD")
     tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    manifest_path = Path(payload["scratch_root"]) / "deployment-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["source_commit"] = head
+    manifest_path.write_bytes(json.dumps(manifest, sort_keys=True).encode("utf-8"))
     stored = dict(record)
     stored["commit"] = head
     stored["blobs"] = {"tracked.txt": _git(repo, "rev-parse", f"{head}:tracked.txt")}
@@ -452,7 +520,8 @@ def test_manifest_pin_mismatch_fails_inside_the_verifier(tmp_path):
     root = Path(payload["scratch_root"])
     launcher = (root / "start-wd-all.ps1").read_bytes()
     lied = "ab" * 32
-    manifest = json.dumps({"files": {"start-wd-all.ps1": lied}}, sort_keys=True).encode("utf-8")
+    source_commit = json.loads((root / "deployment-manifest.json").read_text(encoding="utf-8"))["source_commit"]
+    manifest = _manifest_bytes(lied, source_commit)
     (root / "deployment-manifest.json").write_bytes(manifest)
     presented = {
         "manifest": manifest,
@@ -574,6 +643,12 @@ def test_runner_has_no_stage_command_or_injected_search_path(tmp_path):
     assert "zero-wait-603d6bd3" not in script
     assert "zero-wait-603d6bd3" not in source
     assert "py -3" not in source
+    assert "Get-Command" not in script
+    assert "argument_list_unavailable" in script
+    assert "StageOnly_timeout" in script
+    assert "taskkill.exe" in script
+    assert _PYTHON_IDENTITY_ARGS == ("-I", "-c", "import sys; print(sys.executable)")
+    assert '"-E"' in script and '"-s"' in script
     payload, _record, body = _offline_stage(tmp_path, "runner")
     payload_path = Path(payload["scratch_root"]) / "payload.json"
     payload_path.write_text(json.dumps(payload), encoding="utf-8")
@@ -596,7 +671,7 @@ def test_runner_has_no_stage_command_or_injected_search_path(tmp_path):
     )
     assert refused.returncode != 0
     assert not marker.exists()
-    if not _verifier_present():
+    if not _isolated_verifier(sys.executable):
         completed = subprocess.run(
             [
                 shell, "-NoProfile", "-File", str(RUNNER),
@@ -657,6 +732,7 @@ _FAKE_DEPLOY = """param(
 $ErrorActionPreference = "Stop"
 if (-not $StageOnly -or -not $SkipTaskRegistration -or -not $SkipGrokResolve) { exit 2 }
 if (-not $MachineRoot -or -not $BundleStore) { exit 2 }
+if ($env:WD_STAGE_TEST_SLEEP) { Start-Sleep -Seconds ([int]$env:WD_STAGE_TEST_SLEEP); exit 0 }
 $repo = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\\..\\.."))
 if ($MachineRoot.TrimEnd("\\") -eq $repo.TrimEnd("\\")) { exit 2 }
 $topText = & git -C $repo rev-parse --show-toplevel
@@ -671,13 +747,38 @@ $dest = Join-Path $BundleStore $head
 $launcherPath = Join-Path $dest "start-wd-all.ps1"
 [System.IO.File]::WriteAllBytes($launcherPath, [byte[]](0x73,0x74,0x61,0x72,0x74,0x2d,0x61,0x6c,0x6c,0x0a))
 $hash = (Get-FileHash -LiteralPath $launcherPath -Algorithm SHA256).Hash.ToLowerInvariant()
-$manifest = '{"files":{"start-wd-all.ps1":"' + $hash + '"}}'
+$manifest = '{"source_commit":"' + $head + '","files":{"start-wd-all.ps1":"' + $hash + '"}}'
 [System.IO.File]::WriteAllText((Join-Path $dest "deployment-manifest.json"), $manifest)
 [System.IO.File]::WriteAllBytes((Join-Path $dest "external.bin"), [byte[]](0x65,0x78,0x74,0x65,0x72,0x6e,0x61,0x6c,0x2d,0x70,0x69,0x6e,0x0a))
 exit 0
 """
 _LOCAL_PIN = Path(__file__).resolve().parents[2] / ".codex-audit" / "stage-interpreter-pin.json"
 _LOCAL_PIN_SHA = _LOCAL_PIN.with_suffix(".sha256")
+
+
+def _manifest_bytes(pin: str, head: str) -> bytes:
+    return json.dumps(
+        {"files": {"start-wd-all.ps1": pin}, "source_commit": head},
+        sort_keys=True,
+    ).encode("utf-8")
+
+
+@functools.lru_cache(maxsize=8)
+def _sha_file(path: str) -> str:
+    return sha256_hex(Path(path).read_bytes())
+
+
+def _system32_powershell() -> Path:
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    path = Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if not path.is_file():
+        pytest.fail("System32 Windows PowerShell is absent")
+    return path
+
+
+def _pinned_entry(path: Path) -> dict[str, str]:
+    chosen = os.path.abspath(path)
+    return {"path": chosen, "sha256": _sha_file(chosen)}
 
 
 def _synthetic_pin(tmp_path: Path) -> tuple[Path, str]:
@@ -688,8 +789,16 @@ def _synthetic_pin(tmp_path: Path) -> tuple[Path, str]:
         binary = root / name / "python.exe"
         binary.parent.mkdir()
         binary.write_bytes(f"not-a-runtime-{name}\n".encode("ascii"))
-        interpreters[name] = {"path": str(binary.resolve()), "sha256": sha256_hex(binary.read_bytes())}
-    document = {"schema": "wd.stage-interpreter-pin.v1", "interpreters": interpreters}
+        interpreters[name] = _pinned_entry(binary)
+    document = {
+        "schema": "wd.stage-interpreter-pin.v1",
+        "interpreters": interpreters,
+        "shells": {
+            "powershell-5.1": _pinned_entry(_system32_powershell()),
+            "powershell-7": _pinned_entry(Path(_pwsh())),
+        },
+        "signer": _pinned_entry(_plain_signer()),
+    }
     pin = tmp_path / "interpreter-pin.json"
     data = json.dumps(document, sort_keys=True).encode("utf-8")
     pin.write_bytes(data)
@@ -749,6 +858,7 @@ def _measure(
     head: str,
     base: str,
     pin: tuple[Path, str] | None,
+    timeout_seconds: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     body = {
         "repo": str(repo),
@@ -761,17 +871,21 @@ def _measure(
         body["interpreter_pin_sha256"] = pin[1]
     payload_path = scratch.parent / f"payload-{scratch.name}.json"
     payload_path.write_text(json.dumps(body), encoding="utf-8")
+    command = [
+        _pwsh(), "-NoProfile", "-File", str(RUNNER),
+        "-ScratchRoot", str(scratch),
+        "-PayloadPath", str(payload_path),
+        "-Python", str(_plain_signer()),
+        "-Measure",
+    ]
+    if timeout_seconds is not None:
+        command.extend(["-DeployTimeoutSeconds", str(timeout_seconds)])
     return subprocess.run(
-        [
-            _pwsh(), "-NoProfile", "-File", str(RUNNER),
-            "-ScratchRoot", str(scratch),
-            "-PayloadPath", str(payload_path),
-            "-Python", sys.executable,
-            "-Measure",
-        ],
+        command,
         check=False,
         capture_output=True,
         text=True,
+        timeout=None if timeout_seconds is None else timeout_seconds + 20,
     )
 
 
@@ -919,13 +1033,96 @@ def test_measure_isolated_new_scratch_with_spaces(tmp_path):
         assert _git(repo, "status", "--porcelain") == ""
         assert (scratch / "external.bin").read_bytes() == b"external-pin\n"
         assert not (repo / "touched-live.txt").exists()
-        if _verifier_present():
+        if _isolated_verifier(str(_plain_signer())):
             assert completed.returncode == 0, completed.stderr
             assert saved["accepted"] is True
         else:
             assert completed.returncode != 0
             assert saved["accepted"] is False
             assert "signature_unverifiable" in saved["reasons"]
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_short_write_completes_and_second_create_is_refused(tmp_path, monkeypatch):
+    target = tmp_path / "exclusive.txt"
+    real_write = os.write
+
+    def one_byte(handle, data):
+        return real_write(handle, bytes(data[:1]))
+
+    monkeypatch.setattr(os, "write", one_byte)
+    assert write_exclusive(target, "abcd") is None
+    assert target.read_bytes() == b"abcd"
+    assert write_exclusive(target, "zzzz") == "output_not_exclusive"
+    assert target.read_bytes() == b"abcd"
+
+
+def test_stale_manifest_source_commit_is_refused(tmp_path):
+    payload, _record, _body = _offline_stage(tmp_path, "stale-source")
+    root = Path(payload["scratch_root"])
+    manifest = json.loads((root / "deployment-manifest.json").read_text(encoding="utf-8"))
+    manifest["source_commit"] = "0" * 40
+    (root / "deployment-manifest.json").write_bytes(
+        json.dumps(manifest, sort_keys=True).encode("utf-8")
+    )
+    result = validate_offline_evidence(payload)
+    assert result["accepted"] is False
+    assert "manifest_source" in result["reasons"]
+
+
+def test_ambient_signer_starts_no_process(tmp_path, monkeypatch):
+    payload = _measured_payload(tmp_path)
+    payload.pop("provenance_runner")
+    monkeypatch.setattr(
+        "tools.wd_stage_receipt.load_interpreter_pin",
+        lambda *_args: {"signer": (sys.executable, "ab" * 32)},
+    )
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("process started")
+
+    monkeypatch.setattr("tools.wd_stage_receipt.subprocess.run", boom)
+    result = execute_disposable_stage(payload)
+    assert result["accepted"] is False
+    assert result["reasons"] == ["signer_ambient"]
+
+
+def test_measure_refuses_short_name_and_reparse_parent(tmp_path):
+    parent = _audit_parent(tmp_path)
+    pin = _synthetic_pin(tmp_path)
+    repo = tmp_path / "repo space"
+    base, head = _git_repo(repo)
+    short = parent / f"WD-REB~1 {uuid.uuid4().hex}"
+    refused = _measure(repo, short, head, base, pin)
+    assert refused.returncode != 0
+    assert "scratch_refused" in refused.stderr
+    assert not short.exists()
+
+    real = parent / "real-parent"
+    real.mkdir()
+    link = parent / "link-parent"
+    _reparse(link, real)
+    linked = link / f"new {uuid.uuid4().hex}"
+    reparse = _measure(repo, linked, head, base, pin)
+    assert reparse.returncode != 0
+    assert "scratch_refused" in reparse.stderr
+    assert not linked.exists()
+    assert [path.name for path in real.iterdir()] == [f"payload-{linked.name}.json"]
+
+
+def test_measure_timeout_kills_the_child(tmp_path, monkeypatch):
+    monkeypatch.setenv("WD_STAGE_TEST_SLEEP", "30")
+    parent = _audit_parent(tmp_path)
+    pin = _synthetic_pin(tmp_path)
+    repo = tmp_path / "repo space"
+    base, head = _git_repo(repo)
+    scratch = parent / f"timeout {uuid.uuid4().hex}"
+    try:
+        completed = _measure(repo, scratch, head, base, pin, timeout_seconds=2)
+        assert completed.returncode != 0
+        assert "StageOnly_timeout" in completed.stderr
+        assert _git(repo, "status", "--porcelain") == ""
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

@@ -2467,8 +2467,25 @@ try {
     # Validate the captured prefix without AppendV1 ownership. The open
     # no-delete/shared-write handle fixes file identity while allowing live
     # writers to append. Strict decoding failures leave every spool unchanged.
+    # Split replay keeps SpoolReplayV1 and the file leases. Writers may
+    # publish during the expensive immutable archive and active key scan.
+    if ($split -and $publicationAcquired) {
+        $publicationMutex.ReleaseMutex()
+        $publicationAcquired = $false
+    }
     Invoke-BridgeCanonicalScanTestHook
     $existingKeys = Get-BridgeCanonicalKeys -Snapshot $canonicalSnapshot -History $history
+
+    # Restore writer lock order. Refuse dirty ownership before rechecking
+    # the active prefix, folding the delta or touching the targeted WAL.
+    if ($split -and -not $DryRun) {
+        try { $publicationAcquired = $publicationMutex.WaitOne(10000) }
+        catch [System.Threading.AbandonedMutexException] {
+            $publicationAcquired = $true
+            throw 'accepted-target replay deferred: publication abandoned after scan'
+        }
+        if (-not $publicationAcquired) { throw 'accepted-target replay deferred: publication busy after scan' }
+    }
 
     # Re-enter AppendV1 before observing the post-snapshot tail or changing any
     # canonical/spool path. Writers that completed during the scan are folded

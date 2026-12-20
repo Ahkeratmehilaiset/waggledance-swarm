@@ -428,3 +428,80 @@ def test_MUT_BACKOFF_SKIP_COUNTS_AS_HEALTHY_is_caught(tmp_path: Path, engine: st
     bin_dir = _isolated_bin(tmp_path, stub=STUB_REPLAY, mutate=mutant)
     with pytest.raises(AssertionError):
         _assert_backoff_cycle(engine, tmp_path, bin_dir)
+
+
+@pytest.mark.parametrize("engine", SHELLS)
+def test_split_scan_allows_writer_while_serializing_replay(tmp_path, engine):
+    import ctypes
+    from ctypes import wintypes
+
+    code = _isolated_bin(tmp_path)
+    shutil.copy2(BIN / "BridgeLogReader.ps1", code)
+    root = tmp_path / "runtime"
+    events, wal, data = _seed(root)
+    prefix = _line(_row("status", "2026-10-08T05:19:41.0000000Z")) * 4096
+    tail = _line(_row("status", "2026-10-08T05:19:42.0000000Z"))
+    events.write_bytes(tail)
+    digest = hashlib.sha256(prefix + tail).hexdigest()
+    pin = f"wd-history-v1-{len(prefix)}-{len(prefix + tail)}-{digest}"
+    archive = events.parent / "archive" / f"{digest}.jsonl"
+    archive.parent.mkdir()
+    archive.write_bytes(prefix)
+    (events.parent / "events.generation.json").write_text(json.dumps({"generation": pin}))
+    hook = tmp_path / "scan"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("WD_", "AGENT_BRIDGE_"))}
+    env.update(WD_BRIDGE_EXPECTED_HISTORY=pin, AGENT_BRIDGE_RUNTIME_ROOT=str(root),
+               AGENT_BRIDGE_TEST_CANONICAL_SCAN_READY=str(hook))
+    command = [engine, "-NoProfile", "-NonInteractive", "-File", str(code / "Drain-AcceptedBridgeQueue.ps1"),
+               "-BridgeRoot", str(root), "-ReceiptJson", "-HonorReplayBackoff"]
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.OpenMutexW.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.ReleaseMutex.argtypes = kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    suffix = hashlib.sha256(os.fspath(tmp_path).encode()).hexdigest()[:16]
+
+    def acquire(kind, timeout):
+        name = rf"Local\WaggleDanceBridge{kind}V1-{suffix}"
+        handle = kernel.OpenMutexW(0x100001, False, name)
+        assert handle, ctypes.get_last_error()
+        result = kernel.WaitForSingleObject(handle, timeout)
+        if result != 0:
+            kernel.CloseHandle(handle)
+            assert result == 258  # WAIT_TIMEOUT
+            return None
+        return handle
+
+    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as proc:
+        try:
+            deadline = time.monotonic() + 45
+            while not hook.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert hook.exists(), proc.communicate(timeout=5)
+            held = []
+            try:
+                for kind in ("AcceptedQueuePublication", "Append"):
+                    handle = acquire(kind, 1000)
+                    assert handle, kind
+                    held.append(handle)
+                assert wal.exists()
+                other = acquire("SpoolReplay", 0)
+                if other:
+                    held.append(other)
+                    pytest.fail("another replay can enter during the scan")
+                with events.open("ab") as writer:
+                    writer.write(data)
+            finally:
+                for handle in reversed(held):
+                    kernel.ReleaseMutex(handle)
+                    kernel.CloseHandle(handle)
+                hook.with_suffix(".release").touch()
+            out, err = proc.communicate(timeout=120)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    assert proc.returncode == 0 and not wal.exists(), (out, err)
+    assert archive.read_bytes() == prefix
+    assert events.read_bytes() == tail + data

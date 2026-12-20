@@ -240,6 +240,7 @@ def test_rotating_candidate_owner_failure_releases_only_proven_no_resource(
                         'tools_supervisor':{'agent':'codex-tools-1'}}).encode()
     bundle, manifest = staged_graceful['bundle_root'], staged_graceful['deployment_manifest_sha256']
     binding = runtime._PrivateBinding(snapshot, bundle, manifest, (fleet,), {})
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda root, pin: ((), None))
     monkeypatch.setattr(runtime, 'assemble_full_runtime', lambda **kw: binding)
     monkeypatch.setattr(runtime._PrivateBinding, 'snapshot_for_query', lambda self: snapshot)
     monkeypatch.setattr(runtime, '_flat_snapshot', lambda *args: snapshot)

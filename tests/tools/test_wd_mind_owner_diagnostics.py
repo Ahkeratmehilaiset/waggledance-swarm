@@ -197,10 +197,49 @@ def test_worker_hint_rejects_untrusted_objects_and_text():
     assert child._safe_worker_diagnostic(('UNKNOWN', 20)) == ('UNKNOWN', None)
 
 
+@pytest.mark.parametrize('bad_pin', [None, 'manifest', 'descriptor', 'module'])
+def test_owner_split_preflight(monkeypatch, tmp_path, bad_pin):
+    adapter = _local_adapter()
+    adapter._bundle = str(tmp_path)
+    monkeypatch.setattr(child._LocalManifestQuery, '_check_policy', lambda self: None)
+    monkeypatch.setattr(runtime, '_bundle_inputs', lambda root, pin: ())
+    path = tmp_path / 'wd-mind-history-prefix.json'
+    data = json.dumps(dict(schema='wd.mind-history-prefix.v1', offset=12,
+                           generation='wd-history-test', file_identity='synthetic',
+                           prefix_sha256='f'*64)).encode()
+    path.write_bytes(data)
+    files = {path.name: '0'*64 if bad_pin == 'descriptor' else runtime.reader._sha(data),
+             'tools-bootstrap/' + runtime.reader._HISTORY_CODE: runtime.reader._HISTORY_SHA256}
+    if bad_pin == 'module':
+        files['tools-bootstrap/' + runtime.reader._HISTORY_CODE] = '0'*64
+    manifest = json.dumps(dict(schema_version=1, files=files)).encode()
+    (tmp_path / 'deployment-manifest.json').write_bytes(manifest)
+    adapter._manifest = '0'*64 if bad_pin == 'manifest' else runtime.reader._sha(manifest)
+    # Use real cursor validation without requiring a deployed LF-only module tree.
+    from waggledance.core import bridge_log_reader
+    monkeypatch.setattr(runtime.reader, '_narrow_dependencies', lambda: (bridge_log_reader, None))
+    calls = []
+    for name in ('assemble_full_runtime', 'create_manifest_worker_factory', 'create_single_manifest_owner'):
+        monkeypatch.setattr(runtime, name, lambda **kwargs: calls.append(True))
+    adapter._prepare()
+    assert not calls and adapter._owner is None and adapter._state == 'HOLD'
+    diagnostic = adapter.start_diagnostic()
+    assert diagnostic['reason'] == ('RUNTIME_BINDING' if bad_pin else 'SPLIT_QUERY_ONLY')
+    if not bad_pin:
+        assert diagnostic['exception_type'] == 'FullRuntimeRefused'
+
+
+def test_local_runtime_refusal_exact_type():
+    impostor = type('FullRuntimeRefused', (runtime.FullRuntimeRefused,), {})
+    assert child._local_exception_type(runtime.FullRuntimeRefused()) == 'FullRuntimeRefused'
+    assert child._local_exception_type(impostor()) == 'UNKNOWN'
+
+
 def test_local_adapter_preowner_diagnostic_is_optin_and_status_unchanged(monkeypatch):
     monkeypatch.setattr(child._LocalManifestQuery, '_check_policy', lambda self: None)
     monkeypatch.setattr(child._LocalManifestQuery, '_check_external_policy', lambda self: None)
     def reject(**kwargs): raise ValueError('synthetic-private-text')
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda root, pin: ((), None))
     monkeypatch.setattr(runtime, 'assemble_full_runtime', reject)
     adapter = _local_adapter()
     assert adapter.start() == {'state':'STARTING', 'owned':None, 'authority':'none'}
@@ -214,6 +253,7 @@ def test_local_adapter_preowner_diagnostic_is_optin_and_status_unchanged(monkeyp
 def test_local_adapter_retains_owner_and_forwards_optin_diagnostic(monkeypatch):
     monkeypatch.setattr(child._LocalManifestQuery, '_check_policy', lambda self: None)
     monkeypatch.setattr(child._LocalManifestQuery, '_check_external_policy', lambda self: None)
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda root, pin: ((), None))
     monkeypatch.setattr(runtime, 'assemble_full_runtime', lambda **kwargs: object())
     monkeypatch.setattr(runtime, 'create_manifest_worker_factory', lambda **kwargs: object())
     class Owner:

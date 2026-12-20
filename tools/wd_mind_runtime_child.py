@@ -1059,7 +1059,7 @@ def _select_local_source_record(reader, records, hit, used):
 _LOCAL_START_REASONS = frozenset(('BINDING_CHECK', 'CACHE_PREFLIGHT', 'WORKER_SETUP',
     'HANDLER_BUILD', 'CACHE_CAPACITY', 'CACHE_RESULT', 'FINAL_BINDING_CHECK', 'SOURCE_PREWARM', 'SOURCE_BUDGET',
     'OWNER_METER_UNAVAILABLE', 'OWNER_MEMORY_BUDGET',
-    'ADMISSION', 'POLICY', 'RUNTIME_BINDING', 'WORKER_FACTORY', 'OWNER_CREATE',
+    'ADMISSION', 'POLICY', 'RUNTIME_BINDING', 'SPLIT_QUERY_ONLY', 'WORKER_FACTORY', 'OWNER_CREATE',
     'EXTERNAL_POLICY', 'OWNER_START', 'OWNER_NOT_READY', 'OWNER_ENTRY', 'IMPORT', 'THREAD_START', 'UNKNOWN'))
 _LOCAL_START_TYPES = frozenset(('ValueError', 'TypeError', 'RuntimeError', 'OSError',
     'FileNotFoundError', 'PermissionError', 'TimeoutError', 'KeyboardInterrupt',
@@ -1082,6 +1082,9 @@ def _safe_worker_diagnostic(value):
     return ('UNKNOWN', None)
 
 def _local_exception_type(exc):
+    runtime = sys.modules.get('tools.wd_mind_full_runtime')
+    if type(exc) is getattr(runtime, 'FullRuntimeRefused', None):
+        return 'FullRuntimeRefused'
     pairs = ((ValueError, 'ValueError'), (TypeError, 'TypeError'), (RuntimeError, 'RuntimeError'),
              (OSError, 'OSError'), (FileNotFoundError, 'FileNotFoundError'),
              (PermissionError, 'PermissionError'), (TimeoutError, 'TimeoutError'),
@@ -1182,6 +1185,14 @@ class _LocalManifestQuery:
                 return
             stage = 'RUNTIME_BINDING'
             try:
+                # A verified history split supports queries only. Never pass a
+                # history binding to the flat owner or build its heavy projection.
+                approved = runtime._assembly_inputs(Path(self._bundle), self._manifest)[1]
+                if approved is not None:
+                    stage = 'SPLIT_QUERY_ONLY'
+                    raise runtime.FullRuntimeRefused()
+                if self._cancel.is_set():
+                    return
                 binding = runtime.assemble_full_runtime(enabled=True, bundle_root=self._bundle,
                     expected_manifest_sha256=self._manifest, identifier_policy_bytes=self._policy,
                     expected_identifier_policy_sha256=self._policy_sha)

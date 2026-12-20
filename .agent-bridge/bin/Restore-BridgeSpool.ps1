@@ -2102,6 +2102,10 @@ function Clear-BridgeHiddenAttribute {
 if ($targetedReplay -and -not $DryRun) {
     Initialize-BridgeTargetedReplayNative
     Initialize-BridgeAppendV1Native
+    if ($null -ne [Environment]::GetEnvironmentVariable('WD_BRIDGE_EXPECTED_HISTORY')) {
+        # Warm reader types in a child scope. Keep marker reads under lease.
+        & { . (Join-Path $PSScriptRoot 'BridgeLogReader.ps1') }
+    }
 }
 
 $publicationMutex = $null

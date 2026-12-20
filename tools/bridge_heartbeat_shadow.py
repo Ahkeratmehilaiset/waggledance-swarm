@@ -650,6 +650,8 @@ def validate_shadow_dir(
             raise ShadowNamespaceError("shadow_dir_inside_live_namespace")
         if path_view.name.lower() in FORBIDDEN_SHADOW_LEAF_NAMES:
             raise ShadowNamespaceError("shadow_dir_reserved_bridge_leaf")
+        if FORBIDDEN_SHADOW_LEAF_NAMES.intersection(parts_lower[:-1]):
+            raise ShadowNamespaceError("shadow_dir_reserved_bridge_ancestor")
 
     for raw_forbidden in forbidden_paths:
         f_path = Path(str(raw_forbidden)).resolve(strict=False)
@@ -1759,9 +1761,10 @@ def writer_integration_contract() -> dict[str, Any]:
         "schema": INTEGRATION_PLAN_SCHEMA,
         "current_activation_state": "dormant_standalone_opt_in_only",
         "canonical_log_effect_now": "unchanged",
-        "target_runtime_subdir_when_approved": "state/liveness-shadow/lanes/<lane>.json",
+        "target_root": "explicit_external_shadow_dir",
+        "target_runtime_subdir_when_approved": "lanes/<lane>.json",
         "namespace_isolation_rationale": (
-            "Placed under state/ outside shared/ and outside spool/accepted-v1/ so "
+            "Choose a separate validated shadow directory outside the Bridge root so "
             "merge-preflight spool inventories, WAL replay, and decision/veto log "
             "readers never scan or lock per-lane liveness sidecars."
         ),

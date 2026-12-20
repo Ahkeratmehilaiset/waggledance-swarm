@@ -99,6 +99,20 @@ def test_mirror_and_audit_require_explicit_opt_in_and_touch_nothing_by_default(
     assert not shadow_dir.exists()
 
 
+@pytest.mark.parametrize("reserved", sorted(shadow.FORBIDDEN_SHADOW_LEAF_NAMES))
+def test_refuse_reserved_ancestor(tmp_path: Path, reserved: str) -> None:
+    target = tmp_path / "custom" / reserved.upper() / "data" / "shadow"
+    with pytest.raises(shadow.ShadowNamespaceError, match="shadow_dir_reserved_bridge"):
+        shadow.validate_shadow_dir(target)
+    assert not target.exists()
+
+
+def test_integration_contract_requires_external_shadow_root() -> None:
+    contract = shadow.writer_integration_contract()
+    assert contract["target_runtime_subdir_when_approved"] == "lanes/<lane>.json"
+    assert contract["target_root"] == "explicit_external_shadow_dir"
+
+
 @pytest.mark.parametrize(
     ("bad_rel", "expected_reason"),
     [

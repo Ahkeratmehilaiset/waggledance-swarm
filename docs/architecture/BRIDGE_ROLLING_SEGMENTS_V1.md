@@ -91,6 +91,14 @@ so the design needs an explicit, bounded recovery for exactly that state: a
 the start of the active file, may be removed by the writer under the lock.
 Nothing else may be removed.
 
+Steps 1 and 2 without step 3 leave a second state: the manifest lists the new
+segment while the same rows are still at the start of the active file. A
+reader of segment plus active file would see those rows twice. Every reader
+must detect this (the first bytes of the active file hash to the newest listed
+segment) and either skip that prefix or refuse; the writer finishes step 3
+under the lock. The unwired library `tools/bridge_segment_chain.py` classifies
+both states and changes nothing on disk.
+
 ### 3. A pin that survives rotation
 
 Today the pin is the full token, so any rotation changes it and every lane

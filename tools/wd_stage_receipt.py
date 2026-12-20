@@ -824,6 +824,10 @@ def validate_offline_evidence(payload: Mapping) -> dict:
     destination = None
     if isinstance(output, str) and output:
         destination = Path(output)
+        if (_colon_after_drive(output) or not destination.name
+                or destination.name.endswith((" ", "."))
+                or not scratch_is_private(output)):
+            return _intermediate("path_ambiguous", record)
         parent = destination.parent
         parent_text = str(parent)
         if path_is_ambiguous(parent_text) is not None or not scratch_is_private(parent_text):
@@ -1236,6 +1240,7 @@ def execute_disposable_stage(payload: Mapping) -> dict:
             "scratch_root": str(root),
             "repo": str(repo),
             "receipt_path": str(root / "stage-receipt.json"),
+            "output_path": payload.get("output_path"),
             "expected_head": head,
             "expected_base": expected_base,
             "expected_tree": tree,

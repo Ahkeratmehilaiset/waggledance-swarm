@@ -550,6 +550,28 @@ def test_executor_feeds_measured_receipt_through_validator(tmp_path, monkeypatch
     assert set(result["blobs"]) == {"tracked.txt"}
 
 
+@pytest.mark.parametrize("occupied", [False, True])
+def test_execute_honors_requested_final_output(tmp_path, occupied):
+    payload = _measured_payload(tmp_path)
+    target = Path(payload["scratch_root"]) / "verified result.json"
+    payload["output_path"] = str(target)
+    if occupied:
+        target.write_bytes(b"existing")
+    result = execute_disposable_stage(payload)
+    if ephemeral_signature(b"check") is None:
+        assert result["accepted"] is False
+        assert "signature_unverifiable" in result["reasons"]
+        assert target.read_bytes() == b"existing" if occupied else not target.exists()
+        return
+    if occupied:
+        assert result["accepted"] is False
+        assert "output_not_exclusive" in result["reasons"]
+        assert target.read_bytes() == b"existing"
+    else:
+        assert result["accepted"] is True
+        assert json.loads(target.read_text(encoding="utf-8")) == result
+
+
 def test_blob_subset_is_refused(tmp_path):
     payload, record, body = _offline_stage(tmp_path, "subset")
     repo = Path(payload["repo"])
@@ -713,6 +735,11 @@ def test_reparse_and_existing_output_are_refused(tmp_path):
     assert occupied_result["signed"] is False
     assert "output_not_exclusive" in occupied_result["reasons"]
     assert occupied.read_text(encoding="utf-8") == "already"
+    for path in (root / "out.json:stream", root / "new.json.", tmp_path / "outside.json"):
+        payload["output_path"] = str(path)
+        refused = validate_offline_evidence(payload)
+        assert refused["accepted"] is False
+        assert "path_ambiguous" in refused["reasons"]
 
     link = tmp_path / "scratch-link"
     _reparse(link, root)
@@ -961,6 +988,7 @@ def _measure(
     pin: tuple[Path, str] | None,
     timeout_seconds: int | None = None,
     python: str | None = None,
+    output: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     body = {
         "repo": str(repo),
@@ -987,6 +1015,8 @@ def _measure(
     ]
     if timeout_seconds is not None:
         command.extend(["-DeployTimeoutSeconds", str(timeout_seconds)])
+    if output is not None:
+        command.extend(["-OutPath", str(output)])
     return subprocess.run(
         command,
         check=False,
@@ -1133,7 +1163,8 @@ def test_measure_isolated_new_scratch_with_spaces(tmp_path):
     assert not scratch.exists()
     try:
         signer = _pin_signer(located)
-        completed = _measure(repo, scratch, head, base, located)
+        destination = scratch / "final result.json"
+        completed = _measure(repo, scratch, head, base, located, output=destination)
         saved = json.loads(completed.stdout)
         assert saved["live_deploy"] is False
         assert saved["activation"] is False
@@ -1144,7 +1175,9 @@ def test_measure_isolated_new_scratch_with_spaces(tmp_path):
         if _isolated_verifier(signer):
             assert completed.returncode == 0, completed.stderr
             assert saved["accepted"] is True
+            assert json.loads(destination.read_text(encoding="utf-8")) == saved
         else:
+            assert not destination.exists()
             assert completed.returncode != 0
             assert saved["accepted"] is False
             assert "signature_unverifiable" in saved["reasons"]
@@ -1257,4 +1290,3 @@ def test_measure_timeout_kills_the_child(tmp_path, monkeypatch):
         assert _git(repo, "status", "--porcelain") == ""
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
-

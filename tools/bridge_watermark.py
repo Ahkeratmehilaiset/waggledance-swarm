@@ -8,7 +8,7 @@ Do not reset, synthesize or skip missing sequence numbers after a crash.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import re
@@ -150,14 +150,23 @@ def shadow_sequence_read(root, capture, history, *, pin, expected_identity, epoc
     except ImportError:
         return Shadow()
 
+    last_beat = 0
+
     def short_cut():
+        nonlocal last_beat
         with publication(), append():
             cut = capture()
+            now = now_ns()
             if (type(cut) is not Snapshot or type(pin) is not str
                     or not re.fullmatch("[0-9a-f]{64}", pin)
+                    or not _number(now) or not _number(max_age_ns)
+                    or not _number(cut.heartbeat_ns) or not cut.heartbeat_ns
+                    or cut.heartbeat_ns < last_beat
+                    or not 0 <= now - cut.heartbeat_ns <= max_age_ns
                     or cut.generation != pin or cut.unknown or cut.pending or cut.ready
                     or cut.accepted != cut.delivered):
                 raise ValueError("unverified inventory")
+            last_beat = cut.heartbeat_ns
             return cut
 
     def fenced():
@@ -172,7 +181,9 @@ def shadow_sequence_read(root, capture, history, *, pin, expected_identity, epoc
         if not _number(frontier) or frontier != first.accepted:
             raise ValueError("journal mismatch")
         last = short_cut()
-        if (first != last or not all(_number(v) for v in (
+        # A long inspection can span several lease renewals. All four
+        # heartbeat samples must be fresh and monotonic in the same epoch.
+        if (replace(first, heartbeat_ns=last.heartbeat_ns) != last or not all(_number(v) for v in (
                 first.accepted, first.delivered, first.ready, first.pending, first.unknown,
                 first.epoch, first.eof, first.heartbeat_ns))):
             raise ValueError("unstable journal cut")
@@ -252,5 +263,5 @@ def task_observation(root, capture, history, *, task_id, pr_number, author_agent
         token = json.dumps(["wd.task-shadow.v1", seen.digest, task_id, pr_number,
                             author_agent, merging_agent, head, state], separators=(",", ":"))
         return TaskObservation(state, hashlib.sha256(token.encode("ascii")).hexdigest())
-    except (RecursionError, KeyError, AttributeError):
+    except (RecursionError, LookupError, AttributeError, AssertionError):
         return TaskObservation()

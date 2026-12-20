@@ -193,3 +193,22 @@ def test_whole_stream_task_veto_with_final_fence(tmp_path, case):
     assert result.authorized is False
     assert result.state == {"veto": "veto", "other": "observed", "pr": "veto"}.get(case, "pending")
     assert bool(result.digest) == (result.state != "pending")
+
+
+@pytest.mark.parametrize("beats,ok", [
+    ((48, 49, 50, 51), True), ((49, 48, 50, 51), False),
+    ((48, 50, 49, 51), False), ((48, 49, 51, 50), False),
+    ((44, 49, 50, 51), False), ((48, 49, 50, True), False),
+])
+def test_lease_ticks_during_journal_walk(tmp_path, beats, ok):
+    from contextlib import nullcontext
+    generation = "c" * 64
+    (tmp_path / "spool" / "sequence-v1" / generation).mkdir(parents=True)
+    samples = iter(beats)
+    result = wm.shadow_sequence_read(tmp_path,
+        lambda: snapshot(generation=generation, heartbeat_ns=next(samples)),
+        lambda _: (b"a\nb\n",), pin=generation, expected_identity="id", epoch=1,
+        minimum_sequence=3, now_ns=lambda: 60, max_age_ns=15,
+        publication=nullcontext, append=nullcontext, inspect=lambda *a, **kw: 3)
+    assert result.observed is ok
+    assert not result.authorized

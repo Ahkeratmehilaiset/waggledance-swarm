@@ -48,7 +48,7 @@ def git_blob_id(data: bytes) -> str:
     if not isinstance(data, bytes):
         raise TypeError("blob bytes required")
     header = f"blob {len(data)}\0".encode("ascii")
-    return hashlib.sha1(header + data).hexdigest()
+    return hashlib.sha1(header + data, usedforsecurity=False).hexdigest()
 
 
 def sha256_hex(data: bytes) -> str:

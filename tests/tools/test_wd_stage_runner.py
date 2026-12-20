@@ -193,11 +193,46 @@ def _files(root: Path, *, external: bytes = b"external-pin\n", launcher: bytes =
 def test_private_scratch_rejects_live_and_off_drive(tmp_path):
     assert scratch_is_private(str(tmp_path)) is True
     assert scratch_is_private(r"D:\scratch") is False
-    assert scratch_is_private(r"C:\Python\wd-reboot-bundles\stage") is False
-    assert scratch_is_private(r"C:\Python\project2-master\.agent-bridge\spool") is False
-    assert scratch_is_private(r"C:\Python\WD-REB~1\x") is False
-    assert scratch_is_private(r"C:\Python\project2-master\AGENT-~1\spool") is False
+    assert scratch_is_private(r"C:\fake\wd-reboot-bundles\stage") is False
+    assert scratch_is_private(r"C:\fake\.agent-bridge\spool") is False
+    assert scratch_is_private(r"C:\fake\WD-REB~1\x") is False
+    assert scratch_is_private(r"C:\fake\AGENT-~1\spool") is False
+    assert scratch_is_private(r"C:\fake\.agent-bridge") is False
+    assert scratch_is_private(r"C:\fake\.agent-bridge\\") is False
+    assert scratch_is_private("C:/fake/.agent-bridge") is False
+    assert scratch_is_private(r"C:\fake\.AGENT-BRIDGE.\spool") is False
+    assert scratch_is_private(r"C:\fake\.agent-bridge \spool") is False
+    assert scratch_is_private(r"C:\fake\wd-reboot-bundles") is False
+    assert scratch_is_private(r"C:\fake\wd-reboot-bundles.\stage") is False
+    assert scratch_is_private(r"C:\ok\stage") is True
     assert scratch_is_private("C:\\") is True
+
+
+def test_wrapper_refuses_reserved_scratch_aliases(tmp_path):
+    payload = tmp_path / "payload.json"
+    payload.write_text("{}", encoding="utf-8")
+    aliases = (
+        r"C:\fake\.agent-bridge",
+        r"C:\fake\.agent-bridge\\",
+        "C:/fake/.agent-bridge",
+        r"C:\fake\.AGENT-BRIDGE.\spool",
+        r"C:\fake\.agent-bridge \spool",
+        r"C:\fake\wd-reboot-bundles.",
+        r"C:\fake\WD-REB~1\x",
+    )
+    for scratch in aliases:
+        completed = subprocess.run(
+            [
+                _pwsh(), "-NoProfile", "-File", str(RUNNER),
+                "-ScratchRoot", scratch,
+                "-PayloadPath", str(payload),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert completed.returncode != 0, scratch
+        assert "scratch_refused" in completed.stderr, scratch
 
 
 def test_inert_rehearsal_stays_unsigned_without_a_repo(tmp_path):

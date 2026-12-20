@@ -535,6 +535,33 @@ def _refused(reason: str) -> dict:
     }
 
 
+_RESERVED_SCRATCH_COMPONENTS = frozenset({".agent-bridge", "wd-reboot-bundles"})
+
+
+def _normalized_components(path: str) -> tuple[str, ...] | None:
+    """Path parts with Win32 trailing dots and spaces removed. A tilde refuses."""
+    if "~" in path:
+        return None
+    normalized: list[str] = []
+    for part in path.replace("/", "\\").split("\\"):
+        if part == "":
+            continue
+        cleaned = part.rstrip(" .")
+        if "~" in cleaned:
+            return None
+        if cleaned == "":
+            continue
+        normalized.append(cleaned.casefold())
+    return tuple(normalized)
+
+
+def _reserved_scratch_component(path: str) -> bool:
+    components = _normalized_components(path)
+    if components is None:
+        return True
+    return any(part in _RESERVED_SCRATCH_COMPONENTS for part in components)
+
+
 def scratch_is_private(path: object) -> bool:
     """True only for an absolute disposable directory on C: outside live stores."""
     if not isinstance(path, str) or not path or not Path(path).is_absolute():
@@ -542,11 +569,7 @@ def scratch_is_private(path: object) -> bool:
     resolved = str(Path(path))
     if not resolved[:2].upper() == "C:":
         return False
-    if "~" in path or "~" in resolved:
-        return False
-    lowered = resolved.lower()
-    banned = ("wd-reboot-bundles", "\\.agent-bridge\\")
-    return not any(part in lowered for part in banned)
+    return not (_reserved_scratch_component(path) or _reserved_scratch_component(resolved))
 
 
 def path_is_ambiguous(path: object) -> str | None:

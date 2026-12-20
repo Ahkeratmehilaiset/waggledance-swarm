@@ -38,16 +38,26 @@ function Test-NoShortName([string]$Text) {
     if ($Text.Contains("~")) { throw "scratch_refused" }
 }
 
+function Test-ReservedScratch([string]$Text) {
+    Test-NoShortName $Text
+    foreach ($part in ($Text.Replace("/", "\") -split "\\")) {
+        if ([string]::IsNullOrEmpty($part)) { continue }
+        $cleaned = $part.TrimEnd(" ", ".")
+        if ([string]::IsNullOrEmpty($cleaned)) { continue }
+        if ($cleaned.Contains("~")) { throw "scratch_refused" }
+        $lower = $cleaned.ToLowerInvariant()
+        if ($lower -eq ".agent-bridge" -or $lower -eq "wd-reboot-bundles") {
+            throw "scratch_refused"
+        }
+    }
+}
+
 function Test-PrivateScratch([string]$Root) {
-    Test-NoShortName $Root
+    Test-ReservedScratch $Root
     $full = [System.IO.Path]::GetFullPath($Root)
-    Test-NoShortName $full
+    Test-ReservedScratch $full
     if (-not $full.StartsWith("C:\", [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "scratch_refused"
-    }
-    $lowered = $full.ToLowerInvariant()
-    foreach ($part in @("wd-reboot-bundles", "\.agent-bridge\")) {
-        if ($lowered.Contains($part)) { throw "scratch_refused" }
     }
     return $full
 }
@@ -65,23 +75,19 @@ function Test-PlainDirectoryChain([string]$Start) {
 }
 
 function Test-NewAuditScratch([string]$Root, [string]$Repo) {
-    Test-NoShortName $Root
+    Test-ReservedScratch $Root
     $full = [System.IO.Path]::GetFullPath($Root)
-    Test-NoShortName $full
+    Test-ReservedScratch $full
     if (-not $full.StartsWith("C:\", [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "scratch_refused"
     }
     $parent = [System.IO.Path]::GetDirectoryName($full)
     if (-not $parent) { throw "scratch_refused" }
     $parentFull = [System.IO.Path]::GetFullPath($parent)
-    Test-NoShortName $parentFull
+    Test-ReservedScratch $parentFull
     $lowerParent = $parentFull.ToLowerInvariant()
-    $lowerFull = $full.ToLowerInvariant()
     $underAudit = $lowerParent.EndsWith("\.codex-audit") -or $lowerParent.Contains("\.codex-audit\")
     if (-not $underAudit) { throw "scratch_refused" }
-    foreach ($part in @("wd-reboot-bundles", "\.agent-bridge\")) {
-        if ($lowerFull.Contains($part) -or $lowerParent.Contains($part)) { throw "scratch_refused" }
-    }
     if (-not (Test-Path -LiteralPath $parentFull -PathType Container)) { throw "scratch_refused" }
     Test-PlainDirectoryChain $parentFull
     if (Test-Path -LiteralPath $full) { throw "scratch_refused" }

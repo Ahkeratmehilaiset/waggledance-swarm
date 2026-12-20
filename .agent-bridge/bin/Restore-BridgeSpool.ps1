@@ -997,6 +997,34 @@ function Add-BridgeSealedHistoryKeys {
     Add-BridgeCanonicalKeysFromBytes -Bytes $prefix -Label 'sealed archive' -Keys $Keys
 }
 
+function Get-BridgeReplayPrefixHash {
+    param(
+        [Parameter(Mandatory)] [System.IO.Stream] $Stream,
+        [Parameter(Mandatory)] [int64] $Length
+    )
+
+    # Keep the snapshot reader's size limit. Appends belong to the delta.
+    if ($Length -lt 0 -or $Length -gt [int]::MaxValue) {
+        throw 'unsafe replay: invalid active history recheck length'
+    }
+    [void]$Stream.Seek(0, [System.IO.SeekOrigin]::Begin)
+    $buffer = [byte[]]::new([int][Math]::Min([int64]1MB, $Length))
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        while ($Length -gt 0) {
+            $count = [int][Math]::Min([int64]$buffer.Length, $Length)
+            $read = $Stream.Read($buffer, 0, $count)
+            if ($read -le 0) { throw 'active history recheck ended before its captured length' }
+            [void]$sha.TransformBlock($buffer, 0, $read, $null, 0)
+            $Length -= $read
+        }
+        [void]$sha.TransformFinalBlock([byte[]]::new(0), 0, 0)
+        return [BitConverter]::ToString($sha.Hash)
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 function Assert-BridgeReplayHistoryStable {
     param($History, $Snapshot, $ActiveLease)
 
@@ -1004,14 +1032,7 @@ function Assert-BridgeReplayHistoryStable {
     Assert-BridgeTargetedCanonicalLeaseUnchanged -Lease $History.Archive
     # The normal tail anchor cannot detect same-length changes farther back.
     # Read through the independent active handle to avoid scan-buffer reuse.
-    [byte[]]$current = Read-BridgeExactStreamRange -Stream $ActiveLease.Stream -Offset 0 -Length $Snapshot.Length -Label 'active history recheck'
-    # This full recheck runs under AppendV1. Hash the bytes directly as above.
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $activeHash = [BitConverter]::ToString($sha.ComputeHash($current))
-    } finally {
-        $sha.Dispose()
-    }
+    $activeHash = Get-BridgeReplayPrefixHash -Stream $ActiveLease.Stream -Length $Snapshot.Length
     if ($activeHash -cne $History.ActiveHash) {
         throw 'unsafe replay: active history changed during scan'
     }

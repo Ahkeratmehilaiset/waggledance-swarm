@@ -306,3 +306,54 @@ def test_split_rewrite_after_unlocked_scan(replay, tmp_path):
     assert result.returncode != 0
     assert "active history changed during scan" in result.stderr
     assert events.read_bytes() == FIRST + original[len(TAIL):]
+
+
+@pytest.mark.parametrize("shell_name", ["powershell", "pwsh"])
+def test_split_prefix_hash_bounds(shell_name, tmp_path):
+    shell = shutil.which(shell_name)
+    if not shell:
+        pytest.skip(f"{shell_name} unavailable")
+    probe = tmp_path / "prefix.ps1"
+    probe.write_text(
+        r"""
+param([string] $Source)
+$ErrorActionPreference = 'Stop'
+$tokens = $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tokens, [ref]$errors)
+if ($errors) { throw $errors[0] }
+$definition = $ast.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $_.Name -eq 'Get-BridgeReplayPrefixHash'
+}
+. ([scriptblock]::Create($definition.Extent.Text))
+
+$bytes = [byte[]]::new(2MB + 17)
+[Random]::new(2324).NextBytes($bytes)
+$stream = [IO.MemoryStream]::new($bytes, $false)
+$sha = [Security.Cryptography.SHA256]::Create()
+try {
+    foreach ($n in @(0, 1, (1MB - 1), 1MB, (1MB + 1), 2MB, $bytes.Length)) {
+        $stream.Position = 13
+        $expected = [BitConverter]::ToString($sha.ComputeHash($bytes, 0, $n))
+        $actual = Get-BridgeReplayPrefixHash -Stream $stream -Length $n
+        if ($actual -cne $expected -or $stream.Position -ne $n) { throw "bad prefix $n" }
+    }
+    # The final read returns 17 bytes when 18 are still required.
+    try {
+        Get-BridgeReplayPrefixHash -Stream $stream -Length ($bytes.Length + 1)
+        throw 'short prefix accepted'
+    } catch {
+        if ($_.Exception.Message -notlike '*ended before its captured length*') { throw }
+    }
+} finally {
+    $stream.Dispose()
+    $sha.Dispose()
+}
+""",
+        encoding="utf-8-sig",
+    )
+    subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-File", str(probe),
+         str(BIN / "Restore-BridgeSpool.ps1")],
+        check=True, timeout=45,
+    )

@@ -231,8 +231,14 @@ def test_owner_split_preflight(monkeypatch, tmp_path, bad_pin):
 
 def test_local_runtime_refusal_exact_type():
     impostor = type('FullRuntimeRefused', (runtime.FullRuntimeRefused,), {})
-    assert child._local_exception_type(runtime.FullRuntimeRefused()) == 'FullRuntimeRefused'
-    assert child._local_exception_type(impostor()) == 'UNKNOWN'
+    split = 'SPLIT_QUERY_ONLY'
+    assert child._local_exception_type(runtime.FullRuntimeRefused(), split) == 'FullRuntimeRefused'
+    assert child._local_exception_type(impostor(), split) == 'UNKNOWN'
+    # Outside the split stage the earlier diagnostic contract is unchanged.
+    assert child._local_exception_type(runtime.FullRuntimeRefused()) == 'UNKNOWN'
+    for stage in sorted(child._LOCAL_START_REASONS - {split}):
+        assert child._local_exception_type(runtime.FullRuntimeRefused(), stage) == 'UNKNOWN'
+    assert child._local_exception_type(ValueError(), split) == 'ValueError'
 
 
 def test_local_adapter_preowner_diagnostic_is_optin_and_status_unchanged(monkeypatch):

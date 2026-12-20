@@ -1081,10 +1081,13 @@ def _safe_worker_diagnostic(value):
         return ('UNKNOWN', code)
     return ('UNKNOWN', None)
 
-def _local_exception_type(exc):
-    runtime = sys.modules.get('tools.wd_mind_full_runtime')
-    if type(exc) is getattr(runtime, 'FullRuntimeRefused', None):
-        return 'FullRuntimeRefused'
+def _local_exception_type(exc, stage=None):
+    # Name the runtime refusal only for the split-history stage. Every other
+    # stage keeps the diagnostic it had before that stage existed.
+    if stage == 'SPLIT_QUERY_ONLY':
+        runtime = sys.modules.get('tools.wd_mind_full_runtime')
+        if type(exc) is getattr(runtime, 'FullRuntimeRefused', None):
+            return 'FullRuntimeRefused'
     pairs = ((ValueError, 'ValueError'), (TypeError, 'TypeError'), (RuntimeError, 'RuntimeError'),
              (OSError, 'OSError'), (FileNotFoundError, 'FileNotFoundError'),
              (PermissionError, 'PermissionError'), (TimeoutError, 'TimeoutError'),
@@ -1246,7 +1249,7 @@ class _LocalManifestQuery:
         except BaseException as exc:
             with self._lock:
                 self._state = 'HOLD'
-                self._start_failure = {'reason': stage, 'exception_type': _local_exception_type(exc)}
+                self._start_failure = {'reason': stage, 'exception_type': _local_exception_type(exc, stage)}
         finally:
             self._policy = binding = factory = owner = None
             with self._lock:

@@ -644,6 +644,7 @@ class ChainByteStream:
         self._end = end_offset
         self._budget = source_budget
         self._pos = 0
+        self._pending = b""
 
     def tell(self) -> int:
         return self._pos
@@ -651,6 +652,8 @@ class ChainByteStream:
     def seek(self, offset: int) -> int:
         if type(offset) is not int or not 0 <= offset <= self._end:
             raise ChainSourceError("chain stream offset out of bounds")
+        if offset != self._pos:
+            self._pending = b""
         self._pos = offset
         return offset
 
@@ -661,74 +664,63 @@ class ChainByteStream:
         return idx, global_pos - self._starts[idx]
 
     def read(self, size: int = -1) -> bytes:
+        return self._consume(size, line=False)
+
+    def readline(self, size: int = -1) -> bytes:
+        return self._consume(size, line=True)
+
+    def _consume(self, size: int, *, line: bool) -> bytes:
         if type(size) is not int or size < -1:
             raise ChainSourceError("invalid read length")
         if size == 0 or self._pos == self._end:
             return b""
         available = self._end - self._pos
-        want = available if size == -1 else min(size, available)
-        reserved = want if size == -1 else size
-        _reserve_budget(self._budget, reserved)
-        parts: list[bytes] = []
-        done = 0
-        try:
-            while done < want:
-                idx, rel = self._locate(self._pos + done)
-                part_avail = min(
-                    self._lengths[idx] - rel,
-                    want - done,
-                )
-                stream = self._streams[idx]
-                stream.seek(rel)
-                chunk = stream.read(part_avail)
-                if type(chunk) is not bytes or len(chunk) != part_avail:
-                    raise ChainSourceError("short read from chain stream")
-                parts.append(chunk)
-                done += len(chunk)
-        except BaseException:
-            _refund_budget(self._budget, reserved - done)
-            raise
-        _refund_budget(self._budget, reserved - done)
-        self._pos += done
-        return parts[0] if len(parts) == 1 else b"".join(parts)
-
-    def readline(self, size: int = -1) -> bytes:
-        if type(size) is not int or size < -1:
-            raise ChainSourceError("invalid readline length")
-        if size == 0 or self._pos == self._end:
-            return b""
-        available = self._end - self._pos
         limit = available if size == -1 else min(size, available)
-        idx, rel = self._locate(self._pos)
-        # Every sealed segment and approved prefix ends on LF, so a line never
-        # crosses a segment boundary; cap at the current segment/prefix boundary.
-        part_limit = min(self._lengths[idx] - rel, limit)
-        reserved = part_limit if size == -1 else size
+        if line:
+            # Each verified segment ends on LF. Never prefetch into the next.
+            idx, rel = self._locate(self._pos)
+            limit = min(limit, self._lengths[idx] - rel)
+
+        # The unbuffered sources may be expensive. Carry only the already
+        # paid tail of the last block and only across sequential accesses.
+        cached = self._pending
+        reserved = max(0, limit - len(cached))
         _reserve_budget(self._budget, reserved)
+        charged = 0
         done = 0
-        chunks: list[bytes] = []
+        parts: list[bytes] = []
         try:
-            stream = self._streams[idx]
-            stream.seek(rel)
-            while done < part_limit:
-                step = min(4096, part_limit - done)
-                buf = stream.read(step)
-                if type(buf) is not bytes or not buf:
-                    raise ChainSourceError("short readline from chain stream")
-                nl = buf.find(LF)
+            while done < limit:
+                if not cached:
+                    idx, rel = self._locate(self._pos + done)
+                    step = min(self._lengths[idx] - rel, limit - done)
+                    if line:
+                        step = min(step, 4096)
+                    stream = self._streams[idx]
+                    stream.seek(rel)
+                    # Keep the whole charge if the source raises mid-read.
+                    charged += step
+                    cached = stream.read(step)
+                    if type(cached) is not bytes or len(cached) > step:
+                        raise ChainSourceError("invalid chain stream read")
+                    if len(cached) != step:
+                        charged -= step - len(cached)
+                        raise ChainSourceError("short read from chain stream")
+                take = min(len(cached), limit - done)
+                nl = cached.find(LF, 0, take) if line else -1
                 if nl >= 0:
-                    take = buf[: nl + 1]
-                    chunks.append(take)
-                    done += len(take)
+                    take = nl + 1
+                parts.append(cached[:take])
+                cached = cached[take:]
+                done += take
+                if nl >= 0:
                     break
-                chunks.append(buf)
-                done += len(buf)
-        except BaseException:
-            _refund_budget(self._budget, reserved - done)
-            raise
-        _refund_budget(self._budget, reserved - done)
+            result = parts[0] if len(parts) == 1 else b"".join(parts)
+        finally:
+            _refund_budget(self._budget, reserved - charged)
+        self._pending = cached
         self._pos += done
-        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        return result
 
 
 @contextmanager

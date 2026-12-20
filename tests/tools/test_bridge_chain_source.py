@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -507,6 +508,66 @@ def test_refuses_ntfs_junction_on_archive_directory(tmp_path: Path) -> None:
 
 
 # --- 4. Mind cursor path, streaming reads, budget parity, drift & rotation ---
+
+
+class _CountingSource(io.BytesIO):
+    transferred = 0
+
+    def read(self, size=-1):
+        data = super().read(size)
+        self.transferred += len(data)
+        return data
+
+    def readline(self, size=-1):
+        data = super().readline(size)
+        self.transferred += len(data)
+        return data
+
+
+def test_short_lines_charge_each_source_byte_once():
+    rows = b"{}\n" * 2000
+    raw = _CountingSource(rows)
+    budget = prefix._SourceReadBudget(len(rows))
+    view = source.ChainByteStream((raw,), (len(rows),), len(rows), budget)
+    for i in range(2000):
+        view.seek(3 * i)
+        assert view.readline() == b"{}\n"
+    assert raw.transferred == len(rows)
+    assert budget._remaining == 0
+    view.seek(0)
+    with pytest.raises(ChainSourceError, match="budget"):
+        view.readline(1)
+
+
+def test_mixed_reads_charge_prefetch_and_never_serve_after_random_seek():
+    first, last = _CountingSource(b"a\nbcd\n"), _CountingSource(b"xy\nmore\n")
+    budget = prefix._SourceReadBudget(9)
+    view = source.ChainByteStream((first, last), (6, 8), 9, budget)
+    assert view.readline() == b"a\n"
+    assert budget._remaining == 9 - first.transferred
+    assert view.readline(1) == b"b"
+    assert view.read(5) == b"cd\nxy"
+    assert view.readline() == b"\n"
+    assert view.readline() == b""
+    assert first.transferred + last.transferred == 9
+
+    view = source.ChainByteStream((first, last), (6, 8), 9, None)
+    assert view.readline() == b"a\n"
+    view.seek(6)
+    assert view.readline() == b"xy\n"
+    view.seek(2)
+    assert view.readline() == b"bcd\n"
+
+
+@pytest.mark.parametrize("method", ["read", "readline"])
+def test_partial_io_does_not_refund_received_bytes(method):
+    raw = _CountingSource(b"ab")
+    budget = prefix._SourceReadBudget(4)
+    view = source.ChainByteStream((raw,), (4,), 4, budget)
+    with pytest.raises(ChainSourceError, match="short"):
+        getattr(view, method)()
+    assert view.tell() == 0
+    assert budget._remaining == 4 - raw.transferred
 
 
 def test_mind_cursor_stream_integrates_with_reader_and_exact_2x_budget(

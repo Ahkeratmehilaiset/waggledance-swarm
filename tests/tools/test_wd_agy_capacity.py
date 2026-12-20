@@ -983,3 +983,36 @@ def test_parse_agy_transcript_model_fails_closed_on_malformed_tail_and_preserves
     assert bounded_bad is not None
     bad = parse_agy_transcript_model(bounded_bad, started_at=start, now=now)
     assert bad["model"] is None and bad["freshness"] == "unknown" and bad["reason"] == "transcript_json_invalid"
+
+
+def test_parse_agy_transcript_model_splits_jsonl_on_lf_only_preserving_raw_u2028() -> None:
+    start = datetime(2026, 12, 19, 19, 10, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 20, 4, 30, 0, tzinfo=timezone.utc)
+    user_u2028 = json.dumps(
+        {
+            "type": "USER_INPUT",
+            "source": "USER",
+            "status": "DONE",
+            "created_at": "2026-12-19T19:10:12Z",
+            "content": "before\u2028middle\u2029after",
+        },
+        ensure_ascii=False,
+    )
+    model_row = json.dumps(
+        {
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "created_at": "2026-12-19T19:10:20Z",
+            "model": "gemini-4-neon-medium",
+        },
+        ensure_ascii=False,
+    )
+    ok = parse_agy_transcript_model(f"{user_u2028}\n{model_row}\n", started_at=start, now=now)
+    assert ok["freshness"] == "fresh"
+    assert ok["model"] == "gemini-4-neon-medium"
+    assert ok["effort"] is None
+
+    # Malformed row after a valid U+2028-containing transcript still fails closed.
+    bad = parse_agy_transcript_model(f"{user_u2028}\n{model_row}\n{{broken\n", started_at=start, now=now)
+    assert bad["model"] is None and bad["freshness"] == "unknown" and bad["reason"] == "transcript_json_invalid"

@@ -225,12 +225,11 @@ def parse_agy_transcript_model(
     latest_model: str | None = None
     conflicting = False
 
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
+    for line in text.split("\n"):
+        if not line.strip(" \t\r"):
             continue
         try:
-            obj = _loads_strict(stripped)
+            obj = _loads_strict(line)
         except ValueError:
             return _transcript_profile_result(
                 model=None, observed_at=now_iso, freshness="unknown", reason="transcript_json_invalid",

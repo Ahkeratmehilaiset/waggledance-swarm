@@ -226,6 +226,7 @@ def _mutations() -> dict[str, bytes]:
         "rows_above_bytes": edited(set_entry("rows", 10**9)),
         "bytes_above_bound": edited(set_entry("bytes", chain.MAX_SEGMENT_BYTES + 1)),
         "time_is_number": edited(set_entry("first_ts_utc", 5)),
+        "time_too_long": edited(set_entry("first_ts_utc", "2" * (chain.MAX_TIME_CHARS + 1))),
         "head_wrong": edited(lambda m: m.__setitem__("head", "0" * 64)),
         "head_is_older_entry": edited(lambda m: m.__setitem__("head", m["entries"][0]["chain"])),
         "total_bytes_wrong": edited(lambda m: m.__setitem__("total_bytes", 1)),
@@ -610,3 +611,57 @@ def test_empty_and_interrupted_cases_are_kept(tmp_path: Path) -> None:
     assert state.status == chain.STATUS_RECOVERABLE
     assert state.active_reset_bytes == len(SEGMENTS[0])
     assert active.read_bytes()[state.active_reset_bytes:] == SEGMENTS[1]
+
+
+# --- one size bound for writing and reading (review of pull request 2323) ---
+
+
+def _largest_valid_manifest() -> dict:
+    """MAX_ENTRIES entries, every field at its widest, with true chain links."""
+    stamp = "9" * chain.MAX_TIME_CHARS
+    entries, previous = [], None
+    for number in range(chain.MAX_ENTRIES):
+        digest = hashlib.sha256(str(number).encode()).hexdigest()
+        previous = chain.chain_digest(previous, digest)
+        entries.append({"sha256": digest, "bytes": chain.MAX_SEGMENT_BYTES,
+                        "rows": chain.MAX_SEGMENT_BYTES, "first_ts_utc": stamp,
+                        "last_ts_utc": stamp, "chain": previous})
+    return {"schema": chain.MANIFEST_SCHEMA, "entries": entries, "head": previous,
+            "total_bytes": chain.MAX_ENTRIES * chain.MAX_SEGMENT_BYTES,
+            "total_rows": chain.MAX_ENTRIES * chain.MAX_SEGMENT_BYTES}
+
+
+def test_largest_valid_manifest_round_trips() -> None:
+    manifest = _largest_valid_manifest()
+    raw = chain.dump_manifest(manifest)
+    assert len(raw) <= chain.MAX_MANIFEST_BYTES
+    assert chain.parse_manifest(raw) == manifest
+
+
+def test_many_real_segments_with_long_times_round_trip() -> None:
+    # The reported case: 4096 one-row segments with microsecond offset times.
+    segments = [
+        json.dumps({"ts_utc": "2026-12-20T00:00:00.123456+00:00", "n": number}).encode() + b"\n"
+        for number in range(chain.MAX_ENTRIES)
+    ]
+    manifest = chain.build_manifest(segments)
+    assert chain.parse_manifest(chain.dump_manifest(manifest)) == manifest
+
+
+def test_dump_and_build_refuse_what_parse_would_refuse(monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest = _manifest()
+    size = len(chain.dump_manifest(manifest))
+    monkeypatch.setattr(chain, "MAX_MANIFEST_BYTES", size)
+    assert chain.parse_manifest(chain.dump_manifest(manifest)) == manifest
+    monkeypatch.setattr(chain, "MAX_MANIFEST_BYTES", size - 1)
+    with pytest.raises(SegmentChainError, match="bound"):
+        chain.dump_manifest(manifest)
+    with pytest.raises(SegmentChainError, match="bound"):
+        chain.build_manifest(SEGMENTS)
+
+
+@pytest.mark.parametrize("stamp", ["2" * 65, "2026-12-20T00:00:00\u00e4"])
+def test_segment_time_must_be_short_ascii(stamp: str) -> None:
+    row = json.dumps({"ts_utc": stamp}).encode("ascii") + b"\n"
+    with pytest.raises(SegmentChainError, match="time"):
+        chain.describe_segment(row)

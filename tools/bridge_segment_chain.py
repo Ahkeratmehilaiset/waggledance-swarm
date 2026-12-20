@@ -41,8 +41,11 @@ MANIFEST_SCHEMA = "wd.bridge-segment-chain.v1"
 CHAIN_DOMAIN = b"wd-chain-v1"
 LF = b"\n"
 
-MAX_MANIFEST_BYTES = 1024 * 1024
+# A full manifest of MAX_ENTRIES entries with times of MAX_TIME_CHARS is about
+# 1.4 MiB, so every manifest that validates can be written and read back.
+MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 MAX_ENTRIES = 4096
+MAX_TIME_CHARS = 64
 MAX_SEGMENT_BYTES = 1024 * 1024 * 1024
 _READ_CHUNK = 1024 * 1024
 
@@ -95,6 +98,10 @@ def _is_count(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _is_time(value: object) -> bool:
+    return isinstance(value, str) and len(value) <= MAX_TIME_CHARS and value.isascii()
+
+
 def chain_digest(previous: str | None, segment_sha256: str) -> str:
     """Return the chain digest of a segment that follows ``previous``."""
     if not _is_hex64(segment_sha256):
@@ -116,8 +123,8 @@ def _row_time(row: bytes) -> str | None:
     if not isinstance(value, dict):
         raise SegmentChainError("segment row is not a JSON object")
     stamp = value.get("ts_utc")
-    if stamp is not None and not isinstance(stamp, str):
-        raise SegmentChainError("segment row time is not text")
+    if stamp is not None and not _is_time(stamp):
+        raise SegmentChainError("segment row time is not short ASCII text")
     return stamp
 
 
@@ -162,13 +169,15 @@ def build_manifest(segments: Sequence[bytes]) -> dict[str, Any]:
         previous = chain_digest(previous, entry["sha256"])
         entry["chain"] = previous
         entries.append(entry)
-    return {
+    manifest = {
         "schema": MANIFEST_SCHEMA,
         "entries": entries,
         "head": previous,
         "total_bytes": sum(e["bytes"] for e in entries),
         "total_rows": sum(e["rows"] for e in entries),
     }
+    dump_manifest(manifest)  # a manifest that can not be written is not built
+    return manifest
 
 
 def validate_manifest(manifest: object) -> dict[str, Any]:
@@ -194,7 +203,7 @@ def validate_manifest(manifest: object) -> dict[str, Any]:
         if entry["bytes"] > MAX_SEGMENT_BYTES or entry["rows"] > entry["bytes"]:
             raise SegmentChainError("manifest entry size is out of range")
         for key in ("first_ts_utc", "last_ts_utc"):
-            if entry[key] is not None and not isinstance(entry[key], str):
+            if entry[key] is not None and not _is_time(entry[key]):
                 raise SegmentChainError("manifest entry time is malformed")
         if entry["sha256"] in seen:
             raise SegmentChainError("the same segment is listed twice")
@@ -217,7 +226,10 @@ def dump_manifest(manifest: dict[str, Any]) -> bytes:
     """Return the one canonical byte form of a valid manifest."""
     validate_manifest(manifest)
     text = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return text.encode("ascii") + LF
+    raw = text.encode("ascii") + LF
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise SegmentChainError("manifest is empty or larger than the bound")
+    return raw
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

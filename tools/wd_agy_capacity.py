@@ -307,7 +307,7 @@ def read_native_observed_model(pid, started_at, *, now=None):
 
         matched = False
         conversation_id = None
-        conv_observed_at = None
+        conv_span_start = None
         for seconds in range(4):
             stamp = (start + timedelta(seconds=seconds)).astimezone()
             path = log_dir / stamp.strftime("cli-%Y%m%d_%H%M%S.log")
@@ -317,18 +317,20 @@ def read_native_observed_model(pid, started_at, *, now=None):
                 continue
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & 0x400:
                 return None
+            truncated = False
             with path.open("rb") as stream:
                 if not os.path.samestat(info, os.fstat(stream.fileno())):
                     return None
                 if info.st_size <= 2 * 1024 * 1024:
                     data = stream.read(info.st_size)
                 else:
+                    truncated = True
                     header = stream.read(64 * 1024).rpartition(b"\n")[0]
                     stream.seek(info.st_size - 256 * 1024)
                     tail = stream.read(256 * 1024).partition(b"\n")[2]
                     starts = [
                         line for line in header.splitlines()
-                        if _SERVER_STARTED.fullmatch(line) or _CONVERSATION_BOUND.fullmatch(line)
+                        if _SERVER_STARTED.fullmatch(line)
                     ]
                     data = b"\n".join([*starts, tail])
                 if os.fstat(stream.fileno()).st_size < info.st_size or not os.path.samestat(info, path.lstat()):
@@ -336,6 +338,8 @@ def read_native_observed_model(pid, started_at, *, now=None):
             if not data.endswith(b"\n"):
                 return None
             own_log = False
+            server_started_at = None
+            conv_events: list[tuple[datetime, str]] = []
             for line in data.splitlines():
                 record = _SERVER_STARTED.fullmatch(line)
                 if record:
@@ -343,23 +347,39 @@ def read_native_observed_model(pid, started_at, *, now=None):
                         return None
                     if int(record[3]) != pid:
                         break
-                    if matched or not start <= _log_time(record, start) < start + timedelta(seconds=4):
+                    srv_time = _log_time(record, start)
+                    if matched or not start <= srv_time < start + timedelta(seconds=4):
                         return None
                     matched = own_log = True
+                    server_started_at = srv_time
                     continue
                 record = _CONVERSATION_BOUND.fullmatch(line) if own_log else None
                 if record:
                     observed = _log_time(record, start)
-                    if not start <= observed <= now_utc:
+                    if server_started_at is None or not server_started_at <= observed <= now_utc:
+                        return None
+                    if conv_events and observed < conv_events[-1][0]:
                         return None
                     cid = record[3].decode("ascii")
-                    if conv_observed_at is None or observed > conv_observed_at:
-                        conv_observed_at = observed
-                        conversation_id = cid
-                    elif observed == conv_observed_at and cid != conversation_id:
+                    if conv_events and observed == conv_events[-1][0] and cid != conv_events[-1][1]:
                         return None
+                    conv_events.append((observed, cid))
+            if own_log:
+                if not conv_events:
+                    return None
+                active_cid = conv_events[-1][1]
+                # Fail closed if a truncated log has no unambiguous active span in the bounded tail.
+                if truncated and len({cid for _, cid in conv_events}) > 1:
+                    return None
+                span_start = conv_events[-1][0]
+                for obs_ts, obs_cid in reversed(conv_events[:-1]):
+                    if obs_cid != active_cid:
+                        break
+                    span_start = obs_ts
+                conversation_id = active_cid
+                conv_span_start = span_start
 
-        if not matched or not conversation_id:
+        if not matched or not conversation_id or conv_span_start is None:
             return None
 
         transcript_dir = root / "brain" / conversation_id / ".system_generated" / "logs"
@@ -370,7 +390,7 @@ def read_native_observed_model(pid, started_at, *, now=None):
         if raw is None:
             return None
 
-        profile = parse_agy_transcript_model(raw, started_at=start, now=now_utc)
+        profile = parse_agy_transcript_model(raw, started_at=conv_span_start, now=now_utc)
         if profile["freshness"] != "fresh" or not profile["model"]:
             return None
         return {

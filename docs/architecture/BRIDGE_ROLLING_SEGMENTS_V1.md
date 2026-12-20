@@ -46,7 +46,8 @@ History becomes an ordered list of sealed segments plus one active file.
 
 ```
 shared/archive/<sha256>.jsonl      sealed segment, exact bytes, read only
-shared/events.chain.json           chain manifest (replaces events.generation.json)
+shared/events.chain.json           chain manifest
+shared/events.seal-intent.json     present only while a sealing is unfinished
 shared/events.jsonl                active file
 ```
 
@@ -54,8 +55,9 @@ The manifest lists the segments in order. Each entry holds the segment digest,
 its byte length, its row count, its first and last event time, and the **chain
 digest**: SHA-256 over the previous chain digest and this segment digest. The
 chain digest of the newest entry names the whole sealed history in one value.
-The single cut of today is a chain of length one, so migration is a rewrite of
-the marker and nothing else.
+The manifest also names the active file it belongs to (section 2). Moving
+today's single cut into this form is **not** a rewrite of the marker; it is
+described in section 7.
 
 The rule, with every digest as 64 lower-case hex characters and LF as the
 single byte 0x0A:
@@ -77,28 +79,59 @@ Only the writer seals, and only while it holds the append lock it already takes
 for every event. When the active file passes the bound (proposed: 64 MiB) at a
 row end, the writer:
 
-1. copies the active bytes to `archive/<sha256>.jsonl.part`, flushes, verifies
+1. writes the **seal intent** `events.seal-intent.json` (temporary name, flush,
+   rename): the chain head it starts from, and the digest and length of the
+   segment it is about to seal;
+2. copies the active bytes to `archive/<sha256>.jsonl.part`, flushes, verifies
    the digest by a fresh read, and renames it into place (and, from the step
    that adds indexes, writes the segment index the same way);
-2. writes the new manifest to a temporary name, flushes, and renames it over
-   the old one;
-3. starts a new, empty active file.
+3. creates the next active file, empty, under a temporary name, and reads its
+   file identity (the same volume and file id notion the present readers and
+   cursors already use);
+4. writes the new manifest to a temporary name, flushes, and renames it over
+   the old one. The manifest carries the new entry **and the identity of the
+   active file it belongs to**, which is the file made in step 3;
+5. renames the file of step 3 over `events.jsonl`;
+6. removes the seal intent.
 
-A crash between any two steps must leave a state every reader either accepts
-as the old chain or refuses. Step 1 alone leaves an unbound archive; the
-present orphan check refuses that (`tools/check_bridge_changes_requested.py:976-987`),
-so the design needs an explicit, bounded recovery for exactly that state: a
-`.part` or digest-named file that the manifest does not list, whose bytes equal
-the start of the active file, may be removed by the writer under the lock.
-Nothing else may be removed.
+**What a reader accepts.** Readers do not take the append lock, so they can
+arrive at any point of this sequence, crash or no crash. A reader accepts the
+history only when both hold, each a constant-time check:
 
-Steps 1 and 2 without step 3 leave a second state: the manifest lists the new
-segment while the same rows are still at the start of the active file. A
-reader of segment plus active file would see those rows twice. Every reader
-must detect this (the first bytes of the active file hash to the newest listed
-segment) and either skip that prefix or refuse; the writer finishes step 3
-under the lock. The unwired library `tools/bridge_segment_chain.py` classifies
-both states and changes nothing on disk.
+- no seal intent exists, and
+- the identity of `events.jsonl` equals the active identity in the manifest.
+
+Otherwise it refuses, or waits a short bounded time and checks again; it never
+reads. A gate that still can not accept refuses. The same two checks are
+repeated after the read, so a sealing that began during the read is seen.
+
+**Every interruption, and its one recovery.** The writer recovers under the
+append lock, before its next append, by comparing the manifest head with the
+head recorded in the intent:
+
+| Stopped after | What is on disk | Readers | Recovery |
+|---|---|---|---|
+| step 1 | intent only | refuse (intent) | manifest head equals the intent's start: roll back, remove the intent |
+| step 2 | intent, unlisted segment or `.part` | refuse (intent) | roll back: remove that file only if its bytes equal the start of the active file, then the intent |
+| step 3 | as above, plus an empty temporary file | refuse (intent) | roll back as above and remove the empty temporary file |
+| step 4 | manifest lists the segment, `events.jsonl` still holds the same rows | refuse (intent, **and** active identity differs from the manifest) | manifest head is the new one: roll **forward**, do steps 5 and 6 |
+| step 5 | new active in place, intent still present | refuse (intent) | roll forward: remove the intent |
+
+The state after step 4 is the dangerous one: segment digest and chain both
+verify and nothing is orphaned, yet segment plus active file would give the
+sealed rows twice. It is refused twice over, by the intent and by the identity
+binding, so it stays refused even if the intent file were lost. Recovery never
+guesses: rolling back removes only a file proven to be a copy of the active
+file's start, and rolling forward only completes a manifest already published.
+If the intent names a head that is neither the manifest's head nor its
+predecessor, or any file fails its check, the writer refuses and stops writing;
+that is an operator matter.
+
+The unwired library `tools/bridge_segment_chain.py` (pull request 2323)
+classifies the states of steps 2 and 4 from the bytes alone, as an offline
+check that needs neither the intent nor the identity. It does not yet know the
+intent file or the active identity field; both are added with the step that
+first writes them.
 
 **Cost under the lock is not measured.** Writers wait only about 10 s for the
 publication fence today, and that fence is already seen blocked for minutes.
@@ -175,12 +208,65 @@ change that. Whether an owner may run on a chained history is a separate
 decision, because it changes what Mind may keep in memory. Until it is made,
 the launcher should report Mind as query only instead of failed.
 
+### 7. Moving today's single cut into a chain
+
+The first cut (2026-12-19) is **not** in the layout of section 1. Its token is
+`wd-history-v1-<cut>-<size>-<D>`, where `D` is the SHA-256 of the *whole*
+history at the cut: archived prefix plus retained part. The archive file is
+named `archive/<D>.jsonl` but holds only the prefix, so its name is not the
+digest of its own bytes (`tools/check_bridge_changes_requested.py:1016-1025`;
+`tests/tools/test_bridge_gate_history.py:29-40`). A chain entry needs the
+digest `S` of the segment's own bytes. Renaming the file would break every
+reader pinned to the token, so migration copies and never renames.
+
+**Migration** (a cold, operator-run action, like the first cut; nothing here
+is done by a lane):
+
+1. Verify the present split the present way: prefix plus retained part hash
+   to `D`, lengths match the token.
+2. Compute `S`, the SHA-256 of the prefix alone. Copy `archive/<D>.jsonl` to
+   `archive/<S>.jsonl.part`, verify `S` by a fresh read, rename into place.
+3. Write `events.chain.json` with one entry for `S`, the identity of the
+   present active file, and a `legacy` field holding the token, so a reader
+   can check that entry 0 and the token describe the same cut (same length;
+   `archive/<D>.jsonl` and `archive/<S>.jsonl` byte-equal).
+
+`archive/<D>.jsonl`, `events.generation.json` and `events.jsonl` are not
+touched. The manifest names `<D>.jsonl` as the legacy copy, so it is not taken
+for an unlisted segment.
+
+**Reads through the migration.** Two kinds of reader exist side by side:
+
+- a reader pinned to the token reads exactly the files it reads today, by the
+  code it runs today. Nothing it reads has changed;
+- a reader pinned to a chain digest reads the manifest and `archive/<S>.jsonl`.
+
+Both see the same bytes. While the `legacy` field is present, **no sealing is
+allowed**: the writer refuses to seal, because a second segment would reset
+the active file and the token would then describe files that no longer exist.
+
+**Pin transition.** The launcher gives a lane the chain digest only when the
+lane's code can read a chain; otherwise the token, as today. When every lane
+and every scheduled reader has been relaunched on a chain pin, the operator
+removes the `legacy` field, the old marker and `archive/<D>.jsonl` in one cold
+step. From then on a reader that still holds a token refuses with the pin
+error it has today; it can not silently read less. Sealing is allowed only
+after this step.
+
+**Rollback.** Until that cold step, rollback is to remove `events.chain.json`
+and `archive/<S>.jsonl`; the old files were never changed, so the old state is
+byte-for-byte what it was. After the first sealing in the new form there is no
+rollback to the token form short of rebuilding one file from all segments;
+that point must be named to the operator before it is crossed, with a verified
+copy of the whole shared folder taken first.
+
 ## Order of work
 
 Each step is its own pull request and leaves the system working.
 
 1. **Readers accept a chain of length one** under the new manifest name, with
-   the old marker still accepted. No behaviour change.
+   the old marker and its token still accepted (section 7). No behaviour
+   change for a reader pinned to the token.
 2. **Per-segment index** (request id and task id) for sealed parts, with its
    digest in the manifest entry. Measurable gain at once.
 3. **Chain of any length** in every reader, with the gate coverage rule and its
@@ -202,7 +288,16 @@ decide; a cold seal is an operator action.
   verifies a digest. The first cut had this defect in the reply index
   (pull request 2320, found by review).
 - A crash at each point of the sealing sequence, with every reader run against
-  the state it leaves.
+  the state it leaves, and the writer's recovery run from it. For the state
+  after manifest publication and before the active file is replaced: readers
+  must refuse with the intent present and also with the intent removed by
+  hand; recovery must roll forward and leave no row twice and no row lost.
+- A reader that starts before a sealing and finishes after it must refuse or
+  retry, never return a mix.
+- Migration of a split made the present way: token readers and chain readers
+  return the same bytes before, during and after; sealing is refused while the
+  legacy field is present; rollback restores the old files byte for byte; a
+  token reader after the cold step refuses.
 - A veto in the oldest segment of an open task, with the gate reading through
   the rotation; and the same with one segment missing, which must refuse.
 - **Replay out of time order**: a veto whose `ts_utc` is older than every row
@@ -224,6 +319,11 @@ decide; a cold seal is an operator action.
 - Time and memory at 64 MiB active with 1 GiB sealed.
 
 ## Not decided here
+
+- Whether replacing `events.jsonl` by rename works while other processes have
+  it open, on both PowerShell versions and in the Python readers. If it does
+  not, steps 3 to 5 of sealing need another way to give the next active file
+  a new identity; the reader rule stays the same.
 
 - The bound. 64 MiB is a proposal; the right figure follows from measurement.
 - Retention: how many segments stay on disk, and who may move old ones away.

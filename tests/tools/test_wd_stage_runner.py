@@ -113,13 +113,17 @@ def _pwsh() -> str:
 
 
 def _plain_signer() -> Path:
-    """A python.exe that is a real file, so the pin can hash it."""
+    """A python.exe that is a real file, so a synthetic pin can hash it."""
     candidates = [Path(sys.executable)]
-    if shutil.which("python"):
-        candidates.append(Path(shutil.which("python")))
-    local = Path(r"C:\Python\project2\.codex-audit\zero-wait-603d6bd3\local-python")
-    for name in ("v3.13", "plain3.13", "plain3.12", "plain3.11"):
-        candidates.append(local / name / "Scripts" / "python.exe")
+    found = shutil.which("python")
+    if found:
+        candidates.append(Path(found))
+    if _LOCAL_PIN.is_file():
+        try:
+            document = json.loads(_LOCAL_PIN.read_text(encoding="utf-8"))
+            candidates.append(Path(document["signer"]["path"]))
+        except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError):
+            pass
     for candidate in candidates:
         if _is_plain_file(candidate):
             return candidate
@@ -852,6 +856,14 @@ def _git_repo(path: Path) -> tuple[str, str]:
     return base, _git(path, "rev-parse", "HEAD")
 
 
+def _pin_signer(pin: tuple[Path, str]) -> str:
+    document = json.loads(Path(pin[0]).read_text(encoding="utf-8"))
+    signer = document["signer"]["path"]
+    if not isinstance(signer, str) or not signer:
+        raise AssertionError("pin signer path is missing")
+    return signer
+
+
 def _measure(
     repo: Path,
     scratch: Path,
@@ -859,6 +871,7 @@ def _measure(
     base: str,
     pin: tuple[Path, str] | None,
     timeout_seconds: int | None = None,
+    python: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     body = {
         "repo": str(repo),
@@ -869,13 +882,18 @@ def _measure(
     if pin is not None:
         body["interpreter_pin_path"] = str(pin[0])
         body["interpreter_pin_sha256"] = pin[1]
+    chosen = python
+    if chosen is None and pin is not None:
+        chosen = _pin_signer(pin)
+    if chosen is None:
+        chosen = str(Path(sys.executable))
     payload_path = scratch.parent / f"payload-{scratch.name}.json"
     payload_path.write_text(json.dumps(body), encoding="utf-8")
     command = [
         _pwsh(), "-NoProfile", "-File", str(RUNNER),
         "-ScratchRoot", str(scratch),
         "-PayloadPath", str(payload_path),
-        "-Python", str(_plain_signer()),
+        "-Python", chosen,
         "-Measure",
     ]
     if timeout_seconds is not None:
@@ -1025,6 +1043,7 @@ def test_measure_isolated_new_scratch_with_spaces(tmp_path):
     base, head = _git_repo(repo)
     assert not scratch.exists()
     try:
+        signer = _pin_signer(located)
         completed = _measure(repo, scratch, head, base, located)
         saved = json.loads(completed.stdout)
         assert saved["live_deploy"] is False
@@ -1033,7 +1052,7 @@ def test_measure_isolated_new_scratch_with_spaces(tmp_path):
         assert _git(repo, "status", "--porcelain") == ""
         assert (scratch / "external.bin").read_bytes() == b"external-pin\n"
         assert not (repo / "touched-live.txt").exists()
-        if _isolated_verifier(str(_plain_signer())):
+        if _isolated_verifier(signer):
             assert completed.returncode == 0, completed.stderr
             assert saved["accepted"] is True
         else:
@@ -1042,6 +1061,30 @@ def test_measure_isolated_new_scratch_with_spaces(tmp_path):
             assert "signature_unverifiable" in saved["reasons"]
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_measure_refuses_explicit_signer_mismatch(tmp_path):
+    located = _local_pin()
+    if located is None:
+        pytest.skip("local interpreter pin is absent")
+    document = json.loads(located[0].read_text(encoding="utf-8"))
+    signer = os.path.normcase(document["signer"]["path"])
+    other = None
+    for entry in document["interpreters"].values():
+        path = entry["path"]
+        if isinstance(path, str) and os.path.normcase(path) != signer:
+            other = path
+            break
+    if other is None:
+        pytest.fail("the pin has no interpreter path distinct from the signer")
+    parent = _audit_parent(tmp_path)
+    scratch = parent / f"mismatch {uuid.uuid4().hex}"
+    repo = tmp_path / "repo space"
+    base, head = _git_repo(repo)
+    completed = _measure(repo, scratch, head, base, located, python=other)
+    assert completed.returncode != 0
+    assert "signer_unpinned" in completed.stderr
+    assert not scratch.exists()
 
 
 def test_short_write_completes_and_second_create_is_refused(tmp_path, monkeypatch):

@@ -432,3 +432,104 @@ def test_split_publication_reacquire_failure(replay, tmp_path, outcome):
     env.pop("AGENT_BRIDGE_TEST_CANONICAL_SCAN_READY", None)
     run(NEW, commit=True, retry=True)
     assert (shared / "events.jsonl").read_bytes() == TAIL + NEW
+
+
+def _pause_with_shared_prefix_lock(tmp_path):
+    """Model the proposed early verification only in the private script copy.
+
+    Keep the real commit check. A shared lock blocks ordinary prefix writes
+    but cannot certify the bytes through the gap (notably mapped views).
+    """
+    _pause_after_split_scan(tmp_path)
+    script = tmp_path / "bin" / "Restore-BridgeSpool.ps1"
+    text = script.read_text(encoding="utf-8-sig")
+    hook = "    Invoke-BridgeCanonicalScanTestHook"
+    check = "    if ($split) {\n        Assert-BridgeReplayHistoryStable -History"
+    assert text.count(hook) == text.count(check) == 1
+    acquire = r"""
+    Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+public static class TestPrefixLease {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool LockFileEx(SafeFileHandle h, uint flags, uint reserved,
+        uint lo, uint hi, ref NativeOverlapped offset);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool UnlockFileEx(SafeFileHandle h, uint reserved,
+        uint lo, uint hi, ref NativeOverlapped offset);
+}
+"@
+    $ov = [Threading.NativeOverlapped]::new()
+    $fh = $targetedCanonicalLease.Stream.SafeFileHandle
+    $n = [uint32]$canonicalSnapshot.Length
+    # Shared, fail immediately. A failed lock must never signal readiness.
+    if (-not [TestPrefixLease]::LockFileEx($fh, 1, 0, $n, 0, [ref]$ov)) {
+        throw 'shared prefix lock unavailable'
+    }
+    Assert-BridgeReplayHistoryStable -History $history -Snapshot $canonicalSnapshot `
+        -ActiveLease $targetedCanonicalLease
+    if ($appendAcquired -or $publicationAcquired -or -not $replayAcquired) {
+        throw 'wrong ownership during early verification'
+    }
+"""
+    release = r"""
+        if (-not $publicationAcquired -or -not $appendAcquired) { throw 'missing commit locks' }
+        if (-not [TestPrefixLease]::UnlockFileEx($fh, 0, $n, 0, [ref]$ov)) {
+            throw 'shared prefix unlock failed'
+        }
+        Write-Output 'prefix lease spanned reacquisition'
+"""
+    text = text.replace(check, check.replace("{\n", "{" + release))
+    script.write_text(text.replace(hook, acquire + hook), encoding="utf-8-sig")
+
+
+@pytest.mark.parametrize("operation", ["append", "mapped", "truncate"])
+def test_split_prefix_lease_gap(replay, tmp_path, operation):
+    """Only an append is a valid delta. Refuse changes even after a successful early hash."""
+    import mmap
+
+    shared, env, run = replay
+    events = shared / "events.jsonl"
+    original = TAIL * 100
+    assert len(original) - len(FIRST) > 4096
+    _seal(shared, env, retained=original)
+    _pause_with_shared_prefix_lock(tmp_path)
+
+    def during_gap():
+        if operation == "append":
+            # The range protects ordinary prefix writes, the no-delete handle
+            # prevents replacement, and an independent writer can still append.
+            with events.open("r+b", buffering=0) as stream:
+                with pytest.raises(PermissionError):
+                    stream.write(FIRST)
+            alternate = tmp_path / "alternate"
+            alternate.write_bytes(FIRST)
+            with pytest.raises(PermissionError):
+                os.replace(alternate, events)
+            with events.open("ab", buffering=0) as stream:
+                assert stream.write(NEW) == len(NEW)
+        elif operation == "mapped":
+            with events.open("r+b") as stream:
+                with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_WRITE) as view:
+                    view[:len(FIRST)] = FIRST
+                    view.flush()
+            assert events.read_bytes() == FIRST + original[len(FIRST):]
+        else:
+            with events.open("r+b") as stream:
+                stream.truncate(len(original) - len(TAIL))
+            assert events.read_bytes() == original[:-len(TAIL)]
+        return events
+
+    result = run(NEW, during_scan=during_gap, commit=operation == "append")
+    assert "prefix lease spanned reacquisition" in result.stdout, result.stderr
+    if operation == "append":
+        assert "deduped=1" in result.stdout
+        assert events.read_bytes() == original + NEW
+    else:
+        assert result.returncode != 0
+        expected = (
+            "active history changed during scan" if operation == "mapped"
+            else "ended before its captured length"
+        )
+        assert expected in result.stderr, result.stderr

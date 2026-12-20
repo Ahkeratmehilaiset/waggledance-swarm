@@ -368,6 +368,55 @@ foreach ($length in @(1, 71, 65537)) {
 
 
 @pytest.mark.parametrize("shell_name", ["powershell", "pwsh"])
+def test_wal_buffer_contract(shell_name, tmp_path):
+    shell = shutil.which(shell_name)
+    if not shell:
+        pytest.skip(f"{shell_name} unavailable")
+    probe = tmp_path / "buffers.ps1"
+    probe.write_text(
+        r"""
+param([string] $Source)
+$ErrorActionPreference = 'Stop'
+$tokens = $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tokens, [ref]$errors)
+if ($errors) { throw $errors[0] }
+$names = @('Read-BridgeWalFile', 'Assert-BridgeEventObjectShape',
+           'Get-BridgeSha256Hex', 'Invoke-BridgeTransactionalAppend')
+foreach ($node in $ast.EndBlock.Statements) {
+    if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $names) {
+        . ([scriptblock]::Create($node.Extent.Text))
+    }
+}
+$knownEventTypes = @('message')
+$file = [IO.FileInfo](Join-Path $PSScriptRoot 'absent.jsonl')
+$line = '{"type":"message","agent":"fixture","task_id":"a","status":"complete"}'
+$bytes = [Text.Encoding]::UTF8.GetBytes($line + [char]10)
+$wal = Read-BridgeWalFile -File $file -AuditedBytes $bytes
+if (![object]::ReferenceEquals($bytes, $wal.Bytes)) { throw 'audited WAL buffer copied' }
+if ((Get-BridgeSha256Hex -Bytes ([byte[]]::new(0))) -cne
+    'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') { throw 'empty hash' }
+foreach ($params in @(@{}, @{Bytes=$null}, @{Bytes=[byte[]]::new(0)})) {
+    try {
+        Invoke-BridgeTransactionalAppend -Path $file.FullName -AppendMutexOwned $true @params
+        throw 'invalid append accepted'
+    } catch { if ($_.Exception.Message -ne 'replay append requires nonempty bytes') { throw } }
+    if ($null -eq $params.Bytes) {
+        try { Get-BridgeSha256Hex @params; throw 'null hash accepted' }
+        catch { if ($_.Exception.Message -ne 'hash input bytes are required') { throw } }
+    }
+}
+if (Test-Path $file.FullName) { throw 'unexpected mutation' }
+""",
+        encoding="utf-8-sig",
+    )
+    subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-File", str(probe),
+         str(BIN / "Restore-BridgeSpool.ps1")],
+        check=True, timeout=45,
+    )
+
+
+@pytest.mark.parametrize("shell_name", ["powershell", "pwsh"])
 def test_split_prefix_hash_bounds(shell_name, tmp_path):
     shell = shutil.which(shell_name)
     if not shell:

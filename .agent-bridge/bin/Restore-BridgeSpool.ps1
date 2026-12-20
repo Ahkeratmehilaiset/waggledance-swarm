@@ -262,11 +262,15 @@ function Close-BridgeQueuePublicationFence {
 function Invoke-BridgeTransactionalAppend {
     param(
         [Parameter(Mandatory)] [string] $Path,
-        [Parameter(Mandatory)] [byte[]] $Bytes,
+        [byte[]] $Bytes,
         [Parameter(Mandatory)] [bool] $AppendMutexOwned,
         [switch] $RequirePlainCanonical,
         [AllowNull()] $TargetedCanonicalLease
     )
+    # Avoid per-byte mandatory binding on Windows PowerShell. Reject before any I/O.
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0) {
+        throw 'replay append requires nonempty bytes'
+    }
     if (-not $AppendMutexOwned) {
         throw 'refusing transactional replay append without AppendV1 ownership'
     }
@@ -379,8 +383,10 @@ function Move-SpoolToArchive {
 
 function Get-BridgeSha256Hex {
     param(
-        [Parameter(Mandatory)] [AllowEmptyCollection()] [byte[]] $Bytes
+        [byte[]] $Bytes
     )
+    # Empty input has a valid digest. Check null without mandatory array binding.
+    if ($null -eq $Bytes) { throw 'hash input bytes are required' }
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
         return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-', '').ToLowerInvariant()
@@ -1418,10 +1424,11 @@ function Read-BridgeWalFile {
         [AllowEmptyCollection()] [byte[]] $AuditedBytes
     )
 
-    [byte[]]$bytes = if ($PSBoundParameters.ContainsKey('AuditedBytes')) {
-        $AuditedBytes
+    # Assign in each branch so the pipeline never unrolls the WAL into individual bytes.
+    if ($PSBoundParameters.ContainsKey('AuditedBytes')) {
+        [byte[]]$bytes = $AuditedBytes
     } else {
-        [System.IO.File]::ReadAllBytes($File.FullName)
+        [byte[]]$bytes = [System.IO.File]::ReadAllBytes($File.FullName)
     }
     if ($bytes.Length -eq 0 -or $bytes[$bytes.Length - 1] -ne 10) {
         throw "WAL is empty or does not end with LF: $($File.Name)"

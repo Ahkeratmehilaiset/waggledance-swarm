@@ -83,8 +83,7 @@ row end, the writer:
    rename): the chain head it starts from, and the digest and length of the
    segment it is about to seal;
 2. copies the active bytes to `archive/<sha256>.jsonl.part`, flushes, verifies
-   the digest by a fresh read, and renames it into place (and, from the step
-   that adds indexes, writes the segment index the same way);
+   the digest by a fresh read, and renames it into place;
 3. creates the next active file, empty, under a temporary name, and reads its
    file identity (the same volume and file id notion the present readers and
    cursors already use);
@@ -139,7 +138,7 @@ Copy, flush, re-read and hash of 64 MiB inside the lock must stay well under
 the writers' wait on both PowerShell versions, or the bound must be smaller,
 or sealing must hash first and then rename the active file (which needs a
 check of the sharing modes every reader opens it with). This must be measured
-before step 6 is written.
+before the last step of the order of work (the writer that seals) is written.
 
 ### 3. A pin that survives rotation
 
@@ -162,34 +161,37 @@ the active file. It must be written down as such, not presented as more.
 - **History read**: by segment. The manifest's time range and row count are a
   description for people and for display. **No reader may use event time to
   decide which segments to skip** (see the gate rule below for why).
-- **Segment index**: persisted per sealed segment, built once when the segment
-  is sealed. It maps each request id and each task id to the rows of that
-  segment. The index of the active file is the only part rebuilt. This removes
-  the whole-history parse measured above. The same index serves the replay
-  de-duplication of `Restore-BridgeSpool`, which would otherwise re-read every
-  segment.
-- **The index is bound, or it is not used.** The digest of each index is a
-  field of its manifest entry and so is covered by the chain digest. A reader
-  verifies the index bytes against that digest in the same read that it parses,
-  and checks that the index names the segment it sits beside. An index that is
-  absent, fails its digest, or is not named by the manifest is never trusted:
-  the reader falls back to reading that whole segment, or refuses. An unbound
-  index could hide a veto simply by leaving a task out.
+- **V1 has no trusted index.** The V1 chain rule (section 1) covers the
+  segment digests and nothing else, and a V1 manifest entry has no field for
+  an index: a reader of V1 refuses an entry with an unknown key. So nothing in
+  V1 can bind an index to the chain, and a V1 reader that needs a sealed
+  segment **reads that whole segment, verified against its manifest entry, or
+  refuses**. A file that calls itself an index is never read for a decision.
+  This holds for the replay de-duplication of `Restore-BridgeSpool` as well: it
+  re-reads every segment it needs.
+- **What that costs.** V1 keeps default reads small, because they open only
+  the active file. It does **not** remove the whole-history parse measured
+  above for a reader that needs history: that reader parses every sealed
+  segment. V1 bounds the active file; it does not make history reads cheap.
+- **A trusted index is a separate, later contract.** It needs its own
+  versioned and reviewed specification, with a new manifest schema version
+  whose chain rule covers the index digest, and with **verified
+  completeness**: a proof, checkable by the reader, that the index names every
+  row of the segment it describes. A digest alone is not enough, because a
+  well-formed index that leaves a task out has a valid digest and would hide a
+  veto. Until that contract exists and is reviewed, no index is trusted.
 - **Gate readers** (`check_bridge_changes_requested.py`, `check_rco_pass_present`,
   `verify_bridge_consensus`): a veto or a pass for an open pull request may
   sit in a sealed segment. Event time can not select the segments, because the
   log is **not ordered by event time**: `Restore-BridgeSpool` appends replayed
   events at the tail with their original, older `ts_utc`, so a veto with an old
   time can sit in the newest segment and a time window would miss it. The rule:
-  a gate read must have **complete coverage of the task it decides**. For the
-  active file and for every segment of the chain, with no exception, the gate
-  either (a) proves from that segment's verified, manifest-bound index that
-  the segment holds no row of the task, or (b) reads every row of the task
-  from the verified segment. A segment with no trusted index is read in full.
-  A gate that can do neither for any one segment refuses. Reading all segments
-  in full is always a correct, slower answer. This is the hardest part and
-  needs its own adversarial review: a veto must never turn into a pass because
-  an index was missing, stale, unbound or wrong.
+  a gate read must have **complete coverage of the task it decides**. In V1
+  that means one thing: the gate reads the active file and **every** segment of
+  the chain in full, each verified against its manifest entry, and takes every
+  row of the task from those bytes. A gate that cannot read and verify any one
+  segment refuses. There is no shorter path in V1. A veto must never turn into
+  a pass because a segment was skipped.
 
 ### 5. Cursors
 
@@ -267,19 +269,20 @@ Each step is its own pull request and leaves the system working.
 1. **Readers accept a chain of length one** under the new manifest name, with
    the old marker and its token still accepted (section 7). No behaviour
    change for a reader pinned to the token.
-2. **Per-segment index** (request id and task id) for sealed parts, with its
-   digest in the manifest entry. Measurable gain at once.
-3. **Chain of any length** in every reader, with the gate coverage rule and its
-   refusal tests.
-4. **Pin by chain digest** in the launchers and the three pin readers.
-5. **Cursor form** with segment name; one-time conversion.
-6. **Writer seals automatically** at the bound. Last, because it is the only
+2. **Chain of any length** in every reader, with the gate coverage rule (full
+   verified read of every segment) and its refusal tests.
+3. **Pin by chain digest** in the launchers and the three pin readers.
+4. **Cursor form** with segment name; one-time conversion.
+5. **Writer seals automatically** at the bound. Last, because it is the only
    step that changes live data by itself.
 
+A per-segment index is **not** a step of V1. It is the separate contract
+described in section 4 and starts only after that contract is reviewed.
+
 Time matters: at about 17 MiB of room and a measured growth of a few MiB a
-day, six pull requests may not all land before the bound. Interim proposed in
-review: land steps 1 and 3 first, then do one more manual cold seal with the
-kit used for the first cut, and only then steps 4 to 6. The operator and Lead
+day, five pull requests may not all land before the bound. Interim proposed in
+review: land steps 1 and 2 first, then do one more manual cold seal with the
+kit used for the first cut, and only then steps 3 to 5. The operator and Lead
 decide; a cold seal is an operator action.
 
 ## Tests each step needs
@@ -305,14 +308,15 @@ decide; a cold seal is an operator action.
   segment (what `Restore-BridgeSpool` does). The gate must still see it. The
   same test must fail against a reader that selects segments by time, so the
   test is known to be able to fail.
-- For the index of one segment in turn: absent, one byte changed, replaced by
-  a valid index of another segment, replaced by a well-formed index that
-  leaves the veto's task out with the manifest digest unchanged, and the same
-  with the manifest digest changed to match. The first four must still find
-  the veto (by full read) or refuse; the fifth must refuse on the chain. None
-  may pass.
-- Replay de-duplication across several segments gives the same result with
-  indexes as with a full re-read.
+- **No index is read in V1**: with a file beside a segment that claims to be
+  its index and leaves the veto's task out, the gate must still find the veto,
+  because it reads the segment in full. A manifest entry that carries an index
+  field must be refused as an unknown key.
+- Replay de-duplication across several segments gives the same result as one
+  full read of the same rows in a single file.
+- The tests of a trusted index (absent, changed, swapped, well-formed but
+  incomplete, and incomplete with a matching digest) belong to the separate
+  index contract, not to V1.
 - A lane launched before a rotation reading after it, and the same against a
   manifest that drops or reorders an entry, which must refuse.
 - Both PowerShell versions for every script the launcher or a lane runs.
@@ -334,9 +338,12 @@ decide; a cold seal is an operator action.
 ## Limits of this note
 
 It is written from reading main `9961be3d` and from one lane's measurements.
-The coverage rule, the bound index, the cost under the lock and the interim
-order came from review by the second reviewer lane and by Lead. That replayed
-events keep their old time is stated in the header of
+The coverage rule, the cost under the lock and the interim order came from
+review by the second reviewer lane and by Lead. An earlier head of this note
+said that an index digest in the manifest entry was covered by the chain
+digest. That was wrong: the V1 chain rule covers segment digests only. Lead
+found it, and the index is now deferred to its own contract (section 4). That
+replayed events keep their old time is stated in the header of
 `.agent-bridge/bin/Restore-BridgeSpool.ps1` (order note, line 16); the rest of
 that script was not re-read for this note.
 The writer's lock code, the supervisor's reads and the full list of scheduled

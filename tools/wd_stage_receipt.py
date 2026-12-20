@@ -736,23 +736,25 @@ def validate_offline_evidence(payload: Mapping) -> dict:
         or launcher_hash != launcher_digest.lower()
     ):
         return _intermediate("tamper_not_rejected", record)
+    output = payload.get("output_path")
+    destination = None
+    if isinstance(output, str) and output:
+        destination = Path(output)
+        parent = destination.parent
+        parent_text = str(parent)
+        if path_is_ambiguous(parent_text) is not None or not scratch_is_private(parent_text):
+            return _intermediate("path_ambiguous", record)
+        resolved_parent = parent.resolve()
+        resolved_root = root.resolve()
+        if resolved_parent != resolved_root and resolved_root not in resolved_parent.parents:
+            return _intermediate("path_ambiguous", record)
+        if destination.exists() or destination.is_symlink():
+            return _intermediate("output_not_exclusive", record)
     body = measurement_bytes(record)
     result = attach_verified_signature(record, body, signature, measured)
     result["live_deploy"] = False
-    output = payload.get("output_path")
-    if not isinstance(output, str) or not output:
+    if destination is None or result.get("accepted") is not True:
         return result
-    destination = Path(output)
-    parent = destination.parent
-    parent_text = str(parent)
-    if path_is_ambiguous(parent_text) is not None or not scratch_is_private(parent_text):
-        return _intermediate("path_ambiguous", result)
-    resolved_parent = parent.resolve()
-    resolved_root = root.resolve()
-    if resolved_parent != resolved_root and resolved_root not in resolved_parent.parents:
-        return _intermediate("path_ambiguous", result)
-    if destination.exists() or destination.is_symlink():
-        return _intermediate("output_not_exclusive", result)
     problem = write_exclusive(destination, json.dumps(result))
     if problem is not None:
         return _intermediate(problem, result)

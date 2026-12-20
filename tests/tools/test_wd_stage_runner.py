@@ -34,6 +34,50 @@ BASE = "a54a766cdfbb3ffb86b032a9a2932f7c138fdcd7"
 RUNNER = Path(__file__).resolve().parents[2] / "tools" / "Invoke-WdStageReceipt.ps1"
 
 
+def _verifier_present() -> bool:
+    return ephemeral_signature(b"measured") is not None
+
+
+def _placeholder_signature(body: bytes) -> dict:
+    """A signature-shaped object. It is not a verifier and must not be accepted."""
+    return {
+        "scope": "local rehearsal only, ephemeral key, no operator identity",
+        "algorithm": "ECDSA-P256-SHA256-P1363",
+        "public_spki": "AA==",
+        "signature": "AA==",
+        "receipt_sha256": sha256_hex(body),
+    }
+
+
+def _signature_for_fixture(body: bytes) -> dict:
+    signature = ephemeral_signature(body)
+    if signature is None:
+        return _placeholder_signature(body)
+    return signature
+
+
+def _pwsh() -> str:
+    """Return pwsh when it is installed. Windows without it fails; other hosts skip."""
+    found = shutil.which("pwsh")
+    if found:
+        return found
+    if sys.platform == "win32":
+        pytest.fail("pwsh is required to run the StageOnly wrapper on Windows")
+    pytest.skip("pwsh is absent, so the Windows wrapper process checks are not run")
+
+
+def _reparse(link: Path, target: Path) -> None:
+    if sys.platform == "win32":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return
+    link.symlink_to(target, target_is_directory=True)
+
+
 def _scratch(tmp_path: Path, name: str = "scratch") -> Path:
     root = tmp_path / name
     root.mkdir()
@@ -270,7 +314,7 @@ def _offline_stage(tmp_path: Path, name: str = "scratch") -> tuple[dict, dict, b
         "studies": "HOLD",
     }
     body = measurement_bytes(record)
-    signature = ephemeral_signature(body)
+    signature = _signature_for_fixture(body)
     stored = dict(record)
     stored["accepted"] = True
     stored["signed"] = True
@@ -364,27 +408,20 @@ def test_blob_subset_is_refused(tmp_path):
     stored.pop("accepted", None)
     stored.pop("signed", None)
     stored.pop("ephemeral_signature", None)
-    signature = ephemeral_signature(measurement_bytes(stored))
-    stored["ephemeral_signature"] = signature
+    stored["ephemeral_signature"] = _signature_for_fixture(measurement_bytes(stored))
     Path(payload["receipt_path"]).write_text(json.dumps(stored), encoding="utf-8")
     payload["expected_head"] = head
     payload["expected_tree"] = tree
     result = validate_offline_evidence(payload)
     assert result["accepted"] is False
     assert result["signed"] is False
-    if signature is not None:
-        assert "blobs_subset" in result["reasons"]
+    assert "blobs_subset" in result["reasons"]
     del body
 
 
 def test_mutated_launcher_is_rejected_by_the_same_verifier(tmp_path):
     payload, record, body = _offline_stage(tmp_path, "mutated")
     signature = json.loads(Path(payload["receipt_path"]).read_text(encoding="utf-8"))["ephemeral_signature"]
-    if signature is None:
-        result = validate_offline_evidence(payload)
-        assert result["accepted"] is False
-        assert "signature_unverifiable" in result["reasons"]
-        return
     launcher = Path(payload["scratch_root"]) / "start-wd-all.ps1"
     original = launcher.read_bytes()
     mutated = bytearray(original)
@@ -400,18 +437,18 @@ def test_mutated_launcher_is_rejected_by_the_same_verifier(tmp_path):
     result = validate_offline_evidence(payload)
     assert direct["accepted"] is False
     assert result["accepted"] is False
-    assert "evidence_unbound" in direct["reasons"]
     assert "tamper_not_rejected" in result["reasons"]
     assert result["signed"] is False
     assert result["record_kind"] == "intermediate"
+    if _verifier_present():
+        assert "evidence_unbound" in direct["reasons"]
+    else:
+        assert "signature_unverifiable" in direct["reasons"]
 
 
 def test_manifest_pin_mismatch_fails_inside_the_verifier(tmp_path):
     payload, record, body = _offline_stage(tmp_path, "pin")
     signature = json.loads(Path(payload["receipt_path"]).read_text(encoding="utf-8"))["ephemeral_signature"]
-    if signature is None:
-        assert validate_offline_evidence(payload)["accepted"] is False
-        return
     root = Path(payload["scratch_root"])
     launcher = (root / "start-wd-all.ps1").read_bytes()
     lied = "ab" * 32
@@ -427,8 +464,11 @@ def test_manifest_pin_mismatch_fails_inside_the_verifier(tmp_path):
     assert sha256_hex(launcher) != lied
     assert direct["accepted"] is False
     assert result["accepted"] is False
-    assert "evidence_unbound" in direct["reasons"]
     assert "tamper_not_rejected" in result["reasons"]
+    if _verifier_present():
+        assert "evidence_unbound" in direct["reasons"]
+    else:
+        assert "signature_unverifiable" in direct["reasons"]
 
 
 def test_unverified_git_logs_and_paths_stay_intermediate(tmp_path, monkeypatch):
@@ -437,6 +477,17 @@ def test_unverified_git_logs_and_paths_stay_intermediate(tmp_path, monkeypatch):
         lambda _body: (_ for _ in ()).throw(AssertionError("validator must not sign")),
     )
     missing = _offline_stage(tmp_path, "missing-log")[0]
+    receipt_path = Path(missing["receipt_path"])
+    original = receipt_path.read_text(encoding="utf-8")
+    unsigned = json.loads(original)
+    unsigned.pop("ephemeral_signature", None)
+    receipt_path.write_text(json.dumps(unsigned), encoding="utf-8")
+    unsigned_result = validate_offline_evidence(missing)
+    assert unsigned_result["accepted"] is False
+    assert unsigned_result["record_kind"] == "intermediate"
+    assert unsigned_result["signed"] is False
+    assert unsigned_result["reasons"] == ["signature_unverifiable"]
+    receipt_path.write_text(original, encoding="utf-8")
     (Path(missing["scratch_root"]) / "python-3.11.log").unlink()
     missing_result = validate_offline_evidence(missing)
     assert missing_result["accepted"] is False
@@ -473,13 +524,11 @@ def test_unverified_git_logs_and_paths_stay_intermediate(tmp_path, monkeypatch):
     stored.pop("ephemeral_signature", None)
     stored.pop("accepted", None)
     stored.pop("signed", None)
-    resigned = ephemeral_signature(measurement_bytes(stored))
-    stored["ephemeral_signature"] = resigned
+    stored["ephemeral_signature"] = _signature_for_fixture(measurement_bytes(stored))
     receipt_path.write_text(json.dumps(stored), encoding="utf-8")
     swapped_result = validate_offline_evidence(swapped)
     assert swapped_result["accepted"] is False
-    if resigned is not None:
-        assert "git_unverified" in swapped_result["reasons"]
+    assert "git_unverified" in swapped_result["reasons"]
 
     drive = _offline_stage(tmp_path, "drive")[0]
     drive["scratch_root"] = "C:\\"
@@ -492,9 +541,7 @@ def test_unverified_git_logs_and_paths_stay_intermediate(tmp_path, monkeypatch):
 
 def test_reparse_and_existing_output_are_refused(tmp_path):
     payload, _record, body = _offline_stage(tmp_path, "exclusive")
-    if ephemeral_signature(body) is None:
-        assert validate_offline_evidence(payload)["accepted"] is False
-        return
+    del body
     root = Path(payload["scratch_root"])
     occupied = root / "out.json"
     occupied.write_text("already", encoding="utf-8")
@@ -506,7 +553,7 @@ def test_reparse_and_existing_output_are_refused(tmp_path):
     assert occupied.read_text(encoding="utf-8") == "already"
 
     link = tmp_path / "scratch-link"
-    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(root)], check=True, capture_output=True, text=True)
+    _reparse(link, root)
     linked = dict(payload)
     linked.pop("output_path", None)
     linked["scratch_root"] = str(link)
@@ -534,9 +581,10 @@ def test_runner_has_no_stage_command_or_injected_search_path(tmp_path):
     marker = Path(payload["scratch_root"]) / "should-not-run.txt"
     outside = tmp_path / "outside.ps1"
     outside.write_text(f"Set-Content -LiteralPath '{marker}' -Value ran\n", encoding="utf-8")
+    shell = _pwsh()
     refused = subprocess.run(
         [
-            "pwsh", "-NoProfile", "-File", str(RUNNER),
+            shell, "-NoProfile", "-File", str(RUNNER),
             "-ScratchRoot", payload["scratch_root"],
             "-PayloadPath", str(payload_path),
             "-Python", sys.executable,
@@ -548,11 +596,28 @@ def test_runner_has_no_stage_command_or_injected_search_path(tmp_path):
     )
     assert refused.returncode != 0
     assert not marker.exists()
-    if ephemeral_signature(body) is None:
+    if not _verifier_present():
+        completed = subprocess.run(
+            [
+                shell, "-NoProfile", "-File", str(RUNNER),
+                "-ScratchRoot", payload["scratch_root"],
+                "-PayloadPath", str(payload_path),
+                "-Python", sys.executable,
+                "-OutPath", str(out),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert completed.returncode != 0
+        saved = json.loads(completed.stdout)
+        assert saved["accepted"] is False
+        assert "signature_unverifiable" in saved["reasons"]
+        assert saved["live_deploy"] is False
         return
     completed = subprocess.run(
         [
-            "pwsh", "-NoProfile", "-File", str(RUNNER),
+            shell, "-NoProfile", "-File", str(RUNNER),
             "-ScratchRoot", payload["scratch_root"],
             "-PayloadPath", str(payload_path),
             "-Python", sys.executable,
@@ -568,7 +633,7 @@ def test_runner_has_no_stage_command_or_injected_search_path(tmp_path):
     assert saved["live_deploy"] is False
     again = subprocess.run(
         [
-            "pwsh", "-NoProfile", "-File", str(RUNNER),
+            shell, "-NoProfile", "-File", str(RUNNER),
             "-ScratchRoot", payload["scratch_root"],
             "-PayloadPath", str(payload_path),
             "-Python", sys.executable,
@@ -698,7 +763,7 @@ def _measure(
     payload_path.write_text(json.dumps(body), encoding="utf-8")
     return subprocess.run(
         [
-            "pwsh", "-NoProfile", "-File", str(RUNNER),
+            _pwsh(), "-NoProfile", "-File", str(RUNNER),
             "-ScratchRoot", str(scratch),
             "-PayloadPath", str(payload_path),
             "-Python", sys.executable,
@@ -847,14 +912,20 @@ def test_measure_isolated_new_scratch_with_spaces(tmp_path):
     assert not scratch.exists()
     try:
         completed = _measure(repo, scratch, head, base, located)
-        assert completed.returncode == 0, completed.stderr
         saved = json.loads(completed.stdout)
-        assert saved["accepted"] is True
         assert saved["live_deploy"] is False
+        assert saved["activation"] is False
         assert saved["studies"] == "HOLD"
         assert _git(repo, "status", "--porcelain") == ""
         assert (scratch / "external.bin").read_bytes() == b"external-pin\n"
         assert not (repo / "touched-live.txt").exists()
+        if _verifier_present():
+            assert completed.returncode == 0, completed.stderr
+            assert saved["accepted"] is True
+        else:
+            assert completed.returncode != 0
+            assert saved["accepted"] is False
+            assert "signature_unverifiable" in saved["reasons"]
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

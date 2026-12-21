@@ -39,7 +39,7 @@
     For opportunistic callers (readers, consumer loops, session start). A
     ready WAL whose targeted replay failed is skipped, and still counted as
     failed, until its backoff expires (60 s doubling to 900 s). Each replay
-    validates the whole canonical history under the publication fence, so
+    validates the whole canonical history, so
     retrying a WAL that keeps failing on every read starved writers
     (2026-10-11, WAL 88DFBB16). The backoff binds the WAL digest and this
     drain and replay code, so an installed fix retries at once. Explicit
@@ -675,6 +675,8 @@ $leasedDirectoryPaths = New-Object 'System.Collections.Generic.HashSet[string]' 
     ([System.StringComparer]::OrdinalIgnoreCase)
 $publicationMutex = $null
 $publicationAcquired = $false
+$splitGuard = $null
+$splitGuardHeld = $false
 $publicationDirtyAbandoned = $false
 try {
     if (-not $DryRun) {
@@ -701,6 +703,19 @@ try {
                 'mutation under dirty ownership'
             )
         }
+    }
+
+    # Keep one drainer across the split scan even while writers are free.
+    # Restore re-enters this mutex on the same thread. Never wait for it
+    # while holding publication: the scanner needs publication to commit.
+    if (-not $DryRun -and $null -ne [Environment]::GetEnvironmentVariable('WD_BRIDGE_EXPECTED_HISTORY')) {
+        $splitGuard = New-BridgeNamedMutex -Name 'Global\WaggleDanceBridgeSpoolReplayV1'
+        try { $splitGuardHeld = $splitGuard.WaitOne(0) }
+        catch [System.Threading.AbandonedMutexException] {
+            $splitGuardHeld = $true
+            throw 'split drain deferred: abandoned spool replay ownership'
+        }
+        if (-not $splitGuardHeld) { throw 'split drain deferred: spool replay mutex is busy' }
     }
 
     if (-not (Test-Path -LiteralPath $replayScript -PathType Leaf)) {
@@ -1228,11 +1243,29 @@ foreach ($file in $readyFiles) {
         $replayAttempted = $true
         $readyLease.Stream.Dispose()
         $readyLease = $null
-        $replayOutput = @(
-            & $replayScript -BridgeRoot $BridgeRoot `
-                -AcceptedWalLeaf $file.Name `
-                -ExpectedWalSha256 $sha256 -DryRun:$DryRun.IsPresent 3>&1
-        )
+        # Restore takes its own publication fence before opening the exact
+        # digest-bound WAL. Do not retain a recursive outer acquisition.
+        if ($splitGuardHeld) {
+            $publicationMutex.ReleaseMutex()
+            $publicationAcquired = $false
+        }
+        try {
+            $replayOutput = @(
+                & $replayScript -BridgeRoot $BridgeRoot `
+                    -AcceptedWalLeaf $file.Name `
+                    -ExpectedWalSha256 $sha256 -DryRun:$DryRun.IsPresent 3>&1
+            )
+        } finally {
+            if ($splitGuardHeld) {
+                try { $publicationAcquired = $publicationMutex.WaitOne(10000) }
+                catch [System.Threading.AbandonedMutexException] {
+                    $publicationAcquired = $true
+                    $publicationDirtyAbandoned = $true
+                    throw 'publication fence abandoned after split replay'
+                }
+                if (-not $publicationAcquired) { throw 'publication fence busy after split replay' }
+            }
+        }
         $detail = $replayOutput -join [Environment]::NewLine
         if (
             $detail -notmatch 'spool replay complete' -and
@@ -1270,6 +1303,8 @@ foreach ($file in $readyFiles) {
         }
         if (-not $ReceiptJson -and $detail) { Write-Output $detail }
     } catch {
+        # Without clean ownership even advisory writes and later leaves must stop.
+        if (-not $DryRun -and (-not $publicationAcquired -or $publicationDirtyAbandoned)) { throw }
         $replayError = $_.Exception.Message
         if ($replayAttempted -and $null -ne $replayCodeSha256 -and $null -ne $sha256) {
             # Advisory: a memo that cannot be written never changes the result.
@@ -1327,6 +1362,10 @@ if (-not $DryRun -and (Test-Path -LiteralPath $backoffDir -PathType Container)) 
 
     Write-DrainSummary
 } finally {
+    if ($null -ne $splitGuard) {
+        try { if ($splitGuardHeld) { $splitGuard.ReleaseMutex() } }
+        finally { $splitGuard.Dispose() }
+    }
     Close-BridgeQueueDirectoryLeases -Leases $queueDirectoryLeases
     if ($null -ne $publicationMutex) {
         if ($publicationAcquired) {

@@ -256,6 +256,33 @@ def test_log_reader_matches_core(tmp_path):
         assert _outcome(port.parse_bridge_json_object, text) == _outcome(core.parse_bridge_json_object, text)
 
 
+@pytest.mark.parametrize("loader", [_core, _kernel])
+def test_bridge_json_lexical_boundaries(loader):
+    reader = loader("bridge_v2_log_reader")
+    parse = reader.parse_bridge_json_object
+    for value in ("ASCII", "Ä🐝", "[" * 40, '"' + "\\" * 7 + "uD800"):
+        assert parse(json.dumps({"x": value}, ensure_ascii=False)) == {"x": value}
+    assert parse(r'{"x":"\ud7ff\ue000"}') == {"x": "\ud7ff\ue000"}
+    for n in range(1, 10):
+        prefix = "\\" * n
+        text = '{"x":"' + prefix + 'uD83d' + prefix + 'uDC1D"}'
+        if n % 2:
+            with pytest.raises(ValueError, match="surrogate escapes"):
+                parse(text)
+        else:
+            assert parse(text) == json.loads(text)
+    for n in (31, 32):
+        text = '{"x":' + "[" * n + "1" + "]" * n + "}"
+        if n == 31:
+            assert parse(text) == json.loads(text)
+        else:
+            with pytest.raises(ValueError, match="nesting"):
+                parse(text)
+    for text in ('{"x":"\ud800"}', '{"x":"\udfff"}', '{"ä":0}', '{"Ab":1,"aB":2}', '{"a":[}'):
+        with pytest.raises(ValueError):
+            parse(text)
+
+
 def test_workflow_matches_core():
     core, port = _core("bridge_v2_workflow"), _kernel("bridge_v2_workflow")
     for agent in ("codex-lead-1", "claude-rco-1", "grok-scout-1", "operator", "codex"):

@@ -5,8 +5,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 
@@ -255,3 +257,380 @@ def test_retry_cannot_claim_delivery_without_canonical_key(replay):
     (shared / "events.jsonl").write_bytes(TAIL)
     result = run(NEW, retry=True)
     assert result.returncode != 0 and "unsafe replay" in result.stderr, result
+
+
+def test_targeted_native_setup_precedes_publication(replay, tmp_path):
+    """Check a fresh process at the boundary, before either publication wait."""
+    script = tmp_path / "bin" / "Restore-BridgeSpool.ps1"
+    text = script.read_text(encoding="utf-8-sig")
+    wait = "try { $publicationAcquired = $publicationMutex.WaitOne(10000) }"
+    assert text.count(wait) == 2
+    guard = """
+    if (-not ('WaggleDance.BridgeTargetedReplayNative' -as [type]) -or
+        -not ('WaggleDance.BridgeAppendV1Native' -as [type])) {
+        throw 'cold native setup still inside publication fence'
+    }
+    """
+    script.write_text(text.replace(wait, guard + wait, 1), encoding="utf-8-sig")
+    shared, env, run = replay
+    _seal(shared, env)
+    run(NEW, commit=True)
+    assert (shared / "events.jsonl").read_bytes() == TAIL + NEW
+
+
+def _pause_after_split_scan(tmp_path):
+    script = tmp_path / "bin" / "Restore-BridgeSpool.ps1"
+    text = script.read_text(encoding="utf-8-sig")
+    hook = "    Invoke-BridgeCanonicalScanTestHook"
+    scan = "    $existingKeys = Get-BridgeCanonicalKeys -Snapshot $canonicalSnapshot -History $history"
+    assert text.count(hook + "\n" + scan) == 1
+    # Move the existing private fixture barrier past the initial prefix read.
+    guard = """
+    if ($publicationAcquired -or $appendAcquired -or -not $replayAcquired) {
+        throw 'wrong ownership during split history scan'
+    }
+    """
+    script.write_text(text.replace(hook + "\n" + scan, guard + scan + "\n" + hook),
+                      encoding="utf-8-sig")
+    return text
+
+
+def test_split_rewrite_after_unlocked_scan(replay, tmp_path):
+    """A same-size rewrite after key collection must block WAL retirement."""
+    shared, env, run = replay
+    events = shared / "events.jsonl"
+    original = TAIL * 100
+    _seal(shared, env, retained=original)
+    _pause_after_split_scan(tmp_path)
+
+    def rewrite():
+        assert len(FIRST) == len(TAIL) and len(original) - len(TAIL) > 4096
+        with events.open("r+b") as stream:
+            stream.write(FIRST)
+        return events
+
+    result = run(NEW, during_scan=rewrite)
+    assert result.returncode != 0
+    assert "active history changed during scan" in result.stderr
+    assert events.read_bytes() == FIRST + original[len(TAIL):]
+
+
+@pytest.mark.parametrize("shell_name", ["powershell", "pwsh"])
+def test_wal_byte_equality(shell_name, tmp_path):
+    shell = shutil.which(shell_name)
+    if not shell:
+        pytest.skip(f"{shell_name} unavailable")
+    probe = tmp_path / "compare.ps1"
+    probe.write_text(
+        r"""
+param([string] $Source)
+$ErrorActionPreference = 'Stop'
+$tokens = $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tokens, [ref]$errors)
+if ($errors) { throw $errors[0] }
+$definition = $ast.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $_.Name -eq 'Test-BridgeBytesEqual'
+}
+. ([scriptblock]::Create($definition.Extent.Text))
+foreach ($invalid in @($null, [byte[]]::new(0))) {
+    foreach ($side in @('Left', 'Right')) {
+        $pair = @{Left = [byte[]]@(1); Right = [byte[]]@(1)}
+        $pair[$side] = $invalid
+        $refused = $false
+        try { Test-BridgeBytesEqual @pair } catch { $refused = $true }
+        if (-not $refused) { throw "invalid $side accepted" }
+    }
+}
+foreach ($length in @(1, 71, 65537)) {
+    $left = [byte[]]::new($length)
+    [Random]::new(2324).NextBytes($left)
+    $right = $left.Clone()
+    if ((Test-BridgeBytesEqual $left $right) -isnot [bool]) { throw 'not boolean' }
+    if (-not (Test-BridgeBytesEqual $left $right)) { throw 'equal bytes rejected' }
+    foreach ($index in @(0, ($length -shr 1), ($length - 1))) {
+        $right[$index] = $left[$index] -bxor 1
+        if (Test-BridgeBytesEqual $left $right) { throw "missed mismatch at $index" }
+        $right[$index] = $left[$index]
+    }
+    $longer = [byte[]]::new($length + 1)
+    $left.CopyTo($longer, 0)
+    if (Test-BridgeBytesEqual $left $longer) { throw 'prefix accepted' }
+}
+""",
+        encoding="utf-8-sig",
+    )
+    subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-File", str(probe),
+         str(BIN / "Restore-BridgeSpool.ps1")],
+        check=True, timeout=45,
+    )
+
+
+@pytest.mark.parametrize("shell_name", ["powershell", "pwsh"])
+def test_wal_buffer_contract(shell_name, tmp_path):
+    shell = shutil.which(shell_name)
+    if not shell:
+        pytest.skip(f"{shell_name} unavailable")
+    probe = tmp_path / "buffers.ps1"
+    probe.write_text(
+        r"""
+param([string] $Source)
+$ErrorActionPreference = 'Stop'
+$tokens = $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tokens, [ref]$errors)
+if ($errors) { throw $errors[0] }
+$names = @('Read-BridgeWalFile', 'Assert-BridgeEventObjectShape',
+           'Get-BridgeSha256Hex', 'Invoke-BridgeTransactionalAppend')
+foreach ($node in $ast.EndBlock.Statements) {
+    if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $names) {
+        . ([scriptblock]::Create($node.Extent.Text))
+    }
+}
+$knownEventTypes = @('message')
+$file = [IO.FileInfo](Join-Path $PSScriptRoot 'absent.jsonl')
+$line = '{"type":"message","agent":"fixture","task_id":"a","status":"complete"}'
+$bytes = [Text.Encoding]::UTF8.GetBytes($line + [char]10)
+$wal = Read-BridgeWalFile -File $file -AuditedBytes $bytes
+if (![object]::ReferenceEquals($bytes, $wal.Bytes)) { throw 'audited WAL buffer copied' }
+if ((Get-BridgeSha256Hex -Bytes ([byte[]]::new(0))) -cne
+    'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') { throw 'empty hash' }
+foreach ($params in @(@{}, @{Bytes=$null}, @{Bytes=[byte[]]::new(0)})) {
+    try {
+        Invoke-BridgeTransactionalAppend -Path $file.FullName -AppendMutexOwned $true @params
+        throw 'invalid append accepted'
+    } catch { if ($_.Exception.Message -ne 'replay append requires nonempty bytes') { throw } }
+    if ($null -eq $params.Bytes) {
+        try { Get-BridgeSha256Hex @params; throw 'null hash accepted' }
+        catch { if ($_.Exception.Message -ne 'hash input bytes are required') { throw } }
+    }
+}
+if (Test-Path $file.FullName) { throw 'unexpected mutation' }
+""",
+        encoding="utf-8-sig",
+    )
+    subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-File", str(probe),
+         str(BIN / "Restore-BridgeSpool.ps1")],
+        check=True, timeout=45,
+    )
+
+
+@pytest.mark.parametrize("shell_name", ["powershell", "pwsh"])
+def test_split_prefix_hash_bounds(shell_name, tmp_path):
+    shell = shutil.which(shell_name)
+    if not shell:
+        pytest.skip(f"{shell_name} unavailable")
+    probe = tmp_path / "prefix.ps1"
+    probe.write_text(
+        r"""
+param([string] $Source)
+$ErrorActionPreference = 'Stop'
+$tokens = $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tokens, [ref]$errors)
+if ($errors) { throw $errors[0] }
+$definition = $ast.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $_.Name -eq 'Get-BridgeReplayPrefixHash'
+}
+. ([scriptblock]::Create($definition.Extent.Text))
+
+$bytes = [byte[]]::new(2MB + 17)
+[Random]::new(2324).NextBytes($bytes)
+$stream = [IO.MemoryStream]::new($bytes, $false)
+$sha = [Security.Cryptography.SHA256]::Create()
+try {
+    foreach ($n in @(0, 1, (1MB - 1), 1MB, (1MB + 1), 2MB, $bytes.Length)) {
+        $stream.Position = 13
+        $expected = [BitConverter]::ToString($sha.ComputeHash($bytes, 0, $n))
+        $actual = Get-BridgeReplayPrefixHash -Stream $stream -Length $n
+        if ($actual -cne $expected -or $stream.Position -ne $n) { throw "bad prefix $n" }
+    }
+    # The final read returns 17 bytes when 18 are still required.
+    try {
+        Get-BridgeReplayPrefixHash -Stream $stream -Length ($bytes.Length + 1)
+        throw 'short prefix accepted'
+    } catch {
+        if ($_.Exception.Message -notlike '*ended before its captured length*') { throw }
+    }
+} finally {
+    $stream.Dispose()
+    $sha.Dispose()
+}
+""",
+        encoding="utf-8-sig",
+    )
+    subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-File", str(probe),
+         str(BIN / "Restore-BridgeSpool.ps1")],
+        check=True, timeout=45,
+    )
+
+
+@pytest.mark.parametrize("outcome", ["abandoned", "busy"])
+def test_split_publication_reacquire_failure(replay, tmp_path, outcome):
+    """Refuse a dirty or busy publication fence without retiring the WAL."""
+    import ctypes
+    from ctypes import wintypes
+
+    shared, env, run = replay
+    _seal(shared, env)
+    text = _pause_after_split_scan(tmp_path)
+    match = re.search(r"'(Local\\Replay-[a-f0-9]{32}AcceptedQueuePublicationV1)'", text)
+    assert match and "Global\\WaggleDanceBridge" not in text
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k.OpenMutexW.restype = wintypes.HANDLE
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.ReleaseMutex.argtypes = k.CloseHandle.argtypes = [wintypes.HANDLE]
+    ready, finish = threading.Event(), threading.Event()
+    errors = []
+
+    def own_publication():
+        # SYNCHRONIZE and MUTEX_MODIFY_STATE on the private fixture only.
+        handle = k.OpenMutexW(0x100001, False, match.group(1))
+        if not handle:
+            errors.append(ctypes.WinError(ctypes.get_last_error()))
+            ready.set()
+            return
+        try:
+            rc = k.WaitForSingleObject(handle, 1000)
+            if rc != 0:
+                errors.append(rc)
+            ready.set()
+            if rc == 0 and outcome == "busy":
+                if not finish.wait(60):
+                    errors.append("release timeout")
+                if not k.ReleaseMutex(handle):
+                    errors.append("release failed")
+            # Exiting as owner abandons the mutex. Replay still has its own handle.
+        finally:
+            k.CloseHandle(handle)
+
+    thread = threading.Thread(target=own_publication)
+
+    def occupy():
+        thread.start()
+        assert ready.wait(8) and not errors, errors
+        if outcome == "abandoned":
+            thread.join(8)
+            assert not thread.is_alive()
+        assert (shared / "events.jsonl").read_bytes() == TAIL
+        return shared / "events.jsonl"
+
+    try:
+        result = run(NEW, during_scan=occupy)
+    finally:
+        finish.set()
+        if thread.ident is not None:
+            thread.join(8)
+    assert not thread.is_alive() and not errors, errors
+    assert result.returncode != 0
+    assert f"publication {outcome} after scan" in result.stderr, result.stderr
+    assert (shared / "events.jsonl").read_bytes() == TAIL
+    # Retry the same untouched WAL only after the refusal.
+    env.pop("AGENT_BRIDGE_TEST_CANONICAL_SCAN_READY", None)
+    run(NEW, commit=True, retry=True)
+    assert (shared / "events.jsonl").read_bytes() == TAIL + NEW
+
+
+def _pause_with_shared_prefix_lock(tmp_path):
+    """Model the proposed early verification only in the private script copy.
+
+    Keep the real commit check. A shared lock blocks ordinary prefix writes
+    but cannot certify the bytes through the gap (notably mapped views).
+    """
+    _pause_after_split_scan(tmp_path)
+    script = tmp_path / "bin" / "Restore-BridgeSpool.ps1"
+    text = script.read_text(encoding="utf-8-sig")
+    hook = "    Invoke-BridgeCanonicalScanTestHook"
+    check = "    if ($split) {\n        Assert-BridgeReplayHistoryStable -History"
+    assert text.count(hook) == text.count(check) == 1
+    acquire = r"""
+    Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+public static class TestPrefixLease {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool LockFileEx(SafeFileHandle h, uint flags, uint reserved,
+        uint lo, uint hi, ref NativeOverlapped offset);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool UnlockFileEx(SafeFileHandle h, uint reserved,
+        uint lo, uint hi, ref NativeOverlapped offset);
+}
+"@
+    $ov = [Threading.NativeOverlapped]::new()
+    $fh = $targetedCanonicalLease.Stream.SafeFileHandle
+    $n = [uint32]$canonicalSnapshot.Length
+    # Shared, fail immediately. A failed lock must never signal readiness.
+    if (-not [TestPrefixLease]::LockFileEx($fh, 1, 0, $n, 0, [ref]$ov)) {
+        throw 'shared prefix lock unavailable'
+    }
+    Assert-BridgeReplayHistoryStable -History $history -Snapshot $canonicalSnapshot `
+        -ActiveLease $targetedCanonicalLease
+    if ($appendAcquired -or $publicationAcquired -or -not $replayAcquired) {
+        throw 'wrong ownership during early verification'
+    }
+"""
+    release = r"""
+        if (-not $publicationAcquired -or -not $appendAcquired) { throw 'missing commit locks' }
+        if (-not [TestPrefixLease]::UnlockFileEx($fh, 0, $n, 0, [ref]$ov)) {
+            throw 'shared prefix unlock failed'
+        }
+        Write-Output 'prefix lease spanned reacquisition'
+"""
+    text = text.replace(check, check.replace("{\n", "{" + release))
+    script.write_text(text.replace(hook, acquire + hook), encoding="utf-8-sig")
+
+
+@pytest.mark.parametrize("operation", ["append", "mapped", "truncate"])
+def test_split_prefix_lease_gap(replay, tmp_path, operation):
+    """Only an append is a valid delta. Refuse changes even after a successful early hash."""
+    import mmap
+
+    shared, env, run = replay
+    events = shared / "events.jsonl"
+    original = TAIL * 100
+    assert len(original) - len(FIRST) > 4096
+    _seal(shared, env, retained=original)
+    _pause_with_shared_prefix_lock(tmp_path)
+
+    def during_gap():
+        if operation == "append":
+            # The range protects ordinary prefix writes, the no-delete handle
+            # prevents replacement, and an independent writer can still append.
+            with events.open("r+b", buffering=0) as stream:
+                with pytest.raises(PermissionError):
+                    stream.write(FIRST)
+            alternate = tmp_path / "alternate"
+            alternate.write_bytes(FIRST)
+            with pytest.raises(PermissionError):
+                os.replace(alternate, events)
+            with events.open("ab", buffering=0) as stream:
+                assert stream.write(NEW) == len(NEW)
+        elif operation == "mapped":
+            with events.open("r+b") as stream:
+                with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_WRITE) as view:
+                    view[:len(FIRST)] = FIRST
+                    view.flush()
+            assert events.read_bytes() == FIRST + original[len(FIRST):]
+        else:
+            with events.open("r+b") as stream:
+                stream.truncate(len(original) - len(TAIL))
+            assert events.read_bytes() == original[:-len(TAIL)]
+        return events
+
+    result = run(NEW, during_scan=during_gap, commit=operation == "append")
+    assert "prefix lease spanned reacquisition" in result.stdout, result.stderr
+    if operation == "append":
+        assert "deduped=1" in result.stdout
+        assert events.read_bytes() == original + NEW
+    else:
+        assert result.returncode != 0
+        expected = (
+            "active history changed during scan" if operation == "mapped"
+            else "ended before its captured length"
+        )
+        assert expected in result.stderr, result.stderr

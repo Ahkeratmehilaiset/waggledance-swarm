@@ -105,6 +105,8 @@ def _parse_safe_json_int(value: str) -> int:
 def _ascii_fold_bridge_key(key: str) -> str:
     """Fold only ASCII A-Z; every non-ASCII code point remains distinct."""
 
+    if key.isascii():
+        return key.lower()
     return "".join(chr(ord(char) + 32) if "A" <= char <= "Z" else char for char in key)
 
 
@@ -122,6 +124,9 @@ def _bridge_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+_RAW_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
 def _validate_json_lexical_contract(text: str) -> None:
     """Enforce bounded nesting and surrogate-escape rules before parsing.
 
@@ -129,6 +134,13 @@ def _validate_json_lexical_contract(text: str) -> None:
     valid.  JSON ``\\u`` escapes whose UTF-16 code unit is a surrogate are
     rejected so Python and Windows PowerShell cannot decode them differently.
     """
+
+    # Counting openers even inside strings bounds nesting from above. Fall
+    # back to the exact scanner for every possible Unicode escape or lone
+    # surrogate. The strict JSON decoder still runs for every row.
+    if (type(text) is str and text.count("[") + text.count("{") <= _MAX_JSON_NESTING_DEPTH
+            and "\\u" not in text and (text.isascii() or not _RAW_SURROGATE.search(text))):
+        return
 
     depth = 0
     in_string = False

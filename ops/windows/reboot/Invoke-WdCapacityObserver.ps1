@@ -15,6 +15,11 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 # Monotonic: wall-clock changes cannot stretch or shrink the cycle budget.
 $script:cycleClock = [Diagnostics.Stopwatch]::StartNew()
+$script:preScriptSampleSeconds = try {
+    $started = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()
+    $seconds = ([DateTime]::UtcNow - $started).TotalSeconds - $script:cycleClock.Elapsed.TotalSeconds
+    $seconds
+} catch { 5.0 }
 # Keep this bootstrap guard local: no unverified helper executes before pin checks.
 function Assert-CapacityPath([string]$Path,[string]$Root) {
     $full=[IO.Path]::GetFullPath($Path)
@@ -35,7 +40,7 @@ function Assert-CapacityPath([string]$Path,[string]$Root) {
 }
 function Get-ObserverHash {
     param([Parameter(Mandatory)][string]$Path)
-    $stream = [IO.File]::OpenRead($Path)
+    $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 1048576, [IO.FileOptions]::SequentialScan)
     $sha = [Security.Cryptography.SHA256]::Create()
     try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
     finally { $sha.Dispose(); $stream.Dispose() }
@@ -196,6 +201,7 @@ function Publish-WdCapacityAlert {
 # worst case still fits; otherwise it waits for a later cycle.
 $script:WdCycleStages = @('gemini','grok','codex')
 $script:WdCycleExitMarginSeconds = 3.0
+$script:WdCycleCadenceSeconds = 60.0
 function Get-WdCycleStageCost {
     param([Parameter(Mandatory)][string]$Provider,[switch]$PinUnavailable)
     # Seconds one admitted collector run may take, for the collector at this release.
@@ -232,11 +238,8 @@ function Get-WdCycleOrder {
 }
 function Get-WdCyclePreScriptSeconds {
     param([Parameter(Mandatory)][double]$LimitSeconds)
-    # Host start before this script's first line (one wall-clock read, clamped).
-    try{
-        $started = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()
-        $seconds = ([DateTime]::UtcNow - $started).TotalSeconds - $script:cycleClock.Elapsed.TotalSeconds
-    }catch{return 5.0}
+    # Host start before this script's first line (sampled once at entry, clamped).
+    $seconds = [double]$script:preScriptSampleSeconds
     if($seconds -lt 0){return 0.0}
     if($seconds -gt $LimitSeconds){return $LimitSeconds}
     return $seconds
@@ -309,8 +312,18 @@ if($manifest.PSObject.Properties['python_runtime_files']){
        $manifest.python -ine (Join-Path $root 'python\python.exe')){throw 'Private runtime is not pinned'}
     . (Join-Path $root $runtimeHelper)
     Assert-WdCapacityPythonRuntime -Release $root -Files $manifest.python_runtime_files -ObserverFiles $manifest.files
+    $pythonPath = [string]$manifest.python
+    if(-not [IO.Path]::IsPathRooted($pythonPath) -or [IO.Path]::GetExtension($pythonPath) -ine '.exe'){
+        throw 'Observer needs an absolute native executable'
+    }
+    [void](Assert-CapacityPath $pythonPath ([IO.Path]::GetPathRoot($pythonPath)))
+    $runtimePins = Get-WdPythonPinMap $manifest.python_runtime_files
+    if(-not $runtimePins.Contains('python.exe') -or [string]$manifest.python_sha256 -ine [string]$runtimePins['python.exe']){
+        throw 'Observer executable changed; reinstall after verified CLI update'
+    }
+}else{
+    Assert-ObserverExecutable 'python'
 }
-Assert-ObserverExecutable 'python'
 function Get-ObserverProviderExecutable([string]$Kind) {
     $paths=@()
     $copies=$manifest.PSObject.Properties['provider_fallbacks']
@@ -325,7 +338,7 @@ function Get-ObserverProviderExecutable([string]$Kind) {
         $stream=$null
         try{
             [void](Assert-CapacityPath $path ([IO.Path]::GetPathRoot($path)))
-            $stream=[IO.File]::OpenRead($path)
+            $stream=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1048576,[IO.FileOptions]::SequentialScan)
             $sha=[Security.Cryptography.SHA256]::Create()
             try{$hash=[BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','')}finally{$sha.Dispose()}
             if($hash -ieq $manifest.($Kind+'_sha256')){
@@ -384,9 +397,16 @@ $deferralPath=Assert-CapacityPath (Join-Path $storeDirectory 'capacity-cycle-def
 $deferredBefore=Read-WdCycleDeferrals $deferralPath
 $order=Get-WdCycleOrder -Deferred $deferredBefore -Configured $configured
 # Seconds on the monotonic clock by which every admitted stage must have ended.
-$deadline=$CycleLimitSeconds-(Get-WdCyclePreScriptSeconds $CycleLimitSeconds)-$script:WdCycleExitMarginSeconds
+$preScriptSeconds=Get-WdCyclePreScriptSeconds $CycleLimitSeconds
+$deadline=$CycleLimitSeconds-$preScriptSeconds-$script:WdCycleExitMarginSeconds
+# Once an already-deferred stage is deferred again in a cycle that already started
+# earlier work, non-deferred stages yield at the 60 s scheduler cadence so an
+# overrun past 60 s cannot skip the next IgnoreNew trigger and starve the queue.
+$cadenceDeadline=[Math]::Min([double]$CycleLimitSeconds,$script:WdCycleCadenceSeconds)-$preScriptSeconds-$script:WdCycleExitMarginSeconds
 $deferred=New-Object Collections.Generic.List[string]
 $started=$false
+$repeatedDeferral=$false
+$firstPostHashStalled=$null
 foreach($provider in $order){
     # A stage not started writes no reservation or row: its previous observation
     # stays, the collector still finds it due, and it keeps its place ahead of the
@@ -395,9 +415,11 @@ foreach($provider in $order){
     # stages of this cycle used the time.
     $cost=Get-WdCycleStageCost $provider
     $decision=if($started){'deferred'}else{'insufficient_time'}
-    if($script:cycleClock.Elapsed.TotalSeconds+$cost -gt $deadline){
-        Write-WdCycleDecision $decision $provider $script:cycleClock.Elapsed.TotalSeconds $cost $deadline
+    $stageDeadline=if($started -and $repeatedDeferral -and ($deferredBefore -cnotcontains $provider)){$cadenceDeadline}else{$deadline}
+    if($script:cycleClock.Elapsed.TotalSeconds+$cost -gt $stageDeadline){
+        Write-WdCycleDecision $decision $provider $script:cycleClock.Elapsed.TotalSeconds $cost $stageDeadline
         $deferred.Add($provider)
+        if($deferredBefore -ccontains $provider){$repeatedDeferral=$true}
         continue
     }
     $kind=if($provider -ceq 'gemini'){'agy'}else{$provider}
@@ -409,10 +431,12 @@ foreach($provider in $order){
         $cost=Get-WdCycleStageCost $provider -PinUnavailable
     }
     # Hashing a large executable takes real time; decide again before starting.
-    if($script:cycleClock.Elapsed.TotalSeconds+$cost -gt $deadline){
+    if($script:cycleClock.Elapsed.TotalSeconds+$cost -gt $stageDeadline){
         if($script:providerImage){$script:providerImage.Dispose();$script:providerImage=$null}
-        Write-WdCycleDecision $decision $provider $script:cycleClock.Elapsed.TotalSeconds $cost $deadline
+        Write-WdCycleDecision $decision $provider $script:cycleClock.Elapsed.TotalSeconds $cost $stageDeadline
         $deferred.Add($provider)
+        if($deferredBefore -ccontains $provider){$repeatedDeferral=$true}
+        if($null -eq $firstPostHashStalled){$firstPostHashStalled=$provider}
         continue
     }
     $started=$true
@@ -425,6 +449,13 @@ foreach($provider in $order){
     }
     try{& $manifest.python @arguments}finally{if($script:providerImage){$script:providerImage.Dispose();$script:providerImage=$null}}
     if($LASTEXITCODE -ne 0){if($provider -ceq 'codex'){$codexExit=$LASTEXITCODE}else{$workerFailed=$true}}
+}
+if($null -ne $firstPostHashStalled){
+    $stalledIndex=$deferred.IndexOf($firstPostHashStalled)
+    if($stalledIndex -ge 0 -and $stalledIndex -lt ($deferred.Count - 1)){
+        $deferred.RemoveAt($stalledIndex)
+        $deferred.Add($firstPostHashStalled)
+    }
 }
 if((@($deferredBefore) -join ',') -cne (@($deferred) -join ',')){Save-WdCycleDeferrals $deferralPath $deferred.ToArray()}
 if($codexExit -ne 0){exit $codexExit}

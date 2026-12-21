@@ -123,6 +123,7 @@ def test_local_manifest_query_timeout_retains_preparation_and_never_launches_lat
         entered.set()
         release.wait(5)
         return object()
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda root, pin: ((), None))
     monkeypatch.setattr(runtime, 'assemble_full_runtime', prepare)
     monkeypatch.setattr(runtime, 'create_manifest_worker_factory', lambda **kwargs: launches.append('factory'))
     policy = b'synthetic'
@@ -153,6 +154,7 @@ def test_local_manifest_query_timeout_during_anchor_never_prepares_or_launches(m
         release.wait(5)
         return object()
     monkeypatch.setattr(runtime, 'create_operator_pinned_policy_anchor', anchor)
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda root, pin: ((), None))
     monkeypatch.setattr(runtime, 'assemble_full_runtime', lambda **kwargs: launches.append('assemble'))
     policy = b'synthetic'
     adapter = child.create_local_manifest_query(enabled=True, bundle_root=str(tmp_path),
@@ -193,6 +195,7 @@ def test_local_manifest_query_retains_owner_and_routes_bound_lane(monkeypatch, t
             return result
     held = Owner()
     monkeypatch.setattr(runtime, 'create_operator_pinned_policy_anchor', lambda **kwargs: calls.append(('anchor', kwargs)))
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda root, pin: ((), None))
     monkeypatch.setattr(runtime, 'assemble_full_runtime', lambda **kwargs: calls.append(('binding', kwargs)) or object())
     monkeypatch.setattr(runtime, 'create_manifest_worker_factory', lambda **kwargs: calls.append(('factory', kwargs)) or object())
     monkeypatch.setattr(runtime, 'create_single_manifest_owner', lambda **kwargs: calls.append(('owner', kwargs)) or held)
@@ -256,6 +259,7 @@ def test_local_query_rejects_real_approval_descriptor_mutation(monkeypatch, tmp_
                 self.state = 'HOLD'
                 raise
             return {'synthetic':'candidate'}
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda root, pin: ((), None))
     monkeypatch.setattr(runtime, 'assemble_full_runtime', lambda **kwargs: object())
     monkeypatch.setattr(runtime, 'create_manifest_worker_factory', lambda **kwargs: object())
     monkeypatch.setattr(runtime, 'create_single_manifest_owner', lambda **kwargs: Owner())
@@ -1222,6 +1226,7 @@ def test_owner_start_commit_and_cancellation_share_one_gate(monkeypatch, stop_at
             reached.set()
             assert release.wait(5)
     monkeypatch.setattr(child._LocalManifestQuery, '_check_external_policy', check_external)
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda root, pin: ((), None))
     monkeypatch.setattr(runtime, 'assemble_full_runtime', lambda **kwargs: object())
     monkeypatch.setattr(runtime, 'create_manifest_worker_factory', lambda **kwargs: object())
     monkeypatch.setattr(runtime, 'create_single_manifest_owner', lambda **kwargs: owner)
@@ -1321,6 +1326,7 @@ def test_stop_blocks_owner_start_even_if_close_worker_is_delayed(
             before_commit.set()
             assert release_prepare.wait(5)
     monkeypatch.setattr(child._LocalManifestQuery, '_check_external_policy', check_external)
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda root, pin: ((), None))
     monkeypatch.setattr(runtime, 'assemble_full_runtime', lambda **kwargs: object())
     monkeypatch.setattr(runtime, 'create_manifest_worker_factory', lambda **kwargs: object())
     monkeypatch.setattr(runtime, 'create_single_manifest_owner', lambda **kwargs: owner)
@@ -1594,6 +1600,7 @@ def test_starting_output_failure_fences_owner_start_before_delayed_close(monkeyp
             before_commit.set()
             assert release_prepare.wait(5)
     monkeypatch.setattr(child._LocalManifestQuery, '_check_external_policy', check_external)
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda root, pin: ((), None))
     monkeypatch.setattr(runtime, 'assemble_full_runtime', lambda **kwargs: object())
     monkeypatch.setattr(runtime, 'create_manifest_worker_factory', lambda **kwargs: object())
     monkeypatch.setattr(runtime, 'create_single_manifest_owner', lambda **kwargs: Owner())
@@ -1782,6 +1789,7 @@ def test_candidate_proxy_rechecks_real_external_policy_file(monkeypatch, tmp_pat
         def located_candidates(self, request): return self.candidates(request)
     held=Owner()
     monkeypatch.setattr(runtime, 'create_operator_pinned_policy_anchor', lambda **kwargs: object())
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda root, pin: ((), None))
     monkeypatch.setattr(runtime, 'assemble_full_runtime', lambda **kwargs: object())
     monkeypatch.setattr(runtime, 'create_manifest_worker_factory', lambda **kwargs: object())
     monkeypatch.setattr(runtime, 'create_single_manifest_owner', lambda **kwargs: held)

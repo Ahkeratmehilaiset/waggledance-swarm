@@ -153,7 +153,71 @@ def compact_view(events: Sequence[Mapping[str, Any]], *, after: str = "") -> dic
     }
 
 
+def _decode_chain_cursor(token: object) -> dict:
+    if type(token) is not str or re.fullmatch(r"bc2\.[A-Za-z0-9_-]{1,512}", token) is None:
+        raise CompactViewError("position_cursor_invalid")
+    text = token[4:]
+    try:
+        raw = base64.b64decode(text + "=" * (-len(text) % 4), altchars=b"-_", validate=True)
+        data = json.loads(raw.decode("ascii"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise CompactViewError("position_cursor_invalid") from exc
+    if (type(data) is not dict or set(data) != {"v", "pin", "offset", "prefix_sha256"} or type(data["v"]) is not int or data["v"] != 2
+            or type(data["offset"]) is not int or data["offset"] < 0
+            or type(data["pin"]) is not str or re.fullmatch(r"[0-9a-f]{64}", data["pin"]) is None
+            or type(data["prefix_sha256"]) is not str or re.fullmatch(r"[0-9a-f]{64}", data["prefix_sha256"]) is None):
+        raise CompactViewError("position_cursor_invalid")
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii")
+    respelled = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    if canonical != raw or respelled != text:                                   # one spelling per cursor
+        raise CompactViewError("position_cursor_invalid")
+    return data
+
+
 def _read_view_rows(path: Path, tail: int, after: str):
+    from tools import bridge_chain_source as source
+    from tools.bridge_next_action import _parse_selected_bridge_row
+    from waggledance.core.bridge_log_reader import MAX_MAX_BYTES, MAX_MAX_ROWS, parse_bridge_json_object
+
+    stale = "position_cursor_unavailable_fresh_snapshot_required"
+    try:
+        if not source.chain_read_required(path):
+            if after and (type(after) is not str or after.startswith("bc2.")):
+                raise CompactViewError(stale)
+            legacy = _read_legacy_view_rows(path, tail, after)
+            if source.chain_read_required(path):
+                raise CompactViewError("chain_history_unavailable")
+            return legacy
+        if after and (type(after) is not str or not after.startswith("bc2.")):
+            raise CompactViewError(stale)
+        cursor = _decode_chain_cursor(after) if after else None
+        result, position = source.read_chain_window(path, tail or MAX_MAX_ROWS, MAX_MAX_BYTES, cursor)
+    except CompactViewError:
+        raise
+    except source.ViewPositionError as exc:
+        raise CompactViewError(stale) from exc
+    except (OSError, ValueError) as exc:
+        raise CompactViewError("chain_history_unavailable") from exc
+    if position is None:
+        raise CompactViewError("chain_history_unavailable")
+    rows = []
+    for line in result.lines:
+        if after:
+            # Only initial snapshots permit historical blank/null records.
+            rows.append(parse_bridge_json_object(line))
+        elif line.strip(" \t\r") not in {"", "null"}:
+            rows.extend(_parse_selected_bridge_row(line))
+    data = json.dumps(position, sort_keys=True, separators=(",", ":")).encode("ascii")
+    token = "bc2." + base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+    return rows, token, {
+        "bytes_read": result.bytes_read,
+        "snapshot_length": result.snapshot_length,
+        "position": result.end_offset,
+        "unconsumed_bytes": result.snapshot_length - result.end_offset,
+    }
+
+
+def _read_legacy_view_rows(path: Path, tail: int, after: str):
     from waggledance.core.bridge_log_reader import (
         BridgeCursor, BridgeReadStatus, MAX_MAX_BYTES, MAX_MAX_ROWS,
         read_bridge_log, read_bridge_log_tail_lines,

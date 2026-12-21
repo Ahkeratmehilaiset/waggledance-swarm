@@ -33,6 +33,7 @@
     "tools/bridge_capacity_advisor.py",
     "tools/bridge_capacity_attribution.py",
     "tools/bridge_capacity_collector.py",
+    "tools/bridge_chain_source.py",
     "tools/bridge_compact_view.py",
     "tools/bridge_continuity_guard.py",
     "tools/bridge_diff_privacy.py",
@@ -44,6 +45,7 @@
     "tools/bridge_pool_binding.py",
     "tools/bridge_pr_author.py",
     "tools/bridge_rco_enrollment.py",
+    "tools/bridge_segment_chain.py",
     "tools/bridge_rule12_review_eligibility.py",
     "tools/bridge_v2_activation.py",
     "tools/bridge_v2_dashboard.py",
@@ -267,6 +269,8 @@
   "import_smoke": {
     "third_party_module": "pydantic",
     "package_modules": [
+      "tools.bridge_chain_source",
+      "tools.bridge_segment_chain",
       "sandbox.mind.capture.capacity_lens",
       "sandbox.mind.capture.overlap_lens",
       "sandbox.mind.join_card",

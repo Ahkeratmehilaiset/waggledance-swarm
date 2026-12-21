@@ -213,3 +213,36 @@ def test_wrong_marker_blocks_both_clis(tmp_path, monkeypatch, capsys):
         result = json.loads(capsys.readouterr().out)
         assert result["ok"] is False
         assert result["decision"] == "invalid_events_file"
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("name", ["events.chain.json", "events.seal-intent.json"])
+@pytest.mark.parametrize("late", [False, True])
+def test_unbound_chain_artifact(tmp_path, monkeypatch, split, name, late):
+    monkeypatch.delenv(PIN, raising=False)
+    if split:
+        _, active, _ = setup_split(tmp_path, monkeypatch, row("seen"), row("rco_pass"))
+    else:
+        active = tmp_path / "events.jsonl"
+        active.write_bytes(row("rco_pass"))
+    assert approval._read_events(active)[-1]["status"] == "rco_pass"
+    artifact = tmp_path / name
+    if late:
+        original = veto._generation
+        reads = 0
+
+        def during_read(marker):
+            nonlocal reads
+            result = original(marker)
+            reads += 1
+            if reads == 2:
+                artifact.write_bytes(b"{}")
+            return result
+
+        monkeypatch.setattr(veto, "_generation", during_read)
+    else:
+        artifact.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="unbound bridge chain"):
+        veto._read_events(active)
+    with pytest.raises(ValueError, match="unbound bridge chain"):
+        approval._read_events(active)

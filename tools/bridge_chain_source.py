@@ -1184,3 +1184,175 @@ def scan_chain_source(
         bridge_cursor=bridge_cursor,
         chain_cursor=rel_cursor,
     )
+
+
+def _logical_tail(stream, end: int, rows: int, cap: int):
+    """Select complete LF rows, preserving CR for the normal parser.
+
+    Keep one extra byte to prove the oldest selected row starts at a boundary.
+    A short window caused by the byte cap cannot establish an empty inbox.
+    """
+    if type(rows) is not int or not 1 <= rows <= bridge.MAX_MAX_ROWS:
+        raise ChainSourceError("invalid tail row limit")
+    if type(cap) is not int or not 1 <= cap <= bridge.MAX_MAX_BYTES:
+        raise ChainSourceError("invalid tail byte limit")
+    pos = end
+    floor = max(0, end - cap - 1)
+    parts = []
+    delimiters = 0
+    while pos > floor and delimiters <= rows:
+        take = min(65536, pos - floor)
+        pos -= take
+        stream.seek(pos)
+        piece = stream.read(take)
+        if len(piece) != take or (not parts and not piece.endswith(LF)):
+            raise ChainSourceError("incomplete chain tail")
+        delimiters += piece.count(LF)
+        parts.append(piece)
+    buf = b"".join(reversed(parts))
+    del parts
+    if pos or len(buf) > cap:
+        # The first fragment may be partial, even when it looks like JSON.
+        buf = buf.partition(LF)[2]
+    selected = buf.rsplit(LF, rows + 1)[:-1][-rows:]
+    cut = len(selected) < rows and end > len(buf)
+    return selected, cut, end - pos
+
+
+_TAIL_PIN = "WD_BRIDGE_EXPECTED_HISTORY"
+_TAIL_CHAIN = re.compile(
+    r"(wd-history-chain-v1-([1-9][0-9]{0,8})-([0-9a-f]{64}))\|"
+    r"(windows-v1:[0-9a-f]{8}:[0-9a-f]{16})\|([1-9][0-9]{0,8})\|([0-9a-f]{64})"
+)
+_TAIL_LEGACY = re.compile(r"wd-history-v1-([1-9][0-9]{0,8})-([1-9][0-9]{0,8})-[0-9a-f]{64}")
+
+
+def _blocked_tail(reason="chain_history_unavailable"):
+    return bridge.BridgeLineReadResult(bridge.BridgeReadStatus.BLOCKED, reason)
+
+
+def _chain_marker_present(path):
+    for name in ("events.chain.json", SEAL_INTENT_FILENAME):
+        try:
+            path.with_name(name).lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
+def chain_read_required(path: Path) -> bool:
+    """Never infer a chain binding from files beside the active log."""
+    pin = os.environ.get(_TAIL_PIN)
+    legacy = _TAIL_LEGACY.fullmatch(pin or "")
+    if pin is None or (legacy and int(legacy[1]) < int(legacy[2]) <= 640 * 1024**2):
+        if _chain_marker_present(path):
+            raise ChainSourceError("chain_history_unavailable")
+        return False
+    if not _TAIL_CHAIN.fullmatch(pin):
+        raise ChainSourceError("chain_history_unavailable")
+    return True
+
+
+@contextmanager
+def _bound_tail_stream(path: Path):
+    match = _TAIL_CHAIN.fullmatch(os.environ.get(_TAIL_PIN, ""))
+    if not match or path.name != "events.jsonl":
+        raise ChainSourceError("invalid chain binding")
+    token, sealed, head, identity, size, expected = match.groups()
+    offset = int(size)
+    if not int(sealed) <= offset <= 640 * 1024**2:
+        raise ChainSourceError("invalid binding offset")
+    with _opened_verified_chain(
+        path.absolute(), pinned_chain_digest=head,
+        expected_active_file_identity=identity, expected_manifest_sha256=None,
+        legacy_generation_token=None, end_offset=None, expected_prefix_sha256=None,
+        source_budget=None, allow_rotation_extension=False,
+    ) as (meta, stream):
+        if (meta["sealed_bytes"] != int(sealed) or meta["head_chain_digest"] != head
+                or meta["active_file_identity"] != identity or meta["end_offset"] < offset):
+            raise ChainSourceError("chain launch binding changed")
+        yield token, meta, stream, offset, expected
+
+
+class ViewPositionError(ChainSourceError):
+    """The remembered position cannot be applied to this verified chain."""
+
+
+def _check_marks(stream, meta, offset, expected, cursor):
+    marks = [(offset, expected, ChainSourceError)]
+    if cursor is not None:
+        try:
+            chain.locate_pin(meta["manifest"], cursor["pin"])
+        except ValueError as exc:
+            raise ViewPositionError("unknown cursor chain") from exc
+        if not 0 <= cursor["offset"] <= meta["end_offset"]:
+            raise ViewPositionError("cursor offset out of range")
+        marks.append((cursor["offset"], cursor["prefix_sha256"], ViewPositionError))
+    prefix = hashlib.sha256()
+    stream.seek(0)
+    pos, last, saved = 0, b"", None
+    for target, digest, failure in sorted(marks, key=lambda mark: mark[0]):
+        while pos < target:
+            block = stream.read(min(target-pos, 1 << 20))
+            if not block:
+                raise failure("short prefix")
+            prefix.update(block)
+            last = block[-1:]
+            pos += len(block)
+        if (target and last != LF) or prefix.hexdigest() != digest:
+            raise failure("prefix mismatch")
+        if failure is ViewPositionError:
+            saved = prefix.copy()
+    return saved
+
+
+def read_chain_window(path: Path, rows: int, cap: int, cursor=None):
+    """Publish a bounded tail or forward delta only after both source checks."""
+    if type(rows) is not int or not 1 <= rows <= bridge.MAX_MAX_ROWS:
+        raise ChainSourceError("invalid row limit")
+    if type(cap) is not int or not 1 <= cap <= bridge.MAX_MAX_BYTES:
+        raise ChainSourceError("invalid byte limit")
+    with _bound_tail_stream(path) as (token, meta, stream, offset, expected):
+        saved = _check_marks(stream, meta, offset, expected, cursor)
+        end = meta["end_offset"]
+        if cursor is None:
+            raw, cut, scanned = _logical_tail(stream, end, rows, cap)
+            pos, digest = end, meta["prefix_sha256"]
+        else:
+            pos = cursor["offset"]
+            stream.seek(pos)
+            raw, scanned, cut = [], 0, False
+            while len(raw) < rows and pos < end:
+                line = stream.readline(cap - scanned + 1)
+                if len(line) > cap - scanned:
+                    if not raw:
+                        cut = True
+                    break
+                if not line.endswith(LF):
+                    raise ChainSourceError("incomplete chain record")
+                raw.append(line[:-1])
+                scanned += len(line)
+                pos += len(line)
+                saved.update(line)
+            digest = saved.hexdigest()
+        result = bridge.BridgeLineReadResult(
+            bridge.BridgeReadStatus.OK, "rows_available",
+            lines=tuple(row.removesuffix(b"\r").decode("utf-8") for row in raw),
+            bytes_read=scanned, snapshot_length=end,
+            file_identity=meta["active_file_identity"], generation=token, end_offset=pos)
+    if cut:
+        return _blocked_tail("tail_exceeds_max_bytes"), None
+    return result, dict(v=2, offset=pos, pin=meta["head_chain_digest"], prefix_sha256=digest)
+
+
+def read_pinned_tail(path: Path, rows: int, *, cap: int, legacy_reader):
+    try:
+        if chain_read_required(path):
+            return read_chain_window(path, rows, cap)[0]
+        result = legacy_reader(
+            path, tail_rows=rows, max_bytes=cap,
+            generation_path=path.with_name("events.generation.json"))
+        return _blocked_tail() if chain_read_required(path) else result
+    except (OSError, ValueError):
+        return _blocked_tail()

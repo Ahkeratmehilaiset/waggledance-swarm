@@ -1103,9 +1103,21 @@ def _read_events(events_path: Path) -> list[dict[str, Any]]:
         raise ValueError("unreadable bridge history") from exc
 
 
+def _review_records(lines):
+    """Match universal newlines without splitting Unicode inside JSON strings."""
+    for line in lines:
+        # The historical pair documented in bridge_next_action has a bare
+        # CR between objects. A CR inside a valid JSON string is escaped.
+        line = line.rstrip("\r\n")
+        if "\r" in line:
+            yield from line.split("\r")
+        else:
+            yield line
+
+
 def _parse_review_rows(lines):
     events: list[dict[str, Any]] = []
-    for line_number, line in enumerate(lines, start=1):
+    for line_number, line in enumerate(_review_records(lines), start=1):
         if not line.strip():
             continue
         try:

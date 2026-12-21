@@ -205,3 +205,40 @@ def test_unicode_in_message_is_not_a_record_boundary(tmp_path, monkeypatch, mode
         assert not veto.check_bridge_clear_to_merge(
             events=events, task_id=event["task_id"], merging_agent="codex-lead-1",
         )["clear_to_merge"]
+
+
+@pytest.mark.parametrize("mode", ["plain", "split", "chain"])
+@pytest.mark.parametrize("broken", [False, True])
+def test_bare_cr_review_boundary(tmp_path, monkeypatch, mode, broken):
+    """The historical CR pair must retain both events and all message text."""
+    monkeypatch.delenv(PIN, raising=False)
+    first = json.loads(row("seen"))
+    first["message"] = "one\u0085two\u2028three\u2029four\rend"
+    second = json.loads(row("changes_requested", 2027))
+    pair = (json.dumps(first, ensure_ascii=False).encode("utf-8") + b"\r"
+            + (b"not-json" if broken else json.dumps(second).encode("utf-8")) + b"\r\n")
+    if mode == "chain":
+        path, data, pin = layout(tmp_path)
+        monkeypatch.setenv(PIN, pin)
+        with path.open("ab") as writer:
+            writer.write(pair)
+        expected = [json.loads(x) for x in data.splitlines()] + [first, second]
+    else:
+        tail = row("seen", 2025)
+        if mode == "split":
+            from test_bridge_gate_history import setup_split
+            _, path, _ = setup_split(tmp_path, monkeypatch, pair, tail)
+        else:
+            path = tmp_path / "events.jsonl"
+            path.write_bytes(pair + tail)
+        expected = [first, second, json.loads(tail)]
+    for reader in (veto._read_events, approval._read_events):
+        if broken:
+            with pytest.raises(ValueError, match="invalid JSON"):
+                reader(path)
+        else:
+            events = reader(path)
+            assert events == expected
+            assert not veto.check_bridge_clear_to_merge(
+                events=events, task_id=second["task_id"], merging_agent="codex-lead-1",
+            )["clear_to_merge"]

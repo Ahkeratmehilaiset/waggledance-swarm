@@ -301,3 +301,48 @@ def test_ordinary_log_is_unchanged(tmp_path, host):
     assert other.view(host) == expected
     assert other.view(host) == expected
     assert other.view(host, '-NoCache') == expected
+
+
+def _known_pair():
+    import base64
+
+    source = (BIN / 'Test-BridgeSpoolReplaySmoke.ps1').read_text(encoding='utf-8-sig')
+    block = source.split("$bareCrPhysicalBase64 = @'", 1)[1].split("'@", 1)[0]
+    pair = base64.b64decode(block).rstrip(b'\r\n')
+    assert hashlib.sha256(pair).hexdigest() == '53f863ac93dd977504346feddc382ccd65bafceb4aeaad2bba1765712190a0d3'
+    return pair
+
+
+@pytest.mark.parametrize('host', HOSTS)
+def test_sealed_reply_index_recognizes_exact_historical_pair(tmp_path, host):
+    prefix = row(QUESTION) + _known_pair() + b'\r\n' + row(NOISE)
+    log = Log(tmp_path, prefix + row(REPLY)).split(len(prefix))
+    cold = log.view(host)
+    assert cold[:2] == (1, 'answered'), cold
+    assert log.caches()
+    for cache in log.caches():
+        envelope = json.loads(cache.read_bytes())
+        stamp = json.loads(envelope['content'])['parser_stamp']
+        assert stamp.endswith(':sealed-pair-v1:history:' + log.pin)
+    assert log.view(host) == cold
+    assert log.view(host, '-NoCache') == cold
+
+
+@pytest.mark.parametrize('host', HOSTS)
+def test_changed_historical_pair_refuses_even_with_matching_archive_pin(tmp_path, host):
+    changed = _known_pair().replace(b'attention', b'attentioN', 1)
+    assert changed != _known_pair()
+    prefix = row(QUESTION) + changed + b'\n' + row(NOISE)
+    log = Log(tmp_path, prefix + row(REPLY)).split(len(prefix))
+    assert refused(log.view(host, '-NoCache'))
+
+
+@pytest.mark.parametrize('host', HOSTS)
+def test_cr_whitespace_inside_one_object_is_ordinary_json(tmp_path, host):
+    prefix = row(QUESTION) + b'{"n":\r1}\n'
+    data = prefix + row(REPLY)
+    expected = Log(tmp_path / 'plain', data).view(host)
+    assert expected[:2] == (1, 'answered')
+    log = Log(tmp_path / 'split', data).split(len(prefix))
+    for extra in ((), (), ('-NoCache',)):
+        assert log.view(host, *extra) == expected

@@ -110,12 +110,14 @@ function Read-BridgeReplyIndexPages {
     # refusal, truncation below the frozen EOF or missing progress fails the
     # whole snapshot. Only request and reply rows are retained.
     param([string]$Path,$Cursor=$null,[int64]$MaxBytes=(Get-BridgeReplySnapshotMaxBytes),
+        [switch]$SealedReplyHistory,
         [ValidateRange(1,67108864)][int]$PageBytes=67108864,[ValidateRange(1,100000)][int]$PageRows=100000,
         [switch]$RequireGeneration,[AllowNull()] [AllowEmptyString()] [string]$WakeGenerationPath)
     $readOptions=@{}
     if ($RequireGeneration) { $readOptions.RequireGeneration=$true }
     if ($PSBoundParameters.ContainsKey('WakeGenerationPath')) { $readOptions.WakeGenerationPath=$WakeGenerationPath }
     $rows=[Collections.Generic.List[object]]::new()
+    if ($SealedReplyHistory) { $readOptions.SealedReplyHistory=$true }
     $parsedRows=0
     $pages=0
     $snapshotLength=-1L
@@ -143,8 +145,10 @@ function Read-BridgeReplyIndexPages {
             if ($pages -eq 1) { return $page }
             return New-BridgeLogReadResult -Status 'BLOCKED' -Reason 'snapshot_incomplete' -RequestedOffset $offset -SnapshotLength $snapshotLength
         }
+        # Chain manifests count LF records, even for the historical two-event row.
+        if ($SealedReplyHistory -and $page.status -ceq 'OK') { $parsedRows+=$page.physical_rows }
+        else { $parsedRows+=@($page.rows).Count }
         foreach ($row in @($page.rows)) {
-            $parsedRows++
             if ((Get-BridgeContractField $row 'request_id') -or (Get-BridgeContractField $row 'in_reply_to_request_id')) {
                 $rows.Add($row)
             }
@@ -283,7 +287,9 @@ function Read-BridgeReplyIndex {
     if ($null -ne $history) {
         # A cache holds the sealed rows only when it was derived under this exact
         # history; one derived before the cut or without the archive is never reused.
-        $parserStamp += ':history:' + $history.generation
+        # Old readers reject the exact historical pair on a cold read.
+        # A rollback must not let them consume a cache built by this parser.
+        $parserStamp += ':sealed-pair-v1:history:' + $history.generation
     }
     if (-not $NoCache) {
         # A different JSON parser must neither overwrite nor lock our cache.
@@ -371,7 +377,7 @@ function Read-BridgeReplyIndex {
             if ($history.mode -ceq 'chain') {
                 for ($segIndex=0; $segIndex -lt $chainSession.Segments.Length; $segIndex++) {
                     $seg=$chainSession.Segments[$segIndex]
-                    $sealed=Read-BridgeReplyIndexPages -Path $seg.Path
+                    $sealed=Read-BridgeReplyIndexPages -Path $seg.Path -SealedReplyHistory
                     if ($sealed.status -cin @('BLOCKED','RETRY') -or $null -eq $sealed.candidate_cursor -or
                         $null -ne $sealed.candidate_cursor.generation -or
                         [string]$sealed.candidate_cursor.file_identity -cne $seg.FileIdentity -or
@@ -384,7 +390,7 @@ function Read-BridgeReplyIndex {
                     $sealedParsed+=[int]$sealed.parsed_rows
                 }
             } else {
-                $sealed=Read-BridgeReplyIndexPages -Path $history.archive
+                $sealed=Read-BridgeReplyIndexPages -Path $history.archive -SealedReplyHistory
                 if ($sealed.status -cin @('BLOCKED','RETRY') -or $null -eq $sealed.candidate_cursor -or
                     $sealed.candidate_cursor.offset -ne $history.cut -or $sealed.snapshot_length -ne $history.cut) {
                     throw ('Reply history archive is incomplete; pending/answered cannot be inferred: '+$sealed.reason)

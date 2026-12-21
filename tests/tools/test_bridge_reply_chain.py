@@ -14,6 +14,7 @@ verify standalone script startup, exit codes, and stderr diagnostics.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -1010,3 +1011,128 @@ Write-Output 'TOCTOU_ALL_REFUSED_OK'
     assert run.stdout.decode("utf-8").strip() == "TOCTOU_ALL_REFUSED_OK"
     for log in logs:
         assert log.caches() == []
+
+
+PAIR_SHA256 = "53f863ac93dd977504346feddc382ccd65bafceb4aeaad2bba1765712190a0d3"
+PAIR_PROBE = r"""param([string]$BinDir, [string]$Segment)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+. (Join-Path $BinDir 'BridgeReplyIndex.ps1')
+$page = Read-BridgeEventDelta -Path $Segment -SealedReplyHistory
+$kinds = @($page.rows | ForEach-Object { [string]$_.type + '/' + [string]$_.status })
+[pscustomobject]@{
+    status = $page.status; events = @($page.rows).Count
+    physical = $page.physical_rows; kinds = $kinds
+} | ConvertTo-Json -Compress
+"""
+
+
+def known_pair() -> bytes:
+    """The exact historical row without its line end."""
+    source = (BIN / "Test-BridgeSpoolReplaySmoke.ps1").read_text(encoding="utf-8-sig")
+    block = source.split("$bareCrPhysicalBase64 = @'", 1)[1].split("'@", 1)[0]
+    pair = base64.b64decode(block).rstrip(b"\r\n")
+    assert hashlib.sha256(pair).hexdigest() == PAIR_SHA256
+    assert pair.count(b"\r") == 1 and b"\n" not in pair
+    return pair
+
+
+def sealed_with_pair(root: Path) -> ChainLog:
+    segment = row(QUESTION) + known_pair() + b"\r\n" + row(NOISE_A)
+    assert segment.count(b"\n") == 3
+    log = ChainLog(root).seal_chain([segment], row(REPLY))
+    assert log.manifest_doc["entries"][0]["rows"] == 3
+    return log
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_sealed_pair_is_one_manifest_row_for_the_index(tmp_path: Path, host: str) -> None:
+    log = sealed_with_pair(tmp_path / "chain")
+    for extra in (("-NoCache",), (), ()):  # no cache, cold cache, warm cache
+        inventory = log.run_cli(host, "Get-BridgeRequestInventory", "-Agent", LEAD, *extra)
+        assert inventory.returncode == 0, inventory.stderr.decode(errors="replace")
+        report = json.loads(inventory.stdout)
+        assert report["request_count"] == 1
+        if extra:
+            # 3 sealed LF rows plus 1 active row; the pair is counted once.
+            assert report["parsed_rows"] == 4
+        snapshot = log.run_cli(
+            host, "Get-BridgeReplySnapshot", "-Requester", LEAD, "-RequestId", RID, *extra)
+        assert snapshot.returncode == 0, snapshot.stderr.decode(errors="replace")
+        assert json.loads(snapshot.stdout)["results"][0]["state"] == "answered"
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_sealed_pair_reads_as_two_events(tmp_path: Path, host: str) -> None:
+    log = sealed_with_pair(tmp_path / "chain")
+    probe = tmp_path / "probe_pair.ps1"
+    probe.write_text(PAIR_PROBE, encoding="utf-8")
+    proc = subprocess.run(
+        [host, "-NoProfile", "-NonInteractive", "-File", str(probe), str(BIN), str(log.segments[0])],
+        capture_output=True, env=scrubbed_env(), timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+    assert json.loads(proc.stdout) == {
+        "status": "OK", "events": 4, "physical": 3,
+        "kinds": ["wake_request/request", "test/attention",
+                  "message/bridge_log_repair_note", "message/complete"],
+    }
+
+
+def pair_answered(log: ChainLog, host: str, *extra: str) -> bool:
+    proc = log.run_cli(host, "Get-BridgeReplySnapshot", "-Requester", LEAD, "-RequestId", RID, *extra)
+    return proc.returncode == 0 and json.loads(proc.stdout)["results"][0]["state"] == "answered"
+
+
+def pair_refuses(log: ChainLog, host: str) -> None:
+    """Both entry points refuse, with and without the cache, and never say absent."""
+    for extra in ((), ("-NoCache",)):
+        for args in (("Get-BridgeRequestInventory", "-Agent", LEAD),
+                     ("Get-BridgeReplySnapshot", "-Requester", LEAD, "-RequestId", RID)):
+            proc = log.run_cli(host, *args, *extra)
+            assert proc.returncode != 0, proc.stdout.decode(errors="replace")
+            message = normalize_ps_error(proc.stderr.decode(errors="replace"))
+            assert REFUSED in message and "Exact request is absent" not in message
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_old_pin_refuses_after_a_segment_with_the_pair_is_sealed(tmp_path: Path, host: str) -> None:
+    first = row(QUESTION) + row(NOISE_A)
+    log = ChainLog(tmp_path / "chain").seal_chain([first], row(REPLY))
+    old_pin = log.pin
+    assert pair_answered(log, host)  # warm cache under the old pin
+    second = row(NOISE_A) + known_pair() + b"\r\n" + row(NOISE_B)
+    log.seal_chain([first, second], row(REPLY))
+    assert log.pin != old_pin
+    assert pair_answered(log, host)  # the new pin reads both segments
+    log.pin = old_pin
+    pair_refuses(log, host)
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_changed_pair_refuses_with_a_matching_chain_pin(tmp_path: Path, host: str) -> None:
+    changed = known_pair().replace(b"attention", b"attentioN", 1)
+    assert changed != known_pair()
+    segment = row(QUESTION) + changed + b"\n" + row(NOISE_A)
+    pair_refuses(ChainLog(tmp_path / "chain").seal_chain([segment], row(REPLY)), host)
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_other_bare_cr_row_refuses(tmp_path: Path, host: str) -> None:
+    joined = row(NOISE_A).rstrip(b"\n") + b"\r" + row(NOISE_B)
+    segment = row(QUESTION) + joined + row(NOISE_A)
+    pair_refuses(ChainLog(tmp_path / "chain").seal_chain([segment], row(REPLY)), host)
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_pair_in_the_active_file_refuses(tmp_path: Path, host: str) -> None:
+    active = known_pair() + b"\r\n" + row(REPLY)
+    pair_refuses(ChainLog(tmp_path / "chain").seal_chain([row(QUESTION) + row(NOISE_A)], active), host)
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_cr_whitespace_preserved_in_chain(tmp_path: Path, host: str) -> None:
+    segment = row(QUESTION) + b'{"n":\r1}\n' + known_pair() + b"\n" + row(NOISE_A)
+    log = ChainLog(tmp_path / "chain").seal_chain([segment], row(REPLY))
+    for extra in ((), (), ("-NoCache",)):
+        assert pair_answered(log, host, *extra)

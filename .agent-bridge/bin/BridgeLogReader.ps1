@@ -797,6 +797,40 @@ function Get-BridgeCursorValidation {
     }
 }
 
+function Convert-BridgeSealedReplyPair {
+    # Exactly the July 1 row recognized by bridge_next_action and spool replay.
+    # Both events must validate. No general CR splitting or change to LF cursors.
+    param([string]$Line, [hashtable]$JsonArguments)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Line))).Replace('-', '')
+    } finally { $sha.Dispose() }
+    if ($digest -cne '53F863AC93DD977504346FEDDC382CCD65BAFCEB4AEAAD2BBA1765712190A0D3') {
+        throw 'unrecognized historical row'
+    }
+    $parts = $Line.Split([char]13)
+    if ($parts.Length -ne 2) { throw 'historical row shape' }
+    $expected = @(
+        @('2026-07-01T16:45:30.4576368Z','test','attention'),
+        @('2026-07-01T16:46:54.4324612Z','message','bridge_log_repair_note')
+    )
+    for ($i=0; $i -lt 2; $i++) {
+        if (-not [WaggleDance.BridgeSnapshotDeltaV1.JsonContractValidator]::IsValid($parts[$i])) {
+            throw 'historical fragment JSON'
+        }
+        $event = $parts[$i] | ConvertFrom-Json @JsonArguments
+        $ts = $event.ts_utc
+        if ($ts -is [datetime]) { $ts = $ts.ToUniversalTime().ToString('o', [cultureinfo]::InvariantCulture) }
+        if (-not (Test-BridgeJsonObject -Value $event) -or -not (Test-BridgeJsonFiniteNumbers -Value $event) -or
+            $event.agent -cne 'codex-lead-1' -or
+            $event.task_id -cne 'production-liveness-reactivation-scout-2026-07-01-codex-tools-1-since-20260701t161039z' -or
+            $ts -cne $expected[$i][0] -or $event.type -cne $expected[$i][1] -or $event.status -cne $expected[$i][2]) {
+            throw 'historical fragment identity'
+        }
+        $event
+    }
+}
+
 function Read-BridgeLogSnapshotDelta {
     <#
     .SYNOPSIS
@@ -813,6 +847,7 @@ function Read-BridgeLogSnapshotDelta {
         [AllowNull()] $Cursor = $null,
         [int64] $MaxBytes = 4194304,
         [int] $MaxRows = 10000,
+        [switch] $SealedReplyHistory,
         [AllowEmptyString()] [string] $GenerationPath = ''
     )
 
@@ -965,6 +1000,13 @@ function Read-BridgeLogSnapshotDelta {
                     }
                     try {
                         if (-not [WaggleDance.BridgeSnapshotDeltaV1.JsonContractValidator]::IsValid($line)) {
+                            # CR is valid whitespace inside a single JSON document.
+                            if ($SealedReplyHistory -and $line.Contains([string][char]13)) {
+                                $pair = @(Convert-BridgeSealedReplyPair -Line $line -JsonArguments $jsonArguments)
+                                if ($pair.Count -ne 2) { throw 'historical pair incomplete' }
+                                foreach ($event in $pair) { [void]$parsedRows.Add($event) }
+                                continue
+                            }
                             throw 'row JSON violates bridge lexical contract'
                         }
                         $row = $line | ConvertFrom-Json @jsonArguments
@@ -988,6 +1030,7 @@ function Read-BridgeLogSnapshotDelta {
             } else {
                 $candidate = New-BridgeLogCandidateCursor -Offset ([int64]($offset + $consumed)) -FileIdentity $identity -Generation $generationBefore
                 $result = New-BridgeLogReadResult -Status 'OK' -Reason 'rows_available' -RequestedOffset $offset -Rows $parsedRows.ToArray() -CandidateCursor $candidate -BytesRead $totalBytesRead -BytesConsumed $consumed -SnapshotLength $snapshotLength -ReadCalls $readCalls
+                if ($SealedReplyHistory) { $result | Add-Member -NotePropertyName physical_rows -NotePropertyValue ($lines.Length - 1) }
             }
         }
 

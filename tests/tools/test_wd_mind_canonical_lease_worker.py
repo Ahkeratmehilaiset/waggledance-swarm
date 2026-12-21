@@ -102,6 +102,7 @@ def test_owner_preparation_passes_its_own_lease_to_factory(tmp_path, monkeypatch
         operator_approval_reference_sha256='b' * 64, lane='codex-lead-1', _admission=lease)
     observed = []
     monkeypatch.setattr(runtime, 'create_operator_pinned_policy_anchor', lambda **kwargs: object())
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda root, pin: ((), None))
     monkeypatch.setattr(runtime, 'assemble_full_runtime', lambda **kwargs: object())
 
     def factory(**kwargs):
@@ -156,6 +157,7 @@ def test_private_unleased_coordinator_holds_before_worker(monkeypatch):
     args = {'bundle_root':'synthetic', 'expected_manifest_sha256':'a' * 64,
             'worker_timeout_seconds':5, 'lock_timeout_seconds':0,
             'bulk_contract_sha256':child.BULK_CONTRACT_SHA256}
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda root, pin: ((), None))
     monkeypatch.setattr(runtime, 'assemble_full_runtime', lambda **kwargs: object())
     monkeypatch.setattr(runtime, 'resolve_manifest_runtime_location', lambda **kwargs: pytest.fail('worker preflight'))
     coordinator = runtime._ManifestCoordinator(args)

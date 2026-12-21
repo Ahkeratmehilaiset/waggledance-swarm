@@ -259,74 +259,18 @@ function Close-BridgeQueuePublicationFence {
     $Mutex.Dispose()
 }
 
-$publicationMutex = $null
-$publicationAcquired = $false
-$publicationDirtyAbandoned = $false
-if ($targetedReplay -and -not $DryRun) {
-    try {
-        $publicationMutex = New-BridgeV1Mutex `
-            -Name 'Global\WaggleDanceBridgeAcceptedQueuePublicationV1' `
-            -Purpose QueuePublication
-        if ($null -eq $publicationMutex) {
-            throw 'accepted queue publication mutex construction returned null'
-        }
-        try { $publicationAcquired = $publicationMutex.WaitOne(10000) }
-        catch [System.Threading.AbandonedMutexException] {
-            $publicationAcquired = $true
-            $publicationDirtyAbandoned = $true
-        }
-    } catch {
-        if ($null -ne $publicationMutex) { $publicationMutex.Dispose() }
-        throw "could not acquire accepted queue publication fence: $($_.Exception.Message)"
-    }
-    if (-not $publicationAcquired -or $publicationDirtyAbandoned) {
-        Close-BridgeQueuePublicationFence `
-            -Mutex $publicationMutex -Acquired $publicationAcquired
-        $publicationMutex = $null
-        if ($publicationDirtyAbandoned) {
-            throw 'accepted-target replay deferred: queue publication ownership was abandoned'
-        }
-        throw 'accepted-target replay deferred: queue publication fence is busy'
-    }
-}
-
-$replayMutex = $null
-$replayAcquired = $false
-try {
-    $replayMutex = New-BridgeV1Mutex `
-        -Name 'Global\WaggleDanceBridgeSpoolReplayV1' -Purpose SpoolReplay
-    if ($null -eq $replayMutex) {
-        throw 'bridge spool replay mutex construction returned null'
-    }
-    try { $replayAcquired = $replayMutex.WaitOne(0) }
-    catch [System.Threading.AbandonedMutexException] { $replayAcquired = $true }
-} catch {
-    if ($null -ne $replayMutex) { $replayMutex.Dispose() }
-    Close-BridgeQueuePublicationFence `
-        -Mutex $publicationMutex -Acquired $publicationAcquired
-    $publicationMutex = $null
-    throw "could not acquire bridge spool replay mutex: $($_.Exception.Message)"
-}
-if (-not $replayAcquired) {
-    if ($null -ne $replayMutex) { $replayMutex.Dispose() }
-    Close-BridgeQueuePublicationFence `
-        -Mutex $publicationMutex -Acquired $publicationAcquired
-    $publicationMutex = $null
-    if ($targetedReplay) {
-        throw 'accepted-target replay deferred: spool replay mutex is busy'
-    }
-    Write-Output 'spool replay already running; exiting without changes'
-    return
-}
-
 function Invoke-BridgeTransactionalAppend {
     param(
         [Parameter(Mandatory)] [string] $Path,
-        [Parameter(Mandatory)] [byte[]] $Bytes,
+        [byte[]] $Bytes,
         [Parameter(Mandatory)] [bool] $AppendMutexOwned,
         [switch] $RequirePlainCanonical,
         [AllowNull()] $TargetedCanonicalLease
     )
+    # Avoid per-byte mandatory binding on Windows PowerShell. Reject before any I/O.
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0) {
+        throw 'replay append requires nonempty bytes'
+    }
     if (-not $AppendMutexOwned) {
         throw 'refusing transactional replay append without AppendV1 ownership'
     }
@@ -439,8 +383,10 @@ function Move-SpoolToArchive {
 
 function Get-BridgeSha256Hex {
     param(
-        [Parameter(Mandatory)] [AllowEmptyCollection()] [byte[]] $Bytes
+        [byte[]] $Bytes
     )
+    # Empty input has a valid digest. Check null without mandatory array binding.
+    if ($null -eq $Bytes) { throw 'hash input bytes are required' }
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
         return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-', '').ToLowerInvariant()
@@ -450,15 +396,16 @@ function Get-BridgeSha256Hex {
 }
 
 function Test-BridgeBytesEqual {
-    param(
-        [Parameter(Mandatory)] [byte[]] $Left,
-        [Parameter(Mandatory)] [byte[]] $Right
-    )
-    if ($Left.Length -ne $Right.Length) { return $false }
-    for ($index = 0; $index -lt $Left.Length; $index++) {
-        if ($Left[$index] -ne $Right[$index]) { return $false }
+    # Windows PowerShell checks every element of mandatory array parameters.
+    # Preserve the nonempty contract before taking the exact comparison path.
+    [CmdletBinding()]
+    param([byte[]] $Left, [byte[]] $Right)
+    if ($null -eq $Left -or $null -eq $Right -or !$Left.Length -or !$Right.Length) {
+        throw 'cannot compare null or empty replay bytes'
     }
-    return $true
+    if ($Left.Length -ne $Right.Length) { return $false }
+    # Compare every matching byte without a PowerShell loop under publication.
+    return [System.Linq.Enumerable]::SequenceEqual($Left, $Right)
 }
 
 function Test-BridgeBytesStartWith {
@@ -1057,6 +1004,34 @@ function Add-BridgeSealedHistoryKeys {
     Add-BridgeCanonicalKeysFromBytes -Bytes $prefix -Label 'sealed archive' -Keys $Keys
 }
 
+function Get-BridgeReplayPrefixHash {
+    param(
+        [Parameter(Mandatory)] [System.IO.Stream] $Stream,
+        [Parameter(Mandatory)] [int64] $Length
+    )
+
+    # Keep the snapshot reader's size limit. Appends belong to the delta.
+    if ($Length -lt 0 -or $Length -gt [int]::MaxValue) {
+        throw 'unsafe replay: invalid active history recheck length'
+    }
+    [void]$Stream.Seek(0, [System.IO.SeekOrigin]::Begin)
+    $buffer = [byte[]]::new([int][Math]::Min([int64]1MB, $Length))
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        while ($Length -gt 0) {
+            $count = [int][Math]::Min([int64]$buffer.Length, $Length)
+            $read = $Stream.Read($buffer, 0, $count)
+            if ($read -le 0) { throw 'active history recheck ended before its captured length' }
+            [void]$sha.TransformBlock($buffer, 0, $read, $null, 0)
+            $Length -= $read
+        }
+        [void]$sha.TransformFinalBlock([byte[]]::new(0), 0, 0)
+        return [BitConverter]::ToString($sha.Hash)
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 function Assert-BridgeReplayHistoryStable {
     param($History, $Snapshot, $ActiveLease)
 
@@ -1064,14 +1039,7 @@ function Assert-BridgeReplayHistoryStable {
     Assert-BridgeTargetedCanonicalLeaseUnchanged -Lease $History.Archive
     # The normal tail anchor cannot detect same-length changes farther back.
     # Read through the independent active handle to avoid scan-buffer reuse.
-    [byte[]]$current = Read-BridgeExactStreamRange -Stream $ActiveLease.Stream -Offset 0 -Length $Snapshot.Length -Label 'active history recheck'
-    # This full recheck runs under AppendV1. Hash the bytes directly as above.
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $activeHash = [BitConverter]::ToString($sha.ComputeHash($current))
-    } finally {
-        $sha.Dispose()
-    }
+    $activeHash = Get-BridgeReplayPrefixHash -Stream $ActiveLease.Stream -Length $Snapshot.Length
     if ($activeHash -cne $History.ActiveHash) {
         throw 'unsafe replay: active history changed during scan'
     }
@@ -1456,10 +1424,11 @@ function Read-BridgeWalFile {
         [AllowEmptyCollection()] [byte[]] $AuditedBytes
     )
 
-    [byte[]]$bytes = if ($PSBoundParameters.ContainsKey('AuditedBytes')) {
-        $AuditedBytes
+    # Assign in each branch so the pipeline never unrolls the WAL into individual bytes.
+    if ($PSBoundParameters.ContainsKey('AuditedBytes')) {
+        [byte[]]$bytes = $AuditedBytes
     } else {
-        [System.IO.File]::ReadAllBytes($File.FullName)
+        [byte[]]$bytes = [System.IO.File]::ReadAllBytes($File.FullName)
     }
     if ($bytes.Length -eq 0 -or $bytes[$bytes.Length - 1] -ne 10) {
         throw "WAL is empty or does not end with LF: $($File.Name)"
@@ -2157,6 +2126,77 @@ function Clear-BridgeHiddenAttribute {
     }
 }
 
+# Compile the Windows handle helpers before blocking accepted writers.
+# Keep all file opens and replay decisions under the original lock order.
+if ($targetedReplay -and -not $DryRun) {
+    Initialize-BridgeTargetedReplayNative
+    Initialize-BridgeAppendV1Native
+    if ($null -ne [Environment]::GetEnvironmentVariable('WD_BRIDGE_EXPECTED_HISTORY')) {
+        # Warm reader types in a child scope. Keep marker reads under lease.
+        & { . (Join-Path $PSScriptRoot 'BridgeLogReader.ps1') }
+    }
+}
+
+$publicationMutex = $null
+$publicationAcquired = $false
+$publicationDirtyAbandoned = $false
+if ($targetedReplay -and -not $DryRun) {
+    try {
+        $publicationMutex = New-BridgeV1Mutex `
+            -Name 'Global\WaggleDanceBridgeAcceptedQueuePublicationV1' `
+            -Purpose QueuePublication
+        if ($null -eq $publicationMutex) {
+            throw 'accepted queue publication mutex construction returned null'
+        }
+        try { $publicationAcquired = $publicationMutex.WaitOne(10000) }
+        catch [System.Threading.AbandonedMutexException] {
+            $publicationAcquired = $true
+            $publicationDirtyAbandoned = $true
+        }
+    } catch {
+        if ($null -ne $publicationMutex) { $publicationMutex.Dispose() }
+        throw "could not acquire accepted queue publication fence: $($_.Exception.Message)"
+    }
+    if (-not $publicationAcquired -or $publicationDirtyAbandoned) {
+        Close-BridgeQueuePublicationFence `
+            -Mutex $publicationMutex -Acquired $publicationAcquired
+        $publicationMutex = $null
+        if ($publicationDirtyAbandoned) {
+            throw 'accepted-target replay deferred: queue publication ownership was abandoned'
+        }
+        throw 'accepted-target replay deferred: queue publication fence is busy'
+    }
+}
+
+$replayMutex = $null
+$replayAcquired = $false
+try {
+    $replayMutex = New-BridgeV1Mutex `
+        -Name 'Global\WaggleDanceBridgeSpoolReplayV1' -Purpose SpoolReplay
+    if ($null -eq $replayMutex) {
+        throw 'bridge spool replay mutex construction returned null'
+    }
+    try { $replayAcquired = $replayMutex.WaitOne(0) }
+    catch [System.Threading.AbandonedMutexException] { $replayAcquired = $true }
+} catch {
+    if ($null -ne $replayMutex) { $replayMutex.Dispose() }
+    Close-BridgeQueuePublicationFence `
+        -Mutex $publicationMutex -Acquired $publicationAcquired
+    $publicationMutex = $null
+    throw "could not acquire bridge spool replay mutex: $($_.Exception.Message)"
+}
+if (-not $replayAcquired) {
+    if ($null -ne $replayMutex) { $replayMutex.Dispose() }
+    Close-BridgeQueuePublicationFence `
+        -Mutex $publicationMutex -Acquired $publicationAcquired
+    $publicationMutex = $null
+    if ($targetedReplay) {
+        throw 'accepted-target replay deferred: spool replay mutex is busy'
+    }
+    Write-Output 'spool replay already running; exiting without changes'
+    return
+}
+
 $appendMutex = $null
 $appendAcquired = $false
 $appendDirtyAbandoned = $false
@@ -2467,8 +2507,25 @@ try {
     # Validate the captured prefix without AppendV1 ownership. The open
     # no-delete/shared-write handle fixes file identity while allowing live
     # writers to append. Strict decoding failures leave every spool unchanged.
+    # Split replay keeps SpoolReplayV1 and the file leases. Writers may
+    # publish during the expensive immutable archive and active key scan.
+    if ($split -and $publicationAcquired) {
+        $publicationMutex.ReleaseMutex()
+        $publicationAcquired = $false
+    }
     Invoke-BridgeCanonicalScanTestHook
     $existingKeys = Get-BridgeCanonicalKeys -Snapshot $canonicalSnapshot -History $history
+
+    # Restore writer lock order. Refuse dirty ownership before rechecking
+    # the active prefix, folding the delta or touching the targeted WAL.
+    if ($split -and -not $DryRun) {
+        try { $publicationAcquired = $publicationMutex.WaitOne(10000) }
+        catch [System.Threading.AbandonedMutexException] {
+            $publicationAcquired = $true
+            throw 'accepted-target replay deferred: publication abandoned after scan'
+        }
+        if (-not $publicationAcquired) { throw 'accepted-target replay deferred: publication busy after scan' }
+    }
 
     # Re-enter AppendV1 before observing the post-snapshot tail or changing any
     # canonical/spool path. Writers that completed during the scan are folded

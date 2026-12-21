@@ -517,6 +517,117 @@ def test_deferral_record_behind_a_reparse_point_is_refused_before_any_stage(tmp_
     assert list(target.iterdir()) == []
 
 
+def _stage_hash_delay_runner(tmp_path: Path) -> Path:
+    """Copy RUNNER and inject an optional per-executable hash sleep read from tick.json."""
+    source = _runner_text()
+    needle = "function Get-ObserverProviderExecutable([string]$Kind) {"
+    hook = (
+        needle
+        + "\n    $tickFile = Join-Path $root 'tick.json'"
+        + "\n    if([IO.File]::Exists($tickFile)){"
+        + "\n        $tickObj = [IO.File]::ReadAllText($tickFile) | ConvertFrom-Json"
+        + "\n        if($null -ne $tickObj.PSObject.Properties['hash_delay']){"
+        + "\n            $hdProp = $tickObj.hash_delay.PSObject.Properties[$Kind]"
+        + "\n            if($null -ne $hdProp -and [double]$hdProp.Value -gt 0){"
+        + "\n                Start-Sleep -Milliseconds ([int]([double]$hdProp.Value * 1000))"
+        + "\n            }"
+        + "\n        }"
+        + "\n    }"
+    )
+    assert source.count(needle) == 1
+    staged = tmp_path / "Invoke-WdCapacityObserver-hash-delay.ps1"
+    staged.write_text(source.replace(needle, hook, 1), encoding="utf-8")
+    return staged
+
+
+@pytest.mark.parametrize("host", HOSTS or [None])
+def test_post_hash_head_stall_rotates_and_does_not_starve_fitting_stage(tmp_path, host):
+    """When executable hashing pushes the head deferred stage over the post-hash deadline, it rotates behind fitting deferred work.
+
+    Under a 99 s limit, Gemini (89.2 s worst case) fits before hashing, incurs a
+    14 s executable-hash delay, and then fails the post-hash check while leaving too
+    little time for deferred Codex (84 s) in that tick. Rotating Gemini behind Codex
+    lets Codex run first on the next tick and succeed instead of starving behind
+    Gemini's repeated hash stall.
+    """
+    staged = _stage_hash_delay_runner(tmp_path)
+    release_dir = tmp_path / "release"
+    release_dir.mkdir()
+    release = Release(release_dir, _host(host), runner=staged)
+    first = release.tick(0)
+    assert first["code"] == 0 and first["dispatch"] == ["gemini", "grok", "codex"]
+    release.write_deferrals(["gemini", "codex"])
+
+    def tick_with_hash_delay(minute, hash_delay):
+        now = NOW + timedelta(minutes=minute)
+        (release.root / "tick.json").write_text(
+            json.dumps(dict(now=now.isoformat(), delay={}, fail=[], hash_delay=hash_delay)),
+            encoding="utf-8",
+        )
+        command = [
+            release.host, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(release.runner), "-ManifestPath", str(release.manifest),
+            "-ManifestSha256", _digest(release.manifest), "-CycleLimitSeconds", "99",
+        ]
+        proc = subprocess.run(command, cwd=release.root, env=release.env,
+                              capture_output=True, text=True, timeout=150)
+        rows = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        return dict(
+            code=proc.returncode, stderr=proc.stderr, rows=rows, now=now,
+            dispatch=[row["dispatch"] for row in rows if "dispatch" in row],
+            decisions=[(row["cycle_admission"], row["provider"]) for row in rows if "cycle_admission" in row],
+        )
+
+    stalled = tick_with_hash_delay(5, dict(agy=14.0, codex=0.1, grok=0.0))
+    assert stalled["code"] == 0, stalled["stderr"]
+    assert stalled["dispatch"] == ["grok"]
+    assert stalled["decisions"] == [("insufficient_time", "gemini"), ("insufficient_time", "codex")]
+    assert release.deferrals == ["codex", "gemini"]
+    assert release.observed(stalled["now"]) == dict(gemini=_at(0), grok=_at(5), codex=_at(0))
+
+    recovered = tick_with_hash_delay(6, dict(agy=14.0, codex=0.1, grok=0.0))
+    assert recovered["code"] == 0, recovered["stderr"]
+    assert recovered["dispatch"][0] == "codex"
+    assert release.observed(recovered["now"])["codex"] == _at(6)
+
+
+@pytest.mark.parametrize("host", HOSTS or [None])
+def test_repeated_deferral_yields_non_deferred_stage_at_cadence_bound(tmp_path, host):
+    """When an already-deferred stage is deferred a second time after earlier work ran, non-deferred stages yield at the 60 s cadence bound.
+
+    With ["gemini", "codex"] deferred from an earlier cycle and a 22 s Gemini read
+    under a 105 s limit, Codex (84 s worst case) cannot fit and is deferred again.
+    Non-deferred Grok (59.1 s worst case) would fit inside 105 s, but admitting it
+    could push the run past the 60 s Task Scheduler repetition interval (IgnoreNew)
+    and skip the next start for starving Codex. Grok therefore yields at the 60 s
+    cadence bound, the cycle finishes well under 60 s, and Codex runs first next.
+    """
+    release = Release(tmp_path, _host(host))
+    first = release.tick(0)
+    assert first["code"] == 0 and first["dispatch"] == ["gemini", "grok", "codex"]
+    release.write_deferrals(["gemini", "codex"])
+
+    run = release.tick(5, limit=105, delay=dict(gemini=22, grok=20, codex=1))
+    assert run["code"] == 0, run["stderr"]
+    assert run["dispatch"] == ["gemini"]
+    assert run["decisions"] == [("deferred", "codex"), ("deferred", "grok")]
+    decision_deadlines = {
+        row["provider"]: row["deadline_s"]
+        for row in run["rows"] if "cycle_admission" in row
+    }
+    assert decision_deadlines["codex"] > 90.0
+    assert decision_deadlines["grok"] <= 57.0
+    assert run["seconds"] < 60
+    assert release.deferrals == ["codex", "grok"]
+    assert release.observed(run["now"]) == dict(gemini=_at(5), grok=_at(0), codex=_at(0))
+
+    next_run = release.tick(6, limit=105, delay=dict(gemini=22, grok=1, codex=1))
+    assert next_run["code"] == 0, next_run["stderr"]
+    assert next_run["dispatch"][0] == "codex"
+    assert "grok" in next_run["dispatch"]
+    assert release.observed(next_run["now"]) == dict(gemini=_at(5), grok=_at(6), codex=_at(6))
+
+
 REALTIME = os.environ.get("WD_CAPACITY_CYCLE_REALTIME") == "1"
 SLOW_REALTIME = dict(gemini=65, grok=22, codex=40)
 

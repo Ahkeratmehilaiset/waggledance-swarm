@@ -102,6 +102,7 @@ def test_startup_distinguishes_memory_and_source_limits(monkeypatch, refusal, re
 
     monkeypatch.setattr(child._LocalManifestQuery, "_check_policy", lambda self: None)
     monkeypatch.setattr(child._LocalManifestQuery, "_check_external_policy", lambda self: None)
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda root, pin: ((), None))
     monkeypatch.setattr(runtime, "assemble_full_runtime", refuse)
     adapter = _local_adapter()
     try:

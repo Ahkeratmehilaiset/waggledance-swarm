@@ -64,13 +64,18 @@ def run_prefix(tmp_path, request):
     trace = tmp_path / "trace.txt"
     root = tmp_path / "fixture"
 
-    def run(*args, state="", missing=False, empty=False, rows=None):
+    def run(*args, state="", missing=False, empty=False, rows=None, real_log=None):
         if not missing:
             log = root / "shared/events.jsonl"
             log.parent.mkdir(parents=True)
-            if rows is None:
+            if real_log is not None:
+                for name in ("BridgeIncrementalReader.ps1", "BridgeLogReader.ps1"):
+                    shutil.copyfile(READER.parent / name, tmp_path / name)
+                log.write_bytes(real_log)
+            elif rows is None:
                 rows = [] if empty else [{"agent": "aa"}, {"agent": "bb"}]
-            log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="ascii")
+            if real_log is None:
+                log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="ascii")
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AGENT_BRIDGE_", "WD_"))}
         env.update(TRACE=str(trace), AGENT_BRIDGE_RUNTIME_ROOT=str(root), CASE_STATUS=state)
         proc = subprocess.run(
@@ -95,6 +100,17 @@ def test_canonical_json_and_lag(run_prefix, extra, expected):
     assert proc.returncode == 0 and not calls
     assert json.loads(proc.stdout) == expected
     assert b"Freshness unknown" in proc.stderr
+
+
+@pytest.mark.parametrize("data", [b"", b'{"agent":"aa"}', b'{"agent":"aa"}\n'])
+def test_real_snapshot_distinguishes_empty_from_incomplete(run_prefix, data):
+    proc, calls = run_prefix(*MODE, "-Tail", "0", real_log=data)
+    assert not calls
+    if data and not data.endswith(b"\n"):
+        assert proc.returncode != 0 and b"partial_record" in proc.stderr
+    else:
+        assert proc.returncode == 0
+        assert json.loads(proc.stdout) == ({"agent": "aa"} if data else [])
 
 
 def test_empty(run_prefix):

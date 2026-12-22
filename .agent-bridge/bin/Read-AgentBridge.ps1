@@ -83,7 +83,12 @@ if ($CanonicalOnly) {
     } else {
         Read-BridgeEventTail -Path $eventsPath -MaxLines $Tail
     }
-    if ($result.status -cne 'OK' -and
+    # The snapshot reader reports partial_record even for a zero-byte file.
+    # Trust the frozen length only. A nonempty unfinished row still fails closed.
+    $emptySnapshot = $Tail -eq 0 -and $result.status -ceq 'IDLE' -and
+        $result.reason -ceq 'partial_record' -and $result.snapshot_length -is [long] -and
+        $result.snapshot_length -eq 0 -and @($result.rows).Count -eq 0
+    if ($result.status -cne 'OK' -and -not $emptySnapshot -and
         -not ($result.status -ceq 'IDLE' -and $result.reason -ceq 'no_rows')) {
         throw "Read-AgentBridge: canonical read unavailable: $($result.reason)"
     }

@@ -401,6 +401,26 @@ function Get-BridgeAcceptedQueueBacklogSnapshot {
                 }
             }
         }
+        if ($readyCount -eq 0 -and $pendingCount -eq 0 -and $invalidCount -eq 0) {
+            # One bounded ready-only recheck catches a pending->ready move between bucket scans.
+            # Never turns a listing into proof of delivery or emptiness.
+            $recheckMarkerCount = 0
+            foreach ($entry in ([IO.DirectoryInfo]::new($readyDir)).EnumerateFileSystemInfos()) {
+                if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    return (& $unknown 'reparse_point')
+                }
+                $isPlainFile = ($entry.Attributes -band [IO.FileAttributes]::Directory) -eq 0
+                if ($isPlainFile -and
+                    $entry.Name -cmatch '^\.bridge-wal-v1-[0-9a-f]{32}\.jsonl\.pending-recovery-blocked$') {
+                    $recheckMarkerCount++
+                    continue
+                }
+                return (& $unknown 'concurrent_queue_transition')
+            }
+            if ($recheckMarkerCount -ne $markerCount) {
+                return (& $unknown 'concurrent_queue_transition')
+            }
+        }
         $statusValue = if ($invalidCount -gt 0) { 'OBSERVED_WITH_INVALID_LEAVES' } else { 'OBSERVED' }
         return [pscustomobject][ordered]@{
             schema = 'wd.bridge.backlog-visibility.v1'

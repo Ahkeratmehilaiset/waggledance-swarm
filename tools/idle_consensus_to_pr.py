@@ -30,6 +30,7 @@ from waggledance.core.idle_protocol import (  # noqa: E402
     validate_idle_proposal,
 )
 from waggledance.core.work_queue import resolve_bridge_root  # noqa: E402
+from tools.check_bridge_changes_requested import _history_text, _review_records  # noqa: E402
 
 
 PRIVATE_MARKERS = ("PRIVATE_MARKER", "_DO_NOT_LEAK")
@@ -127,6 +128,7 @@ def evaluate_consensus_to_pr_gate(
     diff_text: str,
     charter_path: Path = DEFAULT_CHARTER_PATH,
     utc_date: str | None = None,
+    transcript_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate only the local consensus + charter gates for a candidate PR."""
     _assert_no_private_markers(changed_paths, where="changed paths")
@@ -205,6 +207,9 @@ def evaluate_consensus_to_pr_gate(
     decision = ELIGIBLE_DECISION if eligible else OPERATOR_REVIEW_DECISION
     if not rate_gate["allowed"]:
         decision = "rate_limited"
+    if eligible and transcript_out is not None:
+        # Use the same verified snapshot for the quota, decision and draft body.
+        transcript_out.extend(payloads)
     return {
         **_base_report(
             decision=decision,
@@ -265,7 +270,17 @@ def _read_bridge_events(events_path: Path) -> list[dict[str, Any]]:
             }
         )
     events: list[dict[str, Any]] = []
-    for line_no, line in enumerate(events_path.read_text(encoding="utf-8").splitlines(), 1):
+    try:
+        text = _history_text(events_path, strip_bom=False)
+    except (OSError, ValueError) as exc:
+        raise ConsensusToPrGateError(
+            {
+                **_base_report(decision="invalid_events"),
+                "errors": ["invalid bridge history"],
+                "exit_code": 2,
+            }
+        ) from exc
+    for line_no, line in enumerate(_review_records(text.split("\n")), 1):
         if not line.strip():
             continue
         try:

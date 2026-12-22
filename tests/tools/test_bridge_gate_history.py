@@ -7,11 +7,15 @@ import pytest
 
 from tools import check_bridge_changes_requested as veto
 from tools import check_rco_pass_present as approval
+from tools import check_promotion_eligible as promotion
+from tools import idle_consensus_auto_merge as auto_merge
 
 PIN = "WD_BRIDGE_EXPECTED_HISTORY"
 HEAD = "a" * 40
 AUTHOR = "codex-lead-1"
 TASK = "test/gate-history"
+SIBLINGS = [promotion._read_events_fail_closed, auto_merge._read_bridge_events]
+SEPARATORS = ["\u2028", "\u0085", "\u2029"]
 
 
 def row(status):
@@ -246,3 +250,78 @@ def test_unbound_chain_artifact(tmp_path, monkeypatch, split, name, late):
         veto._read_events(active)
     with pytest.raises(ValueError, match="unbound bridge chain"):
         approval._read_events(active)
+
+
+def _sibling_history(tmp_path, monkeypatch, split, first, tail):
+    monkeypatch.delenv(PIN, raising=False)
+    if split:
+        return setup_split(tmp_path, monkeypatch, first, tail)[1]
+    path = tmp_path / "events.jsonl"
+    path.write_bytes(first + tail)
+    return path
+
+
+@pytest.mark.parametrize("reader", SIBLINGS)
+@pytest.mark.parametrize("separator", SEPARATORS)
+@pytest.mark.parametrize("split", [False, True])
+def test_sibling_reader_keeps_raw_separator_in_message(
+        tmp_path, monkeypatch, reader, separator, split):
+    """A raw separator inside a valid message is text, not a row boundary."""
+    event = json.loads(row("changes_requested"))
+    event["message"] = f"before{separator}after"
+    first = json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\r\n"
+    assert separator.encode("utf-8") in first
+    tail = row("seen")
+    path = _sibling_history(tmp_path, monkeypatch, split, first, tail)
+    assert reader(path) == [event, json.loads(tail)]
+
+
+@pytest.mark.parametrize("reader", SIBLINGS)
+@pytest.mark.parametrize("separator", SEPARATORS)
+@pytest.mark.parametrize("split", [False, True])
+def test_sibling_reader_keeps_escaped_separator(
+        tmp_path, monkeypatch, reader, separator, split):
+    event = json.loads(row("changes_requested"))
+    event["message"] = f"before{separator}after"
+    first = json.dumps(event).encode("ascii") + b"\r\n"
+    tail = row("seen")
+    path = _sibling_history(tmp_path, monkeypatch, split, first, tail)
+    assert reader(path) == [event, json.loads(tail)]
+
+
+@pytest.mark.parametrize("reader", SIBLINGS)
+@pytest.mark.parametrize("separator", SEPARATORS)
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("second", ["object", "broken", "blank"])
+def test_sibling_reader_refuses_separator_between_values(
+        tmp_path, monkeypatch, reader, separator, split, second):
+    """Outside a string the separator is not JSON whitespace: no row survives."""
+    veto_row = row("changes_requested").rstrip(b"\r\n")
+    rest = {"object": row("seen").rstrip(b"\r\n"), "broken": b"{not-json", "blank": b""}[second]
+    first = veto_row + separator.encode("utf-8") + rest + b"\r\n"
+    path = _sibling_history(tmp_path, monkeypatch, split, first, row("seen"))
+    with pytest.raises(ValueError):
+        reader(path)
+
+
+@pytest.mark.parametrize("reader", SIBLINGS)
+@pytest.mark.parametrize("split", [False, True])
+def test_sibling_reader_keeps_bare_cr_pair(tmp_path, monkeypatch, reader, split):
+    """The historical bare CR pair stays two events in these readers too."""
+    one, two = row("changes_requested").rstrip(b"\r\n"), row("seen").rstrip(b"\r\n")
+    tail = row("rco_pass")
+    path = _sibling_history(tmp_path, monkeypatch, split, one + b"\r" + two + b"\r\n", tail)
+    assert reader(path) == [json.loads(one), json.loads(two), json.loads(tail)]
+
+@pytest.mark.parametrize("line_breaks", ["\r\r\n", "\r\r", "\r\n\r\n", "\n\r\n"])
+def test_idle_waiver_keeps_physical_line_numbers(tmp_path, monkeypatch, line_breaks):
+    from tools import idle_check
+
+    path = tmp_path / "synthetic"
+    text = '{"ts_utc":"2026-01-01T00:00:00Z"}' + line_breaks + "{bad\n"
+    monkeypatch.setattr(idle_check, "_history_text", lambda *args, **kwargs: text)
+    digest = idle_check._line_sha256("{bad")
+    for number, expected in ((2, 1), (3, 0)):
+        rows, invalid = idle_check._read_events(path, waived_line_sha256={number: digest})
+        assert invalid == expected
+        assert [row["_line_no"] for row in rows] == [1]

@@ -332,6 +332,25 @@ def test_wake_delivery_stall_preempts_idle_wait(tmp_path: Path) -> None:
     _assert_deferred_lift_state(report["deferred_lift_state"])
 
 
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
+def test_wake_delivery_stall_keeps_raw_line_separator(tmp_path: Path, separator: str) -> None:
+    wake = _bridge_event(
+        ts_utc="2026-05-20T11:30:00Z", agent="operator", type_="wake_request",
+        status="open", task_id="bridge-follow-nudge-20260520", to="claude-rco-1",
+    )
+    second = dict(wake, ts_utc="2026-05-20T11:40:00Z", message=f"read{separator}again")
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(wake) + "\n" + json.dumps(second, ensure_ascii=False) + "\n",
+                    encoding="utf-8")
+    assert separator.encode() in path.read_bytes()
+    report = evaluate_idle_loop_tick(
+        events_path=path, claims_dir=_empty_claims_dir(tmp_path), now_utc=NOW,
+        idle_minutes=60, pending_ci_count=0, open_request_max_age_hours=12.0,
+    )
+    assert report["decision"] == "wake_delivery_stalled"
+    assert report["session_summary"]["wake_delivery"]["stalled_count"] == 1
+
+
 def test_no_session_when_idle_and_no_idle_events(tmp_path: Path) -> None:
     report = _tick(tmp_path, [_bridge_event()])
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -278,6 +279,31 @@ def test_round_one_accepts_regex_agent_ids_when_target_is_explicit(
     assert report["proposed_bridge_event"]["agent"] == "codex-2"
     assert report["proposed_bridge_event"]["to"] == "claude-1"
     validate_event(report["proposed_bridge_event"])
+
+
+def test_round_one_keeps_first_read_activity(tmp_path, monkeypatch):
+    monkeypatch.delenv("WD_BRIDGE_EXPECTED_HISTORY", raising=False)
+    path = tmp_path / "bridge" / "shared" / "events.jsonl"
+    recent = _event(
+        ts_utc="2026-05-17T11:55:00Z",
+        message="Recent substantive work means the bridge is not idle enough.",
+    )
+    sequence = activator._sequence_errors
+
+    def change_after_sequence(payload, events):
+        errors = sequence(payload, events)
+        assert not errors and events[-1] == recent
+        _write_events(path, _base_events())
+        return errors
+
+    monkeypatch.setattr(activator, "_sequence_errors", change_after_sequence)
+    with pytest.raises(ActivationError) as err:
+        _activate(tmp_path, _proposal(), events=_base_events() + [recent], emit=False)
+    assert err.value.report["decision"] == "active"
+    assert err.value.report["exit_code"] == 3
+    assert "recent_agent_message" in err.value.report["blockers"]
+    assert [json.loads(line) for line in path.read_text("utf-8").splitlines()] == _base_events()
+    _assert_no_emitted_idle_event(tmp_path)
 
 
 def test_round_one_refuses_active_bridge_before_emitting(tmp_path: Path) -> None:
@@ -681,6 +707,221 @@ def test_shared_append_failure_queues_without_reporting_emitted_or_sidecars(
     assert not (bridge_root / "shared" / "last_codex.json").exists()
     assert not (bridge_root / "outbox" / "codex" / "2026-05-17.jsonl").exists()
     assert len(list((bridge_root / "spool" / "accepted-v1" / "ready").glob("*.jsonl"))) == 1
+
+
+def _history_bytes(rows):
+    return b"".join(json.dumps(row, ensure_ascii=False).encode() + b"\n" for row in rows)
+
+
+def _split_activation(tmp_path, monkeypatch, archived, active):
+    path = tmp_path / "bridge" / "shared" / "events.jsonl"
+    archive = path.parent / "archive"
+    archive.mkdir(parents=True)
+    prefix, tail = _history_bytes(archived), _history_bytes(active)
+    digest = hashlib.sha256(prefix + tail).hexdigest()
+    pin = f"wd-history-v1-{len(prefix)}-{len(prefix) + len(tail)}-{digest}"
+    part = archive / f"{digest}.jsonl"
+    part.write_bytes(prefix)
+    path.write_bytes(tail)
+    _write_json(path.with_name("events.generation.json"), {"generation": pin})
+    monkeypatch.setenv("WD_BRIDGE_EXPECTED_HISTORY", pin)
+    return path, part
+
+
+def _history_dry_run(path, payload):
+    root = path.parent.parent
+    claims = root / "work_queue" / "claims"
+    claims.mkdir(parents=True)
+    payload_path = root / "payload.json"
+    _write_json(payload_path, payload)
+    return activate_idle_protocol(
+        payload_path=payload_path, events_path=path, claims_dir=claims,
+        bridge_root=root, from_agent="codex", to_agent=None, task_id=None,
+        idle_minutes=60, pending_ci_count=0, open_request_max_age_hours=12.0,
+        now_utc=NOW, emit=False, receipt_out_dir=None,
+        writer_backend=_PortableTestBackend(),
+    )
+
+
+def _chain_events():
+    return [
+        dict(_event(ts_utc=f"2026-05-17T09:0{i}:00Z", status=p["event_type"], payload=p),
+             session_id="archived-session")
+        for i, p in enumerate(_full_chain_through_round_five())
+    ]
+
+
+@pytest.mark.parametrize("fault", [None, "tampered", "reordered", "missing"])
+def test_activation_rolling_history(tmp_path, monkeypatch, fault):
+    import test_bridge_chain_source as fixture
+
+    rows = _chain_events()
+    parts = [_history_bytes(rows[:2]), _history_bytes(rows[2:4])]
+    tail = _history_bytes(rows[4:])
+    path, manifest, _, identity = fixture._write_rolling_layout(
+        tmp_path / "bridge", parts, tail
+    )
+    sealed = b"".join(parts)
+    whole = sealed + tail
+    token = f"wd-history-chain-v1-{len(sealed)}-{manifest['head']}"
+    pin = f"{token}|{identity}|{len(whole)}|{hashlib.sha256(whole).hexdigest()}"
+    monkeypatch.setenv("WD_BRIDGE_EXPECTED_HISTORY", pin)
+    monkeypatch.setattr(activator, "_append_bridge_event", lambda *a, **k: pytest.fail("emit"))
+
+    def segment(index):
+        return path.parent / "archive" / (hashlib.sha256(parts[index]).hexdigest() + ".jsonl")
+
+    if fault == "tampered":
+        changed = parts[1].replace(b"archived-session", b"modified-session", 1)
+        assert changed != parts[1] and len(changed) == len(parts[1])
+        segment(1).write_bytes(changed)
+    elif fault == "reordered":
+        # A self-consistent replacement manifest must still fail the original pin.
+        swapped = fixture.chain.build_manifest(parts[::-1])
+        path.with_name("events.chain.json").write_bytes(fixture.chain.dump_manifest(swapped))
+    elif fault == "missing":
+        segment(0).unlink()
+
+    if fault is None:
+        report = _history_dry_run(path, _round_six_consensus())
+        assert report["decision"] == "ready"
+        assert report["round_number"] == 6
+        assert report["emitted"] is False
+        assert activator._read_bridge_events(path) == rows
+        assert [segment(i).read_bytes() for i in range(2)] == parts
+    else:
+        with pytest.raises(ActivationError) as err:
+            _history_dry_run(path, _round_six_consensus())
+        assert err.value.report["decision"] == "invalid_events_file"
+        assert err.value.report["exit_code"] == 2
+    assert path.read_bytes() == tail
+    _assert_no_emitted_idle_event(tmp_path)
+
+
+@pytest.mark.parametrize("round_no", [2, 4, 6])
+def test_archived_activation_prerequisites(tmp_path, monkeypatch, round_no):
+    chain = _chain_events()
+    payload = chain[round_no - 1]["payload"] if round_no < 6 else _round_six_consensus()
+    archived = chain[:min(3, round_no - 1)]
+    active = chain[3:round_no - 1] + _base_events()
+    path, part = _split_activation(tmp_path, monkeypatch, archived, active)
+    report = _history_dry_run(path, payload)
+    assert report["decision"] == "ready"
+    assert report["emitted"] is False
+    assert report["round_number"] == round_no
+    assert activator._read_bridge_events(path) == archived + active
+    assert (part.read_bytes(), path.read_bytes()) == (_history_bytes(archived), _history_bytes(active))
+
+
+def test_archived_review_cannot_unlock_another_instance(tmp_path, monkeypatch):
+    chain = _chain_events()
+    other = _proposal("idle-prop-20260517-b01")
+    other_counter = _counter()
+    other_counter.update(proposal_id="idle-prop-20260517-b02", responds_to=other["proposal_id"])
+    fourth = chain[3]["payload"]
+    fourth["responds_to"] = other_counter["proposal_id"]
+    active = [_event(ts_utc="2026-05-17T10:00:00Z", status=p["event_type"], payload=p)
+              for p in (other, other_counter)]
+    path, _ = _split_activation(tmp_path, monkeypatch, chain[:3], active)
+    with pytest.raises(ActivationError) as err:
+        _history_dry_run(path, fourth)
+    assert err.value.report["decision"] == "invalid_sequence"
+    assert err.value.report["exit_code"] == 4
+    assert "same instance" in " ".join(err.value.report["errors"])
+
+
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_archive_blocks_duplicate_or_sixth_instance(tmp_path, monkeypatch, duplicate):
+    archived = _chain_events()[:1] if duplicate else _idle_instance_events(5)
+    path, _ = _split_activation(tmp_path, monkeypatch, archived, _base_events())
+    with pytest.raises(ActivationError) as err:
+        _history_dry_run(path, _proposal())
+    report = err.value.report
+    if duplicate:
+        assert (report["decision"], report["exit_code"]) == ("invalid_sequence", 4)
+        assert "already present" in " ".join(report["errors"])
+    else:
+        assert (report["decision"], report["exit_code"]) == ("rate_limited", 5)
+        assert report["rate_limit"]["instances_today"] == 5
+
+
+@pytest.mark.parametrize("location", ["legacy", "archive", "active"])
+def test_activation_unicode_inside_json(tmp_path, monkeypatch, location):
+    rows = _chain_events()[:1] + _base_events()
+    rows[-1 if location == "active" else 0]["message"] = "ää\u0085x\u2028y\u2029z"
+    if location == "legacy":
+        monkeypatch.delenv("WD_BRIDGE_EXPECTED_HISTORY", raising=False)
+        path = tmp_path / "bridge" / "shared" / "events.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(_history_bytes(rows).replace(b"\n", b"\r", 1))
+    else:
+        path, _ = _split_activation(tmp_path, monkeypatch, rows[:1], rows[1:])
+    report = _history_dry_run(path, _counter())
+    assert report["decision"] == "ready"
+    assert report["emitted"] is False
+    assert activator._read_bridge_events(path) == rows
+
+
+@pytest.mark.parametrize("fault", [
+    "archive", "active", "marker", "pin", "digest", "orphan", "orphan_without_active",
+])
+def test_activation_requires_complete_history(tmp_path, monkeypatch, fault):
+    path, part = _split_activation(tmp_path, monkeypatch, _base_events(), _chain_events()[:1])
+    if fault in ("orphan", "orphan_without_active"):
+        monkeypatch.delenv("WD_BRIDGE_EXPECTED_HISTORY")
+        path.with_name("events.generation.json").unlink()
+        if fault == "orphan_without_active":
+            path.unlink()
+    elif fault == "pin":
+        monkeypatch.delenv("WD_BRIDGE_EXPECTED_HISTORY")
+    elif fault == "digest":
+        part.write_bytes(part.read_bytes().replace(b"Merged", b"Forged", 1))
+    else:
+        {"archive": part, "active": path, "marker": path.with_name("events.generation.json")}[fault].unlink()
+    with pytest.raises(ActivationError) as err:
+        _history_dry_run(path, _counter())
+    assert err.value.report["decision"] == "invalid_events_file"
+    assert err.value.report["exit_code"] == 2
+
+
+@pytest.mark.parametrize("initial", ["missing", "empty"])
+def test_round_one_reports_original_legacy_state(tmp_path, monkeypatch, initial):
+    monkeypatch.delenv("WD_BRIDGE_EXPECTED_HISTORY", raising=False)
+    path = tmp_path / "bridge" / "shared" / "events.jsonl"
+    path.parent.mkdir(parents=True)
+    if initial == "empty":
+        path.touch()
+    sequence = activator._sequence_errors
+
+    def swap_file_after_read(payload, events):
+        assert events == []
+        if initial == "missing":
+            path.touch()
+        else:
+            path.unlink()
+        return sequence(payload, events)
+
+    monkeypatch.setattr(activator, "_sequence_errors", swap_file_after_read)
+    with pytest.raises(ActivationError) as err:
+        _history_dry_run(path, _proposal())
+    report = err.value.report
+    assert (report["decision"], report["exit_code"]) == ("unknown", 2)
+    assert report["errors"] == [f"{initial} bridge events file: {path}"]
+    _assert_no_emitted_idle_event(tmp_path)
+
+
+def test_activation_legacy_empty_and_strict(tmp_path, monkeypatch):
+    monkeypatch.delenv("WD_BRIDGE_EXPECTED_HISTORY", raising=False)
+    path = tmp_path / "events.jsonl"
+    assert activator._read_bridge_events(path) == []
+    path.write_bytes(b"")
+    assert activator._read_bridge_events(path) == []
+    for bad in (b"null\n", b"{\n", b"\xef\xbb\xbf{}\n", b"\xff\n"):
+        path.write_bytes(bad)
+        with pytest.raises(ActivationError) as err:
+            activator._read_bridge_events(path)
+        assert err.value.report["decision"] == "invalid_events_file"
+        assert err.value.report["exit_code"] == 2
 
 
 def test_round_two_continues_after_prior_idle_event_even_when_bridge_is_active(

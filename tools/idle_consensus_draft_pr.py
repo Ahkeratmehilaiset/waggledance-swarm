@@ -163,7 +163,9 @@ def build_draft_pr_plan(
     if repo:
         _validate_repo(repo)
 
+    transcript: list[dict[str, Any]] = []
     gate_report = evaluate_consensus_to_pr_gate(
+        transcript_out=transcript,
         events_path=events_path,
         changed_paths=changed_paths,
         diff_text=diff_text,
@@ -179,7 +181,7 @@ def build_draft_pr_plan(
         )
 
     draft_title = title or _default_title(gate_report)
-    transcript = _read_idle_transcript(events_path)
+    _assert_no_private_markers(transcript)
     draft_body = body or _default_body(
         gate_report=gate_report,
         changed_paths=changed_paths,
@@ -410,19 +412,6 @@ def _validate_repo(value: str) -> None:
                 "exit_code": 2,
             }
         )
-
-
-def _read_idle_transcript(events_path: Path) -> list[dict[str, Any]]:
-    transcript: list[dict[str, Any]] = []
-    for line in events_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        event = json.loads(line)
-        payload = event.get("payload") if isinstance(event, Mapping) else None
-        if isinstance(payload, dict) and payload.get("protocol_version") == "idle-protocol.v1":
-            transcript.append(payload)
-    _assert_no_private_markers(transcript)
-    return transcript
 
 
 def _assert_no_private_markers(value: object) -> None:

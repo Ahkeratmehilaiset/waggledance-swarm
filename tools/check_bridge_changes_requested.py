@@ -1047,6 +1047,15 @@ def _history_text(
     events_path: Path, *, strip_bom: bool = True, missing_legacy_ok: bool = False,
 ) -> str:
     """Verify history once, leaving each caller's strict JSON policy intact."""
+    return _history_snapshot(
+        events_path, strip_bom=strip_bom, missing_legacy_ok=missing_legacy_ok,
+    ) or ""
+
+
+def _history_snapshot(
+    events_path: Path, *, strip_bom: bool = True, missing_legacy_ok: bool = False,
+) -> str | None:
+    """Only an allowed, absent legacy log yields None after all layout checks."""
     encoding = "utf-8-sig" if strip_bom else "utf-8"
     marker = events_path.with_name("events.generation.json")
     generation = _generation(marker)
@@ -1062,7 +1071,7 @@ def _history_text(
         except FileNotFoundError:
             if not missing_legacy_ok or generation:
                 raise
-            text = ""
+            text = None
     else:
         match = _HISTORY_TOKEN.fullmatch(generation)
         if not match or pin != generation or events_path.name != "events.jsonl":
@@ -1108,7 +1117,9 @@ def _review_records(lines):
     for line in lines:
         # The historical pair documented in bridge_next_action has a bare
         # CR between objects. A CR inside a valid JSON string is escaped.
-        line = line.rstrip("\r\n")
+        # Strip just one terminator. Earlier CRs may be blank records
+        # that still count towards line-numbered idle waivers.
+        line = line.removesuffix("\n").removesuffix("\r")
         if "\r" in line:
             yield from line.split("\r")
         else:

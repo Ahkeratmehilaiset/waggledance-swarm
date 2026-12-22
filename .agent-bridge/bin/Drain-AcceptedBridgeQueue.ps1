@@ -52,7 +52,8 @@ param(
     [switch] $ReceiptJson,
     [switch] $DeferCanonicalProof,
     [ValidateRange(0, 86400)] [int] $PendingMinAgeSeconds = 60,
-    [switch] $HonorReplayBackoff
+    [switch] $HonorReplayBackoff,
+    [switch] $SingleDrainOwner
 )
 
 $ErrorActionPreference = 'Stop'
@@ -631,6 +632,69 @@ function Close-BridgeQueueDirectoryLeases {
     }
 }
 
+function Enter-BridgeSingleDrainOwnerLease {
+    $mutex = New-BridgeNamedMutex -Name 'Global\WaggleDanceBridgeSingleDrainOwnerV1'
+    $acquired = $false
+    $abandoned = $false
+    try {
+        try { $acquired = $mutex.WaitOne(0) }
+        catch [System.Threading.AbandonedMutexException] {
+            $acquired = $true
+            $abandoned = $true
+        }
+        if (-not $acquired) {
+            throw 'single drain owner lease is busy; skipping concurrent drain'
+        }
+        if ($abandoned) {
+            throw (
+                'single drain owner lease was abandoned; refusing drain ' +
+                'under dirty ownership'
+            )
+        }
+        return [pscustomobject]@{ Mutex = $mutex; Acquired = $true }
+    } catch {
+        Exit-BridgeSingleDrainOwnerLease -Lease ([pscustomobject]@{ Mutex = $mutex; Acquired = $acquired })
+        throw
+    }
+}
+
+function Exit-BridgeSingleDrainOwnerLease {
+    param([AllowNull()] $Lease)
+    if ($null -eq $Lease -or $null -eq $Lease.Mutex) { return }
+    try {
+        if ($Lease.Acquired) {
+            try { $Lease.Mutex.ReleaseMutex() }
+            catch {
+                Write-Warning -WarningAction Continue -Message (
+                    'single drain owner lease release failed: ' +
+                    $_.Exception.Message
+                )
+            }
+        }
+    } finally {
+        try { $Lease.Mutex.Dispose() }
+        catch {
+            Write-Warning -WarningAction Continue -Message (
+                'single drain owner lease dispose failed: ' +
+                $_.Exception.Message
+            )
+        }
+    }
+}
+
+# Presence alone matters, including an empty or malformed journal. Only
+# absence permits plain replay. Do not mask access errors with Exists().
+function Test-BridgeSequenceJournal {
+    $path = Join-Path $spoolDir 'sequence-v1'
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+    try {
+        [void][IO.File]::GetAttributes((ConvertTo-BridgeNativeLongPath -Path $path))
+        return $true
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        return $false
+    }
+}
+
 function Write-DrainSummary {
     $summary = [pscustomobject][ordered]@{
         schema = 'waggledance.bridge.accepted-queue-drain.v1'
@@ -673,11 +737,19 @@ function Write-DrainSummary {
 $queueDirectoryLeases = New-Object 'System.Collections.Generic.List[object]'
 $leasedDirectoryPaths = New-Object 'System.Collections.Generic.HashSet[string]' `
     ([System.StringComparer]::OrdinalIgnoreCase)
+$singleDrainOwnerLease = $null
 $publicationMutex = $null
 $publicationAcquired = $false
 $splitGuard = $null
 $splitGuardHeld = $false
 $publicationDirtyAbandoned = $false
+try {
+    # Opt-in single drainer owner lease: acquired strictly BEFORE publication
+    # for real drains only (never DryRun); released in outer nested finally.
+    if (-not $DryRun -and $SingleDrainOwner) {
+        . (Join-Path $PSScriptRoot 'BridgeNamedMutex.ps1')
+        $singleDrainOwnerLease = Enter-BridgeSingleDrainOwnerLease
+    }
 try {
     if (-not $DryRun) {
         try {
@@ -721,6 +793,12 @@ try {
     if (-not (Test-Path -LiteralPath $replayScript -PathType Leaf)) {
         throw "accepted-target replay script is missing: $replayScript"
     }
+    # Under publication for a mutating pass, before even pending promotion.
+    if ($null -ne [Environment]::GetEnvironmentVariable('WD_BRIDGE_SHADOW_GENERATION') -or
+        (Test-BridgeSequenceJournal)) {
+        throw 'plain queue drain refused: ordered replay required'
+    }
+
     if (-not (Test-Path -LiteralPath $BridgeRoot)) {
         Write-DrainSummary
         return
@@ -1379,4 +1457,7 @@ if (-not $DryRun -and (Test-Path -LiteralPath $backoffDir -PathType Container)) 
         }
         $publicationMutex.Dispose()
     }
+}
+} finally {
+    Exit-BridgeSingleDrainOwnerLease -Lease $singleDrainOwnerLease
 }

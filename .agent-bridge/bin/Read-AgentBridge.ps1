@@ -16,11 +16,26 @@ param(
     [switch] $Compact,
     [string] $AfterEvent = '',
     [string] $EventId = '',
-    [string] $PythonExecutable = 'python'
+    [string] $PythonExecutable = 'python',
+    [switch] $CanonicalOnly
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+if ($CanonicalOnly) {
+    if (-not $Raw -or -not $NoAckReceived) {
+        throw '-CanonicalOnly requires both -Raw and -NoAckReceived.'
+    }
+    if ($Compact -or $ShowClaims -or $ShowLiveness -or $ShowScoreboard -or
+        $PSBoundParameters.ContainsKey('ContinuityTail') -or
+        ($PSBoundParameters.ContainsKey('NoContinuity') -and -not $NoContinuity)) {
+        throw '-CanonicalOnly cannot include compact, continuity or supplemental views.'
+    }
+    if ($Tail -lt 0 -or $Tail -gt 100000) {
+        throw '-CanonicalOnly requires -Tail in 0..100000 (0 requests a bounded snapshot).'
+    }
+}
 
 # R13: honor AGENT_BRIDGE_RUNTIME_ROOT. If env var is SET, USE IT
 # (create root if missing, fail loud on malformed path).
@@ -55,6 +70,42 @@ if ($Compact) {
 }
 foreach ($compactOption in @('AfterEvent','EventId','PythonExecutable')) {
     if ($PSBoundParameters.ContainsKey($compactOption)) { throw "$compactOption requires -Compact." }
+}
+if ($CanonicalOnly) {
+    # Keep both the success stream and native stdout free of diagnostics.
+    $eventsPath = Join-Path (Join-Path $bridgeRoot 'shared') 'events.jsonl'
+    if (-not (Test-Path -LiteralPath $eventsPath -PathType Leaf)) {
+        throw 'Read-AgentBridge: canonical event log unavailable.'
+    }
+    . (Join-Path $PSScriptRoot 'BridgeIncrementalReader.ps1')
+    $result = if ($Tail -eq 0) {
+        Read-BridgeEventSnapshot -Path $eventsPath -MaxBytes 268435456
+    } else {
+        Read-BridgeEventTail -Path $eventsPath -MaxLines $Tail
+    }
+    if ($result.status -cne 'OK' -and
+        -not ($result.status -ceq 'IDLE' -and $result.reason -ceq 'no_rows')) {
+        throw "Read-AgentBridge: canonical read unavailable: $($result.reason)"
+    }
+    $events = @(foreach ($e in $result.rows) {
+        if ($OtherOnly -and $Agent -and [string]$e.agent -eq $Agent) { continue }
+        $e
+    })
+    if ($events.Count) {
+        # Windows PowerShell can silently stringify a container past depth 12.
+        # At depth 13 that first clipped object/array must regain its JSON
+        # delimiters. Compare the whole batch so the outer array counts too.
+        $json = $events | ConvertTo-Json -Depth 12 -WarningAction SilentlyContinue -WarningVariable depthWarnings -ErrorAction Stop
+        $check = $events | ConvertTo-Json -Depth 13 -WarningAction SilentlyContinue -WarningVariable +depthWarnings -ErrorAction Stop
+        if ($depthWarnings -or -not [string]::Equals($json, $check, [StringComparison]::Ordinal)) {
+            throw 'Read-AgentBridge: canonical JSON exceeds depth 12.'
+        }
+    } else {
+        $json = '[]'
+    }
+    [Console]::Error.WriteLine('Read-AgentBridge: canonical only. Accepted events may be pending. Freshness unknown.')
+    $json
+    exit 0
 }
 if (-not (Test-Path -LiteralPath $bridgeRoot -PathType Container)) {
     [void](New-Item -ItemType Directory -Path $bridgeRoot -Force -ErrorAction Stop)

@@ -221,6 +221,29 @@ function Assert-BridgeTargetedPlainPath {
     }
 }
 
+# Presence alone matters, including an empty or malformed journal. Only
+# absence permits plain replay. Do not mask access errors with Exists().
+function Test-BridgeSequenceJournal {
+    $path = Join-Path $spoolDir 'sequence-v1'
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+    try {
+        [void][IO.File]::GetAttributes((ConvertTo-BridgeNativeLongPath -Path $path))
+        return $true
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        return $false
+    }
+}
+
+# No ordered driver exists on this base. Every ordered signal refuses.
+# Legacy plain replay remains the no-generation, no-journal return.
+function Assert-BridgeReplayMode {
+    $mode = [Environment]::GetEnvironmentVariable('WD_BRIDGE_SHADOW_GENERATION')
+    $journalPresent = Test-BridgeSequenceJournal
+    if ($null -eq $mode -and -not $journalPresent) { return }
+    throw 'uncoordinated spool replay refused: ordered replay required'
+}
+
+Assert-BridgeReplayMode
 if (-not (Test-Path -LiteralPath $spoolDir -PathType Container)) {
     if ($targetedReplay) { throw 'accepted-v1 spool directory does not exist' }
     Write-Output 'no spool directory; nothing to replay'
@@ -2296,6 +2319,7 @@ try {
         return
     }
 
+    Assert-BridgeReplayMode
     $pin = [Environment]::GetEnvironmentVariable('WD_BRIDGE_EXPECTED_HISTORY')
     $split = $targetedReplay -and $null -ne $pin
     if (-not $split) { Assert-BridgeUnsplitReplayHistory -EventsPath $eventsPath }
@@ -2621,6 +2645,8 @@ try {
         Write-Output 'spool replay skipped: dirty abandoned AppendV1 ownership after scan; no spool changes'
         return
     }
+    # Recheck after the unlocked canonical scan, before committing replay.
+    Assert-BridgeReplayMode
     if ($split) {
         Assert-BridgeReplayHistoryStable -History $history -Snapshot $canonicalSnapshot -ActiveLease $targetedCanonicalLease
     } else {

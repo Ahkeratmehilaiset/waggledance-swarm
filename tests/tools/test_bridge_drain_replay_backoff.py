@@ -79,7 +79,8 @@ def _isolated_bin(
     for name in ("Drain-AcceptedBridgeQueue.ps1", "Restore-BridgeSpool.ps1"):
         text = (BIN / name).read_text(encoding="utf-8")
         for mutex in ("WaggleDanceBridgeAcceptedQueuePublicationV1", "WaggleDanceBridgeAppendV1",
-                      "WaggleDanceBridgeSpoolReplayV1"):
+                      "WaggleDanceBridgeSpoolReplayV1",
+                      "WaggleDanceBridgeSingleDrainOwnerV1"):
             text = text.replace(rf"Global\{mutex}", rf"Local\{mutex}-{suffix}")
         assert "Global\\WaggleDance" not in text, name
         if name.startswith("Restore") and stub is not None:

@@ -1104,6 +1104,9 @@ def test_acceptance_unknown_markerless_pending_never_auto_replays(tmp_path: Path
         r"Global\WaggleDanceBridgeAppendV1": (
             rf"Local\WaggleDanceBridgeAppendV1-{mutex_suffix}"
         ),
+        r"Global\WaggleDanceBridgeSingleDrainOwnerV1": (
+            rf"Local\WaggleDanceBridgeSingleDrainOwnerV1-{mutex_suffix}"
+        ),
         r"Global\WaggleDanceBridgeSpoolReplayV1": (
             rf"Local\WaggleDanceBridgeSpoolReplayV1-{mutex_suffix}"
         ),
@@ -1116,6 +1119,7 @@ def test_acceptance_unknown_markerless_pending_never_auto_replays(tmp_path: Path
         for original, replacement in replacements.items():
             if original in script_text:
                 script_text = script_text.replace(original, replacement)
+        assert "Global\\WaggleDance" not in script_text, script_name
         assert rf"Local\WaggleDanceBridgeAppendV1-{mutex_suffix}" in script_text
         assert (
             rf"Local\WaggleDanceBridgeAcceptedQueuePublicationV1-{mutex_suffix}"

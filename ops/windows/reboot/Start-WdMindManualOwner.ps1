@@ -12,6 +12,15 @@
     a verified shutdown.
     The bundled candidate CLI obtains the shared OS reservation itself.
     Live packaging and production startup have not been verified.
+    History owner (off by default). -EnableHistoryOwner and -OwnerHistorySha256
+    are given together or not at all. The digest is the SHA-256 of the bundle
+    file wd-mind-owner-history.json, 64 lower-case hex, and must equal that
+    file's own manifest pin; the grant must name this bundle's pinned history
+    (wd-mind-history-prefix.json) and the operator policy. Only then does the child receive
+    WD_MIND_OWNER_HISTORY_SHA256; an inherited value never reaches it. The
+    child validates manifest, grant and policy itself. Its one bound line is a
+    statement by the child, never readiness and never authentication: read it
+    with Get-WdMindManualOwnerHistoryBinding. A missing line means never bound.
 .EXAMPLE
     . (Join-Path $BundleRoot 'Start-WdMindManualOwner.ps1')
     $owner = Start-WdMindManualOwner -Enabled -BundleRoot $BundleRoot `
@@ -62,6 +71,17 @@ function Get-WdMindManualOwnerRecord {
     return $global:WdMindManualOwnerRecords[[string]$Owner.Token]
 }
 
+function Get-WdMindManualOwnerIndexRefresh {
+    <# The one index_refresh value this session's status frames may carry:
+       OWNER_IDLE when this start handed the child a checked history owner
+       grant, NOT_SCHEDULED otherwise. It follows what was requested at start,
+       never a line of the child, and it is not readiness or a refresh result. #>
+    param([Parameter(Mandatory)] $Record)
+    if ($Record.ContainsKey('HistoryOwnerGrant') -and
+        [string]$Record.HistoryOwnerGrant -cmatch '\A[0-9a-f]{64}\z') { return 'OWNER_IDLE' }
+    return 'NOT_SCHEDULED'
+}
+
 function Update-WdMindManualOwner {
     param([Parameter(Mandatory)] $Record)
     try {
@@ -93,10 +113,38 @@ function Update-WdMindManualOwner {
                         $matched=$true
                     }
                     foreach($state in @('STARTING','READY','HOLD','STOPPED')) {
-                        $expected='{"authority":"none","caller_authentication":"UNKNOWN","index_refresh":"NOT_SCHEDULED",'+
+                        # Exactly this session's value: any other index_refresh matches
+                        # nothing and is refused below, in every state.
+                        $expected='{"authority":"none","caller_authentication":"UNKNOWN","index_refresh":"'+
+                            (Get-WdMindManualOwnerIndexRefresh $Record)+'",'+
                             '"manifest_sha256":"'+$Record.Manifest+'","schema":"wd.mind-local-owner-status.v1",'+
                             '"source_authentication":"UNKNOWN","state":"'+$state+'"}'
                         if($line -ceq $expected){$Record.ReportedState=$state;$matched=$true;break}
+                    }
+                    # History owner bound line: only when this start asked for it, only
+                    # for this grant and manifest, only while STARTING, and only once.
+                    # Any other line of that schema matches nothing and is refused below.
+                    if (-not $matched -and $Record.ContainsKey('HistoryOwnerGrant') -and
+                        [string]$Record.HistoryOwnerGrant -cmatch '\A[0-9a-f]{64}\z' -and
+                        $line -ceq ('{"authority":"none","grant_sha256":"'+[string]$Record.HistoryOwnerGrant+
+                            '","manifest_sha256":"'+$Record.Manifest+'","schema":"wd.mind-history-owner-bound.v1"}') -and
+                        $Record.ReportedState -ceq 'STARTING' -and -not $Record.Stopping -and
+                        $Record.ContainsKey('HistoryOwnerBound') -and -not $Record.HistoryOwnerBound) {
+                        $Record.HistoryOwnerBound=$true
+                        $matched=$true
+                    }
+                    # History owner refusal reason: this one exact line, only in a session
+                    # that handed over a grant, only after its bound line was accepted, only
+                    # while the child reports HOLD, and only once. Any other line of that
+                    # schema, and this line anywhere else, matches nothing and is refused below.
+                    if (-not $matched -and
+                        $line -ceq '{"authority":"none","reason":"OWNER_REBIND_REQUIRED","schema":"wd.mind-history-owner-hold.v1"}' -and
+                        (Get-WdMindManualOwnerIndexRefresh $Record) -ceq 'OWNER_IDLE' -and
+                        $Record.ContainsKey('HistoryOwnerBound') -and $Record.HistoryOwnerBound -and
+                        $Record.ReportedState -ceq 'HOLD' -and
+                        $Record.ContainsKey('HistoryOwnerHoldReason') -and $null -eq $Record.HistoryOwnerHoldReason) {
+                        $Record.HistoryOwnerHoldReason='OWNER_REBIND_REQUIRED'
+                        $matched=$true
                     }
                     $closeDiagnostic='{"authority":"none","reason":"BOUND_EXPIRED_WORKER_UNCONFIRMED","schema":"wd.mind-local-owner-close-diagnostic.v1"}'
                     if (-not $matched -and $line -ceq $closeDiagnostic -and $Record.Stopping -and
@@ -182,7 +230,11 @@ function Update-WdMindManualOwner {
         elseif($Record.ReportedState -ceq 'READY') {$Record.State='HOLD'}
         elseif($Record.ReportedState -ceq 'HOLD' -or $Record.ReportedState -ceq 'STOPPED') {$Record.State='HOLD'}
         else {$Record.State='STARTING'}
-    } catch { $Record.State='HOLD'; $Record.Invalid=$true }
+    } catch {
+        $Record.State='HOLD'; $Record.Invalid=$true
+        if ($Record.ContainsKey('HistoryOwnerBound')) { $Record.HistoryOwnerBound=$false }
+        if ($Record.ContainsKey('HistoryOwnerHoldReason')) { $Record.HistoryOwnerHoldReason=$null }
+    }
 }
 
 function Start-WdMindManualOwner {
@@ -194,9 +246,17 @@ function Start-WdMindManualOwner {
           [Parameter(Mandatory)][string] $OperatorApprovalReferenceSha256,
           [Parameter(Mandatory)][string] $BridgePythonPath,
           [Parameter(Mandatory)][string] $BridgePythonSha256, [switch] $IncludeStartupDiagnostics,
-          [switch] $IncludeWorkerStageDiagnostics)
+          [switch] $IncludeWorkerStageDiagnostics,
+          [switch] $EnableHistoryOwner, [string] $OwnerHistorySha256)
     if (-not $Enabled) { throw 'mind_manual_owner_disabled' }
     if ($IncludeStartupDiagnostics -and $IncludeWorkerStageDiagnostics) { throw 'mind_manual_diagnostics_option' }
+    # Both or neither. A digest without the switch, or the switch without a
+    # well formed digest, is refused before anything is read.
+    if ([bool]$EnableHistoryOwner -ne $PSBoundParameters.ContainsKey('OwnerHistorySha256') -or
+        ($EnableHistoryOwner -and $OwnerHistorySha256 -cnotmatch '\A[0-9a-f]{64}\z')) {
+        throw 'mind_manual_history_owner_option'
+    }
+    $historyGrant=if($EnableHistoryOwner){[string]$OwnerHistorySha256}else{''}
     $policy=$null; $record=$null; $handle=$null; $registered=$false; $preflightStage='INPUT'
     try {
         if(-not [IO.Path]::IsPathRooted($BundleRoot) -or $BundleRoot -match '(^|[\\/])\.\.([\\/]|$)' -or
@@ -219,6 +279,37 @@ function Start-WdMindManualOwner {
             '"schema":"wd.mind-identifier-policy-approval.v1"}'
         if($utf8.GetString($descriptor) -cne $expected){throw 'descriptor'}
         $policy=Read-WdMindManualPinnedBytes $OperatorPolicyPath $OperatorPolicySha256 65536
+        $grantName='wd-mind-owner-history.json'
+        if($historyGrant) {
+            $preflightStage='HISTORY_OWNER'
+            # The digest given by the operator must be the manifest's own pin of
+            # the grant, and the grant must be the v1 form for this policy and
+            # for the history this bundle pins (the manifest pin of
+            # wd-mind-history-prefix.json; the policy approval is bound on its
+            # own above). Any other schema, a later version included, is refused.
+            $historyPin=$manifest.files.PSObject.Properties['wd-mind-history-prefix.json']
+            if($null -eq $historyPin -or $historyPin.Value -isnot [string] -or
+               $historyPin.Value -cnotmatch '\A[0-9a-fA-F]{64}\z'){throw 'history_pin'}
+            $grantPin=$manifest.files.PSObject.Properties[$grantName]
+            if($null -eq $grantPin -or $grantPin.Value -isnot [string] -or
+               $grantPin.Value.ToLowerInvariant() -cne $historyGrant){throw 'grant_pin'}
+            $grantBytes=Read-WdMindManualPinnedBytes (Join-Path $root $grantName) $historyGrant 65536
+            # One JSON object and nothing else: the pipeline would unroll a
+            # one-element array into its object on PowerShell 7.
+            $grantText=$utf8.GetString($grantBytes)
+            if($grantText.Length -lt 2 -or $grantText[0] -cne [char]'{' -or
+               $grantText.TrimEnd("`r","`n")[-1] -cne [char]'}'){throw 'grant'}
+            $grant=$grantText|ConvertFrom-Json -ErrorAction Stop
+            if($grant -isnot [Management.Automation.PSCustomObject]){throw 'grant'}
+            $grantKeys=@($grant.PSObject.Properties|ForEach-Object{[string]$_.Name}|Sort-Object -CaseSensitive)
+            if(($grantKeys -join ',') -cne 'descriptor_sha256,identifier_policy_sha256,refresh,schema' -or
+               $grant.schema -isnot [string] -or $grant.schema -cne 'wd.mind-owner-history.v1' -or
+               $grant.refresh -isnot [string] -or $grant.refresh -cne 'same_generation_append_only' -or
+               $grant.identifier_policy_sha256 -isnot [string] -or
+               $grant.identifier_policy_sha256 -cne $OperatorPolicySha256.ToLowerInvariant() -or
+               $grant.descriptor_sha256 -isnot [string] -or
+               $grant.descriptor_sha256 -cne $historyPin.Value.ToLowerInvariant()){throw 'grant'}
+        }
         $preflightStage='HELPER_OR_PYTHON'
         [void](Read-WdMindManualPinnedBytes $BridgePythonPath $BridgePythonSha256 134217728)
         $wrapper=Join-Path $root 'Invoke-WdBridgePython.ps1'
@@ -236,6 +327,10 @@ function Start-WdMindManualOwner {
         [void](Read-WdMindManualPinnedBytes $manifestPath $ExpectedManifestHash 4194304)
         $preflightStage='POLICY'
         [void](Read-WdMindManualPinnedBytes (Join-Path $root $descriptorName) $descriptorPin.Value 65536)
+        if($historyGrant) {
+            $preflightStage='HISTORY_OWNER'
+            [void](Read-WdMindManualPinnedBytes (Join-Path $root $grantName) $historyGrant 65536)
+        }
         $preflightStage='UNKNOWN'
         $wrapperPin=[string]$manifest.files.PSObject.Properties['Invoke-WdBridgePython.ps1'].Value
         $quote={param([string]$v) "'"+$v.Replace("'","''")+"'"}
@@ -259,6 +354,10 @@ function Start-WdMindManualOwner {
                 $info.EnvironmentVariables.Remove([string]$name)
             }
         }
+        # Never inherited: the child sees the grant digest only when this call
+        # carried the switch and the digest, and then exactly the value checked above.
+        $info.EnvironmentVariables.Remove('WD_MIND_OWNER_HISTORY_SHA256')
+        if($historyGrant){$info.EnvironmentVariables['WD_MIND_OWNER_HISTORY_SHA256']=$historyGrant}
         $info.EnvironmentVariables['PSModulePath']=(Join-Path $PSHOME 'Modules')+';'+
             (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules')
         $info.EnvironmentVariables['WD_REBOOT_EXPECTED_MANIFEST_HASH']=$ExpectedManifestHash.ToUpperInvariant()
@@ -274,7 +373,8 @@ function Start-WdMindManualOwner {
             Stopping=$false;Invalid=$false;DiagnosticsEnabled=[bool]($IncludeStartupDiagnostics -or $IncludeWorkerStageDiagnostics);
             WorkerDiagnosticsEnabled=[bool]$IncludeWorkerStageDiagnostics;DiagnosticCount=0;StartDiagnostic=$null;CloseDiagnostic=$null;
             OutBuffer=(New-Object byte[] 4096);ErrBuffer=(New-Object byte[] 4096);Line=(New-Object IO.MemoryStream);
-            OutRead=$null;ErrRead=$null;OutDone=$false;ErrDone=$false}
+            OutRead=$null;ErrRead=$null;OutDone=$false;ErrDone=$false;
+            HistoryOwnerGrant=$historyGrant;HistoryOwnerBound=$false;HistoryOwnerHoldReason=$null}
         $handle=[pscustomobject]@{schema='wd.mind-manual-owner-handle.v1';Token=$token;authority='none'}
         $registry[$token]=$record
         if (-not [object]::ReferenceEquals($global:WdMindManualOwnerRecords,$registry) -or
@@ -306,8 +406,38 @@ function Get-WdMindManualOwnerStatus {
         try { $record.State=if($record.Process.HasExited){'FAILED'}else{'HOLD'} }
         catch { $record.State='HOLD' }
     }
+    # What the child stated as the reason of its HOLD after it was bound as history
+    # owner; $null in every other case, after any refused line and after any later
+    # state except STOPPED. A statement of the child, not a verified cause.
+    $holdReason=$null
+    if(-not $record.Invalid -and $record.ContainsKey('HistoryOwnerHoldReason') -and
+        $null -ne $record.HistoryOwnerHoldReason -and $record.ReportedState -cin @('HOLD','STOPPED')){
+        $holdReason=[string]$record.HistoryOwnerHoldReason
+    }
     return [pscustomobject]@{schema='wd.mind-manual-owner-status.v1';state=$record.State;
-        authority='none';caller_authentication='UNKNOWN';index_refresh='NOT_SCHEDULED'}
+        authority='none';caller_authentication='UNKNOWN';index_refresh=(Get-WdMindManualOwnerIndexRefresh $record);
+        HistoryOwnerHoldReason=$holdReason}
+}
+
+function Get-WdMindManualOwnerHistoryBinding {
+    <# What the child stated about the history owner grant. Not readiness and
+       not authentication; child_stated_bound is false until its one bound line
+       has arrived in order, and false again after any refused line. #>
+    [CmdletBinding()] param([Parameter(Mandatory)] $Owner)
+    $record=Get-WdMindManualOwnerRecord $Owner
+    if(-not $record.Invalid){Update-WdMindManualOwner $record}
+    $requested=[bool]($record.ContainsKey('HistoryOwnerGrant') -and $record.HistoryOwnerGrant)
+    # Only while the child still reports STARTING and nothing has closed: a
+    # later HOLD, STOPPED, legacy READY, exit or stop request withdraws it.
+    $current=$false
+    try {
+        $current=[bool]($requested -and -not $record.Invalid -and $record.ContainsKey('HistoryOwnerBound') -and
+            $record.HistoryOwnerBound -and $record.ReportedState -ceq 'STARTING' -and
+            $record.State -ceq 'STARTING' -and -not $record.Stopping -and -not $record.Process.HasExited)
+    } catch { $current=$false }
+    return [pscustomobject]@{schema='wd.mind-manual-owner-history-binding.v1';requested=$requested;
+        child_stated_bound=$current;
+        grant_sha256=$(if($requested){[string]$record.HistoryOwnerGrant}else{''});authority='none'}
 }
 
 function Get-WdMindManualOwnerStartDiagnostic {

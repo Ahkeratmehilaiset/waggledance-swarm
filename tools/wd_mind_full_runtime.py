@@ -606,23 +606,60 @@ def _reserve_owned_snapshot_watcher(package, lease):
 
 
 class _PrivateBinding:
-    __slots__ = ('__snapshot', '__bundle', '__manifest', '__controls', '__args', '__policy_pin')
+    __slots__ = ('__snapshot', '__bundle', '__manifest', '__controls', '__args', '__policy_pin',
+                 '__history_proof')
     authority = 'none'
 
     def __init__(self, snapshot, bundle, manifest, controls, args, policy_pin=None):
         self.__snapshot = snapshot
         self.__bundle, self.__manifest, self.__controls, self.__args = bundle, manifest, controls, args
         self.__policy_pin = policy_pin
+        self.__history_proof = None
+
+    def _anchor_verified_history(self):
+        # Called once, only after assembly has compared the screened bytes
+        # with an independent complete derivation. Values are immutable except
+        # for the two dict layers, copied here. No extra copy of source bytes.
+        if self.__history_proof is not None or not reader._is_history(self.__args['cursor']):
+            raise ValueError('history_proof')
+        self.__history_proof = (dict(self.__snapshot, messages=dict(self.__snapshot['messages'])),
+                                dict(self.__args))
 
     def __repr__(self):
         return '<PrivateMindFullRuntimeBinding>'
 
     def snapshot_for_query(self):
+        return self._verified_query_pair()[0]
+
+    def _verified_query_pair(self):
+        """Check all prefix bytes on each call, including the sealed segments."""
         result = None
         try:
             if _bundle_inputs(self.__bundle, self.__manifest) != self.__controls:
                 raise ValueError('bundle_changed')
-            startup.bind_startup_source(**self.__args)
+            if self.__history_proof is not None:
+                pinned, args = self.__history_proof
+                if self.__snapshot != pinned or self.__args != args:
+                    raise ValueError('history_proof_changed')
+                self._check_history_anchor()
+                bound = startup._bind_history_source(**{k: args[k] for k in (
+                    'bundle_root', 'expected_manifest_sha256', 'cursor', 'expected_prefix_sha256')})
+                inputs = dict(pinned)
+                raw, digest = inputs.pop('projection_bytes'), inputs.pop('projection_sha256')
+                context = reader._inputs(inputs, complete_source=True)
+                if (bound.cursor != pinned['messages']['end_cursor']
+                        or bound.prefix_sha256 != context['decision']['source_prefix']['sha256']
+                        or not hmac.compare_digest(reader._sha(raw), digest)):
+                    raise ValueError('history_proof_changed')
+                self._check_history_anchor()
+                if (self.__snapshot != pinned or self.__args != args
+                        or _bundle_inputs(self.__bundle, self.__manifest) != self.__controls):
+                    raise ValueError('history_proof_changed')
+                return dict(pinned, messages=dict(pinned['messages'])), raw
+            elif reader._is_history(self.__args['cursor']):
+                raise ValueError('history_proof_missing')
+            else:
+                startup.bind_startup_source(**self.__args)
             reader._verified_complete(self.__snapshot)
             result = dict(self.__snapshot)
             result['messages'] = dict(result['messages'])
@@ -630,7 +667,18 @@ class _PrivateBinding:
             pass
         if result is None:
             raise FullRuntimeRefused('mind_full_runtime_refused') from None
-        return result
+        return result, None
+
+    def _check_history_anchor(self):
+        cursor, digest = _history_owner_anchor(self.__bundle, self.__manifest, self.__policy_pin)
+        current = self.__args['cursor']
+        if (current.generation != cursor.generation or current.file_identity != cursor.file_identity
+                or current.offset < cursor.offset
+                or (current.offset == cursor.offset and self.__args['expected_prefix_sha256'] != digest)
+                or self.__snapshot['messages']['end_cursor'] != current
+                or self.__args['expected_manifest_sha256'] != self.__manifest
+                or self.__args['bundle_root'] != str(self.__bundle)):
+            raise ValueError('owner_history_changed')
 
     def _immutable_checkpoint(self, frozen, *, source_budget=None):
         """Check controls and source identity without rehashing the prefix."""
@@ -647,7 +695,7 @@ class _PrivateBinding:
         cursor = args['cursor']
         if (not startup._same_path(source, Path(args['source_path']))
                 or not startup._same_path(sidecar, Path(args['generation_path']))
-                or cursor.generation is not None):
+                or (cursor.generation is not None and not reader._is_history(cursor))):
             raise ValueError('source_changed')
         controls = dict(frozen)
         controls.pop('projection_bytes')
@@ -658,6 +706,10 @@ class _PrivateBinding:
                 or not startup._same_path(Path(context['messages']['source_path']), source)
                 or not startup._same_path(Path(context['messages']['generation_path']), sidecar)):
             raise ValueError('anchor_changed')
+        if reader._is_history(cursor):
+            self._check_history_anchor()
+            reader._check_narrow_source(context)
+            return
         with bridge._open_log(source) as stream:
             length = prefix._fence(stream, source, sidecar, cursor.file_identity, cursor.offset)
             stream.seek(cursor.offset - 1)
@@ -1146,6 +1198,133 @@ def _assembly_inputs(bundle, manifest):
     return controls, _manifest_history_prefix(bundle, startup._deployment_files(bundle, manifest))
 
 
+def _history_owner_anchor(bundle, manifest, policy_pin):
+    """Require a separately pinned owner grant. A query descriptor alone is insufficient."""
+    files = startup._deployment_files(bundle, manifest)
+    name = 'wd-mind-owner-history.json'
+    raw = prefix._read_pinned(bundle / name, files[name].lower(), 4096)
+    grant = json.loads(raw.decode('utf-8'), object_pairs_hook=prefix._unique_object,
+                       parse_constant=reader._bad_constant)
+    if not reader._hex(policy_pin) or grant != {
+            'schema': 'wd.mind-owner-history.v1', 'identifier_policy_sha256': policy_pin,
+            'refresh': 'same_generation_append_only',
+            'descriptor_sha256': files['wd-mind-history-prefix.json'].lower()}:
+        raise ValueError('owner_history_policy')
+    cursor, digest = _manifest_history_prefix(bundle, files)
+    source, _, _ = prefix._deployment_source(str(bundle), manifest)
+    prefix._sidecar_absent(source.with_name('events.seal-intent.json'))
+    if cursor.generation.startswith('wd-history-chain-v1-'):
+        # A new seal requires fresh pins. Do not mix the legacy migration
+        # layout and the final chain while a writer is active.
+        prefix._require_missing_sidecar(source.with_name('events.generation.json'))
+        for path, expected in reader._CHAIN_PINS.items():
+            if files.get('tools-bootstrap/' + path, '').lower() != expected:
+                raise ValueError('owner_chain_dependency')
+        chain = reader._chain_dependency()
+        sealed, head = chain.parse_chain_generation_token(cursor.generation)
+        if cursor.offset < sealed:
+            raise ValueError('owner_chain_cut')
+        checked = chain.check_chain_source(source, pinned_chain_digest=head,
+            expected_active_file_identity=cursor.file_identity, end_offset=cursor.offset)
+        # Readers may accept an ancestor. A writing owner needs a fresh grant
+        # after a seal, even when new rows restore the old active file size.
+        if checked['manifest']['head'] != head:
+            raise ValueError('owner_rebind')
+    else:
+        prefix._sidecar_absent(source.with_name('events.chain.json'))
+    return cursor, digest
+
+
+def _open_idle_probe(path):
+    """Untrusted size hint only. The refresh independently verifies the source."""
+    return bridge._open_log(path)
+
+
+class _OwnerAppendIncomplete(FullRuntimeRefused):
+    """Only a newly sampled suffix ended between records."""
+
+
+def _owner_prefix(root, manifest, approved, previous):
+    """Keep the original pin and the preceding committed prefix. Only advance by complete rows."""
+    cursor, digest = approved
+    source, marker, _ = prefix._deployment_source(root, manifest)
+    minimum, prior_digest = approved if previous is None else previous
+    if (minimum.offset < cursor.offset or minimum.generation != cursor.generation
+            or minimum.file_identity != cursor.file_identity):
+        raise ValueError('owner_rebind')
+    if minimum.offset > reader._max_eager_source_bytes():
+        raise _EagerSourceBudgetRefused('SOURCE_BUDGET')
+    if minimum.offset > _owner_source_capacity(diagnose=True):
+        raise _OwnerMemoryBudgetRefused('OWNER_MEMORY_BUDGET')
+    if cursor.generation.startswith('wd-history-chain-v1-'):
+        chain = reader._chain_dependency()
+        cut, _ = chain.parse_chain_generation_token(cursor.generation)
+        context = chain.open_chain_source(source, end_cursor=minimum, expected_prefix_sha256=prior_digest)
+    else:
+        history = reader._pinned_dependency('tools.wd_mind_history_prefix_readonly',
+            reader._HISTORY_CODE, ('open_history', 'check_history'))
+        token = history._TOKEN.fullmatch(cursor.generation)
+        if not token or cursor.offset < int(token[2]):
+            raise ValueError('owner_cut')
+        cut = int(token[1])
+        context = history.open_history(source, marker, minimum, prior_digest)
+    # The previously accepted snapshot is verified independently of the live tail.
+    # Hash its exact bytes again before considering any suffix.
+    with context as stream:
+        sha = hashlib.sha256()
+        for boundary, expected in ((cursor.offset, digest), (minimum.offset, prior_digest)):
+            while stream.tell() < boundary:
+                reader._check_idle_cancelled()
+                block = stream.read(min(prefix.CHUNK_BYTES, boundary - stream.tell()))
+                if not block:
+                    raise ValueError('owner_short')
+                sha.update(block)
+            if not hmac.compare_digest(sha.hexdigest(), expected):
+                raise ValueError('owner_changed')
+        with bridge._open_log(source) as active:
+            end = cut + os.fstat(active.fileno()).st_size
+            if bridge._file_identity(active) != cursor.file_identity or end < minimum.offset:
+                raise ValueError('owner_active')
+            if end > reader._max_eager_source_bytes():
+                raise _EagerSourceBudgetRefused('SOURCE_BUDGET')
+            if end > _owner_source_capacity(diagnose=True):
+                raise _OwnerMemoryBudgetRefused('OWNER_MEMORY_BUDGET')
+            active.seek(minimum.offset - cut)
+            remaining = end - minimum.offset
+            while remaining:
+                reader._check_idle_cancelled()
+                block = active.read(min(prefix.CHUNK_BYTES, remaining))
+                if not block:
+                    raise ValueError('owner_short')
+                if len(block) == remaining and not block.endswith(b'\n'):
+                    if previous is not None:
+                        raise _OwnerAppendIncomplete()
+                    raise ValueError('owner_incomplete')
+                sha.update(block)
+                remaining -= len(block)
+    return bridge.BridgeCursor(end, cursor.file_identity, cursor.generation), sha.hexdigest()
+
+
+def _assemble_history_owner(root, manifest, policy, policy_pin, *, previous=None):
+    """Private owner path. Leave public assembly and explicit query cursors read-only."""
+    try:
+        bundle = Path(root)
+        approved = _history_owner_anchor(bundle, manifest, policy_pin)
+        binding = _assemble_runtime(enabled=True, bundle_root=root, expected_manifest_sha256=manifest,
+            identifier_policy_bytes=policy, expected_identifier_policy_sha256=policy_pin,
+            history_cursor=None, expected_history_prefix_sha256=None, owner_anchor=approved,
+            previous_owner_prefix=previous)
+        binding._immutable_checkpoint(binding._PrivateBinding__snapshot)
+        return binding
+    except FullRuntimeRefused:
+        raise
+    except Exception:
+        pass
+    finally:
+        policy = binding = None
+    raise FullRuntimeRefused('mind_full_runtime_refused') from None
+
+
 class _HistoryQueryBinding:
     """No owner, export, cache, refresh or immutable checkpoint capabilities."""
     __slots__ = ('__snapshot', '__controls', '__args')
@@ -1181,8 +1360,21 @@ def assemble_full_runtime(*, enabled=False, bundle_root=None, expected_manifest_
     manifest can supply the cursor and digest. Explicit pins must agree.
     That opt-in returns a query-only binding and cannot start an owner.
     """
+    try:
+        return _assemble_runtime(enabled=enabled, bundle_root=bundle_root,
+            expected_manifest_sha256=expected_manifest_sha256, identifier_policy_bytes=identifier_policy_bytes,
+            expected_identifier_policy_sha256=expected_identifier_policy_sha256, history_cursor=history_cursor,
+            expected_history_prefix_sha256=expected_history_prefix_sha256)
+    finally:
+        identifier_policy_bytes = None
+
+
+def _assemble_runtime(*, enabled, bundle_root, expected_manifest_sha256, identifier_policy_bytes,
+                      expected_identifier_policy_sha256, history_cursor,
+                      expected_history_prefix_sha256, owner_anchor=None, previous_owner_prefix=None):
     result = None
     over_budget = memory_limited = meter_unavailable = False
+    incomplete_append = False
     cancelled_type = cancellation_group = None
     try:
         if (enabled is not True or type(bundle_root) is not str or not Path(bundle_root).is_absolute()
@@ -1214,14 +1406,31 @@ def assemble_full_runtime(*, enabled=False, bundle_root=None, expected_manifest_
             over_budget = True
             raise _OwnerMemoryBudgetRefused()
         split = history_cursor is not None or expected_history_prefix_sha256 is not None
-        if approved is not None and not split:
+        if owner_anchor is not None:
+            if (split or approved is None or owner_anchor != approved or approved != _history_owner_anchor(
+                    bundle, expected_manifest_sha256, expected_identifier_policy_sha256)):
+                raise ValueError('owner_binding')
+            try:
+                history_cursor, expected_history_prefix_sha256 = _owner_prefix(
+                    bundle_root, expected_manifest_sha256, approved, previous_owner_prefix)
+            except _OwnerAppendIncomplete as exc:
+                incomplete_append = type(exc) is _OwnerAppendIncomplete
+                raise
+            except (_OwnerMeterUnavailable, _OwnerMemoryBudgetRefused, _EagerSourceBudgetRefused) as exc:
+                # Do not expose the original exception or its retained inputs.
+                meter_unavailable = type(exc) is _OwnerMeterUnavailable
+                memory_limited = type(exc) is _OwnerMemoryBudgetRefused
+                over_budget = memory_limited or type(exc) is _EagerSourceBudgetRefused
+                raise
+            split = True
+        elif approved is not None and not split:
             history_cursor, expected_history_prefix_sha256 = approved
             split = True
         if split:
             if (type(history_cursor) is not bridge.BridgeCursor or bridge._validate_cursor(history_cursor)
                     or not reader._is_history(history_cursor) or not reader._hex(expected_history_prefix_sha256)):
                 raise ValueError('history_binding')
-            if approved is not None and (history_cursor, expected_history_prefix_sha256) != approved:
+            if owner_anchor is None and approved is not None and (history_cursor, expected_history_prefix_sha256) != approved:
                 raise ValueError('history_conflict')
             if history_cursor.offset > min(source_limit, memory_limit):
                 over_budget = True
@@ -1279,15 +1488,22 @@ def assemble_full_runtime(*, enabled=False, bundle_root=None, expected_manifest_
         reader._verified_complete(snapshot)
         if _assembly_inputs(bundle, expected_manifest_sha256) != (controls, approved):
             raise ValueError('bundle_changed')
-        bind(**args)
-        reader._verified_complete(snapshot)
+        rebound = bind(**args)
+        if owner_anchor is None:
+            reader._verified_complete(snapshot)
+        elif rebound != bound:
+            raise ValueError('binding_changed')
         if split and _assembly_inputs(bundle, expected_manifest_sha256) != (controls, approved):
             raise ValueError('bundle_changed')
-        if split:
+        if split and owner_anchor is None:
             result = _HistoryQueryBinding(snapshot, (controls, approved), args)
         else:
+            if split:
+                args.update(enabled=True, source_path=bound.source_path, generation_path=bound.generation_path)
             result = _PrivateBinding(snapshot, bundle, expected_manifest_sha256, controls, args,
                                      expected_identifier_policy_sha256)
+            if split:
+                result._anchor_verified_history()
     except KeyboardInterrupt:
         cancelled_type, result = KeyboardInterrupt, None
     except GeneratorExit:
@@ -1306,6 +1522,8 @@ def assemble_full_runtime(*, enabled=False, bundle_root=None, expected_manifest_
         raise cancelled_type() from None
     if cancellation_group is not None:
         raise cancellation_group from None
+    if incomplete_append:
+        raise _OwnerAppendIncomplete() from None
     if meter_unavailable:
         raise _OwnerMeterUnavailable('OWNER_METER_UNAVAILABLE') from None
     if over_budget:
@@ -1349,6 +1567,17 @@ def _checked_encoder_binding(raw, expected):
 def _flat_snapshot(binding, frozen):
     if type(binding) is not _PrivateBinding:
         raise ValueError('binding')
+    if reader._is_history(binding._PrivateBinding__args['cursor']):
+        # The projection returned to the caller must come from the trusted
+        # private snapshot. Never consume a caller's equal-but-distinct data.
+        current, raw = binding._verified_query_pair()
+        if current != frozen or type(raw) is not bytes:
+            raise ValueError('snapshot_refused')
+        projection = json.loads(raw.decode('utf-8'), object_pairs_hook=reader._unique_pairs,
+                                parse_constant=reader._bad_constant)
+        if reader._serialized(projection) != raw:
+            raise ValueError('projection_changed')
+        return projection
     current = binding.snapshot_for_query()
     if current != frozen:
         raise ValueError('snapshot_changed')
@@ -1409,6 +1638,11 @@ def _cache_content_pins(binding):
     if type(document) is not dict or type(document.get('files')) is not dict:
         raise ValueError('cache_manifest')
     pins = {}
+    if reader._is_history(binding._PrivateBinding__args.get('cursor')):
+        binding._check_history_anchor()
+        pins['owner_manifest'] = manifest_pin
+        for name in ('wd-mind-history-prefix.json', 'wd-mind-owner-history.json'):
+            pins[name] = document['files'][name].lower()
     for relative in _CACHE_CONTENT_PATHS:
         pin = document['files'].get(relative)
         if type(pin) is not str or not reader._hex(pin.lower()):
@@ -1851,10 +2085,13 @@ def _build_flat_memory_immutable(binding, passage_encoder, encoder_binding_bytes
                     raise ValueError('refresh_basis_changed')
                 old_records = _flat_check(prior_memory)
                 for index, record_id in enumerate(prior_memory.ids):
+                    if not index % 256:
+                        reader._check_idle_cancelled()
                     if record_id in by_id and old_records[record_id] == by_id[record_id]:
                         reusable[record_id] = prior_memory.vectors[index * 1536:(index + 1) * 1536]
 
             def checkpoint():
+                reader._check_idle_cancelled()
                 watcher.check()
                 if snapshot != frozen or binding._snapshot_support() is not package:
                     raise ValueError('snapshot_changed')
@@ -2343,7 +2580,7 @@ class _RetainedFlatQueryState:
         if (os.path.normcase(os.path.abspath(consumer._root)) != os.path.normcase(os.path.abspath(str(self._binding_pin[0])))
                 or consumer._pin != self._binding_pin[1]
                 or consumer._gate._manifest_pin != self._binding_pin[1]
-                or package._consumer_bundle_controls(consumer._root, consumer._pin) != consumer._controls
+                or package._consumer_source_controls(consumer._root, consumer._pin, self._snapshot) != consumer._controls
                 or consumer._snapshot != self._snapshot):
             raise ValueError('retained_controls')
         consumer._gate._check_delivery_binding()
@@ -2355,6 +2592,15 @@ class _RetainedFlatQueryState:
         sidecar = Path(context['messages']['generation_path'])
         cursor = context['messages']['end_cursor']
         native_bridge, absent = reader._narrow_dependencies()
+        if reader._is_history(cursor):
+            self._owner._binding._check_history_anchor()
+            with reader._open_split(context, budget=source_budget):
+                with native_bridge._open_log(source) as stream:
+                    observed = os.fstat(stream.fileno())
+                    if native_bridge._file_identity(stream) != cursor.file_identity:
+                        raise ValueError('history_identity')
+            self._owner._binding._check_history_anchor()
+            return cursor.file_identity, observed.st_size, observed.st_mtime_ns
         with native_bridge._open_log(source) as stream:
             before = os.fstat(stream.fileno())
             identity = native_bridge._file_identity(stream)
@@ -2769,6 +3015,13 @@ class _FastBuildFence:
                 or fleet != reader._sha(self.controls[0]) or cursor != self.args['cursor']):
             raise ValueError('source')
         prefix._plain(source, directory=False)
+        if reader._is_history(cursor):
+            self.binding._check_history_anchor()
+            with reader._open_split(reader._inputs(inputs, complete_source=True)):
+                self.binding._check_history_anchor()
+            if _bundle_inputs(self.bundle, self.manifest) != self.controls:
+                raise ValueError('bundle_changed')
+            return digest
         prefix._sidecar_absent(sidecar)
         with bridge._open_log(source) as stream:
             if bridge._file_identity(stream) != cursor.file_identity:
@@ -3002,8 +3255,11 @@ def _verify_refresh_basis(owner):
     if type(binding) is not _PrivateBinding or not _refresh_handler_matches_owner(owner, handler):
         raise ValueError('refresh_binding')
     pin = binding._PrivateBinding__policy_pin
-    current = binding.snapshot_for_query()
-    if (current != snapshot or handler._binding is not binding or handler._snapshot != snapshot
+    # _flat_check below verifies every byte against this same snapshot for
+    # a history owner. Avoid taking a second, separately timed snapshot.
+    history = reader._is_history(binding._PrivateBinding__args.get('cursor'))
+    if ((not history and binding.snapshot_for_query() != snapshot)
+            or handler._binding is not binding or handler._snapshot != snapshot
             or type(handler._memory) is not _PrivateFlatMemory or handler._memory.binding is not binding
             or handler._memory.snapshot != snapshot or not reader._hex(pin)
             or handler._frozen_flat != (handler._memory.manifest, handler._memory.ids,
@@ -3027,8 +3283,14 @@ _REFRESH_CACHE_CAPACITY = object()
 def _stage_refresh_generation(owner):
     bundle, manifest, policy, policy_pin = _verify_refresh_basis(owner)
     try:
-        binding = assemble_full_runtime(enabled=True, bundle_root=bundle, expected_manifest_sha256=manifest,
-            identifier_policy_bytes=policy, expected_identifier_policy_sha256=policy_pin)
+        current = owner._binding
+        if type(current) is _PrivateBinding and reader._is_history(current._PrivateBinding__args['cursor']):
+            args = current._PrivateBinding__args
+            binding = _assemble_history_owner(bundle, manifest, policy, policy_pin,
+                previous=(args['cursor'], args['expected_prefix_sha256']))
+        else:
+            binding = assemble_full_runtime(enabled=True, bundle_root=bundle, expected_manifest_sha256=manifest,
+                identifier_policy_bytes=policy, expected_identifier_policy_sha256=policy_pin)
     except (_OwnerMemoryBudgetRefused, _OwnerMeterUnavailable) as exc:
         if type(exc) in (_OwnerMemoryBudgetRefused, _OwnerMeterUnavailable):
             return _REFRESH_MEMORY_BUDGET
@@ -3070,12 +3332,13 @@ def _validate_refresh_generation(owner, staged):
         raise ValueError('refresh_candidate')
     binding, snapshot, memory, handler = (staged[k] for k in ('binding', 'snapshot', 'memory', 'handler'))
     old = owner._binding
+    history = reader._is_history(binding._PrivateBinding__args.get('cursor'))
     if (binding._PrivateBinding__bundle != old._PrivateBinding__bundle
             or binding._PrivateBinding__manifest != old._PrivateBinding__manifest
             or binding._PrivateBinding__controls != old._PrivateBinding__controls
             or binding._PrivateBinding__policy_pin != old._PrivateBinding__policy_pin
             or not _refresh_handler_matches_owner(owner, handler)
-            or binding.snapshot_for_query() != snapshot or handler._binding is not binding
+            or (not history and binding.snapshot_for_query() != snapshot) or handler._binding is not binding
             or handler._snapshot != snapshot or handler._memory is not memory
             or memory.binding is not binding or memory.snapshot != snapshot
             or handler._frozen_flat != (memory.manifest, memory.ids, memory.vectors, memory.encoder_binding)):
@@ -3085,7 +3348,9 @@ def _validate_refresh_generation(owner, staged):
     owner._check_factory()
     _verify_refresh_basis(owner)
     _flat_check(memory)
-    if binding.snapshot_for_query() != snapshot:
+    # Both _flat_check calls validate the pinned snapshot through
+    # _verified_query_pair, including the final check after the old owner.
+    if not history and binding.snapshot_for_query() != snapshot:
         raise ValueError('refresh_candidate_changed')
     return binding, snapshot, handler
 
@@ -3328,16 +3593,71 @@ class _SingleManifestOwner:
             raise ValueError('multiple_launch_owners')
         self._owner = owner
 
-    def _refresh_generation(self, *, enabled=False):
+    def _refresh_history_if_idle(self, *, cancelled):
+        """One opportunistic poll by the granted local host, never by a pipe request."""
+        if cancelled() or not self._lock.acquire(blocking=False):
+            return 'SKIPPED'
+        try:
+            if self._state != 'READY' or cancelled():
+                return 'SKIPPED'
+            binding = self._binding
+            binding._check_history_anchor()
+            args = binding._PrivateBinding__args
+            cursor = args['cursor']
+            if cursor.generation.startswith('wd-history-chain-v1-'):
+                cut, _ = reader._chain_dependency().parse_chain_generation_token(cursor.generation)
+            else:
+                history = reader._pinned_dependency('tools.wd_mind_history_prefix_readonly',
+                    reader._HISTORY_CODE, ('open_history', 'check_history'))
+                token = history._TOKEN.fullmatch(cursor.generation)
+                if not token:
+                    raise ValueError('owner_rebind')
+                cut = int(token[1])
+            try:
+                probe = _open_idle_probe(Path(args['source_path']))
+            except OSError as exc:
+                # Only a transient Windows sharing/lock violation on this
+                # size hint can defer work. Every query still rebinds.
+                if getattr(exc, 'winerror', None) in (32, 33):
+                    return 'DEFERRED'
+                raise
+            with probe as active:
+                end = cut + os.fstat(active.fileno()).st_size
+                if bridge._file_identity(active) != cursor.file_identity or end < cursor.offset:
+                    raise ValueError('owner_rebind')
+                if end == cursor.offset:
+                    return 'CURRENT'
+                active.seek(end - cut - 1)
+                if active.read(1) != b'\n':
+                    return 'SKIPPED'
+        except Exception:
+            self._state = 'HOLD'
+            raise FullRuntimeRefused('OWNER_REBIND_REQUIRED') from None
+        finally:
+            self._lock.release()
+        # Size is just a hint. Reopen, authenticate the entire prefix and
+        # recheck the grant under the normal owner/handler publication locks.
+        if cancelled():
+            return 'SKIPPED'
+        return self._refresh_generation(enabled=True, _idle_cancel=cancelled)['status']
+
+    def _refresh_generation(self, *, enabled=False, _idle_cancel=None):
         """Explicit in-process refresh; no scheduling, publishing or activation."""
         previous = staged = generation = old_handler = None
         old_prewarm = None
         old_rotation_snapshot = old_adapter_snapshot = None
         accepted = handler_locked = rotator_locked = contention_only = cache_publish_started = False
+        cancelled_prewarm = False
         pending = None
-        if enabled is not True or not self._lock.acquire(blocking=False):
+        if enabled is not True:
+            raise FullRuntimeRefused('mind_full_runtime_refused') from None
+        if not self._lock.acquire(blocking=False):
+            if _idle_cancel is not None:
+                return {'status': 'SKIPPED'}
             raise FullRuntimeRefused('mind_full_runtime_refused') from None
         try:
+            if _idle_cancel is not None and _idle_cancel():
+                return {'status': 'SKIPPED'}
             previous = self._generation
             if self._state != 'READY':
                 raise ValueError('owner_not_ready')
@@ -3348,6 +3668,8 @@ class _SingleManifestOwner:
             if not handler_locked:
                 # Only this pre-state-change contention is a benign refusal.
                 contention_only = True
+                if _idle_cancel is not None:
+                    return {'status': 'SKIPPED'}
                 raise FullRuntimeRefused('mind_full_runtime_refused')
             if old_handler._pending_rotator is not None or old_handler._refresh_controller is not None:
                 raise ValueError('refresh_handler_busy')
@@ -3355,13 +3677,40 @@ class _SingleManifestOwner:
                 staged = _REFRESH_MEMORY_BUDGET
                 raise ValueError('refresh_memory_limit')
             self._state = 'HOLD'
-            _verify_refresh_basis(self)
-            staged = _stage_refresh_generation(self)
+            # Staging starts with the same full basis verification.
+            if (type(self._binding) is not _PrivateBinding or
+                    not reader._is_history(self._binding._PrivateBinding__args.get('cursor'))):
+                _verify_refresh_basis(self)
+            try:
+                with reader._idle_history_cancellation(_idle_cancel):
+                    staged = _stage_refresh_generation(self)
+                    reader._check_idle_cancelled()
+                    if (staged is not _REFRESH_MEMORY_BUDGET and staged is not _REFRESH_SOURCE_BUDGET
+                            and staged is not _REFRESH_CACHE_CAPACITY):
+                        generation = _validate_refresh_generation(self, staged)
+            except _OwnerAppendIncomplete as exc:
+                if type(exc) is not _OwnerAppendIncomplete or _idle_cancel is None or staged is not None:
+                    raise
+                # No replacement was installed. Recheck the committed generation
+                # before deferring the incomplete suffix to the next idle poll.
+                _verify_refresh_basis(self)
+                self._binding._check_history_anchor()
+                self._state = 'READY'
+                return {'status': 'SKIPPED' if _idle_cancel() else 'DEFERRED'}
+            except Exception:
+                # STOP is terminal for this host. Nothing has been swapped,
+                # published or retired. Let close observe the intact owner.
+                if _idle_cancel is None or not _idle_cancel():
+                    raise
+                self._state = 'READY'
+                return {'status': 'SKIPPED'}
             if staged is _REFRESH_MEMORY_BUDGET:
                 raise ValueError('refresh_memory_limit')
             if staged is _REFRESH_SOURCE_BUDGET or staged is _REFRESH_CACHE_CAPACITY:
                 raise ValueError('refresh_resource_limit')
-            generation = _validate_refresh_generation(self, staged)
+            if _idle_cancel is not None and _idle_cancel():
+                self._state = 'READY'
+                return {'status': 'SKIPPED'}
             if _owner_source_capacity() <= 0:
                 staged = _REFRESH_MEMORY_BUDGET
                 raise ValueError('refresh_memory_limit')
@@ -3396,7 +3745,17 @@ class _SingleManifestOwner:
                 self._state = 'STARTING'
                 self._source_budget = (_prewarm_source_budget(self._snapshot, extra_prefix_passes=2)
                     if self._vector_cache_enabled else _prewarm_source_budget(self._snapshot))
-                self._ensure_retained_locked(source_budget=self._source_budget)
+                # This private swap can still be rolled back. The next step
+                # may replace the disk cache and must finish once started.
+                try:
+                    with reader._idle_history_cancellation(_idle_cancel):
+                        reader._check_idle_cancelled()
+                        self._ensure_retained_locked(source_budget=self._source_budget)
+                        reader._check_idle_cancelled()
+                except Exception:
+                    if _idle_cancel is not None and _idle_cancel():
+                        cancelled_prewarm = True
+                    raise
                 self._prewarm_generation = self._generation
                 if _owner_source_capacity() <= 0:
                     staged = _REFRESH_MEMORY_BUDGET
@@ -3419,7 +3778,7 @@ class _SingleManifestOwner:
             self._state = 'READY'
             accepted = True
         except BaseException as exc:
-            if staged is _REFRESH_MEMORY_BUDGET:
+            if staged is _REFRESH_MEMORY_BUDGET or cancelled_prewarm:
                 # The old handler and disk cache are still intact. Restore
                 # any private swap before releasing the query locks.
                 self._generation = previous
@@ -3444,6 +3803,8 @@ class _SingleManifestOwner:
                     self._handler._retained = None
                 self._retained = None
                 self._state = 'HOLD'
+            if cancelled_prewarm:
+                return {'status': 'SKIPPED'}
             if staged is _REFRESH_MEMORY_BUDGET:
                 pending = _OwnerMemoryBudgetRefused('OWNER_MEMORY_BUDGET')
             elif staged is _REFRESH_SOURCE_BUDGET:

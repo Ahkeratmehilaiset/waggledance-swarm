@@ -664,6 +664,24 @@ code means one full build, which took about 1 h 25 min on 2026-11-26. A refusal 
 that ended is printed in red and the tab stays open with a nonzero status. It never fails the
 fleet start, and a second Mind owner tab refuses while one is open.
 
+A staged package can include a separate history owner grant in
+`wd-mind-owner-history.json`. When the manifest lists it, the launcher passes
+the owner switch and the grant digest on every start, including the first.
+There is no query-only switch in the launcher. Finish the migration or seal
+before preparing the package. A rolling chain needs a v4 descriptor set
+with a grant, and the owner refuses a chain alongside the legacy
+`events.generation.json` marker. The history descriptor alone permits
+queries only. This path has been tested with synthetic histories.
+
+After a new segment is sealed, an owner query can enter HOLD and refuse
+delivery before the next idle check. The display can lag if there is no
+such query. The idle check can report OWNER_REBIND_REQUIRED when it
+finds a stale grant on a ready owner. A query refusal or early startup
+failure can occur without that message. Check the latest head and prepare
+a new package with a matching history descriptor and a fresh grant.
+Restarting the same package cannot renew its grant. Deployment requires
+a separate operator decision.
+
 To close the Mind owner, press `Q` in that tab and confirm with `Y` within 30 seconds (`Ctrl+C`
 asks the same question; the tab reads it as a key and does not die on it). Any other answer,
 or none, keeps the owner running. A confirmed request sends the cooperative

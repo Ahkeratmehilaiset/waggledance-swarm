@@ -94,6 +94,8 @@ def _bind_history_source(*, bundle_root, expected_manifest_sha256, cursor, expec
                 or not re.fullmatch('[0-9a-f]{64}', expected_prefix_sha256)):
             raise ValueError('input')
 
+        is_chain = cursor.generation.startswith('wd-history-chain-v1-')
+
         def check():
             _check_packaged_code(bundle, expected_manifest_sha256)
             files = _deployment_files(bundle, expected_manifest_sha256)
@@ -103,23 +105,57 @@ def _bind_history_source(*, bundle_root, expected_manifest_sha256, cursor, expec
             if not _same_path(Path(query.__file__), path):
                 raise ValueError('reader_origin')
             prefix._read_pinned(path, files[relative], 8 * 1024 * 1024)
-            history_path = 'tools-bootstrap/' + query._HISTORY_CODE
-            if not hmac.compare_digest(files[history_path].lower(), query._HISTORY_SHA256):
-                raise ValueError('history_pin')
-            prefix._read_pinned(bundle / history_path, files[history_path], 8 * 1024 * 1024)
+            if is_chain:
+                for rel_mod, expected_sha in query._CHAIN_PINS.items():
+                    boot_path = 'tools-bootstrap/' + rel_mod
+                    manifest_pin = files.get(boot_path)
+                    if (type(manifest_pin) is not str
+                            or not hmac.compare_digest(manifest_pin.lower(), expected_sha)):
+                        raise ValueError('chain_pin')
+                    prefix._read_pinned(bundle / boot_path, manifest_pin, 8 * 1024 * 1024)
+            else:
+                history_path = 'tools-bootstrap/' + query._HISTORY_CODE
+                if not hmac.compare_digest(files[history_path].lower(), query._HISTORY_SHA256):
+                    raise ValueError('history_pin')
+                prefix._read_pinned(bundle / history_path, files[history_path], 8 * 1024 * 1024)
             return query, prefix._deployment_source(bundle_root, expected_manifest_sha256)
 
         reader, controls = check()
         source, sidecar, fleet_pin = controls
-        history = reader._pinned_dependency('tools.wd_mind_history_prefix_readonly',
-                                            reader._HISTORY_CODE, ('open_history', 'check_history'))
-        token = history._TOKEN.fullmatch(cursor.generation)
-        if not token or max(cursor.offset, int(token[2])) > reader._max_eager_source_bytes():
-            raise ValueError('history_size')
-        budget = prefix._SourceReadBudget(2 * max(cursor.offset, int(token[2])))
-        with history.open_history(source, sidecar, cursor, expected_prefix_sha256, source_budget=budget):
-            if check() != (reader, controls):
-                raise ValueError('changed_binding')
+        if is_chain:
+            if not _same_path(sidecar, source.with_name('events.generation.json')):
+                raise ValueError('chain_sidecar')
+            # A bound chain owns its archive and verifies the listing below.
+            prefix._require_missing_sidecar(sidecar)
+            prefix._sidecar_absent(source.with_name('events.seal-intent.json'))
+            chain_source = reader._chain_dependency()
+            sealed_bytes, _ = chain_source.parse_chain_generation_token(cursor.generation)
+            extent = max(cursor.offset, sealed_bytes)
+            if extent > reader._max_eager_source_bytes():
+                raise ValueError('chain_size')
+            budget = prefix._SourceReadBudget(2 * extent)
+            with chain_source.open_chain_source(
+                source,
+                end_cursor=cursor,
+                expected_prefix_sha256=expected_prefix_sha256,
+                legacy_generation_token=None,
+                source_budget=budget,
+                allow_rotation_extension=False,
+            ):
+                if check() != (reader, controls):
+                    raise ValueError('changed_binding')
+        else:
+            prefix._sidecar_absent(source.with_name('events.chain.json'))
+            prefix._sidecar_absent(source.with_name('events.seal-intent.json'))
+            history = reader._pinned_dependency('tools.wd_mind_history_prefix_readonly',
+                                                reader._HISTORY_CODE, ('open_history', 'check_history'))
+            token = history._TOKEN.fullmatch(cursor.generation)
+            if not token or max(cursor.offset, int(token[2])) > reader._max_eager_source_bytes():
+                raise ValueError('history_size')
+            budget = prefix._SourceReadBudget(2 * max(cursor.offset, int(token[2])))
+            with history.open_history(source, sidecar, cursor, expected_prefix_sha256, source_budget=budget):
+                if check() != (reader, controls):
+                    raise ValueError('changed_binding')
         result = StartupSourceBinding(str(bundle), expected_manifest_sha256.lower(), fleet_pin,
                                       str(source), str(sidecar), cursor, expected_prefix_sha256)
     except Exception:
@@ -158,6 +194,8 @@ def bind_startup_source(*, enabled=False, bundle_root=None, expected_manifest_sh
         expected_digest = expected_prefix_sha256.lower()
         prefix._plain(source, directory=False)
         prefix._sidecar_absent(sidecar)
+        prefix._sidecar_absent(source.with_name('events.chain.json'))
+        prefix._sidecar_absent(source.with_name('events.seal-intent.json'))
         with bridge._open_log(source) as stream:
             if bridge._file_identity(stream) != cursor.file_identity:
                 raise ValueError('identity')
@@ -182,6 +220,8 @@ def bind_startup_source(*, enabled=False, bundle_root=None, expected_manifest_sh
             if not hmac.compare_digest(prefix._hash_prefix(stream, cursor.offset), digest):
                 raise ValueError('changed_prefix')
             prefix._fence(stream, source, sidecar, cursor.file_identity, length)
+            prefix._sidecar_absent(source.with_name('events.chain.json'))
+            prefix._sidecar_absent(source.with_name('events.seal-intent.json'))
         result = StartupSourceBinding(str(bundle), expected_manifest_sha256.lower(), fleet_pin,
                                       str(source), str(sidecar), cursor, digest)
     except Exception:

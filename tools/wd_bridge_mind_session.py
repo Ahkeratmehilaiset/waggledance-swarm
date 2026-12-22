@@ -709,10 +709,61 @@ def _selected_pin_module(root, files, module_name, relative):
             raise ValueError('origin')
 
 
+_CHAIN_MODULE_PAIR = (
+    ('bridge_segment_chain', 'tools/bridge_segment_chain.py'),
+    ('bridge_chain_source', 'tools/bridge_chain_source.py'),
+)
+_CHAIN_HISTORY_GENERATION = re.compile(r'wd-history-chain-v1-([1-9][0-9]{0,15})-[0-9a-f]{64}\Z')
+
+
+def _selected_path_present(path):
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _check_selected_chain_pair(root, files):
+    """Require paired chain modules to be packaged together or completely absent."""
+    boot_paths = tuple('tools-bootstrap/' + rel for _, rel in _CHAIN_MODULE_PAIR)
+    in_manifest = tuple(path in files for path in boot_paths)
+    if any(in_manifest) != all(in_manifest):
+        raise ValueError('chain_modules_partial')
+    if not all(in_manifest):
+        for path in boot_paths:
+            if _selected_path_present(root.joinpath(*path.split('/'))):
+                raise ValueError('chain_modules_partial')
+        return ()
+    for name, rel in _CHAIN_MODULE_PAIR:
+        _selected_pin_module(root, files, 'tools.' + name, 'tools-bootstrap/' + rel)
+    return tuple(name for name, _ in _CHAIN_MODULE_PAIR)
+
+
+def _check_selected_chain_pins_against_reader(files, reader):
+    chain_pins = getattr(reader, '_CHAIN_PINS', None)
+    if type(chain_pins) is not dict or set(chain_pins) != {rel for _, rel in _CHAIN_MODULE_PAIR}:
+        raise ValueError('chain_pins_invalid')
+    for _, rel in _CHAIN_MODULE_PAIR:
+        expected = chain_pins.get(rel)
+        if (type(expected) is not str or _SHA256.fullmatch(expected) is None
+                or _selected_manifest_file_pin(files, 'tools-bootstrap/' + rel) != expected):
+            raise ValueError('chain_module')
+
+
 def _pin_selected_resolver_code(bundle_root, expected_manifest_sha256):
     root, files = _selected_manifest(bundle_root, expected_manifest_sha256)
     _selected_pin_module(root, files, 'tools.wd_mind_retained_query',
                          'tools-bootstrap/tools/wd_mind_retained_query.py')
+    if _check_selected_chain_pair(root, files):
+        reader = sys.modules.get('tools.wd_mind_content_query_readonly')
+        if reader is None:
+            raise ValueError('reader_missing')
+        _check_selected_chain_pins_against_reader(files, reader)
+        seg_mod = sys.modules.get('tools.bridge_segment_chain')
+        src_mod = sys.modules.get('tools.bridge_chain_source')
+        if src_mod is not None and getattr(src_mod, 'chain', None) is not seg_mod:
+            raise ValueError('module_binding')
 
 
 def _preflight_selected_resolver_code(bundle_root, expected_manifest_sha256):
@@ -729,11 +780,13 @@ def _preflight_selected_resolver_code(bundle_root, expected_manifest_sha256):
             if (len(paths) != 1 or os.path.normcase(os.path.abspath(paths[0])) !=
                     os.path.normcase(os.path.abspath(expected_dir))):
                 raise ValueError('package_path')
-    # A legacy single-file bundle may predate the optional history reader.
-    # If listed, verify it in both phases, even before a query selects a split.
+    # A legacy single-file bundle may predate the optional history or chain readers.
+    # If listed, verify them in both phases, even before a query selects a split;
+    # paired chain modules must appear together in both manifest and bundle tree.
     history = 'wd_mind_history_prefix_readonly'
     history_path = f'tools-bootstrap/tools/{history}.py'
     optional = (history,) if history_path in files else ()
+    chain_optional = _check_selected_chain_pair(root, files)
     for name in (*optional, 'wd_mind_content_query_readonly', 'wd_mind_content_snapshot_package',
                  'wd_mind_full_runtime', 'wd_mind_retained_query', 'wd_mind_runtime_process',
                  'wd_mind_absent_generation_prefix_readonly', 'wd_mind_startup_content',
@@ -747,7 +800,8 @@ def _preflight_selected_resolver_code(bundle_root, expected_manifest_sha256):
     parent = sys.modules.get('tools')
     if parent is None:
         raise ValueError('package_missing')
-    for name in ('wd_mind_absent_generation_prefix_readonly', 'wd_mind_content_query_readonly', *optional,
+    for name in ('wd_mind_absent_generation_prefix_readonly', 'wd_mind_content_query_readonly',
+                 *optional, *chain_optional,
                  'wd_mind_startup_content', 'wd_mind_content_snapshot_package',
                  'wd_mind_full_runtime', 'wd_mind_retained_query', 'wd_mind_runtime_process'):
         qualified = 'tools.' + name
@@ -755,6 +809,9 @@ def _preflight_selected_resolver_code(bundle_root, expected_manifest_sha256):
             reader = sys.modules['tools.wd_mind_content_query_readonly']
             if _selected_manifest_file_pin(files, history_path) != reader._HISTORY_SHA256:
                 raise ValueError('history_module')
+        elif chain_optional and name == chain_optional[0]:
+            _check_selected_chain_pins_against_reader(
+                files, sys.modules['tools.wd_mind_content_query_readonly'])
         if qualified in sys.modules:
             if getattr(parent, name, None) is not sys.modules[qualified]:
                 raise ValueError('module_binding')
@@ -773,6 +830,9 @@ def _preflight_selected_resolver_code(bundle_root, expected_manifest_sha256):
         except BaseException:
             sys.modules.pop(qualified, None)
             raise
+    if chain_optional and (getattr(sys.modules['tools.bridge_chain_source'], 'chain', None)
+                           is not sys.modules['tools.bridge_segment_chain']):
+        raise ValueError('module_binding')
     return _selected_history_prefix(root, files)
 
 
@@ -781,6 +841,33 @@ def _selected_history_prefix(root, files):
     name = 'wd-mind-history-prefix.json'
     if name not in files:
         return None
+    boot_paths = tuple('tools-bootstrap/' + rel for _, rel in _CHAIN_MODULE_PAIR)
+    in_manifest = tuple(path in files for path in boot_paths)
+    if any(in_manifest) != all(in_manifest):
+        raise ValueError('chain_modules_partial')
+    pin = files[name]
+    if type(pin) is not str or re.fullmatch(r'[0-9A-Fa-f]{64}', pin) is None:
+        raise ValueError('history_pin')
+    from tools import wd_mind_content_query_readonly as reader
+    raw = _selected_pin_read(root / name, pin.lower(), 4096)
+    doc = json.loads(raw.decode('utf-8'), object_pairs_hook=_selected_unique_pairs,
+                     parse_constant=reader._bad_constant)
+    if (type(doc) is not dict or set(doc) != {'schema', 'offset', 'generation', 'file_identity', 'prefix_sha256'}
+            or doc['schema'] != 'wd.mind-history-prefix.v1' or type(doc['offset']) is not int
+            or type(doc['file_identity']) is not str or type(doc['generation']) is not str
+            or not reader._hex(doc['prefix_sha256'])):
+        raise ValueError('history_descriptor')
+    bridge, _ = reader._narrow_dependencies()
+    cursor = bridge.BridgeCursor(doc['offset'], doc['file_identity'], doc['generation'])
+    if bridge._validate_cursor(cursor) or not reader._is_history(cursor):
+        raise ValueError('history_cursor')
+    if reader._is_chain_history(cursor):
+        if not all(in_manifest) or _CHAIN_HISTORY_GENERATION.fullmatch(cursor.generation) is None:
+            raise ValueError('chain_history_descriptor')
+        _check_selected_chain_pins_against_reader(files, reader)
+        return cursor, doc['prefix_sha256']
+    if all(in_manifest):
+        _check_selected_chain_pins_against_reader(files, reader)
     from tools import wd_mind_full_runtime as runtime
     return runtime._manifest_history_prefix(root, files, read_pin=_selected_pin_read)
 
@@ -798,10 +885,16 @@ def _history_read_budget(reader, cursor, digest, limit):
             or len(cursor.generation) > 128 or type(digest) is not str or not _SHA256.fullmatch(digest)
             or type(limit) is not int or not 0 < limit <= _STARTUP_SOURCE_READ_LIMIT):
         raise ValueError('history_binding')
-    match = re.fullmatch(r'wd-history-v1-([1-9][0-9]*)-([1-9][0-9]*)-[0-9a-f]{64}', cursor.generation)
-    if not match or int(match[1]) >= int(match[2]):
-        raise ValueError('history_generation')
-    extent = max(cursor.offset, int(match[2]))
+    if reader._is_chain_history(cursor):
+        chain_match = _CHAIN_HISTORY_GENERATION.fullmatch(cursor.generation)
+        if chain_match is None:
+            raise ValueError('history_generation')
+        extent = max(cursor.offset, int(chain_match[1]))
+    else:
+        match = re.fullmatch(r'wd-history-v1-([1-9][0-9]*)-([1-9][0-9]*)-[0-9a-f]{64}', cursor.generation)
+        if not match or int(match[1]) >= int(match[2]):
+            raise ValueError('history_generation')
+        extent = max(cursor.offset, int(match[2]))
     if extent > _MAX_STARTUP_PREFIX_BYTES or 10 * extent > limit:
         raise _SelectedSourcePrefixBudgetRefused('source_prefix_budget')
     if cursor.offset > reader._max_eager_source_bytes():
@@ -842,7 +935,9 @@ class _SelectedRowResolver:
         _pin_flat_session(self._root, self._pin)
         _pin_selected_resolver_code(self._root, self._pin)
         from tools import wd_mind_content_query_readonly as reader
-        kwargs = {'history': True} if reader._is_history(self._cursor) else {}
+        kwargs = ({'history': True}
+                  if (reader._is_history(self._cursor) and not reader._is_chain_history(self._cursor))
+                  else {})
         if (package._consumer_bundle_controls(self._root, self._pin, **kwargs) != self._controls
                 or runtime._bundle_inputs(Path(self._root), self._pin) != self._runtime_controls):
             raise ValueError('controls_changed')
@@ -1065,7 +1160,10 @@ def create_selected_row_resolver(*, enabled=False, bundle_root=None, expected_ma
                                                  source_read_limit)
             if approved is not None and (history_cursor, expected_history_prefix_sha256) != approved:
                 raise ValueError('history_conflict')
-            controls = package._consumer_bundle_controls(bundle_root, expected_manifest_sha256, history=True)
+            if reader._is_chain_history(history_cursor):
+                controls = package._consumer_bundle_controls(bundle_root, expected_manifest_sha256)
+            else:
+                controls = package._consumer_bundle_controls(bundle_root, expected_manifest_sha256, history=True)
         else:
             source_budget = None if source_read_limit is None else _SourceReadBudget(source_read_limit)
             controls = package._consumer_bundle_controls(bundle_root, expected_manifest_sha256)
@@ -1090,6 +1188,8 @@ def create_selected_row_resolver(*, enabled=False, bundle_root=None, expected_ma
             return result
         source, sidecar = Path(controls[0]), Path(controls[1])
         bridge, absent = reader._narrow_dependencies()
+        absent._sidecar_absent(source.with_name('events.chain.json'))
+        absent._sidecar_absent(source.with_name('events.seal-intent.json'))
         # The tail reader may read one extra byte to check the leading boundary.
         if source_budget is not None:
             source_budget.reserve(bridge.MAX_MAX_BYTES + 1)

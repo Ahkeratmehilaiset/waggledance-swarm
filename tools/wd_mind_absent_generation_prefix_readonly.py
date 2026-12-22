@@ -193,7 +193,7 @@ def _plain(path: Path, *, directory: bool) -> None:
         current = current.parent
 
 
-def _sidecar_absent(path: Path) -> None:
+def _require_missing_sidecar(path: Path) -> None:
     # Only positive ENOENT under an existing plain directory establishes the
     # observed state. A permission error, inaccessible parent or any entry
     # including a symlink/reparse point is a refusal.
@@ -201,8 +201,26 @@ def _sidecar_absent(path: Path) -> None:
     try:
         os.lstat(path)
     except FileNotFoundError:
+        pass
+    else:
+        raise ValueError("generation_present")
+
+
+def _sidecar_absent(path: Path) -> None:
+    _require_missing_sidecar(path)
+    if path != path.with_name("events.generation.json"):
         return
-    raise ValueError("generation_present")
+    # A missing marker can leave the post-split tail looking like a plain log.
+    # Match the gate reader at each existing sidecar check, including the final fence.
+    archive = path.parent / "archive"
+    try:
+        os.lstat(archive)
+    except FileNotFoundError:
+        return
+    _plain(archive, directory=True)
+    with os.scandir(archive) as entries:
+        if any(re.fullmatch(r"[0-9a-f]{64}\.jsonl", entry.name.lower()) for entry in entries):
+            raise ValueError("unbound_bridge_history_archive")
 
 
 def _unique_object(pairs):
@@ -287,7 +305,46 @@ def _hash_prefix(stream, end: int, *, source_budget=None) -> str:
     return digest.hexdigest()
 
 
-def _scan(stream, end: int, tasks: frozenset[str] | None, *, source_budget=None):
+# Same historical vector as bridge_next_action. Bind the entire physical
+# line, including its CRLF, before interpreting the one interior CR.
+_LEGACY_LINE_SHA256 = "207a8e5cba836e2e3e63b777b537b18d397bc58f01613d2034fa7b899395c0bd"
+_LEGACY_BARE_CR_EVENT_FINGERPRINTS = (
+    (
+        "codex-lead-1",
+        "production-liveness-reactivation-scout-2026-07-01-"
+        "codex-tools-1-since-20260701t161039z",
+        "2026-07-01T16:45:30.4576368Z",
+        "test",
+        "attention",
+    ),
+    (
+        "codex-lead-1",
+        "production-liveness-reactivation-scout-2026-07-01-"
+        "codex-tools-1-since-20260701t161039z",
+        "2026-07-01T16:46:54.4324612Z",
+        "message",
+        "bridge_log_repair_note",
+    ),
+)
+
+
+def _history_line_events(line, *, starts_at_zero):
+    if (line.endswith(b"\r\n") and line.count(b"\r") == 2
+            and hashlib.sha256(line).hexdigest() == _LEGACY_LINE_SHA256):
+        pair = tuple(bridge._parse_rows(part + b"\n", starts_at_zero=False)[0]
+                     for part in line[:-2].split(b"\r"))
+        keys = ("agent", "task_id", "ts_utc", "type", "status")
+        if tuple(tuple(event.get(k) for k in keys) for event in pair) != _LEGACY_BARE_CR_EVENT_FINGERPRINTS:
+            raise ValueError("history_pair_identity")
+        return pair
+    parsed = bridge._parse_rows(line, starts_at_zero=starts_at_zero)
+    if len(parsed) != 1:
+        raise ValueError("row_count")
+    return parsed
+
+
+def _scan(stream, end: int, tasks: frozenset[str] | None, *, source_budget=None, history=False):
+    seen_pair = False
     stream.seek(0)
     digest, pending, rows = hashlib.sha256(), bytearray(), {}
     remaining, scanned, first = end, 0, True
@@ -306,19 +363,26 @@ def _scan(stream, end: int, tasks: frozenset[str] | None, *, source_budget=None)
             if newline + 1 - start > MAX_ROW_BYTES:
                 raise ValueError("row_over_budget")
             line = bytes(pending[start:newline + 1])
-            parsed = bridge._parse_rows(line, starts_at_zero=first)
+            parsed = (_history_line_events(line, starts_at_zero=first) if history else
+                      bridge._parse_rows(line, starts_at_zero=first))
             first = False
             scanned += 1
-            if len(parsed) != 1 or (tasks is not None and scanned > MAX_ROWS):
+            if len(parsed) == 2 and history:
+                if seen_pair:
+                    raise ValueError("duplicate_history_pair")
+                seen_pair = True
+            elif len(parsed) != 1:
                 raise ValueError("row_count")
-            row = parsed[0]
-            if tasks is None or (type(row.get("task_id")) is str and row["task_id"] in tasks):
-                if tasks is not None:
-                    raw = json.dumps(row, sort_keys=True, ensure_ascii=False,
-                                     separators=(",", ":"), allow_nan=False).encode("utf-8")
-                    if len(raw) > MAX_SELECTED_ROW_BYTES or len(rows) >= MAX_SELECTED_ROWS:
-                        raise ValueError("selected_row_over_budget")
-                rows[event_id(row)] = row
+            if tasks is not None and scanned > MAX_ROWS:
+                raise ValueError("row_count")
+            for row in parsed:
+                if tasks is None or (type(row.get("task_id")) is str and row["task_id"] in tasks):
+                    if tasks is not None:
+                        raw = json.dumps(row, sort_keys=True, ensure_ascii=False,
+                                         separators=(",", ":"), allow_nan=False).encode("utf-8")
+                        if len(raw) > MAX_SELECTED_ROW_BYTES or len(rows) >= MAX_SELECTED_ROWS:
+                            raise ValueError("selected_row_over_budget")
+                    rows[event_id(row)] = row
             start = newline + 1
         if start:
             del pending[:start]

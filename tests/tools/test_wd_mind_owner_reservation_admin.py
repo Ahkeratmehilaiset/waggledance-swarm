@@ -117,21 +117,23 @@ def test_synthetic_root_refuses_missing_worktree_metadata_before_filesystem_open
 def test_production_repair_wrapper_is_disabled_before_guard_or_path_access(monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail('disabled production repair must not inspect a path or handle')
-    monkeypatch.setattr(admin.os, 'fstat', unexpected)
-    monkeypatch.setattr(admin.os, 'lstat', unexpected)
-    monkeypatch.setattr(admin, '_current_binding', unexpected)
-    monkeypatch.setattr(admin, '_observe_windows', unexpected)
-    with pytest.raises(admin.ReservationAdminRefused, match='^PRODUCTION_ROUTE_UNAVAILABLE$'):
-        admin._repair_production_marker(None, None, bundle_root='untrusted', manifest_sha256='a'*64)
+    with monkeypatch.context() as patch:
+        patch.setattr(admin.os, 'fstat', unexpected)
+        patch.setattr(admin.os, 'lstat', unexpected)
+        patch.setattr(admin, '_current_binding', unexpected)
+        patch.setattr(admin, '_observe_windows', unexpected)
+        with pytest.raises(admin.ReservationAdminRefused, match='^PRODUCTION_ROUTE_UNAVAILABLE$'):
+            admin._repair_production_marker(None, None, bundle_root='untrusted', manifest_sha256='a'*64)
 
 
 @pytest.mark.parametrize('scope', ['production', 'invalid'])
 def test_common_repair_rejects_unavailable_scope_before_guard_access(scope, monkeypatch):
     def unexpected(*args, **kwargs): pytest.fail('must refuse before guard or path access')
-    monkeypatch.setattr(admin.os, 'fstat', unexpected)
-    value = admin._PRODUCTION_SCOPE if scope == 'production' else object()
-    with pytest.raises(admin.ReservationAdminRefused, match='^PRODUCTION_ROUTE_UNAVAILABLE$'):
-        admin._repair_marker_locked(None, None, None, None, None, None, scope=value)
+    with monkeypatch.context() as patch:
+        patch.setattr(admin.os, 'fstat', unexpected)
+        value = admin._PRODUCTION_SCOPE if scope == 'production' else object()
+        with pytest.raises(admin.ReservationAdminRefused, match='^PRODUCTION_ROUTE_UNAVAILABLE$'):
+            admin._repair_marker_locked(None, None, None, None, None, None, scope=value)
 
 
 def test_common_repair_refuses_synthetic_guard_for_a_foreign_leaf(tmp_path):
@@ -623,7 +625,9 @@ def test_directory_junction_is_rejected(tmp_path):
     marker = target / child._OWNER_RESERVATION_NAME
     root = tmp_path / 'junction'
     _make_junction(root, target)
-    with pytest.raises(Exception):
+    if not root.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        pytest.fail('fixture did not install a reparse point')
+    with pytest.raises(cache.CacheRefused, match='^reparse_or_type$'):
         with admin._pin_directory_chain(root):
             pass
     assert not marker.exists()
@@ -645,7 +649,6 @@ def test_reparse_inserted_before_each_synthetic_component_is_refused(tmp_path, m
     def open_after_swap(self, path, *args, **kwargs):
         nonlocal did_swap
         if Path(path) == attack and not did_swap:
-            did_swap = True
             os.rename(attack, attack.with_name(attack.name + '-old'))
             if kind == 'junction':
                 _make_junction(attack, target)
@@ -654,9 +657,12 @@ def test_reparse_inserted_before_each_synthetic_component_is_refused(tmp_path, m
                     attack.symlink_to(target, target_is_directory=True)
                 except OSError as exc:
                     pytest.skip(f'symlink setup unavailable: {exc.winerror}')
+            if not attack.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                pytest.fail('fixture did not install a reparse point')
+            did_swap = True
         return original_open(self, path, *args, **kwargs)
     monkeypatch.setattr(cache._Native, 'open', open_after_swap)
-    with pytest.raises(Exception):
+    with pytest.raises(cache.CacheRefused, match='^reparse_or_type$'):
         with admin._pin_directory_chain(root):
             pass
     assert did_swap and sentinel.read_bytes() == b'untouched'

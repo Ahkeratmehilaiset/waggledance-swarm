@@ -2950,6 +2950,10 @@ def synthetic_bundle(tmp_path):
 
 
 @pytest.mark.parametrize("fault", [
+    "manifest_owner", "manifest_owner_descriptor", "manifest_owner_archive",
+    "manifest_owner_cursor",
+    "manifest_owner_active", "manifest_owner_intent", "manifest_owner_chain",
+    "manifest_owner_generation", "manifest_owner_unapproved", "manifest_owner_policy",
     "manifest_shorter", "changed_removed", "changed_during_query",
     "manifest_only", "manifest_match", "manifest_incomplete", "manifest_conflict",
     "manifest_duplicate", "manifest_bad_pin", "manifest_extra", "manifest_missing",
@@ -3046,6 +3050,71 @@ if fault == 'absent_cursor': del args['history_cursor']
 if fault == 'default': args.clear()
 if fault == 'wrong_digest': args['expected_history_prefix_sha256'] = '0'*64
 if fault == 'memory': runtime._owner_source_capacity = lambda **kw: end - 1
+if fault.startswith('manifest_owner'):
+    # Even an approved query descriptor cannot confer owner privileges by itself.
+    query = assemble()
+    assert not isinstance(query, runtime._PrivateBinding)
+    if fault != 'manifest_owner_unapproved':
+        owner_pin = pathlib.Path(root) / 'wd-mind-owner-history.json'
+        owner_pin.write_text(json.dumps({
+            'schema': 'wd.mind-owner-history.v1',
+            'refresh': 'same_generation_append_only',
+            'descriptor_sha256': hashlib.sha256(data).hexdigest(),
+            'identifier_policy_sha256': '0'*64 if fault == 'manifest_owner_policy' else hashlib.sha256(policy).hexdigest(),
+        }), encoding='utf8')
+        doc['files'][owner_pin.name] = hashlib.sha256(owner_pin.read_bytes()).hexdigest()
+        path.write_bytes(json.dumps(doc).encode())
+        manifest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if fault in ('manifest_owner_unapproved', 'manifest_owner_policy'):
+        try:
+            runtime._assemble_history_owner(root, manifest, policy, hashlib.sha256(policy).hexdigest())
+        except runtime.FullRuntimeRefused:
+            print('FullRuntimeRefused')
+            sys.exit(0)
+        raise AssertionError('missing authority')
+    assert not isinstance(assemble(), runtime._PrivateBinding)
+    if fault == 'manifest_owner_cursor':
+        # Even a correct caller-supplied digest is not a request to advance
+        # the writing owner. Only its append verifier may select a new cut.
+        with source.open('ab') as stream:
+            stream.write(rows[0])
+        try:
+            runtime._assemble_runtime(enabled=True, bundle_root=root, expected_manifest_sha256=manifest,
+                identifier_policy_bytes=policy, expected_identifier_policy_sha256=hashlib.sha256(policy).hexdigest(),
+                history_cursor=bridge.BridgeCursor(end + len(rows[0]), identity, generation),
+                expected_history_prefix_sha256=hashlib.sha256(raw + rows[0]).hexdigest(), owner_anchor=(cursor, pin))
+        except runtime.FullRuntimeRefused:
+            print('FullRuntimeRefused')
+            sys.exit(0)
+        raise AssertionError('external owner cursor accepted')
+    binding = runtime._assemble_history_owner(root, manifest, policy, hashlib.sha256(policy).hexdigest())
+    snapshot = binding.snapshot_for_query()
+    assert type(binding) is runtime._PrivateBinding
+    assert snapshot['messages']['end_cursor'] == cursor
+    assert runtime._flat_snapshot(binding, snapshot)['messages']['records']
+    binding._immutable_checkpoint(snapshot)
+    if fault == 'manifest_owner':
+        from types import SimpleNamespace
+        handler = SimpleNamespace(_binding=binding, _snapshot=snapshot, _rotator=SimpleNamespace())
+        projection = runtime._flat_snapshot(binding, snapshot)
+        fence = runtime._FastBuildFence(handler, snapshot, projection['messages']['records'])
+        handler._rotator._build_rows = fence.rows
+        fence.set_batch(tuple(text for _, text in fence.rows))
+        assert fence.check() == snapshot['projection_sha256']
+        print('MATCH')
+        sys.exit(0)
+    if fault == 'manifest_owner_intent': source.with_name('events.seal-intent.json').write_bytes(b'{}')
+    if fault == 'manifest_owner_chain': source.with_name('events.chain.json').write_bytes(b'{}')
+    if fault == 'manifest_owner_descriptor': descriptor.write_bytes(data + b' ')
+    if fault == 'manifest_owner_generation': marker.unlink()
+    if fault == 'manifest_owner_archive': archive.write_bytes(b' ' + archive.read_bytes()[1:])
+    if fault == 'manifest_owner_active': source.write_bytes(b' ' + source.read_bytes()[1:])
+    try:
+        binding.snapshot_for_query()
+    except runtime.FullRuntimeRefused:
+        print('FullRuntimeRefused')
+        sys.exit(0)
+    raise AssertionError('owner accepted stale history')
 if fault == 'ok':
     try:
         intact.snapshot_for_query()
@@ -3113,7 +3182,7 @@ print(report['status'])
     proc = run_owned([sys.executable, "-I", "-B", "-", str(bundle), case["digest"], str(case["source"]), fault],
                      cwd=bundle, input=code, capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
-    expected = ("MATCH" if fault in ("ok", "before_cut", "manifest_only", "manifest_match") else
+    expected = ("MATCH" if fault in ("ok", "before_cut", "manifest_only", "manifest_match", "manifest_owner") else
                 "recheck_refused" if fault.startswith("changed_") else
                 "_OwnerMemoryBudgetRefused" if fault in ("memory", "manifest_memory") else "FullRuntimeRefused")
     assert proc.stdout.strip() == expected
@@ -3132,6 +3201,46 @@ def invoke(case, scenario='normal'):
         manifest_path = bundle / 'deployment-manifest.json'
         manifest = json.loads(manifest_path.read_bytes())
         manifest['files']['wd-mind-identifier-policy-approval.json'] = hashlib.sha256(descriptor).hexdigest()
+        if scenario.startswith('refresh_real_split_'):
+            from waggledance.core import bridge_log_reader as bridge
+            source = case['source']
+            original = source.read_bytes()
+            cut = len(original.splitlines(keepends=True)[0])
+            digest = hashlib.sha256(original).hexdigest()
+            generation = f'wd-history-v1-{cut}-{len(original)}-{digest}'
+            archive = source.parent / 'archive' / (digest + '.jsonl')
+            archive.parent.mkdir()
+            if scenario.startswith('refresh_real_split_rolling_'):
+                from tools import bridge_segment_chain as chain
+                segments = original.splitlines(keepends=True)[:2]
+                chain_doc = chain.build_manifest(segments)
+                cut = chain_doc['total_bytes']
+                generation = f"wd-history-chain-v1-{cut}-{chain_doc['head']}"
+                for part in segments:
+                    (archive.parent / (hashlib.sha256(part).hexdigest() + '.jsonl')).write_bytes(part)
+                source.with_name('events.chain.json').write_bytes(chain.dump_manifest(chain_doc))
+                for rel in reader._CHAIN_PINS:
+                    body = (ROOT / rel).read_bytes().replace(b'\r\n', b'\n')
+                    target = 'tools-bootstrap/' + rel
+                    (bundle / target).write_bytes(body)
+                    manifest['files'][target] = hashlib.sha256(body).hexdigest()
+            else:
+                archive.write_bytes(original[:cut])
+                source.with_name('events.generation.json').write_bytes(canonical({'generation': generation}))
+            source.write_bytes(original[cut:])
+            with bridge._open_log(source) as stream:
+                identity = bridge._file_identity(stream)
+            history = canonical(dict(schema='wd.mind-history-prefix.v1', offset=len(original),
+                file_identity=identity, generation=generation, prefix_sha256=digest))
+            grant = canonical(dict(schema='wd.mind-owner-history.v1',
+                refresh='same_generation_append_only',
+                identifier_policy_sha256=hashlib.sha256(policy).hexdigest(),
+                descriptor_sha256=hashlib.sha256(history).hexdigest()))
+            for name, body in [('wd-mind-history-prefix.json', history), ('wd-mind-owner-history.json', grant),
+                    ('tools-bootstrap/' + reader._HISTORY_CODE,
+                     (ROOT / reader._HISTORY_CODE).read_bytes().replace(b'\r\n', b'\n'))]:
+                (bundle / name).write_bytes(body)
+                manifest['files'][name] = hashlib.sha256(body).hexdigest()
         raw = canonical(manifest)
         manifest_path.write_bytes(raw)
         case = dict(case, digest=hashlib.sha256(raw).hexdigest())
@@ -3142,6 +3251,7 @@ from tools import wd_mind_full_runtime as runtime
 from tools import wd_mind_content_query_readonly as reader
 from tools import wd_mind_absent_generation_prefix_readonly as prefix
 mode = sys.argv[4]
+mode = mode.replace('refresh_real_split_rolling_', 'refresh_real_split_')
 
 def _prepare_direct_owner_for_test(owner):
     """Use real prewarm once, or retain an already prewarmed synthetic owner."""
@@ -3275,8 +3385,64 @@ try:
                           'verified':resolved['runtime_status'] == resolved['interpreter_status'] == 'VERIFIED'}))
         sys.exit(0)
     policy = b'{"identifiers":[],"schema":"wd.mind-identifier-policy.v2"}'
-    binding = runtime.assemble_full_runtime(enabled=(mode != 'disabled'), bundle_root=sys.argv[1], expected_manifest_sha256=sys.argv[2],
-        identifier_policy_bytes=policy, expected_identifier_policy_sha256=hashlib.sha256(policy).hexdigest())
+    if mode.startswith('refresh_real_split_'):
+        if mode.startswith('refresh_real_split_budget_'):
+            which, phase = mode.removeprefix('refresh_real_split_budget_').split('_')
+            failure = {'memory':runtime._OwnerMemoryBudgetRefused, 'source':runtime._EagerSourceBudgetRefused,
+                       'meter':runtime._OwnerMeterUnavailable}[which]
+            def refuse(root, manifest, approved, previous):
+                assert (previous is None) == (phase == 'start')
+                raise failure('private detail')
+            runtime._owner_prefix = refuse
+            pin = hashlib.sha256(policy).hexdigest()
+            if phase == 'start':
+                try:
+                    runtime._assemble_history_owner(sys.argv[1], sys.argv[2], policy, pin)
+                except failure as exc:
+                    assert 'private detail' not in str(exc)
+                else:
+                    raise AssertionError('limit ignored')
+            else:
+                from types import SimpleNamespace
+                runtime._verify_refresh_basis = lambda owner: (sys.argv[1], sys.argv[2], policy, pin)
+                approved = runtime._assembly_inputs(pathlib.Path(sys.argv[1]), sys.argv[2])[1]
+                args = dict(cursor=approved[0], expected_prefix_sha256=approved[1])
+                prior = runtime._PrivateBinding({}, None, None, None, args)
+                result = runtime._stage_refresh_generation(SimpleNamespace(_binding=prior))
+                assert result is (runtime._REFRESH_SOURCE_BUDGET if which == 'source'
+                                  else runtime._REFRESH_MEMORY_BUDGET)
+            print(json.dumps({'result':'classified'})); sys.exit(0)
+        binding = runtime._assemble_history_owner(sys.argv[1], sys.argv[2], policy, hashlib.sha256(policy).hexdigest())
+        if mode == 'refresh_real_split_proof':
+            def no_rebuild(*args, **kwargs):
+                raise AssertionError('duplicate projection rebuild')
+            runtime.reader._verified_complete = no_rebuild
+            frozen = binding.snapshot_for_query()
+            assert runtime._flat_snapshot(binding, frozen)['messages']['records']
+            private = binding._PrivateBinding__snapshot
+            original = private['projection_bytes']
+            private['projection_bytes'] = b'{}'
+            private['projection_sha256'] = hashlib.sha256(b'{}').hexdigest()
+            try:
+                binding.snapshot_for_query()
+            except runtime.FullRuntimeRefused:
+                pass
+            else:
+                raise AssertionError('replaced projection accepted')
+            private['projection_bytes'] = original
+            private['projection_sha256'] = hashlib.sha256(original).hexdigest()
+            assert binding.snapshot_for_query() == frozen
+            source = pathlib.Path(sys.argv[3])
+            raw = source.read_bytes()
+            source.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+            try:
+                binding.snapshot_for_query()
+            except runtime.FullRuntimeRefused:
+                print(json.dumps({'result':'pinned'})); sys.exit(0)
+            raise AssertionError('edited source accepted')
+    else:
+        binding = runtime.assemble_full_runtime(enabled=(mode != 'disabled'), bundle_root=sys.argv[1], expected_manifest_sha256=sys.argv[2],
+            identifier_policy_bytes=policy, expected_identifier_policy_sha256=hashlib.sha256(policy).hexdigest())
     if mode.startswith('refresh_real_'):
         # Synthetic bundle and worker; the source, policy and manifest checks
         # use their real implementations and real temporary fixture bytes.
@@ -3317,6 +3483,107 @@ try:
                                                      worker_factory=factory, shutdown_timeout=0, policy_anchor=anchor)
         if owner.start()['state'] != 'READY': raise ValueError('synthetic owner not ready')
         old = (owner._binding, owner._snapshot, owner._handler._memory)
+        if mode.startswith('refresh_real_split_stop_'):
+            fault = mode.removeprefix('refresh_real_split_stop_')
+            if fault == 'budget':
+                old_handler, retained = owner._handler, owner._retained
+                owner_type = type(owner)
+                warm = owner_type._ensure_retained_locked
+                capacity = runtime._owner_source_capacity
+                warmed = []
+                def exhausted(self, **kw):
+                    result = warm(self, **kw)
+                    assert self._handler is not old_handler
+                    assert self._handler._retained is result and result is not retained
+                    warmed.append(True)
+                    runtime._owner_source_capacity = lambda: 0
+                    return result
+                owner_type._ensure_retained_locked = exhausted
+                with pathlib.Path(sys.argv[3]).open('ab') as stream:
+                    stream.write(b'{"type":"liveness"}\n')
+                try:
+                    owner._refresh_history_if_idle(cancelled=lambda: False)
+                except runtime._OwnerMemoryBudgetRefused:
+                    assert warmed
+                else:
+                    raise AssertionError('missing memory refusal')
+                finally:
+                    runtime._owner_source_capacity = capacity
+                    owner_type._ensure_retained_locked = warm
+                assert owner._handler is old_handler and owner._retained is retained
+                assert owner._handler._retained is retained and owner._snapshot is old[1]
+                request = {'schema':'wd.mind-pipe-request.v2','query_id':'startup_work_overview',
+                           'nonce':'d'*64,'lane':'codex-lead-1','scope':'own'}
+                assert owner.located_candidates(request)['candidates']
+            elif fault == 'sharing':
+                original_open = runtime._open_idle_probe
+                def busy(path):
+                    assert pathlib.Path(path) == pathlib.Path(sys.argv[3])
+                    err = OSError('sharing')
+                    err.winerror = 32
+                    raise err
+                runtime._open_idle_probe = busy
+                assert owner._refresh_history_if_idle(cancelled=lambda: False) == 'DEFERRED'
+                runtime._open_idle_probe = original_open
+            elif fault == 'identity':
+                runtime.bridge._file_identity = lambda active: 'changed'
+                try:
+                    owner._refresh_history_if_idle(cancelled=lambda: False)
+                except runtime.FullRuntimeRefused as exc:
+                    assert str(exc) == 'OWNER_REBIND_REQUIRED' and owner._state == 'HOLD'
+                else:
+                    raise AssertionError('replacement accepted')
+                print(json.dumps({'result':'identity'})); sys.exit(0)
+            else:
+                stopping = []
+                signalled = []
+                original = runtime._stage_refresh_generation
+                def interrupted(current):
+                    if fault == 'during':
+                        stopping.append(True)
+                        try:
+                            runtime.reader._check_idle_cancelled()
+                        except ValueError as exc:
+                            signalled.append(str(exc))
+                            raise
+                        raise AssertionError('missing cancellation')
+                    if fault == 'before':
+                        stopping.append(True)
+                        raise ValueError('owner_stopping')
+                    result = original(current)
+                    stopping.append(True)
+                    return result
+                old_retained = owner._retained
+                if fault in ('prewarm', 'warmed'):
+                    owner_type = type(owner)
+                    warm = owner_type._ensure_retained_locked
+                    def delayed(self, **kw):
+                        if fault == 'warmed':
+                            result = warm(self, **kw)
+                        stopping.append(True)
+                        if fault == 'prewarm':
+                            try:
+                                runtime.reader._check_idle_cancelled()
+                            except ValueError as exc:
+                                signalled.append(str(exc))
+                                raise
+                            raise AssertionError('missing prewarm cancellation')
+                        return result
+                    owner_type._ensure_retained_locked = delayed
+                else:
+                    runtime._stage_refresh_generation = interrupted
+                with pathlib.Path(sys.argv[3]).open('ab') as stream:
+                    stream.write(b'{"type":"liveness"}\n')
+                assert owner._refresh_history_if_idle(cancelled=lambda: bool(stopping)) == 'SKIPPED'
+                assert stopping
+                assert owner._retained is old_retained and owner._snapshot is old[1]
+                assert owner._handler._retained is old_retained
+                if fault in ('during', 'prewarm'):
+                    assert signalled == ['owner_stopping']
+                    runtime.reader._check_idle_cancelled()  # No listener leaked into other calls.
+            assert owner._state == 'READY' and owner._binding is old[0]
+            assert owner._handler._memory is old[2] and not owner._handler._closed
+            print(json.dumps({'result':fault})); sys.exit(0)
         if mode.startswith('refresh_real_delivery_error_'):
             import traceback
             fault = mode.removeprefix('refresh_real_delivery_error_')
@@ -3424,14 +3691,233 @@ try:
             except runtime.FullRuntimeRefused: stale_refused = True
             print(json.dumps({'result':'ok','same':same,'refs':refs,'cap_refused':cap_refused,
                               'stale_refused':stale_refused,'ready':owner._state == 'READY'})); sys.exit(0)
-        if mode == 'refresh_real_appended':
-            path = pathlib.Path(sys.argv[3]); event = json.loads(path.read_bytes().splitlines()[0])
+        if mode == 'refresh_real_split_start':
+            print(json.dumps({'result':owner._state, 'records':len(old[2].ids)})); sys.exit(0)
+        if mode.startswith('refresh_real_split_fault_'):
+            path = pathlib.Path(sys.argv[3])
+            fault = mode.removeprefix('refresh_real_split_fault_')
+            if fault == 'archive':
+                archive = next((path.parent / 'archive').glob('*.jsonl'))
+                archive.write_bytes(b'!' + archive.read_bytes()[1:])
+            elif fault == 'intent':
+                path.with_name('events.seal-intent.json').write_bytes(b'{}')
+            elif fault == 'chain':
+                path.with_name('events.chain.json').write_bytes(b'{}')
+            elif fault == 'grant':
+                (root / 'wd-mind-owner-history.json').write_bytes(b'{}')
+            elif fault == 'marker':
+                path.with_name('events.generation.json').write_bytes(b'{}')
+            elif fault == 'replaced':
+                other = path.with_suffix('.other')
+                other.write_bytes(path.read_bytes())
+                os.replace(other, path)
+            elif fault in ('rewritten_idle', 'unsealed_equal_idle', 'unsealed_longer_idle'):
+                # Controls WITHOUT a seal, same process and same idle entry as the seal cases below.
+                # rewritten: the active file is written again in place with the same bytes, so only
+                # the write happened and the head is still the newest. unsealed_*: the row shapes the
+                # seal cases append, on an owner whose head is still the newest.
+                before = owner._refresh_history_if_idle(cancelled=lambda: False)
+                rows = path.read_bytes().splitlines(keepends=True)
+                assert len(rows) >= 2
+                if fault == 'rewritten_idle':
+                    path.write_bytes(b''.join(rows))
+                else:
+                    import re
+                    update = re.sub(rb'("message"\s*:\s*")[^"]', rb'\g<1>Z', rows[0], count=1)
+                    if update == rows[0]:
+                        update = re.sub(rb'("message"\s*:\s*")[^"]', rb'\g<1>Q', rows[0], count=1)
+                    assert update != rows[0] and len(update) == len(rows[0])
+                    if fault == 'unsealed_longer_idle':
+                        update = update.rstrip(b'\n') + b' \n'
+                    with path.open('ab') as out:
+                        out.write(update)
+                try:
+                    actual = owner._refresh_history_if_idle(cancelled=lambda: False)
+                except runtime.FullRuntimeRefused as exc:
+                    print(json.dumps({'result':'refused', 'reason':str(exc), 'before':before,
+                        'hold':owner._state == 'HOLD'})); sys.exit(0)
+                print(json.dumps({'result':'ok', 'before':before, 'observed':actual,
+                    'new_binding':owner._binding is not old[0], 'hold':owner._state == 'HOLD'})); sys.exit(0)
+            elif fault in ('sealed', 'sealed_replaced', 'sealed_idle', 'sealed_replaced_idle', 'sealed_equal_idle', 'sealed_longer_idle', 'sealed_only_idle'):
+                # A VALID further seal while this owner keeps running in this process: the first
+                # active row becomes a new last segment and the manifest gains one entry. The
+                # logical history is unchanged; only the head the owner was bound to is no longer
+                # the newest. Nothing is restarted and no package file is touched.
+                from tools import bridge_segment_chain as segment_chain
+                idle = fault.endswith('_idle')
+                before = owner._refresh_history_if_idle(cancelled=lambda: False) if idle else None
+                listed = json.loads(path.with_name('events.chain.json').read_bytes())
+                rows = path.read_bytes().splitlines(keepends=True)
+                assert len(rows) >= 2
+                parts = [(path.parent / 'archive' / (entry['sha256'] + '.jsonl')).read_bytes()
+                         for entry in listed['entries']] + [rows[0]]
+                sealed = segment_chain.build_manifest(parts)
+                assert segment_chain.locate_pin(sealed, listed['head']) == len(listed['entries']) - 1
+                assert sealed['head'] != listed['head']
+                (path.parent / 'archive' / (hashlib.sha256(rows[0]).hexdigest() + '.jsonl')).write_bytes(rows[0])
+                path.with_name('events.chain.json').write_bytes(segment_chain.dump_manifest(sealed))
+                rest = b''.join(rows[1:])
+                if fault == 'sealed_only_idle':
+                    # Head alone: manifest and archive gain the entry, the active file is NOT
+                    # touched (same file, same size, same bytes). Not a state a real seal leaves,
+                    # since the sealed row is still in the active file; it isolates the head.
+                    rest = b''.join(rows)
+                elif 'replaced' in fault:
+                    other = path.with_suffix('.other')
+                    other.write_bytes(rest)
+                    os.replace(other, path)
+                else:
+                    path.write_bytes(rest)
+                if fault in ('sealed_equal_idle','sealed_longer_idle'):
+                    # New row of equal length, distinct valid JSON bytes.
+                    import re
+                    update = re.sub(rb'("message"\s*:\s*")[^"]', rb'\g<1>Z', rows[0], count=1)
+                    if update == rows[0]:
+                        update = re.sub(rb'("message"\s*:\s*")[^"]', rb'\g<1>Q', rows[0], count=1)
+                    assert update != rows[0] and len(update) == len(rows[0])
+                    assert json.loads(update) != json.loads(rows[0])
+                    if fault == 'sealed_longer_idle':
+                        update = update.rstrip(b'\n') + b' \n'
+                    with path.open('ab') as out:
+                        out.write(update)
+                    rest += update
+                # The files are a valid chain for a pin of the NEW head, so a refusal below is about
+                # the running owner's binding to the earlier head and not about a broken seal.
+                with runtime.bridge._open_log(path) as active:
+                    identity = runtime.bridge._file_identity(active)
+                reader._chain_dependency().check_chain_source(path, pinned_chain_digest=sealed['head'],
+                    expected_active_file_identity=identity, end_offset=sealed['total_bytes'] + len(rest))
+                if idle:
+                    try:
+                        actual = owner._refresh_history_if_idle(cancelled=lambda: False)
+                    except runtime.FullRuntimeRefused as exc:
+                        print(json.dumps({'result':'refused', 'reason':str(exc), 'before':before,
+                            'unchanged':(owner._binding,owner._snapshot,owner._handler._memory)==old,
+                            'hold':owner._state == 'HOLD'})); sys.exit(0)
+                    print(json.dumps({'result':'unexpected_success', 'observed':actual, 'before':before})); sys.exit(0)
+            elif fault == 'prior':
+                with path.open('ab') as out:
+                    out.write(next((path.parent / 'archive').glob('*.jsonl')).read_bytes())
+                owner._refresh_generation(enabled=True)
+                old = (owner._binding, owner._snapshot, owner._handler._memory)
+                data = path.read_bytes()
+                path.write_bytes(data[:-2] + b' ' + data[-1:])
+            else:
+                raise AssertionError(fault)
+        if mode in ('refresh_real_split_delivery', 'refresh_real_split_locations'):
+            nonce = 'd' * 64
+            request = {'schema':'wd.mind-pipe-request.v1','query_id':'startup_work_overview',
+                       'nonce':nonce,'lane':'codex-lead-1','scope':'own'}
+            def deliver():
+                # Exercise the two public paths in independent cold processes
+                # with the same per-process deadline and exact event oracle.
+                if mode.endswith('_locations'):
+                    found = owner.located_candidates(dict(request, schema='wd.mind-pipe-request.v2'))['candidates']
+                    return None, [(x['source_offset'], x['source_event_sha256']) for x in found]
+                packet = owner._prepare_consistent_delivery(enabled=True, request=request, expected_nonce=nonce,
+                    expected_identifier_policy_sha256=hashlib.sha256(policy).hexdigest(),
+                    max_total_bytes=64*1024*1024)
+                assert packet['generation_sha256'] == owner._snapshot['projection_sha256']
+                assert owner._check_generation_export(enabled=True, export=packet['export']) is True
+                v1 = packet['candidates']['candidates']
+                return packet['export'], [(None,x['source_event_sha256']) for x in v1]
+            path = pathlib.Path(sys.argv[3])
+            original = next(p.read_bytes() for p in (path.parent / 'archive').glob('*.jsonl')
+                            if b'ordinary synthetic' in p.read_bytes())
+            def digest_event(event):
+                return hashlib.sha256(json.dumps(event, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            event = json.loads(original)
+            export, previous = deliver()
+            assert previous == [(0 if export is None else None, digest_event(event))]
+            offset = sum(p.stat().st_size for p in (path.parent / 'archive').glob('*.jsonl')) + path.stat().st_size
             event['message'] = 'synthetic new build-lane work'
             with path.open('ab') as output:
                 output.write(json.dumps(event, sort_keys=True, separators=(',', ':')).encode() + b'\n')
             owner._refresh_generation(enabled=True)
+            if export is not None:
+                try: owner._check_generation_export(enabled=True, export=export)
+                except runtime.FullRuntimeRefused: pass
+                else: raise AssertionError('stale export accepted')
+            _, current = deliver()
+            assert sorted(current) == sorted(previous + [(offset if export is None else None, digest_event(event))])
+            print(json.dumps({'result':owner._state,'locations':len(current)})); sys.exit(0)
+        if mode == 'refresh_real_split_twice':
+            # Two appends, each followed by one refresh, prior bytes untouched. The second refresh
+            # starts from a committed prefix beyond the grant: the grant bytes and the first new row
+            # are hashed again before the second new row is accepted.
+            path = pathlib.Path(sys.argv[3])
+            event = next(json.loads(p.read_bytes()) for p in (path.parent / 'archive').glob('*.jsonl')
+                         if b'ordinary synthetic' in p.read_bytes())
+            refreshed, offsets = [], [owner._binding._PrivateBinding__args['cursor'].offset]
+            for text in ('synthetic first appended work', 'synthetic second appended work'):
+                event['message'] = text
+                with path.open('ab') as output:
+                    output.write(json.dumps(event, sort_keys=True, separators=(',', ':')).encode() + b'\n')
+                before = owner._binding
+                owner._refresh_generation(enabled=True)
+                refreshed.append(owner._binding is not before and owner._state == 'READY')
+                offsets.append(owner._binding._PrivateBinding__args['cursor'].offset)
+            end = sum(p.stat().st_size for p in (path.parent / 'archive').glob('*.jsonl')) + path.stat().st_size
+            records = json.loads(owner._snapshot['projection_bytes'])['messages']['records']
+            texts = [reader.decode_text(item['stored_text']) for item in records]
+            print(json.dumps({'result':'ok', 'refreshed':refreshed,
+                'advanced':offsets[0] < offsets[1] < offsets[2] == end,
+                'both':all(message in texts for message in ('synthetic first appended work', 'synthetic second appended work')),
+                'hold':owner._state != 'READY'})); sys.exit(0)
+        race = mode in ('refresh_real_split_race_idle', 'refresh_real_split_tamper_idle')
+        if race or mode in ('refresh_real_appended', 'refresh_real_split_appended', 'refresh_real_split_idle'):
+            path = pathlib.Path(sys.argv[3]); event = json.loads(path.read_bytes().splitlines()[0])
+            if mode != 'refresh_real_appended':
+                event = next(json.loads(p.read_bytes()) for p in (path.parent / 'archive').glob('*.jsonl')
+                             if b'ordinary synthetic' in p.read_bytes())
+            if mode.endswith('_idle'):
+                assert owner._refresh_history_if_idle(cancelled=lambda: False) == 'CURRENT'
+                assert owner._binding is old[0]
+            event['message'] = 'synthetic new build-lane work'
+            with path.open('ab') as output:
+                output.write(json.dumps(event, sort_keys=True, separators=(',', ':')).encode() + b'\n')
+            if mode.endswith('_idle'):
+                assert owner._refresh_history_if_idle(cancelled=lambda: True) == 'SKIPPED'
+                with owner._lock:
+                    assert owner._refresh_history_if_idle(cancelled=lambda: False) == 'SKIPPED'
+                assert owner._binding is old[0]
+                if race:
+                    stage = runtime._stage_refresh_generation
+                    handler = owner._handler
+                    later = dict(event, message='synthetic later append')
+                    row = json.dumps(later, sort_keys=True, separators=(',', ':')).encode() + b'\n'
+                    middle = len(row) // 2
+
+                    def append_during_stage(current):
+                        # The idle probe already observed LF. Race the second read.
+                        if mode.endswith('_tamper_idle'):
+                            path.write_bytes(b'!' + path.read_bytes()[1:])
+                        with path.open('ab') as stream:
+                            stream.write(row[:middle])
+                        try:
+                            return stage(current)
+                        finally:
+                            with path.open('ab') as stream:
+                                stream.write(row[middle:])
+
+                    runtime._stage_refresh_generation = append_during_stage
+                    try:
+                        status = owner._refresh_history_if_idle(cancelled=lambda: False)
+                    except runtime.FullRuntimeRefused:
+                        assert mode.endswith('_tamper_idle') and owner._state == 'HOLD' and handler._closed
+                        print(json.dumps({'result':'refused'})); sys.exit(0)
+                    finally:
+                        runtime._stage_refresh_generation = stage
+                    assert mode.endswith('_race_idle') and status == 'DEFERRED'
+                    assert owner._state == 'READY' and owner._binding is old[0]
+                    assert owner._handler is handler and not handler._closed
+                assert owner._refresh_history_if_idle(cancelled=lambda: False) == 'REFRESHED'
+            else:
+                owner._refresh_generation(enabled=True)
             projection = json.loads(owner._snapshot['projection_bytes'])
             records = projection['messages']['records']
+            if race:
+                assert any(reader.decode_text(item['stored_text']) == later['message'] for item in records)
             found = [item for item in records if reader.decode_text(item['stored_text']) == event['message']]
             print(json.dumps({'result':'ok','new_binding':owner._binding is not old[0],
                 'new_memory':owner._handler._memory is not old[2], 'hold':owner._state != 'READY',
@@ -4622,6 +5108,106 @@ def test_generation_refresh_rechecks_real_synthetic_source_and_policy(synthetic_
     # reader, source and manifest checks against a synthetic temporary bundle.
     assert invoke(synthetic_bundle, 'refresh_real_' + fault) == {
         'result':'refused', 'unchanged':True, 'hold':True}
+
+
+def test_split_owner_starts(synthetic_bundle):
+    assert invoke(synthetic_bundle, 'refresh_real_split_start') == {'result':'READY', 'records':1}
+
+
+@pytest.mark.parametrize('fault', ['archive', 'intent', 'chain', 'grant', 'marker', 'prior'])
+def test_split_owner_fault_retains_previous_state(synthetic_bundle, fault):
+    assert invoke(synthetic_bundle, 'refresh_real_split_fault_' + fault) == {
+        'result':'refused', 'unchanged':True, 'hold':True}
+
+
+@pytest.mark.parametrize('history', ['', 'rolling_'], ids=['sealed', 'rolling'])
+@pytest.mark.parametrize('route', ['delivery', 'locations'])
+def test_history_owner_delivery(synthetic_bundle, history, route):
+    assert invoke(synthetic_bundle, 'refresh_real_split_' + history + route) == {
+        'result':'READY', 'locations':2}
+
+
+@pytest.mark.parametrize('history', ['', 'rolling_'])
+def test_history_owner_pinned_projection(synthetic_bundle, history):
+    assert invoke(synthetic_bundle, 'refresh_real_split_' + history + 'proof') == {'result':'pinned'}
+
+
+@pytest.mark.parametrize('which', ['memory', 'source', 'meter'])
+@pytest.mark.parametrize('phase', ['start', 'refresh'])
+def test_history_owner_budget_refusal(synthetic_bundle, which, phase):
+    assert invoke(synthetic_bundle, f'refresh_real_split_budget_{which}_{phase}') == {'result':'classified'}
+
+
+@pytest.mark.parametrize('history', ['', 'rolling_'])
+def test_incomplete_append_does_not_mask_tamper(synthetic_bundle, history):
+    assert invoke(synthetic_bundle, 'refresh_real_split_' + history + 'tamper_idle') == {'result':'refused'}
+
+
+@pytest.mark.parametrize('history', ['', 'rolling_', 'race_', 'rolling_race_'])
+def test_history_owner_idle(synthetic_bundle, history):
+    assert invoke(synthetic_bundle, 'refresh_real_split_' + history + 'idle') == {
+        'result':'ok', 'new_binding':True, 'new_memory':True, 'hold':False, 'source_ref':True}
+
+
+@pytest.mark.parametrize('fault', ['sharing', 'identity', 'before', 'after', 'during', 'prewarm', 'warmed', 'budget'])
+def test_idle_refresh_interrupt(synthetic_bundle, fault):
+    assert invoke(synthetic_bundle, 'refresh_real_split_stop_' + fault) == {'result':fault}
+
+
+def test_split_owner_refresh(synthetic_bundle):
+    assert invoke(synthetic_bundle, 'refresh_real_split_appended') == {
+        'result':'ok', 'new_binding':True, 'new_memory':True, 'hold':False, 'source_ref':True}
+
+
+@pytest.mark.parametrize('case', ['start', 'appended', 'fault_archive', 'fault_intent',
+    'fault_chain', 'fault_grant', 'fault_marker', 'fault_prior', 'fault_replaced',
+    'fault_sealed', 'fault_sealed_replaced'])
+def test_rolling_owner(synthetic_bundle, case):
+    observed = invoke(synthetic_bundle, 'refresh_real_split_rolling_' + case)
+    if case == 'start':
+        assert observed == {'result':'READY', 'records':1}
+    elif case == 'appended':
+        assert observed == {'result':'ok', 'new_binding':True, 'new_memory':True,
+                            'hold':False, 'source_ref':True}
+    else:
+        assert observed == {'result':'refused', 'unchanged':True, 'hold':True}
+
+
+@pytest.mark.parametrize('how', ['sealed', 'sealed_replaced', 'sealed_equal', 'sealed_longer'], ids=['in-place', 'replaced', 'equal', 'longer'])
+def test_rolling_owner_idle_refresh_after_a_valid_seal_requires_rebind(synthetic_bundle, how):
+    # The real refresh entry of a RUNNING owner, in one process: current before the seal, and after
+    # one more valid seal it refuses with the rebind reason and keeps what it had. The cold-start
+    # tests in test_wd_mind_sealed_owner_integration.py start a new process for every step.
+    assert invoke(synthetic_bundle, 'refresh_real_split_rolling_fault_' + how + '_idle') == {
+        'result':'refused', 'reason':'OWNER_REBIND_REQUIRED', 'before':'CURRENT',
+        'unchanged':True, 'hold':True}
+
+
+def test_rolling_owner_idle_refresh_refuses_on_a_moved_head_alone(synthetic_bundle):
+    # Manifest and archive changed, active file untouched: only the head comparison can refuse.
+    assert invoke(synthetic_bundle, 'refresh_real_split_rolling_fault_sealed_only_idle') == {
+        'result':'refused', 'reason':'OWNER_REBIND_REQUIRED', 'before':'CURRENT',
+        'unchanged':True, 'hold':True}
+
+
+def test_rolling_owner_idle_refresh_accepts_a_rewrite_without_a_seal(synthetic_bundle):
+    # The opposite half: the active file was written again in place, the head did not move.
+    assert invoke(synthetic_bundle, 'refresh_real_split_rolling_fault_rewritten_idle') == {
+        'result':'ok', 'before':'CURRENT', 'observed':'CURRENT', 'new_binding':False, 'hold':False}
+
+
+@pytest.mark.parametrize('how', ['unsealed_equal', 'unsealed_longer'], ids=['equal', 'longer'])
+def test_rolling_owner_idle_refresh_accepts_the_seal_case_rows_without_a_seal(synthetic_bundle, how):
+    # Positive control for the rows the equal and longer seal cases append.
+    assert invoke(synthetic_bundle, 'refresh_real_split_rolling_fault_' + how + '_idle') == {
+        'result':'ok', 'before':'CURRENT', 'observed':'REFRESHED', 'new_binding':True, 'hold':False}
+
+
+@pytest.mark.parametrize('history', ['', 'rolling_'], ids=['sealed', 'rolling'])
+def test_history_owner_second_append_refreshes_from_the_committed_prefix(synthetic_bundle, history):
+    # Positive control for fault_prior: the same second refresh with the earlier bytes unchanged.
+    assert invoke(synthetic_bundle, 'refresh_real_split_' + history + 'twice') == {
+        'result':'ok', 'refreshed':[True, True], 'advanced':True, 'both':True, 'hold':False}
 
 
 def test_generation_refresh_rederives_appended_synthetic_source(synthetic_bundle):

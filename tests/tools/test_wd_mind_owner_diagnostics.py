@@ -1238,7 +1238,8 @@ def test_manual_parser_requires_optin_prior_hold_and_bounded_enums(shell, mode):
     result = json.loads(proc.stdout.lstrip('\ufeff'))
     assert 'fake-private-content' not in proc.stdout + proc.stderr
     assert result['status'] == {'schema':'wd.mind-manual-owner-status.v1', 'state':'HOLD',
-        'authority':'none', 'caller_authentication':'UNKNOWN', 'index_refresh':'NOT_SCHEDULED'}
+        'authority':'none', 'caller_authentication':'UNKNOWN', 'index_refresh':'NOT_SCHEDULED',
+        'HistoryOwnerHoldReason': None}
     if mode in ('legacy', 'legacy_record'):
         assert not result['invalid'] and result['diagnostic'] is None
     elif mode in ('valid', 'updated', 'cache_capacity'):

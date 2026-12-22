@@ -120,6 +120,31 @@ function ConvertTo-BridgeNativeLongPath {
     '\\?\' + $Path
 }
 
+function Test-BridgeSpoolChainPin {
+    param([string] $Pin)
+    return [bool](Test-BridgeChainHistoryPin -Pin $Pin)
+}
+
+# Legacy deployments may lack the shared chain module. They must still
+# refuse chain sidecars, even before bulk recovery or torn-tail repair.
+function Assert-BridgeSpoolLegacyLayout {
+    param([string] $Shared, [string] $SplitDigest)
+    foreach ($name in 'events.chain.json', 'events.seal-intent.json') {
+        try { [void][IO.File]::GetAttributes([IO.Path]::Combine($Shared, $name)) }
+        catch [IO.FileNotFoundException] { continue }
+        catch [IO.DirectoryNotFoundException] { continue }
+        throw 'unsafe replay: unbound chain or seal intent'
+    }
+    if ($SplitDigest) {
+        foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries([IO.Path]::Combine($Shared, 'archive'))) {
+            $name = [IO.Path]::GetFileName($entry)
+            if ($name -match '\A[0-9a-f]{64}\.jsonl(?:\.part)?\z' -and $name -ine "$SplitDigest.jsonl") {
+                throw 'unsafe replay: unexpected sealed history'
+            }
+        }
+    }
+}
+
 function Assert-BridgeUnsplitReplayHistory {
     param([Parameter(Mandatory)] [string] $EventsPath)
 
@@ -130,6 +155,7 @@ function Assert-BridgeUnsplitReplayHistory {
     }
     $canonical = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EventsPath)
     $shared = [IO.Path]::GetDirectoryName($canonical)
+    Assert-BridgeSpoolLegacyLayout -Shared $shared
     foreach ($leaf in 'events.generation.json', 'archive') {
         $path = [IO.Path]::Combine($shared, $leaf)
         try {
@@ -145,7 +171,7 @@ function Assert-BridgeUnsplitReplayHistory {
         if ($leaf -eq 'archive') {
             # An empty archive directory is also used by ordinary unsplit logs.
             foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($path)) {
-                if ([IO.Path]::GetFileName($entry) -match '^[0-9a-f]{64}\.jsonl\z') {
+                if ([IO.Path]::GetFileName($entry) -match '^[0-9a-f]{64}\.jsonl(?:\.part)?\z') {
                     throw 'unsafe replay: unbound history archive'
                 }
             }
@@ -938,6 +964,13 @@ function Assert-BridgeTargetedCanonicalInformation {
 function Open-BridgeReplayHistory {
     param([string] $Pin, [string] $Shared, [string] $ResolvedShared, $DirectoryLeases)
 
+    if ($Pin.StartsWith('wd-history-chain-v1-', [StringComparison]::Ordinal)) {
+        if (-not (Test-BridgeSpoolChainPin -Pin $Pin)) { throw 'unsafe replay: invalid chain pin' }
+        $folder = Join-Path $Shared 'archive'
+        $DirectoryLeases.Add((Open-BridgeTargetedDirectoryLease -Path $folder -Label 'chain archive'))
+        $session = Open-BridgeVerifiedChainSession -EventsPath (Join-Path $Shared 'events.jsonl') -Pin $Pin
+        return [pscustomobject]@{ Chain = $session; ActiveHash = $null }
+    }
     $marker = $archive = $null
     try {
         if ($Pin -cnotmatch '\Awd-history-v1-([1-9][0-9]*)-([1-9][0-9]*)-([0-9a-f]{64})\z') {
@@ -961,7 +994,10 @@ function Open-BridgeReplayHistory {
         $DirectoryLeases.Add((Open-BridgeTargetedDirectoryLease -Path $folder -Label 'history archive'))
         $archive = Open-BridgeTargetedCanonicalLease -Path (Join-Path $folder "$digest.jsonl") -Immutable -ExpectedParentResolvedPath (Join-Path $ResolvedShared 'archive')
         if ($archive.Stream.Length -ne $cut) { throw 'wrong archive length' }
+        Assert-BridgeSpoolLegacyLayout -Shared $Shared -SplitDigest $digest
         $history = [pscustomobject]@{
+            Chain = $null
+            Shared = $Shared
             Marker = $marker
             Archive = $archive
             Cut = $cut
@@ -982,6 +1018,16 @@ function Open-BridgeReplayHistory {
 function Add-BridgeSealedHistoryKeys {
     param($History, [byte[]] $Active, $Keys)
 
+    if ($History.Chain) {
+        if ((Get-BridgeSha256Hex -Bytes $Active) -cne $History.ActiveHash) {
+            throw 'unsafe replay: active chain changed during scan'
+        }
+        foreach ($segment in $History.Chain.Segments) {
+            [byte[]]$bytes = Read-BridgeVerifiedChainSegmentBytes -Session $History.Chain -Index $segment.Index
+            Add-BridgeCanonicalKeysFromBytes -Bytes $bytes -Label 'sealed chain segment' -Keys $Keys
+        }
+        return
+    }
     if ($History.Retained -gt $Active.Length -or $Active[$History.Retained - 1] -ne 10) {
         throw 'unsafe replay: incomplete retained history'
     }
@@ -1035,6 +1081,12 @@ function Get-BridgeReplayPrefixHash {
 function Assert-BridgeReplayHistoryStable {
     param($History, $Snapshot, $ActiveLease)
 
+    if ($History.Chain) {
+        Assert-BridgeVerifiedChainSession -Session $History.Chain -RequiredActiveLength $Snapshot.Length `
+            -ExpectedActivePrefixSha256 $History.ActiveHash
+        return
+    }
+    Assert-BridgeSpoolLegacyLayout -Shared $History.Shared -SplitDigest $History.Digest
     Assert-BridgeTargetedCanonicalLeaseUnchanged -Lease $History.Marker
     Assert-BridgeTargetedCanonicalLeaseUnchanged -Lease $History.Archive
     # The normal tail anchor cannot detect same-length changes farther back.
@@ -2126,6 +2178,11 @@ function Clear-BridgeHiddenAttribute {
     }
 }
 
+if ($targetedReplay -and $env:WD_BRIDGE_EXPECTED_HISTORY -clike 'wd-history-chain-v1-*') {
+    . (Join-Path $PSScriptRoot 'BridgeLogReader.ps1')
+    . (Join-Path $PSScriptRoot 'BridgeVerifiedChain.ps1')
+}
+
 # Compile the Windows handle helpers before blocking accepted writers.
 # Keep all file opens and replay decisions under the original lock order.
 if ($targetedReplay -and -not $DryRun) {
@@ -2497,6 +2554,14 @@ try {
     }
 
     $canonicalSnapshot = Open-BridgeCanonicalSnapshot -Path $eventsPath
+    if ($history -and $history.Chain) {
+        if ((Get-BridgeLogFileIdentity -Stream $canonicalSnapshot.Stream) -cne $history.Chain.ActiveFileIdentity) {
+            throw 'unsafe replay: chain active identity changed'
+        }
+        # Bind the entire captured active tail, including bytes beyond the pin.
+        $hash = Get-BridgeReplayPrefixHash -Stream $targetedCanonicalLease.Stream -Length $canonicalSnapshot.Length
+        $history.ActiveHash = $hash.Replace('-', '').ToLowerInvariant()
+    }
     if ($targetedReplay -and $null -ne $targetedCanonicalLease) {
         Assert-BridgeTargetedCanonicalLeaseUnchanged `
             -Lease $targetedCanonicalLease
@@ -2692,8 +2757,12 @@ try {
     )
 } finally {
     if ($history) {
-        $history.Archive.Stream.Dispose()
-        $history.Marker.Stream.Dispose()
+        if ($history.Chain) {
+            Close-BridgeVerifiedChainSession -Session $history.Chain
+        } else {
+            $history.Archive.Stream.Dispose()
+            $history.Marker.Stream.Dispose()
+        }
     }
     if ($null -ne $canonicalSnapshot -and $null -ne $canonicalSnapshot.Stream) {
         $canonicalSnapshot.Stream.Dispose()

@@ -837,12 +837,60 @@ function Get-WdBridgeHistoryPin {
     $record = $snapshot.Object
     if ($record.schema -isnot [string] -or $record.schema -cne 'wd.mind-history-prefix.v1' -or
         $record.generation -isnot [string]) { throw 'history descriptor schema differs' }
+    $chain = [regex]::Match($record.generation, '\Awd-history-chain-v1-([1-9][0-9]{0,8})-[0-9a-f]{64}\z')
+    if ($chain.Success) {
+        if (($record.offset -isnot [int] -and $record.offset -isnot [long]) -or
+            $record.offset -lt [long]$chain.Groups[1].Value -or $record.offset -gt 640MB -or
+            $record.file_identity -isnot [string] -or
+            $record.file_identity -cnotmatch '\Awindows-v1:[0-9a-f]{8}:[0-9a-f]{16}\z' -or
+            $record.prefix_sha256 -isnot [string] -or $record.prefix_sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'history descriptor chain binding differs'
+        }
+        $pin = '{0}|{1}|{2}|{3}' -f $record.generation, $record.file_identity, $record.offset, $record.prefix_sha256
+        if ($null -ne $env:WD_BRIDGE_EXPECTED_HISTORY -and $env:WD_BRIDGE_EXPECTED_HISTORY -cne $pin) {
+            throw 'history pin conflict'
+        }
+        return $pin
+    }
     $match = [regex]::Match($record.generation, '\Awd-history-v1-([1-9][0-9]{0,8})-([1-9][0-9]{0,8})-[0-9a-f]{64}\z')
     if (!$match.Success -or [int]$match.Groups[1].Value -ge [int]$match.Groups[2].Value -or
         [int]$match.Groups[2].Value -gt 640MB) { throw 'history descriptor generation differs' }
     if ($null -ne $env:WD_BRIDGE_EXPECTED_HISTORY -and
         $env:WD_BRIDGE_EXPECTED_HISTORY -cne $record.generation) { throw 'history pin conflict' }
     return $record.generation
+}
+
+function Assert-WdBridgeChainConsumers {
+    # Do not dot-source a replay command to test its capabilities. The
+    # deployment pins the reviewed implementations; reject mixed bundles
+    # before publishing the new pin to even one process.
+    param([string] $BundleRoot, $Deployment, [string] $HistoryPin)
+    if (-not $HistoryPin.StartsWith('wd-history-chain-v1-', [StringComparison]::Ordinal)) { return }
+    $required = [ordered]@{
+        'BridgeVerifiedChain.ps1' = $null
+        'BridgeReplyIndex.ps1' = 'Test-BridgeReplyChainPin'
+        'Restore-BridgeSpool.ps1' = 'Test-BridgeSpoolChainPin'
+    }
+    foreach ($name in $required.Keys) {
+        $relative = "tools-bootstrap/.agent-bridge/bin/$name"
+        $path = Join-Path $BundleRoot $relative
+        try {
+            [void](Assert-WdBridgeCodeManifestFile $Deployment $relative $path $BundleRoot)
+            $tokens = $errors = $null
+            $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -ne 0) { throw 'syntax' }
+            if ($null -eq $required[$name]) { continue }
+            $functions = @($ast.EndBlock.Statements | Where-Object {
+                $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                $_.Name -ceq $required[$name] -and -not $_.IsFilter -and -not $_.IsWorkflow
+            })
+            if ($functions.Count -ne 1) { throw 'missing chain parser' }
+            $parameters = @($functions[0].Body.ParamBlock.Parameters) + @($functions[0].Parameters)
+            if (@($parameters | Where-Object { $null -ne $_ -and $_.Name.VariablePath.UserPath -ieq 'Pin' }).Count -ne 1) {
+                throw 'chain parser parameter'
+            }
+        } catch { throw "bridge chain consumer mismatch ($name): $($_.Exception.Message)" }
+    }
 }
 
 function Initialize-WdBridgeCodeContext {
@@ -883,7 +931,10 @@ function Initialize-WdBridgeCodeContext {
         -Definition $package.Definition `
         -CodeRoot $integrity.CodeRoot
     $historyPin = Get-WdBridgeHistoryPin -BundleRoot $BundleRoot -Deployment $Deployment
-    if ($historyPin) { $discovery['WD_BRIDGE_EXPECTED_HISTORY'] = $historyPin }
+    if ($historyPin) {
+        Assert-WdBridgeChainConsumers $BundleRoot $Deployment $historyPin
+        $discovery['WD_BRIDGE_EXPECTED_HISTORY'] = $historyPin
+    }
     $smoke = $null
     if (-not $SkipImportSmoke) {
         $smoke = Test-WdBridgeCodeImports `

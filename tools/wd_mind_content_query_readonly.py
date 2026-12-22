@@ -673,7 +673,7 @@ _REQUIRED_CODE = {
     "waggledance/core/bridge_log_reader.py": "d6cae459120a3c1de54b40913ee73dcbcc0f71d6847c795ac3d6119dea4fcb79",
     "tools/wd_mind_content_prefix_readonly.py": "264696c1c315e0a87304330fd83829f3bf102ca2c538a69656e193aa127a4dd3",
     "tools/wd_mind_absent_generation_prefix_readonly.py": "75a9bcf9ad4f0bbcc761f46195669d95f92c9ec56a1102e510e0fb281107faeb",
-    "tools/bridge_compact_view.py": "c808da1b1dd8f4e0220f8ffce730963455d0a706c2b4f1dd6387e450d5c84c83",
+    "tools/bridge_compact_view.py": "f1108c4e52d7abd5bbc73333664e30a409d01e9da504267b00ba562f73e8d18f",
     "waggledance/__init__.py": "a48c64790f6d239f53960e5011fe87129555d7978197e9f0d0b43ef3b93d5e82",
     "waggledance/core/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 }

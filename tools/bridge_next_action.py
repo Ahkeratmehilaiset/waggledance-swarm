@@ -466,11 +466,10 @@ def read_events_covering(
 
 
 def _read_tail_snapshot(path: Path, rows: int) -> Any:
-    return read_bridge_log_tail_lines(
-        path,
-        tail_rows=rows,
-        max_bytes=MAX_MAX_BYTES,
-        generation_path=path.with_name("events.generation.json"),
+    from tools.bridge_chain_source import read_pinned_tail
+
+    return read_pinned_tail(
+        path, rows, cap=MAX_MAX_BYTES, legacy_reader=read_bridge_log_tail_lines,
     )
 
 

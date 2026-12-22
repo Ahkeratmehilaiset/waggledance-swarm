@@ -987,6 +987,62 @@ def _reject_orphaned_history(events_path: Path) -> None:
             raise ValueError("unbound bridge history archive")
 
 
+def _chain_lines(events_path: Path, pin: str, encoding: str):
+    """Private iterator. Consume to EOF before returning any result or decision.
+
+    The active file is mandatory. POSIX identities support offline fixtures,
+    while the Windows launcher only emits Windows identities.
+    """
+    from tools import bridge_chain_source as source
+
+    match = re.fullmatch(
+        r"(wd-history-chain-v1-[1-9][0-9]{0,8}-[0-9a-f]{64})\|"
+        r"(windows-v1:[0-9a-f]{8}:[0-9a-f]{16}|posix-v1:[0-9a-f]+:[0-9a-f]+)\|"
+        r"([1-9][0-9]{0,8})\|([0-9a-f]{64})", pin)
+    if not match or events_path.name != "events.jsonl":
+        raise ValueError("invalid bridge chain pin")
+    generation, identity, size, digest = match.groups()
+    sealed, head = source.parse_chain_generation_token(generation)
+    offset = int(size)
+    if not sealed <= offset <= 640 * 1024**2:
+        raise ValueError("invalid bridge chain bounds")
+    # Never infer the next active identity from mutable files. This V1
+    # manifest lacks the successor identity, so rotation requires re-binding.
+    with source._opened_verified_chain(
+        events_path.absolute(), pinned_chain_digest=head, expected_active_file_identity=identity,
+        expected_manifest_sha256=None, legacy_generation_token=None, end_offset=None,
+        expected_prefix_sha256=None, source_budget=None, allow_rotation_extension=False,
+    ) as (meta, stream):
+        if (meta["sealed_bytes"] != sealed or meta["head_chain_digest"] != head
+                or meta["end_offset"] < offset):
+            raise ValueError("bridge chain differs from launch binding")
+        observed = hashlib.sha256()
+        verified = False
+        while stream.tell() < meta["end_offset"]:
+            raw = stream.readline()
+            if not raw.endswith(b"\n"):
+                raise ValueError("incomplete bridge chain row")
+            observed.update(raw)
+            if not verified and stream.tell() >= offset:
+                if stream.tell() != offset or observed.hexdigest() != digest:
+                    raise ValueError("bridge chain prefix differs")
+                verified = True
+            yield raw.decode(encoding)
+            encoding = "utf-8"
+        if not verified or observed.hexdigest() != meta["prefix_sha256"]:
+            raise ValueError("bridge chain changed during scan")
+
+
+def _reject_unbound_chain(events_path: Path) -> None:
+    """Plain and split histories cannot establish a rolling chain or pending seal."""
+    for name in ("events.chain.json", "events.seal-intent.json"):
+        try:
+            events_path.with_name(name).lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError("unbound bridge chain artifact")
+
+
 def _history_text(
     events_path: Path, *, strip_bom: bool = True, missing_legacy_ok: bool = False,
 ) -> str:
@@ -995,6 +1051,9 @@ def _history_text(
     marker = events_path.with_name("events.generation.json")
     generation = _generation(marker)
     pin = os.environ.get("WD_BRIDGE_EXPECTED_HISTORY")
+    if pin and pin.startswith("wd-history-chain-"):
+        return "".join(_chain_lines(events_path, pin, encoding))
+    _reject_unbound_chain(events_path)
     legacy = pin is None and not generation.startswith("wd-history-")
     if legacy:
         _reject_orphaned_history(events_path)
@@ -1027,16 +1086,38 @@ def _history_text(
         _reject_orphaned_history(events_path)
     if _generation(marker) != generation:
         raise ValueError("bridge generation changed during read")
+    _reject_unbound_chain(events_path)
     return text
 
 
 def _read_events(events_path: Path) -> list[dict[str, Any]]:
     try:
-        text = _history_text(events_path)
+        pin = os.environ.get("WD_BRIDGE_EXPECTED_HISTORY")
+        if pin and pin.startswith("wd-history-chain-"):
+            # Do not expose parsed rows until the generator has completed
+            # the post-read source fence and verified the consumed bytes.
+            rows = _chain_lines(events_path, pin, "utf-8-sig")
+            return _parse_review_rows(rows)
+        return _parse_review_rows(_history_text(events_path).split("\n"))
     except OSError as exc:
         raise ValueError("unreadable bridge history") from exc
+
+
+def _review_records(lines):
+    """Match universal newlines without splitting Unicode inside JSON strings."""
+    for line in lines:
+        # The historical pair documented in bridge_next_action has a bare
+        # CR between objects. A CR inside a valid JSON string is escaped.
+        line = line.rstrip("\r\n")
+        if "\r" in line:
+            yield from line.split("\r")
+        else:
+            yield line
+
+
+def _parse_review_rows(lines):
     events: list[dict[str, Any]] = []
-    for line_number, line in enumerate(text.splitlines(), start=1):
+    for line_number, line in enumerate(_review_records(lines), start=1):
         if not line.strip():
             continue
         try:

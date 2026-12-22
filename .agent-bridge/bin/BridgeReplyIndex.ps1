@@ -3,6 +3,12 @@
 # Deleting this file's cache is safe; no cursor or authoritative event is changed.
 . (Join-Path $PSScriptRoot 'BridgeIncrementalReader.ps1')
 . (Join-Path $PSScriptRoot 'BridgeRequestContract.ps1')
+. (Join-Path $PSScriptRoot 'BridgeVerifiedChain.ps1')
+
+function Test-BridgeReplyChainPin {
+    param([AllowNull()] [AllowEmptyString()] [string]$Pin = '')
+    return [bool](Test-BridgeChainHistoryPin -Pin $Pin)
+}
 
 function Get-BridgeReplySnapshotMaxBytes {
     # Bound the canonical prefix separately from each page and the derived JSON cache.
@@ -104,12 +110,14 @@ function Read-BridgeReplyIndexPages {
     # refusal, truncation below the frozen EOF or missing progress fails the
     # whole snapshot. Only request and reply rows are retained.
     param([string]$Path,$Cursor=$null,[int64]$MaxBytes=(Get-BridgeReplySnapshotMaxBytes),
+        [switch]$SealedReplyHistory,
         [ValidateRange(1,67108864)][int]$PageBytes=67108864,[ValidateRange(1,100000)][int]$PageRows=100000,
         [switch]$RequireGeneration,[AllowNull()] [AllowEmptyString()] [string]$WakeGenerationPath)
     $readOptions=@{}
     if ($RequireGeneration) { $readOptions.RequireGeneration=$true }
     if ($PSBoundParameters.ContainsKey('WakeGenerationPath')) { $readOptions.WakeGenerationPath=$WakeGenerationPath }
     $rows=[Collections.Generic.List[object]]::new()
+    if ($SealedReplyHistory) { $readOptions.SealedReplyHistory=$true }
     $parsedRows=0
     $pages=0
     $snapshotLength=-1L
@@ -137,8 +145,10 @@ function Read-BridgeReplyIndexPages {
             if ($pages -eq 1) { return $page }
             return New-BridgeLogReadResult -Status 'BLOCKED' -Reason 'snapshot_incomplete' -RequestedOffset $offset -SnapshotLength $snapshotLength
         }
+        # Chain manifests count LF records, even for the historical two-event row.
+        if ($SealedReplyHistory -and $page.status -ceq 'OK') { $parsedRows+=$page.physical_rows }
+        else { $parsedRows+=@($page.rows).Count }
         foreach ($row in @($page.rows)) {
-            $parsedRows++
             if ((Get-BridgeContractField $row 'request_id') -or (Get-BridgeContractField $row 'in_reply_to_request_id')) {
                 $rows.Add($row)
             }
@@ -159,10 +169,11 @@ function Read-BridgeReplyIndexPages {
 }
 
 function Get-BridgeReplyHistory {
-    # One cold cut, same rule as tools/check_bridge_changes_requested.py: the
-    # launcher pins the complete original byte sequence independently of the
-    # marker beside the log. Returns $null for an ordinary single-file log.
-    # Trust is never inferred from the archive directory or the marker alone.
+    # One cold cut (wd-history-v1) or rolling sealed chain (wd-history-chain-v1),
+    # same rule as tools/check_bridge_changes_requested.py: the launcher pins the
+    # complete approved byte sequence independently of mutable files beside the log.
+    # Returns $null for an ordinary single-file log. Trust is never inferred from
+    # the archive directory, events.chain.json or events.generation.json alone.
     param([string]$Path)
     $full=[IO.Path]::GetFullPath($Path)
     $archiveRoot=Join-Path (Split-Path -Parent $full) 'archive'
@@ -173,17 +184,22 @@ function Get-BridgeReplyHistory {
         if ($token.status -ceq 'OK') { $generation=[string]$token.generation }
     }
     $pin=[Environment]::GetEnvironmentVariable('WD_BRIDGE_EXPECTED_HISTORY')
-    if ($null -eq $pin -and -not $generation.StartsWith('wd-history-',[StringComparison]::Ordinal)) {
-        # A sealed part without its marker and pin would silently shorten history.
-        if ([IO.Directory]::Exists($archiveRoot)) {
-            foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($archiveRoot)) {
-                if ([IO.Path]::GetFileName($entry) -match '\A[0-9a-f]{64}\.jsonl\z') {
-                    throw 'Reply history archive has no marker and pin; pending/answered cannot be inferred'
-                }
-            }
+    if ($null -ne $pin -and $pin.StartsWith('wd-history-chain-',[StringComparison]::Ordinal)) {
+        if ((Split-Path -Leaf $full) -cne 'events.jsonl') {
+            throw 'Reply history chain pin requires events.jsonl; pending/answered cannot be inferred'
         }
+        if ($generationPath) {
+            throw 'Reply history chain pin forbids events.generation.json; pending/answered cannot be inferred'
+        }
+        $parsedPin=ConvertFrom-BridgeChainHistoryPin -Pin $pin
+        return [pscustomobject]@{mode='chain';pin=$pin;generation=$parsedPin.Pin;chain_pin=$parsedPin;active=$full}
+    }
+    if ($null -eq $pin -and -not $generation.StartsWith('wd-history-',[StringComparison]::Ordinal)) {
+        # A sealed part, chain manifest or seal-intent without its pin would silently shorten history.
+        Assert-BridgeNoOrphanChainArtifacts -EventsPath $full -ForUnsplit
         return $null
     }
+    Assert-BridgeNoOrphanChainArtifacts -EventsPath $full
     $match=[regex]::Match($generation,'\Awd-history-v1-([1-9][0-9]{0,17})-([1-9][0-9]{0,17})-([0-9a-f]{64})\z')
     if (-not $match.Success -or $pin -cne $generation -or (Split-Path -Leaf $full) -cne 'events.jsonl') {
         throw 'Reply history pin is missing or inconsistent; pending/answered cannot be inferred'
@@ -193,7 +209,7 @@ function Get-BridgeReplyHistory {
     if ($cut -ge $size -or $size -gt (Get-BridgeReplySnapshotMaxBytes)) {
         throw 'Reply history bounds differ; pending/answered cannot be inferred'
     }
-    [pscustomobject]@{generation=$generation;cut=$cut;size=$size;digest=$match.Groups[3].Value;active=$full
+    [pscustomobject]@{mode='v1';generation=$generation;cut=$cut;size=$size;digest=$match.Groups[3].Value;active=$full
         archive=(Join-Path $archiveRoot ($match.Groups[3].Value+'.jsonl'))}
 }
 
@@ -255,6 +271,7 @@ function Read-BridgeReplyIndex {
     # sealed part followed by the active rows; any doubt throws.
     $history=Get-BridgeReplyHistory -Path $Path
     $archive=$null
+    $chainSession=$null
     $lock=$null
     $cache=$null
     $cacheStatus='disabled'
@@ -270,7 +287,9 @@ function Read-BridgeReplyIndex {
     if ($null -ne $history) {
         # A cache holds the sealed rows only when it was derived under this exact
         # history; one derived before the cut or without the archive is never reused.
-        $parserStamp += ':history:' + $history.generation
+        # Old readers reject the exact historical pair on a cold read.
+        # A rollback must not let them consume a cache built by this parser.
+        $parserStamp += ':sealed-pair-v1:history:' + $history.generation
     }
     if (-not $NoCache) {
         # A different JSON parser must neither overwrite nor lock our cache.
@@ -281,8 +300,12 @@ function Read-BridgeReplyIndex {
     try {
         if ($null -ne $history) {
             # Verified on every query, cached or not, before any derived artifact.
-            $archive=Open-BridgeReplyHistoryArchive $history
-            Assert-BridgeReplyHistoryDigest $history $archive
+            if ($history.mode -ceq 'chain') {
+                $chainSession=Open-BridgeVerifiedChainSession -EventsPath $Path -Pin $history.pin
+            } else {
+                $archive=Open-BridgeReplyHistoryArchive $history
+                Assert-BridgeReplyHistoryDigest $history $archive
+            }
         }
         if (-not $NoCache) {
             try {
@@ -302,6 +325,9 @@ function Read-BridgeReplyIndex {
                         $candidate.path -cne [IO.Path]::GetFullPath($Path) -or
                         $candidate.row_count -ne @($candidate.rows).Count -or
                         $candidate.cursor.offset -ne $candidate.snapshot_length -or
+                        ($null -ne $chainSession -and (
+                            [int64]$candidate.snapshot_length -lt $chainSession.Pin.ActivePrefixLength -or
+                            [string]$candidate.cursor.file_identity -cne $chainSession.Pin.FileIdentity)) -or
                         (Get-BridgeReplyPrefixHash $Path $candidate.snapshot_length) -cne $candidate.prefix_sha256) {
                         throw 'derived index does not cover the canonical prefix'
                     }
@@ -338,17 +364,40 @@ function Read-BridgeReplyIndex {
             $snapshot.candidate_cursor.offset -ne $snapshot.snapshot_length) {
             throw ('Reply snapshot is incomplete; pending/answered cannot be inferred: '+$snapshot.reason)
         }
+        if ($null -ne $chainSession -and (
+            [int64]$snapshot.snapshot_length -lt $chainSession.Pin.ActivePrefixLength -or
+            [string]$snapshot.candidate_cursor.file_identity -cne $chainSession.Pin.FileIdentity -or
+            (-not $PSBoundParameters.ContainsKey('WakeGenerationPath') -and $null -ne $snapshot.candidate_cursor.generation))) {
+            throw 'Reply chain active snapshot differs from launch pin; pending/answered cannot be inferred'
+        }
         $sealedParsed=0
         if ($null -eq $cache -and $null -ne $history) {
-            # Cold or rebuilt: sealed rows first, in original order. The handle
-            # above denies writers, so these are the bytes just verified.
-            $sealed=Read-BridgeReplyIndexPages -Path $history.archive
-            if ($sealed.status -cin @('BLOCKED','RETRY') -or $null -eq $sealed.candidate_cursor -or
-                $sealed.candidate_cursor.offset -ne $history.cut -or $sealed.snapshot_length -ne $history.cut) {
-                throw ('Reply history archive is incomplete; pending/answered cannot be inferred: '+$sealed.reason)
+            # Cold or rebuilt: sealed rows first, in original order. The handles
+            # above deny writers, so these are the bytes just verified.
+            if ($history.mode -ceq 'chain') {
+                for ($segIndex=0; $segIndex -lt $chainSession.Segments.Length; $segIndex++) {
+                    $seg=$chainSession.Segments[$segIndex]
+                    $sealed=Read-BridgeReplyIndexPages -Path $seg.Path -SealedReplyHistory
+                    if ($sealed.status -cin @('BLOCKED','RETRY') -or $null -eq $sealed.candidate_cursor -or
+                        $null -ne $sealed.candidate_cursor.generation -or
+                        [string]$sealed.candidate_cursor.file_identity -cne $seg.FileIdentity -or
+                        [int64]$sealed.candidate_cursor.offset -ne $seg.Bytes -or
+                        [int64]$sealed.snapshot_length -ne $seg.Bytes -or
+                        [int64]$sealed.parsed_rows -ne $seg.Rows) {
+                        throw ('Reply history chain segment is incomplete; pending/answered cannot be inferred: '+$sealed.reason)
+                    }
+                    foreach ($row in @($sealed.rows)) { $rows.Add($row) }
+                    $sealedParsed+=[int]$sealed.parsed_rows
+                }
+            } else {
+                $sealed=Read-BridgeReplyIndexPages -Path $history.archive -SealedReplyHistory
+                if ($sealed.status -cin @('BLOCKED','RETRY') -or $null -eq $sealed.candidate_cursor -or
+                    $sealed.candidate_cursor.offset -ne $history.cut -or $sealed.snapshot_length -ne $history.cut) {
+                    throw ('Reply history archive is incomplete; pending/answered cannot be inferred: '+$sealed.reason)
+                }
+                foreach ($row in @($sealed.rows)) { $rows.Add($row) }
+                $sealedParsed=[int]$sealed.parsed_rows
             }
-            foreach ($row in @($sealed.rows)) { $rows.Add($row) }
-            $sealedParsed=[int]$sealed.parsed_rows
         }
         foreach ($row in @($snapshot.rows)) { $rows.Add($row) }
         $parsedRows=$sealedParsed+[int]$snapshot.parsed_rows
@@ -364,13 +413,18 @@ function Read-BridgeReplyIndex {
         # A cut, a restore or another pin during the read invalidates the result.
         $historyAfter=Get-BridgeReplyHistory -Path $Path
         if (($null -eq $history) -ne ($null -eq $historyAfter) -or
-            ($null -ne $history -and $historyAfter.generation -cne $history.generation)) {
+            ($null -ne $history -and ($historyAfter.mode -cne $history.mode -or $historyAfter.generation -cne $history.generation))) {
             throw 'Reply history changed during snapshot; pending/answered cannot be inferred'
         }
-        # The retained bytes may have changed between the first digest and
+        # The retained or chain bytes may have changed between the first check and
         # the snapshot's baseline hash. Recheck before publishing or caching.
         if ($null -ne $history) {
-            Assert-BridgeReplyHistoryDigest $history $archive
+            if ($history.mode -ceq 'chain') {
+                [void](Assert-BridgeVerifiedChainSession -Session $chainSession `
+                    -RequiredActiveLength ([int64]$snapshot.snapshot_length) -ExpectedActivePrefixSha256 $prefixHash)
+            } else {
+                Assert-BridgeReplyHistoryDigest $history $archive
+            }
         }
         if ($null -ne $lock -and -not $unchanged) {
             $content=[ordered]@{schema='wd.reply-index.v1';parser_stamp=$parserStamp;path=[IO.Path]::GetFullPath($Path);complete=$true;
@@ -395,5 +449,6 @@ function Read-BridgeReplyIndex {
     } finally {
         if ($null -ne $lock) { $lock.Dispose() }
         if ($null -ne $archive) { $archive.Dispose() }
+        if ($null -ne $chainSession) { Close-BridgeVerifiedChainSession -Session $chainSession }
     }
 }

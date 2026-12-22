@@ -174,6 +174,7 @@ function Read-BridgeEventDelta {
         [int] $MaxRows = 10000,
         [switch] $RequireGeneration,
         [AllowNull()] [AllowEmptyString()] [string] $WakeGenerationPath,
+        [switch] $SealedReplyHistory,
         [switch] $AllowLargerWakeRow
     )
 
@@ -199,13 +200,13 @@ function Read-BridgeEventDelta {
         return New-BridgeLogReadResult -Status 'BLOCKED' -Reason 'generation_required' -RequestedOffset $offset
     }
     $result = Read-BridgeLogSnapshotDelta -Path $Path -Cursor $Cursor `
-        -MaxBytes $MaxBytes -MaxRows $MaxRows -GenerationPath $generationPath
+        -MaxBytes $MaxBytes -MaxRows $MaxRows -GenerationPath $generationPath -SealedReplyHistory:$SealedReplyHistory
     if ($AllowLargerWakeRow -and $MaxBytes -eq 4MB -and $result.status -ceq 'BLOCKED' -and
         $result.reason -ceq 'record_exceeds_max_bytes') {
         # The optional index uses 4 MiB. Keep a bounded, single-row canonical
         # route for larger wake events, with the original identity-bound cursor.
         $result = Read-BridgeLogSnapshotDelta -Path $Path -Cursor $Cursor `
-            -MaxBytes 8MB -MaxRows 1 -GenerationPath $generationPath
+            -MaxBytes 8MB -MaxRows 1 -GenerationPath $generationPath -SealedReplyHistory:$SealedReplyHistory
     }
     if (-not $useWakeGeneration -and (Get-BridgeEventGenerationPath -Path $Path) -cne $generationPath) {
         return New-BridgeLogReadResult -Status 'RETRY' `

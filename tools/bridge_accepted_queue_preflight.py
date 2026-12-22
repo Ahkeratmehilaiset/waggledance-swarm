@@ -17,7 +17,7 @@ import re
 import shutil
 import stat
 import subprocess
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Iterator, Mapping, NamedTuple
 
 from tools.bridge_named_mutex import create_bridge_named_mutex
@@ -230,19 +230,6 @@ def check_accepted_queue_complete(
             error=namespace_error,
         )
 
-    # Bind the canonical prefix before the drain child starts.  Only complete
-    # rows inside that prefix may prove a duplicate in this invocation, so a
-    # row the child appends cannot prove itself.  This is temporal binding,
-    # not origin authentication: a same-user child's row is ordinary prefix
-    # history on the next invocation.
-    prefix_binding: CanonicalPrefixBinding | None = None
-    prefix_binding_error = "pre-child canonical prefix binding is missing"
-    if before_inventory:
-        try:
-            prefix_binding = _bind_canonical_prefix(canonical_events)
-        except (OSError, ValueError) as exc:
-            prefix_binding_error = f"{type(exc).__name__}: {exc}"
-
     if not script.is_file():
         return _error_report(
             bridge_root=requested_root,
@@ -273,6 +260,19 @@ def check_accepted_queue_complete(
                 decision="accepted_queue_drain_helper_untrusted",
                 error=f"{type(exc).__name__}: {exc}",
             )
+    # Bind the canonical prefix before the drain child starts.  Only complete
+    # rows inside that prefix may prove a duplicate in this invocation, so a
+    # row the child appends cannot prove itself.  This is temporal binding,
+    # not origin authentication: a same-user child's row is ordinary prefix
+    # history on the next invocation.
+    prefix_binding: CanonicalPrefixBinding | None = None
+    prefix_binding_error = "pre-child canonical prefix binding is missing"
+    if before_inventory:
+        try:
+            prefix_binding = _bind_canonical_prefix(canonical_events)
+        except (OSError, ValueError) as exc:
+            prefix_binding_error = f"{type(exc).__name__}: {exc}"
+
     command = [
         powershell or _powershell_executable(),
         "-NoLogo",
@@ -413,10 +413,16 @@ def check_accepted_queue_complete(
     proof_hashes: set[str] = set()
     if proof_required:
         try:
-            (
-                canonical_hashes,
-                canonical_fingerprint,
-            ) = _complete_canonical_row_hashes(canonical_events)
+            logical_pin = _history_pin(canonical_events)
+            if logical_pin is None:
+                canonical_hashes, canonical_fingerprint = _complete_canonical_row_hashes(
+                    canonical_events
+                )
+            else:
+                # Check the prior boundary in the same scan as the row hashes.
+                with _logical_proof(canonical_events, logical_pin, prefix_binding, final=False) as proof:
+                    canonical_hashes = set(proof.row_hashes)
+                    canonical_fingerprint = proof.prefix_sha256
         except (OSError, ValueError) as exc:
             return _error_report(
                 bridge_root=requested_root,
@@ -428,7 +434,8 @@ def check_accepted_queue_complete(
         try:
             if prefix_binding is None:
                 raise ValueError(prefix_binding_error)
-            _verify_canonical_prefix(canonical_events, prefix_binding)
+            if logical_pin is None:
+                _verify_canonical_prefix(canonical_events, prefix_binding)
         except (OSError, ValueError) as exc:
             return _error_report(
                 bridge_root=requested_root,
@@ -502,7 +509,7 @@ def check_accepted_queue_complete(
                 # queue scan is complete. On Windows the handle shares reads
                 # only, so a writer cannot invalidate the proof during it.
                 with _bridge_append_mutex_lease():
-                    with _canonical_proof_lease(canonical_events) as (
+                    with _canonical_proof_lease(canonical_events, prefix_binding) as (
                         final_canonical_hashes,
                         final_canonical_fingerprint,
                     ):
@@ -523,9 +530,8 @@ def check_accepted_queue_complete(
                                 ),
                                 receipt_summary=receipt,
                             )
-                        # The bound prefix, leaf and parent chain must still
-                        # hold under the final fences, not only after the child.
-                        _verify_canonical_prefix(canonical_events, prefix_binding)
+                        if logical_pin is None:
+                            _verify_canonical_prefix(canonical_events, prefix_binding)
                         post_proof_inventory, namespace_error = (
                             _accepted_namespace_inventory(accepted_dir)
                         )
@@ -1034,7 +1040,7 @@ def _directory_entry_is_reparse(entry: os.DirEntry[str]) -> bool:
     )
 
 
-def _open_canonical_read_descriptor(events_path: Path) -> int:
+def _open_canonical_read_descriptor(events_path: Path, *, deny_writers: bool = True) -> int:
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     if os.name != "nt":
         return os.open(events_path, flags)
@@ -1062,7 +1068,10 @@ def _open_canonical_read_descriptor(events_path: Path) -> int:
     handle = kernel32.CreateFileW(
         os.fspath(events_path),
         0x80000000,  # GENERIC_READ
-        0x00000001,  # FILE_SHARE_READ
+        # A lease denies writes and deletion. A shared check lets appenders in
+        # (deletion and rename stay denied);
+        # its result is only a claim that the final lease must re-prove.
+        0x00000001 if deny_writers else 0x00000003,  # FILE_SHARE_READ [| FILE_SHARE_WRITE]
         None,
         3,  # OPEN_EXISTING
         0x00200000,  # FILE_FLAG_OPEN_REPARSE_POINT
@@ -1150,7 +1159,7 @@ def _bridge_append_mutex_lease() -> Iterator[None]:
 
 
 @contextmanager
-def _canonical_proof_lease(
+def _plain_proof_lease(
     events_path: Path,
 ) -> Iterator[tuple[set[str], str]]:
     parent_snapshot = _plain_directory_chain_snapshot(events_path.parent)
@@ -1247,6 +1256,225 @@ def _canonical_proof_lease(
         os.close(descriptor)
 
 
+_PIN = "WD_BRIDGE_EXPECTED_HISTORY"
+_SPLIT = re.compile(r"wd-history-v1-([1-9][0-9]*)-([1-9][0-9]*)-([0-9a-f]{64})")
+_CHAIN = re.compile(
+    r"(wd-history-chain-v1-[1-9][0-9]{0,8}-[0-9a-f]{64})\|"
+    r"(windows-v1:[0-9a-f]{8}:[0-9a-f]{16}|posix-v1:[0-9a-f]+:[0-9a-f]+)\|"
+    r"([1-9][0-9]{0,8})\|([0-9a-f]{64})"
+)
+
+
+def _history_pin(path: Path) -> str | None:
+    pin = os.environ.get(_PIN)
+    shared = path.parent
+    _plain_directory_chain_snapshot(shared)
+    for name in ("events.seal-intent.json", "events.chain.json", "events.generation.json"):
+        leaf = shared / name
+        try:
+            leaf.lstat()
+        except FileNotFoundError:
+            continue
+        if name == "events.seal-intent.json":
+            raise ValueError("history sealing in progress")
+        if name == "events.chain.json":
+            if not pin or not _CHAIN.fullmatch(pin):
+                raise ValueError("unbound chain manifest")
+        else:
+            _, raw = _plain_file_snapshot(leaf, include_bytes=True)
+            try:
+                marker = _strict_json_object(raw.decode("utf-8"))
+            except RecursionError as exc:
+                raise ValueError("invalid generation marker") from exc
+            token = marker.get("generation")
+            if set(marker) != {"generation"} or not isinstance(token, str):
+                raise ValueError("invalid generation marker")
+            if pin is not None or token.startswith("wd-history-"):
+                if token != pin or not _SPLIT.fullmatch(token):
+                    raise ValueError("generation differs from history pin")
+    if pin is not None:
+        if path.name != "events.jsonl" or not (_CHAIN.fullmatch(pin) or _SPLIT.fullmatch(pin)):
+            raise ValueError("invalid history pin")
+    else:
+        archive = shared / "archive"
+        try:
+            archive.lstat()
+        except FileNotFoundError:
+            return None
+        _plain_directory_chain_snapshot(archive)
+        if any(re.fullmatch(r"[0-9a-f]{64}\.jsonl", p.name.lower()) for p in archive.iterdir()):
+            raise ValueError("unbound history archive")
+    return pin
+
+
+def _logical_identity(path: Path, pin: str) -> tuple[tuple[str, int, int], ...]:
+    archive = path.parent / "archive"
+    parents = _plain_directory_chain_snapshot(archive)
+    marker = path.with_name("events.chain.json" if _CHAIN.fullmatch(pin) else "events.generation.json")
+    entries = []
+    for item in archive.iterdir():
+        if re.fullmatch(r"[0-9a-f]{64}\.jsonl\.part", item.name.lower()):
+            raise ValueError("unfinished archive segment")
+        if re.fullmatch(r"[0-9a-f]{64}\.jsonl", item.name.lower()):
+            entries.append(item)
+            if len(entries) > 4096:
+                raise ValueError("too many archive segments")
+    entries.sort()
+    if not entries:
+        raise ValueError("invalid archive inventory")
+    # Keep the pin, directory chain and every contributing file in the
+    # pre-child binding. Equal bytes at a replacement path are insufficient.
+    identity = [(pin, 0, 0)] + [(str(p), s.st_dev, s.st_ino) for p, s in parents]
+    for leaf in [marker, *entries, path]:
+        info = leaf.lstat()
+        if (not stat.S_ISREG(info.st_mode) or _stat_is_reparse(info)
+                or info.st_nlink != 1 or not info.st_ino):
+            raise ValueError("invalid logical history leaf")
+        identity.append((str(leaf), info.st_dev, info.st_ino))
+    return tuple(identity)
+
+
+@contextmanager
+def _logical_proof(path: Path, pin: str, bound: CanonicalPrefixBinding | None = None,
+                   *, final: bool = True):
+    """Hold the same plain leaves through the caller's final inventory check.
+
+    final=False is a read-shared check for use before the final lease: the active
+    file accepts appends, the scan is bounded to the extent seen at open, and an
+    incomplete row at that boundary still blocks the proof. Its result proves
+    nothing by itself; the final (default) proof re-hashes the bound prefix under
+    the deny-write leases.
+    """
+    identity = _logical_identity(path, pin)
+    if bound is not None and bound.identity != identity:
+        raise ValueError("logical history replaced after prefix binding")
+    archive = path.parent / "archive"
+    with ExitStack() as stack:
+        handles = {}
+        # The chain reader permits active appends. Also hold read-only Windows
+        # leases here, including the marker, for the stronger duplicate proof.
+        for item in reversed(identity):
+            leaf = Path(item[0])
+            if leaf == archive:
+                break
+            fd = _open_bound_canonical_leaf(leaf, (item,), deny_writers=final or leaf != path)
+            stack.callback(os.close, fd)
+            handles[leaf] = fd
+        marker_name = "events.chain.json" if _CHAIN.fullmatch(pin) else "events.generation.json"
+        marker_fd = handles[path.with_name(marker_name)]
+        marker_stat = os.fstat(marker_fd)
+        split = _SPLIT.fullmatch(pin)
+        if split:
+            cut, size, digest = int(split[1]), int(split[2]), split[3]
+            segment = archive / f"{digest}.jsonl"
+            if (cut >= size or len(handles) != 3 or segment not in handles
+                    or os.fstat(handles[segment]).st_size != cut):
+                raise ValueError("split archive differs from history pin")
+            streams = [stack.enter_context(os.fdopen(handles[p], "rb", closefd=False))
+                       for p in (segment, path)]
+            total = cut + os.fstat(handles[path]).st_size
+            expected = None
+        else:
+            match = _CHAIN.fullmatch(pin)
+            if not match:
+                raise ValueError("invalid chain binding")
+            generation, active_id, offset, digest = match.groups()
+            size = int(offset)
+            try:
+                from tools import bridge_chain_source as source
+            except ImportError as exc:
+                raise ValueError("verified chain reader unavailable") from exc
+            cut, head = source.parse_chain_generation_token(generation)
+            if not cut <= size <= 640 * 1024**2:
+                raise ValueError("invalid chain prefix bounds")
+            meta, stream = stack.enter_context(source._opened_verified_chain(
+                path.absolute(), pinned_chain_digest=head, expected_active_file_identity=active_id,
+                expected_manifest_sha256=None, legacy_generation_token=None, end_offset=None,
+                expected_prefix_sha256=None, source_budget=None, allow_rotation_extension=False,
+            ))
+            if meta["sealed_bytes"] != cut or meta["head_chain_digest"] != head:
+                raise ValueError("chain differs from launch generation")
+            streams = [stream]
+            total, expected = meta["end_offset"], meta["prefix_sha256"]
+
+        def scan():
+            proofs = [(size, digest)]
+            if bound is not None:
+                proofs.append((bound.boundary, bound.prefix_sha256))
+            hashes = set()
+            observed = hashlib.sha256()
+            pos = 0
+            for part in streams:
+                part.seek(0)
+                row = hashlib.sha256()
+                complete = True
+                # Never read past the extent captured at open.
+                while chunk := part.read(min(1024 * 1024, total - pos)):
+                    for boundary, value in proofs.copy():
+                        if pos + len(chunk) >= boundary:
+                            stop = boundary - pos
+                            check = observed.copy()
+                            check.update(chunk[:stop])
+                            if stop <= 0 or chunk[stop - 1] != 10 or check.hexdigest() != value:
+                                raise ValueError("logical history prefix changed")
+                            proofs.remove((boundary, value))
+                    observed.update(chunk)
+                    pos += len(chunk)
+                    start = 0
+                    while start < len(chunk):
+                        end = chunk.find(b"\n", start)
+                        if end < 0:
+                            row.update(chunk[start:])
+                            break
+                        row.update(chunk[start:end + 1])
+                        hashes.add(row.hexdigest())
+                        row = hashlib.sha256()
+                        start = end + 1
+                    complete = chunk.endswith(b"\n")
+                if not complete:
+                    raise ValueError("incomplete logical history row")
+            if proofs or pos != total or (expected and observed.hexdigest() != expected):
+                raise ValueError("incomplete or changed logical history")
+            return CanonicalPrefixBinding(pos, observed.hexdigest(), frozenset(hashes), identity)
+
+        def fence():
+            current = os.fstat(marker_fd)
+            if (current.st_size != marker_stat.st_size or current.st_mtime_ns != marker_stat.st_mtime_ns
+                    or _history_pin(path) != pin or _logical_identity(path, pin) != identity):
+                raise ValueError("logical history changed during proof")
+
+        fence()
+        result = scan()
+        fence()
+        try:
+            yield result
+        finally:
+            # The verified chain context rehashes its prefix at exit.
+            if split and scan() != result:
+                raise ValueError("split history changed during proof")
+            size_now = os.fstat(handles[path]).st_size
+            if size_now < total - cut or (final and size_now != total - cut):
+                raise ValueError("active file changed during proof")
+            fence()
+
+
+@contextmanager
+def _canonical_proof_lease(
+    events_path: Path, bound: CanonicalPrefixBinding | None = None,
+) -> Iterator[tuple[set[str], str]]:
+    pin = _history_pin(events_path)
+    if pin is None:
+        if bound is not None and bound.identity[0][0].startswith("wd-history-"):
+            raise ValueError("history pin disappeared during proof")
+        with _plain_proof_lease(events_path) as proof:
+            yield proof
+            if _history_pin(events_path) is not None:
+                raise ValueError("history mode changed during proof")
+    else:
+        with _logical_proof(events_path, pin, bound) as result:
+            yield set(result.row_hashes), result.prefix_sha256
+
+
 def _complete_canonical_row_hashes(events_path: Path) -> tuple[set[str], str]:
     with _canonical_proof_lease(events_path) as proof:
         return proof
@@ -1274,8 +1502,10 @@ class CanonicalPrefixBinding(NamedTuple):
 def _open_bound_canonical_leaf(
     events_path: Path,
     identity: tuple[tuple[str, int, int], ...],
+    *,
+    deny_writers: bool = True,
 ) -> int:
-    descriptor = _open_canonical_read_descriptor(events_path)
+    descriptor = _open_canonical_read_descriptor(events_path, deny_writers=deny_writers)
     opened = os.fstat(descriptor)
     # Identity is taken from the handle that is hashed; a zero file index
     # cannot pin a file, so it never counts as the bound leaf.
@@ -1291,17 +1521,25 @@ def _open_bound_canonical_leaf(
 
 
 def _bind_canonical_prefix(events_path: Path) -> CanonicalPrefixBinding:
+    pin = _history_pin(events_path)
+    if pin is not None:
+        with _logical_proof(events_path, pin, final=False) as result:
+            return result
     identity = _canonical_history_identity(events_path)
-    descriptor = _open_bound_canonical_leaf(events_path, identity)
+    descriptor = _open_bound_canonical_leaf(events_path, identity, deny_writers=False)
     try:
         hashes: set[str] = set()
         prefix = hashlib.sha256()
         boundary = 0
         partial = bytearray()
-        while True:
-            chunk = os.read(descriptor, 1024 * 1024)
+        # A writer can append during this scan. Bind only the complete rows
+        # inside the size captured before reading, even if EOF moves.
+        remaining = os.fstat(descriptor).st_size
+        while remaining:
+            chunk = os.read(descriptor, min(remaining, 1024 * 1024))
             if not chunk:
-                break
+                raise ValueError("canonical history shrank during prefix binding")
+            remaining -= len(chunk)
             start = 0
             while True:
                 end = chunk.find(b"\n", start)
@@ -1328,12 +1566,16 @@ def _verify_canonical_prefix(
     events_path: Path,
     binding: CanonicalPrefixBinding,
 ) -> None:
+    pin = _history_pin(events_path)
+    if pin is not None:
+        with _logical_proof(events_path, pin, binding):
+            return
     if _canonical_history_identity(events_path) != binding.identity:
         raise ValueError(
             "canonical bridge history or its parent chain was replaced "
             "after the prefix was bound"
         )
-    descriptor = _open_bound_canonical_leaf(events_path, binding.identity)
+    descriptor = _open_bound_canonical_leaf(events_path, binding.identity, deny_writers=False)
     try:
         observed = hashlib.sha256()
         remaining = binding.boundary
@@ -1560,6 +1802,17 @@ def _pinned_input_bytes(path: Path) -> bytes:
     return data
 
 
+def _verify_chain_inputs(root: Path, files: dict) -> None:
+    for name in ("tools/bridge_chain_source.py", "tools/bridge_segment_chain.py",
+                 "waggledance/core/bridge_log_reader.py"):
+        path = root / name
+        _plain_directory_chain_snapshot(path.parent)
+        expected = files.get(f"{PINNED_PACKAGE_ROOT_NAME}/{name}")
+        if (not isinstance(expected, str)
+                or hashlib.sha256(_pinned_input_bytes(path)).hexdigest() != expected.lower()):
+            raise ValueError(f"unverified chain dependency: {name}")
+
+
 def _verified_pinned_drain(root: Path, script: Path) -> tuple[str, dict[str, str]]:
     bin_dir = root / ".agent-bridge" / "bin"
     if _path_key(script) != _path_key(bin_dir / PINNED_DRAIN_CLOSURE[0]):
@@ -1576,12 +1829,22 @@ def _verified_pinned_drain(root: Path, script: Path) -> tuple[str, dict[str, str
     files = json.loads(raw.decode("utf-8-sig")).get("files")
     if not isinstance(files, dict):
         raise ValueError("deployment manifest has no files map")
-    for name in PINNED_DRAIN_CLOSURE:
+    dependencies = list(PINNED_DRAIN_CLOSURE)
+    pin = os.environ.get(_PIN)
+    if pin is not None:
+        dependencies.append("BridgeLogReader.ps1")
+        if _CHAIN.fullmatch(pin):
+            dependencies.append("BridgeVerifiedChain.ps1")
+        elif not _SPLIT.fullmatch(pin):
+            raise ValueError("invalid pinned history mode")
+    for name in dependencies:
         expected = files.get(f"{PINNED_PACKAGE_ROOT_NAME}/.agent-bridge/bin/{name}")
         if not isinstance(expected, str) or not SHA256_RE.fullmatch(expected.lower()):
             raise ValueError(f"pinned drain input is not in the anchored manifest: {name}")
         if hashlib.sha256(_pinned_input_bytes(bin_dir / name)).hexdigest() != expected.lower():
             raise ValueError(f"pinned drain input hash mismatch: {name}")
+    if pin is not None and _CHAIN.fullmatch(pin):
+        _verify_chain_inputs(root, files)
     powershell, env = _system_powershell()
     return str(powershell), env
 

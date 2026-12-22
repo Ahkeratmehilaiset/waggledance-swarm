@@ -48,7 +48,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.check_bridge_changes_requested import _history_text  # noqa: E402
+from tools.check_bridge_changes_requested import _history_text, _review_records  # noqa: E402
 from tools.bridge_event_writer import (  # noqa: E402
     AppendV1Backend,
     BridgeEventWriteError,
@@ -354,7 +354,7 @@ def _read_events(events_path: Path) -> list[dict[str, Any]]:
         text = _history_text(events_path, strip_bom=False)
     except (OSError, ValueError) as exc:
         raise CloseRcoError("unreadable bridge history", "invalid_events_file") from exc
-    for line_no, line in enumerate(text.splitlines(), start=1):
+    for line_no, line in enumerate(_review_records(text.split("\n")), start=1):
         if not line.strip():
             continue
         try:

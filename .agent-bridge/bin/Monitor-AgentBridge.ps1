@@ -113,6 +113,7 @@ param(
     [switch] $IncludeWakeRequests,
     [switch] $Json,
     [switch] $ExitAfterDelivery,
+    [switch] $EmitBacklogStatusStderr,
 
     [Parameter(Mandatory, ParameterSetName='Indexed')][string] $WakeFleetDirectory,
     [Parameter(Mandatory, ParameterSetName='Indexed')][string] $WakeLaneDirectory,
@@ -336,6 +337,107 @@ function Get-MonitorEventKey {
         return [BitConverter]::ToString($hasher.ComputeHash(
             [Text.Encoding]::UTF8.GetBytes((ConvertTo-BridgeContractJson $Event))))
     } finally { $hasher.Dispose() }
+}
+
+function Get-BridgeAcceptedQueueBacklogSnapshot {
+    param([Parameter(Mandatory)] [string] $BridgeRootPath)
+    # Lock-free metadata-only directory listing: never acquires mutexes,
+    # never opens WAL file contents, and never infers owner liveness or delivery.
+    $nowUtc = [DateTime]::UtcNow
+    $unknown = {
+        param([string] $Why)
+        return [pscustomobject][ordered]@{
+            schema = 'wd.bridge.backlog-visibility.v1'
+            status = 'UNKNOWN'
+            observed_utc = $nowUtc.ToString('o')
+            ready_count = $null
+            pending_count = $null
+            ready_marker_count = $null
+            invalid_leaf_count = $null
+            oldest_ready_age_s = $null
+            oldest_pending_age_s = $null
+            reason = $Why
+            note = 'directory_listing_only_no_liveness_or_delivery_claim'
+        }
+    }
+    try {
+        $spoolDir = Join-Path $BridgeRootPath 'spool'
+        $acceptedDir = Join-Path $spoolDir 'accepted-v1'
+        $readyDir = Join-Path $acceptedDir 'ready'
+        $pendingDir = Join-Path $acceptedDir 'pending'
+        foreach ($dirPath in @($BridgeRootPath, $spoolDir, $acceptedDir, $readyDir, $pendingDir)) {
+            if (-not [IO.Directory]::Exists($dirPath)) { return (& $unknown 'missing_queue_directory') }
+            $attrs = [IO.File]::GetAttributes($dirPath)
+            if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return (& $unknown 'reparse_point') }
+        }
+        $walPattern = '^bridge-wal-v1-[0-9a-f]{32}\.jsonl$'
+        $readyCount = 0; $pendingCount = 0; $invalidCount = 0; $markerCount = 0
+        $oldestReady = $null; $oldestPending = $null
+        foreach ($bucket in @(@{ Name = 'ready'; Path = $readyDir }, @{ Name = 'pending'; Path = $pendingDir })) {
+            $di = [IO.DirectoryInfo]::new($bucket.Path)
+            foreach ($entry in $di.EnumerateFileSystemInfos()) {
+                if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    return (& $unknown 'reparse_point')
+                }
+                $isPlainFile = ($entry.Attributes -band [IO.FileAttributes]::Directory) -eq 0
+                # Count marker names separately. A concurrent drain may already have moved the WAL.
+                if ($isPlainFile -and $bucket.Name -ceq 'ready' -and
+                    $entry.Name -cmatch '^\.bridge-wal-v1-[0-9a-f]{32}\.jsonl\.pending-recovery-blocked$') {
+                    $markerCount++
+                    continue
+                }
+                if (-not $isPlainFile -or $entry.Name -cnotmatch $walPattern) {
+                    $invalidCount++
+                    continue
+                }
+                $age = [int64][Math]::Floor(($nowUtc - $entry.LastWriteTimeUtc).TotalSeconds)
+                if ($age -lt 0) { $age = 0 }
+                if ($bucket.Name -ceq 'ready') {
+                    $readyCount++
+                    if ($null -eq $oldestReady -or $age -gt $oldestReady) { $oldestReady = $age }
+                } else {
+                    $pendingCount++
+                    if ($null -eq $oldestPending -or $age -gt $oldestPending) { $oldestPending = $age }
+                }
+            }
+        }
+        if ($readyCount -eq 0 -and $pendingCount -eq 0 -and $invalidCount -eq 0) {
+            # One bounded ready-only recheck catches a pending->ready move between bucket scans.
+            # Never turns a listing into proof of delivery or emptiness.
+            $recheckMarkerCount = 0
+            foreach ($entry in ([IO.DirectoryInfo]::new($readyDir)).EnumerateFileSystemInfos()) {
+                if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    return (& $unknown 'reparse_point')
+                }
+                $isPlainFile = ($entry.Attributes -band [IO.FileAttributes]::Directory) -eq 0
+                if ($isPlainFile -and
+                    $entry.Name -cmatch '^\.bridge-wal-v1-[0-9a-f]{32}\.jsonl\.pending-recovery-blocked$') {
+                    $recheckMarkerCount++
+                    continue
+                }
+                return (& $unknown 'concurrent_queue_transition')
+            }
+            if ($recheckMarkerCount -ne $markerCount) {
+                return (& $unknown 'concurrent_queue_transition')
+            }
+        }
+        $statusValue = if ($invalidCount -gt 0) { 'OBSERVED_WITH_INVALID_LEAVES' } else { 'OBSERVED' }
+        return [pscustomobject][ordered]@{
+            schema = 'wd.bridge.backlog-visibility.v1'
+            status = $statusValue
+            observed_utc = $nowUtc.ToString('o')
+            ready_count = [int64]$readyCount
+            pending_count = [int64]$pendingCount
+            ready_marker_count = [int64]$markerCount
+            invalid_leaf_count = [int64]$invalidCount
+            oldest_ready_age_s = $oldestReady
+            oldest_pending_age_s = $oldestPending
+            reason = ''
+            note = 'directory_listing_only_no_liveness_or_delivery_claim'
+        }
+    } catch {
+        return (& $unknown 'enumeration_error')
+    }
 }
 
 function Write-MonitorEvent {
@@ -688,6 +790,10 @@ while ($MaxIterations -le 0 -or $iteration -lt $MaxIterations) {
         Save-Cursor -Value $cursor
     }
 
+    if ($EmitBacklogStatusStderr) {
+        $backlogSnap = Get-BridgeAcceptedQueueBacklogSnapshot -BridgeRootPath $bridgeRoot
+        [Console]::Error.WriteLine(($backlogSnap | ConvertTo-Json -Depth 4 -Compress))
+    }
     if ($ExitAfterDelivery -and $script:printedThisRun -gt 0) {
         Save-MonitorPrinted
         break

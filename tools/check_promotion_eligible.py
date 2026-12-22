@@ -31,6 +31,7 @@ from tools.check_bridge_changes_requested import (  # noqa: E402
     _RECOGNIZED_RCOS as PEER_RECOGNIZED_RCO_AGENTS,
     _author_task_id_aliases,
     _history_text,
+    _review_records,
     _event_matches_scope as _peer_event_matches_scope,
     _is_approval_status as _peer_is_approval_status,
     _is_blocking_status as _peer_is_blocking_status,
@@ -1810,7 +1811,7 @@ def _read_events_fail_closed(path: Path) -> list[dict[str, Any]]:
         ) from exc
     events: list[dict[str, Any]] = []
     for line_number, line in enumerate(
-        text.splitlines(), 1
+        _review_records(text.split("\n")), 1
     ):
         if not line.strip():
             continue

@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_bridge_consensus_approver import private_queue as private_queue
 from test_bridge_rco_enrollment import context as enrollment_context, manifest
 
 from tools import bridge_rco_enrollment as enrollment
@@ -231,6 +232,7 @@ def _blocked_on_rco(report: dict) -> None:
 
 
 # --- the one admitted shape --------------------------------------------------
+@pytest.mark.usefixtures("private_queue")
 def test_grok_holds_the_vacant_rco_slot_and_the_gate_is_ready(tmp_path, root):
     run = _run(root)
     report = _gate(tmp_path, root)

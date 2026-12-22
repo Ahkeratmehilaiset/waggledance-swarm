@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 
 import pytest
+from test_bridge_consensus_approver import private_queue as private_queue
 from test_bridge_rco_enrollment import install_synthetic_enrollment
 
 from waggledance.core.magma.canonical import sha256_digest
@@ -195,6 +196,7 @@ def test_omitted_policy_equals_explicit_legacy(tmp_path: Path) -> None:
 
 
 # --- rule12 satisfied ------------------------------------------------------
+@pytest.mark.usefixtures("private_queue")
 def test_rule12_one_opposite_family_plus_every_rco_is_ready(tmp_path: Path) -> None:
     report = _gate(tmp_path)
     assert report["decision"] == "auto_merge_plan_ready", report["reasons"]
@@ -214,6 +216,7 @@ def test_rule12_one_opposite_family_plus_every_rco_is_ready(tmp_path: Path) -> N
     assert consensus["rco_pass_ref"]["agent"] == "claude-rco-1"
 
 
+@pytest.mark.usefixtures("private_queue")
 def test_rule12_tools_alone_also_fills_the_opposite_family_slot(tmp_path: Path) -> None:
     events = _rule12_events()
     events[1] = _event("codex-tools-1", "decision", "build_consensus_pass",
@@ -243,6 +246,7 @@ def test_rule12_rco_veto_outranks_passes(tmp_path: Path) -> None:
     assert report["bridge_consensus"]["rule12"]["decision"] == "blocked"
 
 
+@pytest.mark.usefixtures("private_queue")
 def test_rule12_approval_after_the_clock_does_not_count(tmp_path: Path) -> None:
     events = _rule12_events()
     events[1] = _event("codex-lead-1", "decision", "build_consensus_pass",

@@ -181,8 +181,10 @@ def evaluate_idle_loop_tick(
     wake_delivery_max_age_hours: float = DEFAULT_WAKE_DELIVERY_MAX_AGE_HOURS,
 ) -> dict[str, Any]:
     """Return one read-only decision token for the idle-loop tick."""
+    events: list[dict[str, Any]] = []
     try:
         idle_report = evaluate_idle_state(
+            events_out=events,
             events_path=events_path,
             claims_dir=claims_dir,
             now_utc=now_utc,
@@ -205,7 +207,6 @@ def evaluate_idle_loop_tick(
             ],
         }
 
-    events = _read_events(events_path)
     wake_delivery_report = _wake_delivery_report(
         events=events,
         events_path=events_path,
@@ -455,22 +456,6 @@ def _report(
     if recommended_command:
         payload["recommended_command"] = recommended_command
     return payload
-
-
-def _read_events(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    events: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict):
-            events.append(event)
-    return events
 
 
 def _wake_delivery_report(

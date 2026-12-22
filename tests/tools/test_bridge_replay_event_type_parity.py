@@ -102,6 +102,7 @@ def _isolated_bin(tmp_path: Path, *, drop_type: str | None = None) -> Path:
             "WaggleDanceBridgeAcceptedQueuePublicationV1",
             "WaggleDanceBridgeAppendV1",
             "WaggleDanceBridgeSpoolReplayV1",
+            "WaggleDanceBridgeSingleDrainOwnerV1",
         )
     }
     for name in REPLAY_SCRIPTS:

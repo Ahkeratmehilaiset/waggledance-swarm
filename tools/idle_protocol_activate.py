@@ -27,10 +27,11 @@ from tools.bridge_event_writer import (
     BridgeWriteResult,
     write_bridge_event,
 )
+from tools.check_bridge_changes_requested import _history_snapshot, _review_records
 from tools.idle_check import (
     DEFAULT_CLAIMS_DIR,
     DEFAULT_EVENTS_PATH,
-    evaluate_idle_state,
+    _evaluate_idle_state,
 )
 from tools.verify_magma_receipt import verify_manifest
 from waggledance.core.idle_protocol import (
@@ -202,9 +203,14 @@ def activate_idle_protocol(
             },
         )
 
-    events = _read_bridge_events(events_path)
     event_type = str(payload["event_type"])
     round_number = int(payload["round_number"])
+    needs_idle = event_type == "idle_proposal" or round_number == 1
+    if needs_idle:
+        history = _activation_history(events_path)
+        events = _parse_bridge_events(history or "")
+    else:
+        events = _read_bridge_events(events_path)
     sequence_errors = _sequence_errors(payload, events)
     if sequence_errors:
         raise ActivationError(
@@ -215,9 +221,12 @@ def activate_idle_protocol(
                 "exit_code": 4,
             },
         )
-    if event_type == "idle_proposal" or round_number == 1:
+    if needs_idle:
         try:
-            idle_report = evaluate_idle_state(
+            if history is None:
+                raise ValueError(f"missing bridge events file: {events_path}")
+            idle_report = _evaluate_idle_state(
+                verified_text=history,
                 events_path=events_path,
                 claims_dir=claims_dir,
                 now_utc=now_utc,
@@ -234,6 +243,8 @@ def activate_idle_protocol(
                     "exit_code": 2,
                 },
             ) from exc
+        # Only parsed rows are needed for quota, convergence and publication.
+        del history
         if not idle_report["idle"]:
             raise ActivationError(
                 "round-1 idle proposal requires an idle bridge",
@@ -410,10 +421,26 @@ def _load_payload(path: Path) -> dict[str, Any]:
 
 
 def _read_bridge_events(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
+    return _parse_bridge_events(_activation_history(path) or "")
+
+
+def _activation_history(path: Path) -> str | None:
+    try:
+        return _history_snapshot(path, strip_bom=False, missing_legacy_ok=True)
+    except (OSError, ValueError) as exc:
+        raise ActivationError(
+            "bridge history could not be verified",
+            {
+                "decision": "invalid_events_file",
+                "errors": ["unreadable or unverified bridge history"],
+                "exit_code": 2,
+            },
+        ) from exc
+
+
+def _parse_bridge_events(text: str) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
-    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for line_no, line in enumerate(_review_records(text.split("\n")), 1):
         if not line.strip():
             continue
         try:

@@ -23,7 +23,7 @@ from waggledance.core.bridge_event_schema import AGENT_ID_PATTERN
 from waggledance.core.bridge_identity_registry import load_bridge_identity_registry
 from waggledance.core.bridge_request_contract import terminal_status_negated
 from waggledance.core.work_queue import TASK_ID_PATTERN, resolve_bridge_root
-from tools.check_bridge_changes_requested import _history_text  # noqa: E402
+from tools.check_bridge_changes_requested import _history_text, _review_records  # noqa: E402
 from tools.bridge_next_action import (
     _event_agent,
     _event_recipients,
@@ -193,14 +193,44 @@ def evaluate_idle_state(
     open_request_max_age_hours: float,
     waived_line_sha256: Mapping[int, str] | None = None,
     operator_last_activity_utc: datetime | None = None,
+    events_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """Optionally collect the same verified snapshot in original append order."""
+    return _evaluate_idle_state(
+        events_path=events_path,
+        claims_dir=claims_dir,
+        now_utc=now_utc,
+        idle_minutes=idle_minutes,
+        pending_ci_count=pending_ci_count,
+        open_request_max_age_hours=open_request_max_age_hours,
+        waived_line_sha256=waived_line_sha256,
+        operator_last_activity_utc=operator_last_activity_utc,
+        events_out=events_out,
+        verified_text=None,
+    )
+
+
+def _evaluate_idle_state(
+    *,
+    events_path: Path,
+    claims_dir: Path,
+    now_utc: datetime,
+    idle_minutes: int,
+    pending_ci_count: int,
+    open_request_max_age_hours: float,
+    verified_text: str | None,
+    waived_line_sha256: Mapping[int, str] | None = None,
+    operator_last_activity_utc: datetime | None = None,
+    events_out: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Activation supplies its verified history so sequence and idle see identical rows."""
     if idle_minutes <= 0:
         raise ValueError("--idle-minutes must be positive")
     if pending_ci_count < 0:
         raise ValueError("--pending-ci-count cannot be negative")
     if open_request_max_age_hours <= 0:
         raise ValueError("--open-request-max-age-hours must be positive")
-    if not events_path.exists():
+    if verified_text is None and not events_path.exists():
         raise ValueError(f"missing bridge events file: {events_path}")
     if waived_line_sha256 is None:
         waived_line_sha256 = _load_waivers(DEFAULT_WAIVERS_PATH)
@@ -208,6 +238,8 @@ def evaluate_idle_state(
     events, invalid_lines = _read_events(
         events_path,
         waived_line_sha256=waived_line_sha256,
+        events_out=events_out,
+        verified_text=verified_text,
     )
     if not events:
         raise ValueError(f"empty bridge events file: {events_path}")
@@ -266,19 +298,30 @@ def _read_events(
     path: Path,
     *,
     waived_line_sha256: Mapping[int, str] | None = None,
+    events_out: list[dict[str, Any]] | None = None,
+    verified_text: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     events: list[dict[str, Any]] = []
     invalid = 0
     waivers = dict(waived_line_sha256 or {})
     try:
-        text = _history_text(path, strip_bom=False)
+        text = _history_text(path, strip_bom=False) if verified_text is None else verified_text
     except OSError as exc:
         raise ValueError(f"unreadable bridge history: {path}") from exc
-    for line_no, line in enumerate(text.splitlines(), 1):
+    # Waivers were issued against str.splitlines() ordinals. Keep that
+    # coordinate even when a Unicode separator is part of a JSON string.
+    next_line = 1
+    for line in _review_records(text.split("\n")):
+        line_no = next_line
+        next_line += 1 + len(re.findall(r"[\v\f\x1c-\x1e\x85\u2028\u2029]", line))
         if not line.strip():
             continue
         try:
             event = json.loads(line)
+            if events_out is not None and isinstance(event, dict):
+                # The wake/session reducers need raw records, before timestamp
+                # enrichment and sorting. Keep the two views independent.
+                events_out.append(event.copy())
             event["_line_no"] = line_no
             event["_ts"] = _parse_utc(str(event["ts_utc"]))
             events.append(event)

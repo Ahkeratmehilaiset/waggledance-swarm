@@ -30,6 +30,7 @@ from tools.bridge_diff_privacy import find_diff_private_marker  # noqa: E402
 from tools.check_bridge_changes_requested import (  # noqa: E402
     RCO_RETRACTION_EVENT_TYPES as _BRIDGE_RCO_DECISION_EVENT_TYPES,
     _history_text,
+    _review_records,
     _is_blocking_status as _bridge_is_blocking_status,
     _is_clear_status as _bridge_is_clear_status,
     _is_rco_decision_block_status as _bridge_is_rco_decision_block_status,
@@ -3555,7 +3556,7 @@ def _read_bridge_events(events_path: Path) -> list[dict[str, Any]]:
     except ValueError as exc:
         raise _invalid("invalid_events", "invalid bridge history") from exc
     events: list[dict[str, Any]] = []
-    for line_no, line in enumerate(text.splitlines(), 1):
+    for line_no, line in enumerate(_review_records(text.split("\n")), 1):
         if not line.strip():
             continue
         event = _strict_json_loads(

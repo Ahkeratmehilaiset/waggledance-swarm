@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -252,3 +253,81 @@ def test_cli_defaults_events_to_runtime_bridge_root(
     report = json.loads(capsys.readouterr().out)
     assert report["decision"] == ELIGIBLE_DECISION
     assert report["eligible"] is True
+
+
+def test_raw_line_separator_keeps_eligible_decision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A raw U+2028 inside one payload stays one record and stays eligible."""
+    monkeypatch.delenv("WD_BRIDGE_EXPECTED_HISTORY", raising=False)
+    payloads = _fixture_payloads("soft_convergence.json")
+    payloads[0] = dict(payloads[0])
+    payloads[0]["problem_statement"] = payloads[0]["problem_statement"] + "\u2028"
+    events_path = tmp_path / "events.jsonl"
+    lines = [
+        json.dumps(
+            {
+                "ts_utc": f"2026-05-18T00:00:{index:02d}Z",
+                "agent": "codex",
+                "type": "message",
+                "status": payload["event_type"],
+                "task_id": f"idle-test-{index}",
+                "payload": payload,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        for index, payload in enumerate(payloads, 1)
+    ]
+    events_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert "\u2028" in events_path.read_text(encoding="utf-8")
+    report = evaluate_consensus_to_pr_gate(
+        events_path=events_path,
+        changed_paths=["tools/idle_daily_summary.py", "tests/unit/test_idle_daily_summary.py"],
+        diff_text="+ def helper():\n+     return 1\n",
+        utc_date="2026-05-18",
+    )
+    assert report["decision"] == ELIGIBLE_DECISION
+    assert report["eligible"] is True
+
+
+def test_archived_auto_merge_still_rate_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first auto-merge, sealed in the archive, still counts toward the quota."""
+    payloads = _fixture_payloads("soft_convergence.json")
+    merges = [_auto_merge_event(index) for index in range(1, 6)]
+    payload_lines = [
+        json.dumps(
+            {
+                "ts_utc": f"2026-05-18T00:00:{index:02d}Z",
+                "agent": "codex",
+                "type": "message",
+                "status": payload["event_type"],
+                "task_id": f"idle-test-{index}",
+                "payload": payload,
+            },
+            sort_keys=True,
+        )
+        for index, payload in enumerate(payloads, 1)
+    ]
+    merge_lines = [json.dumps(event, sort_keys=True) for event in merges]
+    prefix = (merge_lines[0] + "\n").encode("utf-8")
+    tail = ("\n".join(payload_lines + merge_lines[1:]) + "\n").encode("utf-8")
+    digest = hashlib.sha256(prefix + tail).hexdigest()
+    token = f"wd-history-v1-{len(prefix)}-{len(prefix) + len(tail)}-{digest}"
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / f"{digest}.jsonl").write_bytes(prefix)
+    events_path = tmp_path / "events.jsonl"
+    events_path.write_bytes(tail)
+    (tmp_path / "events.generation.json").write_text(
+        json.dumps({"generation": token}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("WD_BRIDGE_EXPECTED_HISTORY", token)
+    report = evaluate_consensus_to_pr_gate(
+        events_path=events_path,
+        changed_paths=["tools/idle_daily_summary.py"],
+        diff_text="+ pass\n",
+        utc_date="2026-05-18",
+    )
+    assert report["decision"] == "rate_limited"
+    assert report["rate_gate"]["quota_used"] == 5
+    assert report["eligible"] is False

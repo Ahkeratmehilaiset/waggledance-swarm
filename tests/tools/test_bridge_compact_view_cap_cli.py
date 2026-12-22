@@ -6,6 +6,8 @@ import json
 
 import test_bridge_chain_source as m
 from test_bridge_chain_views import PIN_VARIABLE, _bound_layout
+# The launcher contract requires a Windows file ID even in a synthetic POSIX layout.
+from test_bridge_chain_views import launcher_identity as launcher_identity
 from tools import bridge_compact_view as view
 
 

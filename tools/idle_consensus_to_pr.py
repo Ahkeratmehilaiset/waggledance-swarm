@@ -163,12 +163,6 @@ def evaluate_consensus_to_pr_gate(
                 operator_review_required=True,
                 reasons=["ambiguous idle proposal references"],
             )
-        if _already_used(events, {p["proposal_id"] for p in payloads}):
-            return _base_report(
-                decision=OPERATOR_REVIEW_DECISION,
-                operator_review_required=True,
-                reasons=["idle proposal already used"],
-            )
 
     convergence = detect_idle_convergence(payloads)
     if convergence is None:
@@ -196,6 +190,19 @@ def evaluate_consensus_to_pr_gate(
             ),
             "convergence": convergence,
         }
+
+    # Match recorded outcomes only. Creating a draft does not itself append
+    # a receipt, and this read-only check cannot reserve a proposal.
+    ids = {p["proposal_id"] for p in payloads}
+    finalists = convergence.get("finalist_proposal_ids")
+    if finalists:
+        ids.add("-".join(finalists[:3]))
+    if _already_used(events, ids):
+        return _base_report(
+            decision=OPERATOR_REVIEW_DECISION,
+            operator_review_required=True,
+            reasons=["idle proposal already used"],
+        )
 
     charter = load_charter(charter_path)
     rate_date = utc_date or _today_utc()
@@ -352,9 +359,17 @@ def _already_used(events: Sequence[Mapping[str, Any]], ids: set[str]) -> bool:
         if not (_is_auto_merge_event(event, payload) or event.get("status") == "draft_pr_created"
                 or payload.get("decision") == "draft_pr_created"):
             continue
-        for key in ("consensus_proposal_id", "target_proposal_id", "proposal_id"):
-            value = payload.get(key)
-            if isinstance(value, str) and value in ids:
+        gate = payload.get("gate_report")
+        convergence = gate.get("convergence") if isinstance(gate, Mapping) else None
+        for record in (payload, payload.get("auto_merge_event_payload"), convergence):
+            if not isinstance(record, Mapping):
+                continue
+            for key in ("consensus_proposal_id", "target_proposal_id", "proposal_id"):
+                value = record.get(key)
+                if isinstance(value, str) and value in ids:
+                    return True
+            finalists = record.get("finalist_proposal_ids")
+            if isinstance(finalists, list) and any(isinstance(v, str) and v in ids for v in finalists):
                 return True
     return False
 
@@ -374,7 +389,7 @@ def _is_auto_merge_event(
     event: Mapping[str, Any],
     payload: Mapping[str, Any],
 ) -> bool:
-    if bool(payload.get("auto_merged")):
+    if payload.get("decision") == "auto_merged" or bool(payload.get("auto_merged")):
         return True
     return event.get("type") == "done" and "auto_merge" in str(event.get("status", ""))
 

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import uuid
 
 import pytest
 
@@ -1779,6 +1780,54 @@ def test_unrelated_event_types_are_ignored() -> None:
     assert result["clear_to_merge"] is True
 
 
+# The CLI runs in a fresh interpreter. A temporary bridge root alone still
+# shares the machine-wide publication fence, even when the queue is absent.
+_ISOLATED_CLI = r"""
+from pathlib import Path
+import runpy
+import sys
+import uuid
+
+sys.argv.pop(0)  # drop -c, preserving the original script and arguments
+root = Path(sys.argv[1]).resolve().parents[1]
+sys.path.insert(0, str(root))
+from tools import bridge_accepted_queue_preflight as queue
+
+if Path(queue.__file__).resolve() != root / "tools" / "bridge_accepted_queue_preflight.py":
+    raise RuntimeError("unexpected preflight module")
+prefix = "Local\\WdBridgeCliTest-" + uuid.UUID(sys.argv.pop(0)).hex
+queue.QUEUE_PUBLICATION_MUTEX_NAME = prefix + "-Publication"
+queue.APPEND_MUTEX_NAME = prefix + "-Append"
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows publication mutex")
+def test_cli_honors_publication_lease(tmp_path: Path, monkeypatch) -> None:
+    from tools import bridge_accepted_queue_preflight as queue
+
+    root = _seed_bridge(tmp_path, [])
+    token = uuid.uuid4().hex
+    name = f"Local\\WdBridgeCliTest-{token}-Publication"
+    monkeypatch.setattr(queue, "QUEUE_PUBLICATION_MUTEX_NAME", name)
+
+    def invoke():
+        return subprocess.run(
+            [sys.executable, "-c", _ISOLATED_CLI, token, str(SCRIPT), "--task-id", "T",
+             "--from-agent", "claude", "--bridge-root", str(root), "--json"],
+            cwd=ROOT, capture_output=True, text=True, timeout=30, check=False,
+        )
+
+    with queue._bridge_queue_publication_lease():
+        blocked = invoke()
+    assert blocked.returncode == 2
+    decision = json.loads(blocked.stdout)["accepted_queue_preflight"]["decision"]
+    assert decision == "accepted_queue_preflight_unreadable"
+    clear = invoke()
+    assert clear.returncode == 0
+    assert json.loads(clear.stdout)["accepted_queue_preflight"]["decision"] == "accepted_queue_absent"
+
+
 def test_cli_smoke_returns_exit_3_on_block(tmp_path: Path) -> None:
     bridge_root = _seed_bridge(
         tmp_path,
@@ -1790,6 +1839,7 @@ def test_cli_smoke_returns_exit_3_on_block(tmp_path: Path) -> None:
     result = subprocess.run(
         [
             sys.executable,
+            "-c", _ISOLATED_CLI, uuid.uuid4().hex,
             str(SCRIPT),
             "--task-id",
             "T",
@@ -1806,6 +1856,7 @@ def test_cli_smoke_returns_exit_3_on_block(tmp_path: Path) -> None:
     )
     assert result.returncode == 3
     payload = json.loads(result.stdout)
+    assert payload["accepted_queue_preflight"]["decision"] == "accepted_queue_absent"
     assert payload["clear_to_merge"] is False
     assert payload["decision"] == "blocked"
 
@@ -1818,6 +1869,7 @@ def test_cli_smoke_returns_exit_0_when_clear(tmp_path: Path) -> None:
     result = subprocess.run(
         [
             sys.executable,
+            "-c", _ISOLATED_CLI, uuid.uuid4().hex,
             str(SCRIPT),
             "--task-id",
             "T",
@@ -1834,6 +1886,7 @@ def test_cli_smoke_returns_exit_0_when_clear(tmp_path: Path) -> None:
     )
     assert result.returncode == 0
     payload = json.loads(result.stdout)
+    assert payload["accepted_queue_preflight"]["decision"] == "accepted_queue_absent"
     assert payload["clear_to_merge"] is True
 
 
@@ -1929,6 +1982,7 @@ def test_cli_accepts_utf8_bom_events_file(tmp_path: Path) -> None:
     result = subprocess.run(
         [
             sys.executable,
+            "-c", _ISOLATED_CLI, uuid.uuid4().hex,
             str(SCRIPT),
             "--task-id",
             "T",
@@ -1965,6 +2019,7 @@ def test_cli_defaults_to_runtime_bridge_root_env(tmp_path: Path) -> None:
     result = subprocess.run(
         [
             sys.executable,
+            "-c", _ISOLATED_CLI, uuid.uuid4().hex,
             str(SCRIPT),
             "--task-id",
             "T",
@@ -2006,6 +2061,7 @@ def test_cli_explicit_bridge_root_overrides_runtime_bridge_root_env(
     result = subprocess.run(
         [
             sys.executable,
+            "-c", _ISOLATED_CLI, uuid.uuid4().hex,
             str(SCRIPT),
             "--task-id",
             "T",
@@ -2036,6 +2092,7 @@ def test_cli_smoke_fails_closed_on_invalid_jsonl(tmp_path: Path) -> None:
     result = subprocess.run(
         [
             sys.executable,
+            "-c", _ISOLATED_CLI, uuid.uuid4().hex,
             str(SCRIPT),
             "--task-id",
             "T",
@@ -2064,6 +2121,7 @@ def test_cli_smoke_fails_closed_on_non_object_jsonl(tmp_path: Path) -> None:
     result = subprocess.run(
         [
             sys.executable,
+            "-c", _ISOLATED_CLI, uuid.uuid4().hex,
             str(SCRIPT),
             "--task-id",
             "T",
@@ -2110,6 +2168,7 @@ def test_cli_smoke_reproduces_pr_527_race_pattern(tmp_path: Path) -> None:
     result = subprocess.run(
         [
             sys.executable,
+            "-c", _ISOLATED_CLI, uuid.uuid4().hex,
             str(SCRIPT),
             "--task-id",
             "idle-protocol-late-round-invariant-2026-05-21",

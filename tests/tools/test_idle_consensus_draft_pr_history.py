@@ -212,3 +212,50 @@ def test_draft_only_contains_latest_linked_instance(tmp_path, monkeypatch):
 def test_ambiguous_proposal_identity_blocks_draft(tmp_path, monkeypatch):
     rows = _session_rows()
     assert not _split(tmp_path, monkeypatch, b"".join(rows), rows[0])["would_create_pr"]
+
+
+@pytest.mark.parametrize("kind", ["soft", "hard"])
+@pytest.mark.parametrize("receipt", ["draft", "merge_report", "merge_payload"])
+def test_logged_completion_prevents_reuse(tmp_path, monkeypatch, kind, receipt):
+    from types import SimpleNamespace
+    from tools.idle_consensus_auto_merge import _auto_merged_fields
+
+    monkeypatch.delenv(PIN, raising=False)
+    fixture = FIXTURES / f"{kind}_convergence.json"
+    rows = b"".join(_row({"type": "message", "payload": p})
+                    for p in json.loads(fixture.read_text(encoding="utf-8"))["events"])
+    path = tmp_path / "events.jsonl"
+    path.write_bytes(rows)
+    report = build_draft_pr_plan(
+        events_path=path, changed_paths=["tools/idle_daily_summary.py"], diff_text="+ pass\n",
+        utc_date=DAY, head="codex/idle-consensus-example-branch",
+        repo="Ahkeratmehilaiset/waggledance-swarm", apply=True,
+        runner=lambda command: SimpleNamespace(returncode=0, stdout="synthetic"),
+    )
+    assert report["decision"] == "draft_pr_created"
+    if receipt != "draft":
+        conv = report["gate_report"]["convergence"]
+        target = conv.get("target_proposal_id") or "-".join(conv["finalist_proposal_ids"][:3])
+        report = _auto_merged_fields(
+            pr_number=123, title="example", consensus_proposal_id=target,
+            merge_commit_sha="b" * 40, receipt_bundle_path="example", rate_gate={},
+        )
+        if receipt == "merge_payload":
+            report = report["auto_merge_event_payload"]
+    done = _row({"type": "done", "status": "recorded", "payload": report,
+                 "ts_utc": "2026-05-17T01:00:00Z"})
+    plan = _split(tmp_path, monkeypatch, rows, done)
+    assert not plan["would_create_pr"]
+    assert "idle proposal already used" in plan["gate_report"]["reasons"]
+    other = b"".join(_session_rows()).replace(b"idle-soft-", b"idle-new-")
+    assert _whole(tmp_path, monkeypatch, rows + done + other)["would_create_pr"]
+
+
+@pytest.mark.parametrize("later", [False, True])
+def test_unresolved_link_requires_review_even_before_another_session(tmp_path, monkeypatch, later):
+    rows = _session_rows()
+    rows[3] = rows[3].replace(b"idle-soft-002", b"idle-miss-002")
+    tail = b"".join(_session_rows()).replace(b"idle-soft-", b"idle-new-") if later else _filler()
+    plan = _split(tmp_path, monkeypatch, b"".join(rows), tail)
+    assert not plan["would_create_pr"]
+    assert "ambiguous idle proposal references" in plan["gate_report"]["reasons"]

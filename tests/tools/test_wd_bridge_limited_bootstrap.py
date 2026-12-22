@@ -107,7 +107,8 @@ $stop='STOPPED stale-generation watcher:codex-tools-1 pid=30852'
 $start='RELAUNCHED watcher:codex-tools-1 pid=33856 out-of-task-job'
 $verify='VERIFIED watcher:codex-tools-1 pid=33856'
 $good="$stop; $start; $verify"
-$cases=@($good, $stop, "$stop; $verify", "$stop; $start", "$good; STOPPED WD-BridgeMergeDriver",
+$indexed=$good.Replace('VERIFIED watcher:', 'VERIFIED indexed watcher:')
+$cases=@($good, $indexed, $stop, "$stop; $verify", "$stop; $start", "$good; STOPPED WD-BridgeMergeDriver",
     "$good; DISABLED WD-Supervisor", $good.Replace('33856','30852'), $good.Replace('codex-tools-1','other'),
     "$stop; $start; VERIFIED watcher:codex-tools-1 pid=99", "$good; CONFLICT watcher:codex-tools-1 count=2")
 $results=foreach($mode in 'APPLY','dry-run'){
@@ -118,7 +119,7 @@ $results=foreach($mode in 'APPLY','dry-run'){
 }
 ConvertTo-Json -InputObject $results -Compress
 """)
-    assert result == [True] + [False] * 19
+    assert result == [True, True] + [False] * 20
 
 
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS, ids=lambda p: Path(p).stem)

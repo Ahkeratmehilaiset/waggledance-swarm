@@ -153,8 +153,10 @@ function Get-WdBridgeReconcileVerdict {
                     $oldPid = $Matches[2]
                     if ($i + 1 -lt $actions.Count -and $actions[$i + 1] -cmatch "\ARELAUNCHED watcher:$watcher pid=([1-9][0-9]*) out-of-task-job\z") {
                         $newPid = $Matches[1]
-                        $verified = [array]::LastIndexOf($actions, "VERIFIED watcher:$watcher pid=$newPid")
-                        if ($newPid -cne $oldPid -and $verified -gt ($i + 1)) { continue }
+                        # Verification follows the whole batch of watcher replacements.
+                        $normal = [array]::LastIndexOf($actions, "VERIFIED watcher:$watcher pid=$newPid")
+                        $indexed = [array]::LastIndexOf($actions, "VERIFIED indexed watcher:$watcher pid=$newPid")
+                        if ($newPid -cne $oldPid -and [Math]::Max($normal, $indexed) -gt ($i + 1)) { continue }
                     }
                 }
                 if ($action -cmatch '^CONFLICT\s') { $reasons.Add('conflict: ' + $action) }

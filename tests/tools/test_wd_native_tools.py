@@ -95,6 +95,9 @@ ConvertTo-Json -InputObject $a
     assert "sandbox_workspace_write.network_access=true" in args
     assert "--image" not in args and "--last" not in args and "app-server" not in args
     assert "standard interactive Codex terminal" in args[-1]
+    empty = script.replace(r"@('C:\bridge\outbox','C:\space here\spool')", "@()")
+    args = json.loads(_run_powershell(empty, executable=ps).stdout)
+    assert not any(arg.startswith("sandbox_workspace_write.writable_roots=") for arg in args)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows native argv semantics")

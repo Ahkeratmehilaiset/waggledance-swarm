@@ -647,7 +647,6 @@ def test_reparse_inserted_before_each_synthetic_component_is_refused(tmp_path, m
     def open_after_swap(self, path, *args, **kwargs):
         nonlocal did_swap
         if Path(path) == attack and not did_swap:
-            did_swap = True
             os.rename(attack, attack.with_name(attack.name + '-old'))
             if kind == 'junction':
                 _make_junction(attack, target)
@@ -656,9 +655,12 @@ def test_reparse_inserted_before_each_synthetic_component_is_refused(tmp_path, m
                     attack.symlink_to(target, target_is_directory=True)
                 except OSError as exc:
                     pytest.skip(f'symlink setup unavailable: {exc.winerror}')
+            if not attack.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                pytest.fail('fixture did not install a reparse point')
+            did_swap = True
         return original_open(self, path, *args, **kwargs)
     monkeypatch.setattr(cache._Native, 'open', open_after_swap)
-    with pytest.raises(Exception):
+    with pytest.raises(cache.CacheRefused, match='^reparse_or_type$'):
         with admin._pin_directory_chain(root):
             pass
     assert did_swap and sentinel.read_bytes() == b'untouched'

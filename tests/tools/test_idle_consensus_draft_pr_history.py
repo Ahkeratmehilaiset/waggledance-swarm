@@ -259,3 +259,81 @@ def test_unresolved_link_requires_review_even_before_another_session(tmp_path, m
     plan = _split(tmp_path, monkeypatch, b"".join(rows), tail)
     assert not plan["would_create_pr"]
     assert "ambiguous idle proposal references" in plan["gate_report"]["reasons"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_report_and_payload_share_execution_quota_rules(tmp_path, monkeypatch, reverse):
+    from tools.idle_consensus_auto_merge import _auto_merged_fields, _count_daily_auto_merges
+
+    report = _auto_merged_fields(
+        pr_number=123, title="example", consensus_proposal_id="earlier-merge",
+        merge_commit_sha="b" * 40, receipt_bundle_path="example", rate_gate={},
+    )
+    pair = [report, report["auto_merge_event_payload"]]
+    if reverse:
+        pair.reverse()
+    quota = int(load_charter(DEFAULT_CHARTER_PATH).daily_quota)
+    before = b"".join(_merge_rows(quota - 2))
+    first, second = [_row({"ts_utc": f"{DAY}T11:00:00Z", "type": "done",
+                           "status": "recorded", "payload": p}) for p in pair]
+    prefix = before + first
+    tail = second + b"".join(_session_rows())
+    expected = _count_daily_auto_merges([json.loads(r) for r in (prefix + tail).splitlines()], DAY)
+    assert expected == quota - 1
+    for result in (_whole(tmp_path, monkeypatch, prefix + tail), _split(tmp_path, monkeypatch, prefix, tail)):
+        assert result["gate_report"]["rate_gate"]["quota_used"] == expected
+        assert result["would_create_pr"]
+
+
+@pytest.mark.parametrize("payload,status,expected", [
+    ({"decision": "auto_merged"}, "recorded", 0),
+    ({"auto_merged": "false"}, "recorded", 0),
+    ({"auto_merged": 1}, "recorded", 0),
+    ({"auto_merged": True}, "recorded", 2),
+    ({"decision": "auto_merged"}, "legacy_auto_merge", 2),
+    ({"decision": "draft_pr_created"}, "recorded", 0),
+])
+def test_quota_counts_only_execution_markers(payload, status, expected):
+    from tools.idle_consensus_to_pr import _count_daily_auto_merges
+
+    event = {"ts_utc": f"{DAY}T11:00:00Z", "type": "done", "status": status, "payload": payload}
+    assert _count_daily_auto_merges([event, event], DAY) == expected
+
+
+def test_malformed_flag_blocks_reuse_without_counting_a_merge(tmp_path, monkeypatch):
+    done = _row({"ts_utc": f"{DAY}T11:00:00Z", "type": "done", "status": "recorded",
+                 "payload": {"auto_merged": "true", "consensus_proposal_id": "idle-soft-002"}})
+    result = _split(tmp_path, monkeypatch, b"".join(_session_rows()), done)
+    assert not result["would_create_pr"]
+    assert "idle proposal already used" in result["gate_report"]["reasons"]
+
+
+@pytest.mark.parametrize("where,allowed", [
+    ("explained", True), ("before", False), ("after", False), ("missing", False),
+    ("raw", False), ("interleaved", False), ("also_after", False), ("partial", False),
+])
+def test_join_collision_needs_prior_hard_consensus(tmp_path, monkeypatch, where, allowed):
+    hard = json.loads((FIXTURES / "hard_convergence.json").read_text(encoding="utf-8"))["events"]
+    old = [_row({"type": "message", "payload": p}) for p in hard]
+    joined = b"idle-hard-010-idle-hard-009-idle-hard-008"
+    new = [r.replace(b"idle-soft-002", joined) for r in _session_rows()]
+    key = "target_proposal_id" if where == "raw" else "consensus_proposal_id"
+    done = _row({"type": "done", "status": "recorded", "ts_utc": "2026-05-17T01:00:00Z",
+                 "payload": {"auto_merged": True, key: joined.decode()}})
+    prefix, tail = b"".join(old) + done, b"".join(new)
+    if where == "before":
+        prefix = done + b"".join(old)
+    elif where == "after":
+        prefix, tail = b"".join(old), tail + done
+    elif where == "missing":
+        prefix = done
+    elif where == "interleaved":
+        prefix, tail = b"".join(old) + new[0] + done, b"".join(new[1:])
+    elif where == "also_after":
+        tail += done
+    elif where == "partial":
+        prefix = b"".join(old[:-1]) + done + old[-1]
+    for result in (_whole(tmp_path, monkeypatch, prefix + tail), _split(tmp_path, monkeypatch, prefix, tail)):
+        assert result["would_create_pr"] is allowed
+        if not allowed:
+            assert "idle proposal already used" in result["gate_report"]["reasons"]

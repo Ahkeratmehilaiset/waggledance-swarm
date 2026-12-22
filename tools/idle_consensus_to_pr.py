@@ -155,8 +155,10 @@ def evaluate_consensus_to_pr_gate(
 
     # Keep charter violations and privacy checks global. Only positive
     # consensus and its transcript belong to a single deliberation.
+    earlier: list[list[dict[str, Any]]] = []
     if not any(p["event_type"] == "idle_charter_violation" for p in payloads):
-        payloads = _latest_deliberation(payloads)
+        earlier = _deliberations(payloads)
+        payloads = earlier.pop() if earlier else []
         if not payloads:
             return _base_report(
                 decision=OPERATOR_REVIEW_DECISION,
@@ -197,7 +199,7 @@ def evaluate_consensus_to_pr_gate(
     finalists = convergence.get("finalist_proposal_ids")
     if finalists:
         ids.add("-".join(finalists[:3]))
-    if _already_used(events, ids):
+    if _already_used(events, ids, payloads, earlier):
         return _base_report(
             decision=OPERATOR_REVIEW_DECISION,
             operator_review_required=True,
@@ -332,10 +334,10 @@ def _idle_payloads_from_events(events: Sequence[Mapping[str, Any]]) -> list[dict
     return payloads
 
 
-def _latest_deliberation(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _deliberations(payloads: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     """Resolve links in log order, including interleaved deliberations."""
     roots: dict[str, str] = {}
-    latest = None
+    groups: dict[str, list[dict[str, Any]]] = {}
     for p in payloads:
         pid = p["proposal_id"]
         if pid in roots:
@@ -343,20 +345,50 @@ def _latest_deliberation(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]
         links = [p[key] for key in ("responds_to", "consensus_target_proposal_id",
                                     "rejected_event_id", "violating_proposal_id") if key in p]
         if p["round_number"] == 1 and p["event_type"] == "idle_proposal" and not links:
-            latest = roots[pid] = pid
+            roots[pid] = pid
         elif links and all(link in roots and roots[link] == roots[links[0]] for link in links):
             roots[pid] = roots[links[0]]
         else:
             return []
-    return [p for p in payloads if roots[p["proposal_id"]] == latest]
+        groups.setdefault(roots[pid], []).append(p)
+    return list(groups.values())
 
 
-def _already_used(events: Sequence[Mapping[str, Any]], ids: set[str]) -> bool:
-    for event in events:
+def _earlier_joins(
+    earlier: list[list[dict[str, Any]]], positions: dict[str, int],
+) -> dict[str, int]:
+    """Only an unambiguous completed hard group can explain a legacy joined ID."""
+    joins: dict[str, int] = {}
+    for group in earlier:
+        result = detect_idle_convergence(group)
+        if result and result["status"] == "hard_convergence":
+            finalists = result["finalist_proposal_ids"]
+            if len(finalists) >= 2:
+                joined = "-".join(finalists[:3])
+                joins[joined] = positions[group[-1]["proposal_id"]] if joined not in joins else -1
+    return joins
+
+
+def _already_used(
+    events: Sequence[Mapping[str, Any]], ids: set[str],
+    latest: list[dict[str, Any]], earlier: list[list[dict[str, Any]]],
+) -> bool:
+    # Use verified log position, never a caller's timestamp. Only compute
+    # historical convergence if we actually hit a potential ID collision.
+    positions = {p["proposal_id"]: index for index, event in enumerate(events)
+                 if isinstance(p := event.get("payload"), Mapping)
+                 and p.get("protocol_version") == "idle-protocol.v1"}
+    start = positions[latest[0]["proposal_id"]]
+    raw_ids = {p["proposal_id"] for p in latest}
+    joins = None
+    for index, event in enumerate(events):
         payload = event.get("payload")
         if not isinstance(payload, Mapping):
             continue
-        if not (_is_auto_merge_event(event, payload) or event.get("status") == "draft_pr_created"
+        # Reports and legacy truthy flags block reuse even without a quota marker.
+        if not (_is_auto_merge_event(event, payload) or payload.get("auto_merged")
+                or payload.get("decision") == "auto_merged"
+                or event.get("status") == "draft_pr_created"
                 or payload.get("decision") == "draft_pr_created"):
             continue
         gate = payload.get("gate_report")
@@ -367,6 +399,13 @@ def _already_used(events: Sequence[Mapping[str, Any]], ids: set[str]) -> bool:
             for key in ("consensus_proposal_id", "target_proposal_id", "proposal_id"):
                 value = record.get(key)
                 if isinstance(value, str) and value in ids:
+                    if (key == "consensus_proposal_id" and index < start
+                            and value in raw_ids
+                            and record.get("auto_merged") is True):
+                        if joins is None:
+                            joins = _earlier_joins(earlier, positions)
+                        if 0 <= joins.get(value, -1) < index:
+                            continue
                     return True
             finalists = record.get("finalist_proposal_ids")
             if isinstance(finalists, list) and any(isinstance(v, str) and v in ids for v in finalists):
@@ -389,7 +428,8 @@ def _is_auto_merge_event(
     event: Mapping[str, Any],
     payload: Mapping[str, Any],
 ) -> bool:
-    if payload.get("decision") == "auto_merged" or bool(payload.get("auto_merged")):
+    # Mirror idle_consensus_auto_merge and the charter's daily marker rule.
+    if payload.get("auto_merged") is True:
         return True
     return event.get("type") == "done" and "auto_merge" in str(event.get("status", ""))
 

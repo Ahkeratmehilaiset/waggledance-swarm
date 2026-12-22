@@ -155,10 +155,9 @@ def evaluate_consensus_to_pr_gate(
 
     # Keep charter violations and privacy checks global. Only positive
     # consensus and its transcript belong to a single deliberation.
-    earlier: list[list[dict[str, Any]]] = []
     if not any(p["event_type"] == "idle_charter_violation" for p in payloads):
-        earlier = _deliberations(payloads)
-        payloads = earlier.pop() if earlier else []
+        groups = _deliberations(payloads)
+        payloads = groups[-1] if groups else []
         if not payloads:
             return _base_report(
                 decision=OPERATOR_REVIEW_DECISION,
@@ -199,7 +198,7 @@ def evaluate_consensus_to_pr_gate(
     finalists = convergence.get("finalist_proposal_ids")
     if finalists:
         ids.add("-".join(finalists[:3]))
-    if _already_used(events, ids, payloads, earlier):
+    if _already_used(events, ids):
         return _base_report(
             decision=OPERATOR_REVIEW_DECISION,
             operator_review_required=True,
@@ -354,34 +353,10 @@ def _deliberations(payloads: list[dict[str, Any]]) -> list[list[dict[str, Any]]]
     return list(groups.values())
 
 
-def _earlier_joins(
-    earlier: list[list[dict[str, Any]]], positions: dict[str, int],
-) -> dict[str, int]:
-    """Only an unambiguous completed hard group can explain a legacy joined ID."""
-    joins: dict[str, int] = {}
-    for group in earlier:
-        result = detect_idle_convergence(group)
-        if result and result["status"] == "hard_convergence":
-            finalists = result["finalist_proposal_ids"]
-            if len(finalists) >= 2:
-                joined = "-".join(finalists[:3])
-                joins[joined] = positions[group[-1]["proposal_id"]] if joined not in joins else -1
-    return joins
-
-
-def _already_used(
-    events: Sequence[Mapping[str, Any]], ids: set[str],
-    latest: list[dict[str, Any]], earlier: list[list[dict[str, Any]]],
-) -> bool:
-    # Use verified log position, never a caller's timestamp. Only compute
-    # historical convergence if we actually hit a potential ID collision.
-    positions = {p["proposal_id"]: index for index, event in enumerate(events)
-                 if isinstance(p := event.get("payload"), Mapping)
-                 and p.get("protocol_version") == "idle-protocol.v1"}
-    start = positions[latest[0]["proposal_id"]]
-    raw_ids = {p["proposal_id"] for p in latest}
-    joins = None
-    for index, event in enumerate(events):
+def _already_used(events: Sequence[Mapping[str, Any]], ids: set[str]) -> bool:
+    # A legacy receipt cannot distinguish a joined finalist key from a raw
+    # proposal ID. Keep both reserved even if an earlier group fits the key.
+    for event in events:
         payload = event.get("payload")
         if not isinstance(payload, Mapping):
             continue
@@ -399,13 +374,6 @@ def _already_used(
             for key in ("consensus_proposal_id", "target_proposal_id", "proposal_id"):
                 value = record.get(key)
                 if isinstance(value, str) and value in ids:
-                    if (key == "consensus_proposal_id" and index < start
-                            and value in raw_ids
-                            and record.get("auto_merged") is True):
-                        if joins is None:
-                            joins = _earlier_joins(earlier, positions)
-                        if 0 <= joins.get(value, -1) < index:
-                            continue
                     return True
             finalists = record.get("finalist_proposal_ids")
             if isinstance(finalists, list) and any(isinstance(v, str) and v in ids for v in finalists):

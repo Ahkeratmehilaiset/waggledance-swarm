@@ -308,11 +308,10 @@ def test_malformed_flag_blocks_reuse_without_counting_a_merge(tmp_path, monkeypa
     assert "idle proposal already used" in result["gate_report"]["reasons"]
 
 
-@pytest.mark.parametrize("where,allowed", [
-    ("explained", True), ("before", False), ("after", False), ("missing", False),
-    ("raw", False), ("interleaved", False), ("also_after", False), ("partial", False),
+@pytest.mark.parametrize("where", [
+    "explained", "before", "after", "missing", "raw", "interleaved", "also_after", "partial", "writer",
 ])
-def test_join_collision_needs_prior_hard_consensus(tmp_path, monkeypatch, where, allowed):
+def test_ambiguous_joined_receipt_still_blocks_reuse(tmp_path, monkeypatch, where):
     hard = json.loads((FIXTURES / "hard_convergence.json").read_text(encoding="utf-8"))["events"]
     old = [_row({"type": "message", "payload": p}) for p in hard]
     joined = b"idle-hard-010-idle-hard-009-idle-hard-008"
@@ -320,6 +319,15 @@ def test_join_collision_needs_prior_hard_consensus(tmp_path, monkeypatch, where,
     key = "target_proposal_id" if where == "raw" else "consensus_proposal_id"
     done = _row({"type": "done", "status": "recorded", "ts_utc": "2026-05-17T01:00:00Z",
                  "payload": {"auto_merged": True, key: joined.decode()}})
+    if where == "writer":
+        from tools.idle_consensus_auto_merge import _auto_merged_fields
+
+        receipt = _auto_merged_fields(
+            pr_number=123, title="example", consensus_proposal_id=joined.decode(),
+            merge_commit_sha="b" * 40, receipt_bundle_path="example", rate_gate={},
+        )["auto_merge_event_payload"]
+        done = _row({"type": "done", "status": "recorded", "ts_utc": "2026-05-17T01:00:00Z",
+                     "payload": receipt})
     prefix, tail = b"".join(old) + done, b"".join(new)
     if where == "before":
         prefix = done + b"".join(old)
@@ -334,6 +342,5 @@ def test_join_collision_needs_prior_hard_consensus(tmp_path, monkeypatch, where,
     elif where == "partial":
         prefix = b"".join(old[:-1]) + done + old[-1]
     for result in (_whole(tmp_path, monkeypatch, prefix + tail), _split(tmp_path, monkeypatch, prefix, tail)):
-        assert result["would_create_pr"] is allowed
-        if not allowed:
-            assert "idle proposal already used" in result["gate_report"]["reasons"]
+        assert not result["would_create_pr"]
+        assert "idle proposal already used" in result["gate_report"]["reasons"]

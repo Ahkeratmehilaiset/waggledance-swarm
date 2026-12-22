@@ -625,7 +625,9 @@ def test_directory_junction_is_rejected(tmp_path):
     marker = target / child._OWNER_RESERVATION_NAME
     root = tmp_path / 'junction'
     _make_junction(root, target)
-    with pytest.raises(Exception):
+    if not root.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        pytest.fail('fixture did not install a reparse point')
+    with pytest.raises(cache.CacheRefused, match='^reparse_or_type$'):
         with admin._pin_directory_chain(root):
             pass
     assert not marker.exists()

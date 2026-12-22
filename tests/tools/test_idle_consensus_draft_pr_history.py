@@ -180,3 +180,35 @@ def test_gate_and_body_share_a_snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(gate, "_history_text", change_after_read)
     assert "idle-soft-001" in _plan(path)["draft_pr"]["body"]
     assert _plan(path)["decision"] == "no_consensus"
+
+
+@pytest.mark.parametrize("event_key", ["target_proposal_id", "consensus_proposal_id"])
+def test_consumed_consensus_cannot_qualify_another_draft(tmp_path, monkeypatch, event_key):
+    done = _row({"ts_utc": "2026-05-17T12:00:00Z", "type": "done",
+                 "status": "idle_auto_merge_done", "payload": {event_key: "idle-soft-002"}})
+    history = _split(tmp_path, monkeypatch, b"".join(_session_rows()) + done, _filler())
+    assert history["would_create_pr"] is False
+    assert history["operator_review_required"] is True
+
+
+def test_new_proposal_cannot_borrow_earlier_convergence(tmp_path, monkeypatch):
+    earlier = b"".join(_session_rows())
+    first = _session_rows()[0].replace(b"idle-soft-", b"idle-new-")
+    report = _split(tmp_path, monkeypatch, earlier, first)
+    assert report["decision"] == "no_consensus"
+    assert not report["would_create_pr"]
+
+
+def test_draft_only_contains_latest_linked_instance(tmp_path, monkeypatch):
+    old = _session_rows()
+    latest = [row.replace(b"idle-soft-", b"idle-new-") for row in _session_rows()]
+    report = _split(tmp_path, monkeypatch, old[0] + latest[0], b"".join(old[1:] + latest[1:]))
+    assert report["would_create_pr"] is True
+    assert report["gate_report"]["convergence"]["target_proposal_id"] == "idle-new-002"
+    assert "idle-new-001" in report["draft_pr"]["body"]
+    assert "idle-soft-" not in report["draft_pr"]["body"]
+
+
+def test_ambiguous_proposal_identity_blocks_draft(tmp_path, monkeypatch):
+    rows = _session_rows()
+    assert not _split(tmp_path, monkeypatch, b"".join(rows), rows[0])["would_create_pr"]

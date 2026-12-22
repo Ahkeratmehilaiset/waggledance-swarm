@@ -153,6 +153,23 @@ def evaluate_consensus_to_pr_gate(
                 }
             )
 
+    # Keep charter violations and privacy checks global. Only positive
+    # consensus and its transcript belong to a single deliberation.
+    if not any(p["event_type"] == "idle_charter_violation" for p in payloads):
+        payloads = _latest_deliberation(payloads)
+        if not payloads:
+            return _base_report(
+                decision=OPERATOR_REVIEW_DECISION,
+                operator_review_required=True,
+                reasons=["ambiguous idle proposal references"],
+            )
+        if _already_used(events, {p["proposal_id"] for p in payloads}):
+            return _base_report(
+                decision=OPERATOR_REVIEW_DECISION,
+                operator_review_required=True,
+                reasons=["idle proposal already used"],
+            )
+
     convergence = detect_idle_convergence(payloads)
     if convergence is None:
         return _base_report(
@@ -306,6 +323,40 @@ def _idle_payloads_from_events(events: Sequence[Mapping[str, Any]]) -> list[dict
             _assert_no_private_markers(payload, where=f"idle payload line {line_no}")
             payloads.append(payload)
     return payloads
+
+
+def _latest_deliberation(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Resolve links in log order, including interleaved deliberations."""
+    roots: dict[str, str] = {}
+    latest = None
+    for p in payloads:
+        pid = p["proposal_id"]
+        if pid in roots:
+            return []
+        links = [p[key] for key in ("responds_to", "consensus_target_proposal_id",
+                                    "rejected_event_id", "violating_proposal_id") if key in p]
+        if p["round_number"] == 1 and p["event_type"] == "idle_proposal" and not links:
+            latest = roots[pid] = pid
+        elif links and all(link in roots and roots[link] == roots[links[0]] for link in links):
+            roots[pid] = roots[links[0]]
+        else:
+            return []
+    return [p for p in payloads if roots[p["proposal_id"]] == latest]
+
+
+def _already_used(events: Sequence[Mapping[str, Any]], ids: set[str]) -> bool:
+    for event in events:
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        if not (_is_auto_merge_event(event, payload) or event.get("status") == "draft_pr_created"
+                or payload.get("decision") == "draft_pr_created"):
+            continue
+        for key in ("consensus_proposal_id", "target_proposal_id", "proposal_id"):
+            value = payload.get(key)
+            if isinstance(value, str) and value in ids:
+                return True
+    return False
 
 
 def _count_daily_auto_merges(events: Sequence[Mapping[str, Any]], utc_date: str) -> int:

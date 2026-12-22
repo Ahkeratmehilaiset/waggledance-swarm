@@ -185,11 +185,35 @@ def check_accepted_queue_complete(
             decision="accepted_queue_namespace_invalid",
             error=chain_error,
         )
+
+    def ordered_refusal() -> dict[str, Any] | None:
+        # Legacy receipts cannot prove ordered delivery. Never walk the journal.
+        decision = "accepted_queue_ordered_unsupported"
+        error = "ordered ingress requires a separate completeness proof"
+        if "WD_BRIDGE_SHADOW_GENERATION" not in os.environ:
+            try:
+                os.lstat(requested_root / "spool" / "sequence-v1")
+            except FileNotFoundError:
+                return None
+            except (OSError, ValueError):
+                decision = "accepted_queue_ordered_unreadable"
+                error = "cannot determine ordered ingress state"
+        return _error_report(
+            bridge_root=requested_root,
+            events_path=canonical_events,
+            decision=decision,
+            error=error,
+        )
+
+    if (refusal := ordered_refusal()) is not None:
+        return refusal
     try:
         os.lstat(accepted_dir)
     except FileNotFoundError:
         try:
             with _bridge_queue_publication_lease():
+                if (refusal := ordered_refusal()) is not None:
+                    return refusal
                 os.lstat(accepted_dir)
         except FileNotFoundError:
             return {
@@ -288,6 +312,8 @@ def check_accepted_queue_complete(
         "-ReceiptJson",
         "-DeferCanonicalProof",
     ]
+    if (refusal := ordered_refusal()) is not None:
+        return refusal
     run = subprocess.run if runner is None else runner
     try:
         completed = run(
@@ -485,6 +511,8 @@ def check_accepted_queue_complete(
         # Publication ownership covers the final queue observation even when
         # the namespace is empty and no canonical duplicate proof is needed.
         with _bridge_queue_publication_lease():
+            if (refusal := ordered_refusal()) is not None:
+                return refusal
             final_inventory, namespace_error = _accepted_namespace_inventory(
                 accepted_dir
             )

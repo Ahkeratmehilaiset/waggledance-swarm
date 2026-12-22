@@ -10,9 +10,11 @@ fail closed (never default-allow).
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 
 import pytest
+import tools.bridge_accepted_queue_preflight as queue_preflight
 import waggledance.core.bridge_identity_registry as identity_registry_module
 from tools.bridge_pr_author import github_pr_git_identity_evidence
 from tools.idle_consensus_auto_merge import (
@@ -817,6 +819,14 @@ def _status(**overrides) -> dict:
     return status
 
 
+@pytest.fixture
+def private_queue(monkeypatch):
+    """Even an absent test spool takes the publication lock on Windows."""
+    prefix = "Local\\WdConsensusTest-" + uuid.uuid4().hex + "-"
+    monkeypatch.setattr(queue_preflight, "QUEUE_PUBLICATION_MUTEX_NAME", prefix + "Publish")
+    monkeypatch.setattr(queue_preflight, "APPEND_MUTEX_NAME", prefix + "Append")
+
+
 def _events_path(tmp_path: Path, events: list[dict]) -> Path:
     rows = list(events)
     rows.insert(
@@ -839,6 +849,7 @@ def _events_path(tmp_path: Path, events: list[dict]) -> Path:
     return path
 
 
+@pytest.mark.usefixtures("private_queue")
 def test_gate_blocks_when_consensus_required_but_incomplete(tmp_path: Path) -> None:
     events = [
         _approval(LEAD, "build_consensus", ts="2026-05-29T13:00:00Z"),
@@ -853,6 +864,10 @@ def test_gate_blocks_when_consensus_required_but_incomplete(tmp_path: Path) -> N
         events_path=_events_path(tmp_path, events),
         require_bridge_consensus=True,
     )
+    preflight = report["accepted_queue_preflight"]
+    assert preflight["ok"] is True, preflight
+    assert preflight["complete"] is True, preflight
+    assert preflight["decision"] == "accepted_queue_absent", preflight
     assert report["ok"] is False
     assert report["operator_review_required"] is True
     assert report["bridge_consensus"]["required"] is True
@@ -860,6 +875,7 @@ def test_gate_blocks_when_consensus_required_but_incomplete(tmp_path: Path) -> N
     assert any("bridge consensus incomplete" in r for r in report["reasons"])
 
 
+@pytest.mark.usefixtures("private_queue")
 def test_gate_allows_when_consensus_complete(tmp_path: Path) -> None:
     report = evaluate_auto_merge_gate(
         pr_status=_status(),
@@ -869,7 +885,7 @@ def test_gate_allows_when_consensus_complete(tmp_path: Path) -> None:
         events_path=_events_path(tmp_path, _full_consensus()),
         require_bridge_consensus=True,
     )
-    assert report["ok"] is True
+    assert report["ok"] is True, report["reasons"]
     assert report["decision"] == "auto_merge_plan_ready"
     assert report["bridge_consensus"]["ok"] is True
     assert report["bridge_consensus"]["rco_pass_ref"]["agent"] == RCO

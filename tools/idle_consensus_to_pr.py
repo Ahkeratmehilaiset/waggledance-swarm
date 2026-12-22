@@ -30,6 +30,7 @@ from waggledance.core.idle_protocol import (  # noqa: E402
     validate_idle_proposal,
 )
 from waggledance.core.work_queue import resolve_bridge_root  # noqa: E402
+from tools.check_bridge_changes_requested import _history_text, _review_records  # noqa: E402
 
 
 PRIVATE_MARKERS = ("PRIVATE_MARKER", "_DO_NOT_LEAK")
@@ -127,6 +128,7 @@ def evaluate_consensus_to_pr_gate(
     diff_text: str,
     charter_path: Path = DEFAULT_CHARTER_PATH,
     utc_date: str | None = None,
+    transcript_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate only the local consensus + charter gates for a candidate PR."""
     _assert_no_private_markers(changed_paths, where="changed paths")
@@ -149,6 +151,18 @@ def evaluate_consensus_to_pr_gate(
                     "errors": errors,
                     "exit_code": 2,
                 }
+            )
+
+    # Keep charter violations and privacy checks global. Only positive
+    # consensus and its transcript belong to a single deliberation.
+    if not any(p["event_type"] == "idle_charter_violation" for p in payloads):
+        groups = _deliberations(payloads)
+        payloads = groups[-1] if groups else []
+        if not payloads:
+            return _base_report(
+                decision=OPERATOR_REVIEW_DECISION,
+                operator_review_required=True,
+                reasons=["ambiguous idle proposal references"],
             )
 
     convergence = detect_idle_convergence(payloads)
@@ -178,6 +192,19 @@ def evaluate_consensus_to_pr_gate(
             "convergence": convergence,
         }
 
+    # Match recorded outcomes only. Creating a draft does not itself append
+    # a receipt, and this read-only check cannot reserve a proposal.
+    ids = {p["proposal_id"] for p in payloads}
+    finalists = convergence.get("finalist_proposal_ids")
+    if finalists:
+        ids.add("-".join(finalists[:3]))
+    if _already_used(events, ids):
+        return _base_report(
+            decision=OPERATOR_REVIEW_DECISION,
+            operator_review_required=True,
+            reasons=["idle proposal already used"],
+        )
+
     charter = load_charter(charter_path)
     rate_date = utc_date or _today_utc()
     quota_used = _count_daily_auto_merges(events, rate_date)
@@ -205,6 +232,9 @@ def evaluate_consensus_to_pr_gate(
     decision = ELIGIBLE_DECISION if eligible else OPERATOR_REVIEW_DECISION
     if not rate_gate["allowed"]:
         decision = "rate_limited"
+    if eligible and transcript_out is not None:
+        # Use the same verified snapshot for the quota, decision and draft body.
+        transcript_out.extend(payloads)
     return {
         **_base_report(
             decision=decision,
@@ -265,7 +295,17 @@ def _read_bridge_events(events_path: Path) -> list[dict[str, Any]]:
             }
         )
     events: list[dict[str, Any]] = []
-    for line_no, line in enumerate(events_path.read_text(encoding="utf-8").splitlines(), 1):
+    try:
+        text = _history_text(events_path, strip_bom=False)
+    except (OSError, ValueError) as exc:
+        raise ConsensusToPrGateError(
+            {
+                **_base_report(decision="invalid_events"),
+                "errors": ["invalid bridge history"],
+                "exit_code": 2,
+            }
+        ) from exc
+    for line_no, line in enumerate(_review_records(text.split("\n")), 1):
         if not line.strip():
             continue
         try:
@@ -293,6 +333,54 @@ def _idle_payloads_from_events(events: Sequence[Mapping[str, Any]]) -> list[dict
     return payloads
 
 
+def _deliberations(payloads: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Resolve links in log order, including interleaved deliberations."""
+    roots: dict[str, str] = {}
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for p in payloads:
+        pid = p["proposal_id"]
+        if pid in roots:
+            return []
+        links = [p[key] for key in ("responds_to", "consensus_target_proposal_id",
+                                    "rejected_event_id", "violating_proposal_id") if key in p]
+        if p["round_number"] == 1 and p["event_type"] == "idle_proposal" and not links:
+            roots[pid] = pid
+        elif links and all(link in roots and roots[link] == roots[links[0]] for link in links):
+            roots[pid] = roots[links[0]]
+        else:
+            return []
+        groups.setdefault(roots[pid], []).append(p)
+    return list(groups.values())
+
+
+def _already_used(events: Sequence[Mapping[str, Any]], ids: set[str]) -> bool:
+    # A legacy receipt cannot distinguish a joined finalist key from a raw
+    # proposal ID. Keep both reserved even if an earlier group fits the key.
+    for event in events:
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        # Reports and legacy truthy flags block reuse even without a quota marker.
+        if not (_is_auto_merge_event(event, payload) or payload.get("auto_merged")
+                or payload.get("decision") == "auto_merged"
+                or event.get("status") == "draft_pr_created"
+                or payload.get("decision") == "draft_pr_created"):
+            continue
+        gate = payload.get("gate_report")
+        convergence = gate.get("convergence") if isinstance(gate, Mapping) else None
+        for record in (payload, payload.get("auto_merge_event_payload"), convergence):
+            if not isinstance(record, Mapping):
+                continue
+            for key in ("consensus_proposal_id", "target_proposal_id", "proposal_id"):
+                value = record.get(key)
+                if isinstance(value, str) and value in ids:
+                    return True
+            finalists = record.get("finalist_proposal_ids")
+            if isinstance(finalists, list) and any(isinstance(v, str) and v in ids for v in finalists):
+                return True
+    return False
+
+
 def _count_daily_auto_merges(events: Sequence[Mapping[str, Any]], utc_date: str) -> int:
     count = 0
     for event in events:
@@ -308,7 +396,8 @@ def _is_auto_merge_event(
     event: Mapping[str, Any],
     payload: Mapping[str, Any],
 ) -> bool:
-    if bool(payload.get("auto_merged")):
+    # Mirror idle_consensus_auto_merge and the charter's daily marker rule.
+    if payload.get("auto_merged") is True:
         return True
     return event.get("type") == "done" and "auto_merge" in str(event.get("status", ""))
 

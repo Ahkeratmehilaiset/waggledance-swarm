@@ -17,6 +17,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from test_bridge_consensus_approver import private_queue as private_queue
 from test_bridge_rco_enrollment import context as enrollment_context, manifest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -521,6 +522,7 @@ def _gate(tmp_path: Path, events: list[dict] | None = None, **overrides) -> dict
     return evaluate_auto_merge_gate(**kwargs)
 
 
+@pytest.mark.usefixtures("private_queue")
 def test_gate_pool_holder_lifts_the_rco_pass_blocker(tmp_path):
     report = _gate(tmp_path)
     assert report["decision"] == "auto_merge_plan_ready", report["reasons"]

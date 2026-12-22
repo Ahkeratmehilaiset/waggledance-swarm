@@ -874,3 +874,145 @@ def test_active_to_archive_rotation_of_pinned_cr_pair_requires_fresh_grant(
     assert old_cursor_refused["kind"] == "FullRuntimeRefused"
     again = _owner_only(tmp_path, fresh, previous=_previous(fresh, rebound))
     assert again["result"] == "ok" and again["offset"] == rebound["offset"]
+
+
+# --- P1: Split-layout descriptor/policy mismatch stale grant (offline tmp_path only) ---
+
+
+@pytest.mark.parametrize("place", ["archive", "active"])
+@pytest.mark.parametrize("mismatch", ["descriptor_stale_grant", "policy_mismatch_grant"])
+def test_split_layout_descriptor_or_policy_mismatch_refuses_stale_grant(
+    tmp_path: Path, place: str, mismatch: str
+) -> None:
+    """Split-layout owner refuses stale descriptor or policy grants, then accepts a matching grant."""
+    stage = _stage_historical_cr_owner(tmp_path, "split", place, "pair")
+    ok = _owner_only(tmp_path, stage)
+    assert ok["result"] == "ok" and ok["private"] is True
+
+    grant_name = "wd-mind-owner-history.json"
+    descriptor_name = "wd-mind-history-prefix.json"
+    original_grant = (stage["bundle"] / grant_name).read_bytes()
+    original_descriptor = (stage["bundle"] / descriptor_name).read_bytes()
+
+    if mismatch == "descriptor_stale_grant":
+        archived_bytes = (stage["archive"] / (stage["prefix"] + ".jsonl")).read_bytes()
+        last_line = stage["source"].read_bytes().split(b"\n")[-2]
+        extra = suite.canonical(
+            dict(json.loads(last_line), message="ordinary synthetic split append row")
+        ) + b"\n"
+        with stage["source"].open("ab") as writer:
+            writer.write(extra)
+        grown = archived_bytes + stage["source"].read_bytes()
+        new_prefix = hashlib.sha256(grown).hexdigest()
+        new_descriptor = suite.canonical(
+            {
+                "schema": "wd.mind-history-prefix.v1",
+                "offset": len(grown),
+                "file_identity": stage["identity"],
+                "generation": stage["generation"],
+                "prefix_sha256": new_prefix,
+            }
+        )
+        # Update descriptor only; leave grant pointing at old descriptor_sha256.
+        stale = _put(stage, descriptor_name, new_descriptor)
+        stale = dict(stale, offset=len(grown), prefix=new_prefix)
+        refused = _owner_only(tmp_path, stale)
+        assert refused["result"] == "refused" and refused["kind"] == "FullRuntimeRefused"
+        assert "private" not in refused
+
+        # Positive control: pairing a fresh grant for new_descriptor succeeds.
+        fresh_grant = suite.canonical(
+            {
+                "schema": "wd.mind-owner-history.v1",
+                "refresh": "same_generation_append_only",
+                "identifier_policy_sha256": hashlib.sha256(POLICY).hexdigest(),
+                "descriptor_sha256": hashlib.sha256(new_descriptor).hexdigest(),
+            }
+        )
+        refreshed = _put(stale, grant_name, fresh_grant)
+        accepted = _owner_only(tmp_path, refreshed)
+        assert accepted["result"] == "ok" and accepted["private"] is True
+        assert accepted["offset"] == len(grown)
+    else:
+        bad_policy_grant = suite.canonical(
+            {
+                "schema": "wd.mind-owner-history.v1",
+                "refresh": "same_generation_append_only",
+                "identifier_policy_sha256": "0" * 64,
+                "descriptor_sha256": hashlib.sha256(original_descriptor).hexdigest(),
+            }
+        )
+        bad = _put(stage, grant_name, bad_policy_grant)
+        refused = _owner_only(tmp_path, bad)
+        assert refused["result"] == "refused" and refused["kind"] == "FullRuntimeRefused"
+        assert "private" not in refused
+
+        # Positive control: restoring the matching policy grant succeeds.
+        restored = _put(bad, grant_name, original_grant)
+        assert restored["digest"] == stage["digest"]
+        accepted = _owner_only(tmp_path, restored)
+        assert accepted["result"] == "ok" and accepted["private"] is True
+
+
+# --- B1: Synthetic interrupted seal refusal on rolling-chain owner ---
+
+
+@pytest.mark.parametrize("fault", ["seal_intent", "part_file", "unreset_active_copy"])
+def test_interrupted_seal_artifacts_refuse_owner(tmp_path: Path, fault: str) -> None:
+    """Interrupted seal leftovers (intent, .part, or unreset active copy) fail closed."""
+    stage = _stage_historical_cr_owner(tmp_path, "chain", "active_interior", "pair")
+    assert _owner_only(tmp_path, stage)["private"] is True
+
+    source = stage["source"]
+    raw_active = source.read_bytes()
+    lf_rows = [part + b"\n" for part in raw_active.split(b"\n")[:-1]]
+    pending_segment = b"".join(lf_rows[:3])
+
+    if fault == "seal_intent":
+        artifact = source.with_name("events.seal-intent.json")
+        artifact.write_bytes(b'{"schema":"wd.bridge-seal-intent.v1"}\n')
+        refused = _owner_only(tmp_path, stage)
+        assert refused["result"] == "refused" and refused["kind"] == "FullRuntimeRefused"
+        assert "private" not in refused
+        artifact.unlink()
+        assert _owner_only(tmp_path, stage)["private"] is True
+    elif fault == "part_file":
+        part = stage["archive"] / (hashlib.sha256(pending_segment).hexdigest() + ".jsonl.part")
+        part.write_bytes(pending_segment)
+        refused = _owner_only(tmp_path, stage)
+        assert refused["result"] == "refused" and refused["kind"] == "FullRuntimeRefused"
+        assert "private" not in refused
+        part.unlink()
+        assert _owner_only(tmp_path, stage)["private"] is True
+    else:
+        # Seal pending_segment into archive + events.chain.json WITHOUT resetting events.jsonl.
+        old = stage["document"]
+        segments = [
+            (stage["archive"] / (entry["sha256"] + ".jsonl")).read_bytes()
+            for entry in old["entries"]
+        ] + [pending_segment]
+        document = chain.build_manifest(segments)
+        (stage["archive"] / (hashlib.sha256(pending_segment).hexdigest() + ".jsonl")).write_bytes(
+            pending_segment
+        )
+        source.with_name("events.chain.json").write_bytes(chain.dump_manifest(document))
+        unreset_logical = b"".join(segments) + raw_active
+        unreset_sealed = {
+            "document": document,
+            "identity": _identity(source),
+            "generation": chain_source.make_chain_generation_token(
+                document["total_bytes"], document["head"]
+            ),
+        }
+        unreset_stage = _restage(
+            dict(
+                stage,
+                offset=len(unreset_logical),
+                prefix=hashlib.sha256(unreset_logical).hexdigest(),
+            ),
+            unreset_sealed,
+            fresh_grant=True,
+        )
+        refused = _owner_only(tmp_path, unreset_stage)
+        assert refused["result"] == "refused" and refused["kind"] == "FullRuntimeRefused"
+        assert "private" not in refused

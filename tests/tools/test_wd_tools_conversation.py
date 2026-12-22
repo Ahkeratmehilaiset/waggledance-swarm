@@ -217,8 +217,8 @@ $args = Get-WdNativeToolsArguments -Saved $saved -Worktree 'C:\\fixture-worktree
         "--ask-for-approval", "never", "--sandbox", "workspace-write",
     ]
     assert "sandbox_workspace_write.network_access=true" in args
-    assert args.count("--add-dir") == 1
-    assert args[args.index("--add-dir") + 1] == r"C:\Python\grok-scout-reports"
+    assert "--add-dir" not in args
+    assert 'sandbox_workspace_write.writable_roots=' + json.dumps([r"C:\Python\grok-scout-reports"]) in args
     assert "--model" not in args and "--image" not in args
 
 

@@ -1240,6 +1240,10 @@ def _open_idle_probe(path):
     return bridge._open_log(path)
 
 
+class _OwnerAppendIncomplete(FullRuntimeRefused):
+    """Only a newly sampled suffix ended between records."""
+
+
 def _owner_prefix(root, manifest, approved, previous):
     """Keep the original pin and the preceding committed prefix. Only advance by complete rows."""
     cursor, digest = approved
@@ -1290,7 +1294,11 @@ def _owner_prefix(root, manifest, approved, previous):
             while remaining:
                 reader._check_idle_cancelled()
                 block = active.read(min(prefix.CHUNK_BYTES, remaining))
-                if not block or (len(block) == remaining and not block.endswith(b'\n')):
+                if not block:
+                    raise ValueError('owner_short')
+                if len(block) == remaining and not block.endswith(b'\n'):
+                    if previous is not None:
+                        raise _OwnerAppendIncomplete()
                     raise ValueError('owner_incomplete')
                 sha.update(block)
                 remaining -= len(block)
@@ -1366,6 +1374,7 @@ def _assemble_runtime(*, enabled, bundle_root, expected_manifest_sha256, identif
                       expected_history_prefix_sha256, owner_anchor=None, previous_owner_prefix=None):
     result = None
     over_budget = memory_limited = meter_unavailable = False
+    incomplete_append = False
     cancelled_type = cancellation_group = None
     try:
         if (enabled is not True or type(bundle_root) is not str or not Path(bundle_root).is_absolute()
@@ -1404,6 +1413,9 @@ def _assemble_runtime(*, enabled, bundle_root, expected_manifest_sha256, identif
             try:
                 history_cursor, expected_history_prefix_sha256 = _owner_prefix(
                     bundle_root, expected_manifest_sha256, approved, previous_owner_prefix)
+            except _OwnerAppendIncomplete as exc:
+                incomplete_append = type(exc) is _OwnerAppendIncomplete
+                raise
             except (_OwnerMeterUnavailable, _OwnerMemoryBudgetRefused, _EagerSourceBudgetRefused) as exc:
                 # Do not expose the original exception or its retained inputs.
                 meter_unavailable = type(exc) is _OwnerMeterUnavailable
@@ -1510,6 +1522,8 @@ def _assemble_runtime(*, enabled, bundle_root, expected_manifest_sha256, identif
         raise cancelled_type() from None
     if cancellation_group is not None:
         raise cancellation_group from None
+    if incomplete_append:
+        raise _OwnerAppendIncomplete() from None
     if meter_unavailable:
         raise _OwnerMeterUnavailable('OWNER_METER_UNAVAILABLE') from None
     if over_budget:
@@ -3674,6 +3688,15 @@ class _SingleManifestOwner:
                     if (staged is not _REFRESH_MEMORY_BUDGET and staged is not _REFRESH_SOURCE_BUDGET
                             and staged is not _REFRESH_CACHE_CAPACITY):
                         generation = _validate_refresh_generation(self, staged)
+            except _OwnerAppendIncomplete as exc:
+                if type(exc) is not _OwnerAppendIncomplete or _idle_cancel is None or staged is not None:
+                    raise
+                # No replacement was installed. Recheck the committed generation
+                # before deferring the incomplete suffix to the next idle poll.
+                _verify_refresh_basis(self)
+                self._binding._check_history_anchor()
+                self._state = 'READY'
+                return {'status': 'SKIPPED' if _idle_cancel() else 'DEFERRED'}
             except Exception:
                 # STOP is terminal for this host. Nothing has been swapped,
                 # published or retired. Let close observe the intact owner.

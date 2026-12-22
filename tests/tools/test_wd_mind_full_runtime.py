@@ -3864,7 +3864,8 @@ try:
                 'advanced':offsets[0] < offsets[1] < offsets[2] == end,
                 'both':all(message in texts for message in ('synthetic first appended work', 'synthetic second appended work')),
                 'hold':owner._state != 'READY'})); sys.exit(0)
-        if mode in ('refresh_real_appended', 'refresh_real_split_appended', 'refresh_real_split_idle'):
+        race = mode in ('refresh_real_split_race_idle', 'refresh_real_split_tamper_idle')
+        if race or mode in ('refresh_real_appended', 'refresh_real_split_appended', 'refresh_real_split_idle'):
             path = pathlib.Path(sys.argv[3]); event = json.loads(path.read_bytes().splitlines()[0])
             if mode != 'refresh_real_appended':
                 event = next(json.loads(p.read_bytes()) for p in (path.parent / 'archive').glob('*.jsonl')
@@ -3880,11 +3881,43 @@ try:
                 with owner._lock:
                     assert owner._refresh_history_if_idle(cancelled=lambda: False) == 'SKIPPED'
                 assert owner._binding is old[0]
+                if race:
+                    stage = runtime._stage_refresh_generation
+                    handler = owner._handler
+                    later = dict(event, message='synthetic later append')
+                    row = json.dumps(later, sort_keys=True, separators=(',', ':')).encode() + b'\n'
+                    middle = len(row) // 2
+
+                    def append_during_stage(current):
+                        # The idle probe already observed LF. Race the second read.
+                        if mode.endswith('_tamper_idle'):
+                            path.write_bytes(b'!' + path.read_bytes()[1:])
+                        with path.open('ab') as stream:
+                            stream.write(row[:middle])
+                        try:
+                            return stage(current)
+                        finally:
+                            with path.open('ab') as stream:
+                                stream.write(row[middle:])
+
+                    runtime._stage_refresh_generation = append_during_stage
+                    try:
+                        status = owner._refresh_history_if_idle(cancelled=lambda: False)
+                    except runtime.FullRuntimeRefused:
+                        assert mode.endswith('_tamper_idle') and owner._state == 'HOLD' and handler._closed
+                        print(json.dumps({'result':'refused'})); sys.exit(0)
+                    finally:
+                        runtime._stage_refresh_generation = stage
+                    assert mode.endswith('_race_idle') and status == 'DEFERRED'
+                    assert owner._state == 'READY' and owner._binding is old[0]
+                    assert owner._handler is handler and not handler._closed
                 assert owner._refresh_history_if_idle(cancelled=lambda: False) == 'REFRESHED'
             else:
                 owner._refresh_generation(enabled=True)
             projection = json.loads(owner._snapshot['projection_bytes'])
             records = projection['messages']['records']
+            if race:
+                assert any(reader.decode_text(item['stored_text']) == later['message'] for item in records)
             found = [item for item in records if reader.decode_text(item['stored_text']) == event['message']]
             print(json.dumps({'result':'ok','new_binding':owner._binding is not old[0],
                 'new_memory':owner._handler._memory is not old[2], 'hold':owner._state != 'READY',
@@ -5106,6 +5139,11 @@ def test_history_owner_budget_refusal(synthetic_bundle, which, phase):
 
 
 @pytest.mark.parametrize('history', ['', 'rolling_'])
+def test_incomplete_append_does_not_mask_tamper(synthetic_bundle, history):
+    assert invoke(synthetic_bundle, 'refresh_real_split_' + history + 'tamper_idle') == {'result':'refused'}
+
+
+@pytest.mark.parametrize('history', ['', 'rolling_', 'race_', 'rolling_race_'])
 def test_history_owner_idle(synthetic_bundle, history):
     assert invoke(synthetic_bundle, 'refresh_real_split_' + history + 'idle') == {
         'result':'ok', 'new_binding':True, 'new_memory':True, 'hold':False, 'source_ref':True}

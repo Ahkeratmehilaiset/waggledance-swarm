@@ -1102,6 +1102,14 @@ def _validated_start_failure(value):
         return {'reason': value['reason'], 'exception_type': value['exception_type']}
     return {'reason': 'UNKNOWN', 'exception_type': 'UNKNOWN'}
 
+_HISTORY_IDLE_SECONDS = 300.0
+
+
+def _history_poll_delay(elapsed):
+    """Keep long refreshes separated by at least ten times their cost."""
+    return max(_HISTORY_IDLE_SECONDS, 10 * elapsed)
+
+
 class _LocalManifestQuery:
     """Retain one pinned owner in this process; no lane identity is authenticated.
 
@@ -1115,7 +1123,7 @@ class _LocalManifestQuery:
                  '_thread_start_uncertain', '_lock', '_cancel', '_owner_start_gate', '_owner_start_committed',
                  '_state', '_policy_invalid', '_pending_result', '_preclose_runtime_state',
                  '_candidate_inflight', '_candidate_accounting_uncertain', '_host_start_gate', '_host_stop',
-                 '_host_owner_start_inflight', '_start_failure')
+                 '_host_owner_start_inflight', '_start_failure', '_history_grant', '_poll_gate')
 
     def __init__(self, lane, bundle, manifest, policy, policy_sha, approval_sha,
                  worker_timeout, lock_timeout, shutdown_timeout, policy_path=None, admission=None,
@@ -1123,6 +1131,8 @@ class _LocalManifestQuery:
         self._owner = None
         self._metadata = {'lane': lane}
         self._bundle, self._manifest = bundle, manifest
+        self._history_grant = None  # Only the candidate-owner entry can opt in.
+        self._poll_gate = threading.Lock()
         self._policy, self._policy_sha, self._approval_sha = policy, policy_sha, approval_sha
         self._policy_path = policy_path
         self._admission = self._admission_anchor = admission
@@ -1188,17 +1198,27 @@ class _LocalManifestQuery:
                 return
             stage = 'RUNTIME_BINDING'
             try:
-                # A verified history split supports queries only. Never pass a
-                # history binding to the flat owner or build its heavy projection.
+                # Legacy split bundles remain query-only. A distinct pinned
+                # owner grant is required before building any projection.
                 approved = runtime._assembly_inputs(Path(self._bundle), self._manifest)[1]
-                if approved is not None:
+                if approved is not None and self._history_grant is None:
                     stage = 'SPLIT_QUERY_ONLY'
                     raise runtime.FullRuntimeRefused()
+                if self._history_grant is not None:
+                    files = runtime.startup._deployment_files(Path(self._bundle), self._manifest)
+                    if (approved is None or not _HEX.fullmatch(self._history_grant)
+                            or not hmac.compare_digest(self._history_grant,
+                                files.get('wd-mind-owner-history.json', '').lower())):
+                        raise runtime.FullRuntimeRefused()
                 if self._cancel.is_set():
                     return
-                binding = runtime.assemble_full_runtime(enabled=True, bundle_root=self._bundle,
-                    expected_manifest_sha256=self._manifest, identifier_policy_bytes=self._policy,
-                    expected_identifier_policy_sha256=self._policy_sha)
+                if approved is not None:
+                    binding = runtime._assemble_history_owner(
+                        self._bundle, self._manifest, self._policy, self._policy_sha)
+                else:
+                    binding = runtime.assemble_full_runtime(enabled=True, bundle_root=self._bundle,
+                        expected_manifest_sha256=self._manifest, identifier_policy_bytes=self._policy,
+                        expected_identifier_policy_sha256=self._policy_sha)
             except runtime._OwnerMeterUnavailable as exc:
                 if type(exc) is runtime._OwnerMeterUnavailable:
                     stage = 'OWNER_METER_UNAVAILABLE'
@@ -1420,6 +1440,10 @@ class _LocalManifestQuery:
                 self._state = 'STOPPED'
                 self._policy = None
                 return {'state': 'STOPPED', 'owned': False, 'authority': 'none'}
+        # Close is retried by the host. Cancellation prevents new polls, but a
+        # current one must unwind before we latch the pre-close observation.
+        if self._poll_gate.locked():
+            return {'state': 'HOLD', 'owned': None, 'authority': 'none'}
         if self._preclose_runtime_state is None:
             try:
                 before = owner.status()
@@ -1442,6 +1466,35 @@ class _LocalManifestQuery:
             self._state = ('STOPPED' if type(outcome) is dict and outcome.get('state') == 'STOPPED'
                            and outcome.get('owned') is False else 'HOLD')
         return outcome
+
+    def _poll_history(self):
+        with self._poll_gate:
+            return self._poll_history_locked()
+
+    def _poll_history_locked(self):
+        # Only the host loop can schedule this. A candidate request never
+        # admits a rebuild and the original worker remains single-owner.
+        with self._lock:
+            if (self._history_grant is None or self._state != 'READY' or self._cancel.is_set()
+                    or self._candidate_inflight or self._candidate_accounting_uncertain):
+                return
+            owner = self._owner
+        self._check_external_policy()
+        from tools import wd_mind_full_runtime as runtime
+        try:
+            result = owner._refresh_history_if_idle(cancelled=self._cancel.is_set)
+        except runtime.FullRuntimeRefused as exc:
+            if self._cancel.is_set():
+                return 'SKIPPED'
+            # Only a complete rollback retaining the old READY generation is
+            # a deferral. No identity, policy or integrity refusal is retried.
+            if type(exc) is runtime._OwnerMemoryBudgetRefused and owner.status().get('state') == 'READY':
+                result = 'DEFERRED'
+            else:
+                return 'OWNER_REBIND_REQUIRED'
+        if not self._cancel.is_set():
+            self._check_external_policy()
+        return result
 
     def _candidate_query(self, request, method):
         registered = False
@@ -2578,6 +2631,7 @@ def _local_candidate_owner_entry(*, control_stream, output_stream, bundle_root, 
     """
     from tools import wd_mind_runtime_process as process
     policy = adapter = service = service_thread = control_thread = close_worker_thread = None
+    grant = os.environ.get('WD_MIND_OWNER_HISTORY_SHA256')
     stop, service_done, control_done = threading.Event(), threading.Event(), threading.Event()
     close_worker_done = threading.Event()
     service_gate, adapter_close_gate = threading.Lock(), threading.Lock()
@@ -2591,6 +2645,7 @@ def _local_candidate_owner_entry(*, control_stream, output_stream, bundle_root, 
     service_error, control_error = [], []
     last_state, failed, start_failure = None, False, None
     last_diagnostic, diagnostic_count = None, 0
+    history_refused = False
     service_ready_observed = False
     service_ready_observed_event = threading.Event()
     diagnostic_stop, diagnostic_done, diagnostic_thread = threading.Event(), threading.Event(), None
@@ -2626,12 +2681,15 @@ def _local_candidate_owner_entry(*, control_stream, output_stream, bundle_root, 
         raw = json.dumps({'schema':'wd.mind-local-owner-status.v1', 'state':state,
             'manifest_sha256':expected_manifest_sha256, 'authority':'none',
             'caller_authentication':'UNKNOWN', 'source_authentication':'UNKNOWN',
-            'index_refresh':'NOT_SCHEDULED'}, sort_keys=True, separators=(',', ':')).encode('ascii') + b'\n'
+            'index_refresh':'OWNER_IDLE' if grant is not None else 'NOT_SCHEDULED'},
+            sort_keys=True, separators=(',', ':')).encode('ascii') + b'\n'
         write_record(raw)
         last_state = state
 
     def emit_diagnostic():
         nonlocal last_diagnostic, diagnostic_count
+        if history_refused:
+            return  # The host emitted a specific post-start history refusal.
         if ((include_start_diagnostics is not True and include_worker_stage_diagnostics is not True)
                 or diagnostic_count >= 2
                 or (service_ready_observed and include_worker_stage_diagnostics is not True)):
@@ -2904,6 +2962,8 @@ def _local_candidate_owner_entry(*, control_stream, output_stream, bundle_root, 
             policy_path=policy_path, _admission=_admission, _host_start_gate=_host_start_gate,
             _host_stop=_host_stop, _host_owner_start_inflight=_host_owner_start_inflight)
         policy = None
+        if grant is not None:
+            adapter._history_grant = grant
         # A host-accepted STOP and adapter-start commitment share one gate.
         # CLI stream callers have no host gate and retain their old semantics.
         host_args = (_host_start_gate, _host_stop, _host_owner_start_inflight)
@@ -2931,6 +2991,7 @@ def _local_candidate_owner_entry(*, control_stream, output_stream, bundle_root, 
         if start_status.get('state') != 'STARTING':
             raise ValueError('owner_start')
         emit('STARTING')
+        next_poll = None
         while not stop.is_set():
             if control_error:
                 raise ValueError('control_reader_failed')
@@ -2948,6 +3009,19 @@ def _local_candidate_owner_entry(*, control_stream, output_stream, bundle_root, 
             if owner_status.get('state') == 'READY' and service is None:
                 if owner_status.get('owned') is not True or adapter._owner is None:
                     raise ValueError('owner_not_ready')
+                if grant is not None:
+                    if adapter._history_grant != grant or not _HEX.fullmatch(grant):
+                        raise ValueError('owner_grant')
+                    adapter._owner._binding._check_history_anchor()
+                    if stop.is_set():
+                        break
+                    write_record(json.dumps({
+                        'authority': 'none', 'grant_sha256': grant,
+                        'manifest_sha256': expected_manifest_sha256,
+                        'schema': 'wd.mind-history-owner-bound.v1',
+                    }, sort_keys=True, separators=(',', ':')).encode('ascii') + b'\n')
+                    if stop.is_set():
+                        break
                 name = process.local_candidate_pipe_name(manifest_sha256=expected_manifest_sha256)
                 candidate_service = process.create_local_candidate_service(enabled=True, owner=adapter, pipe_name=name)
                 with service_gate:
@@ -2972,6 +3046,21 @@ def _local_candidate_owner_entry(*, control_stream, output_stream, bundle_root, 
                 # tracking; it is not a readiness claim on the status wire.
                 service_ready_observed = True
                 service_ready_observed_event.set()
+                if grant is not None and not busy and not stop.is_set():
+                    if next_poll is None:
+                        next_poll = time.monotonic() + _HISTORY_IDLE_SECONDS
+                    elif time.monotonic() >= next_poll:
+                        started = time.monotonic()
+                        outcome = adapter._poll_history()
+                        if outcome == 'OWNER_REBIND_REQUIRED':
+                            failed = True
+                            history_refused = True
+                            emit('HOLD')
+                            write_record(b'{"authority":"none","reason":"OWNER_REBIND_REQUIRED",'
+                                         b'"schema":"wd.mind-history-owner-hold.v1"}\n')
+                            break
+                        ended = time.monotonic()
+                        next_poll = ended + _history_poll_delay(ended - started)
             stop.wait(0.1)
         # EOF/STOP can arrive before the first status poll. Do not turn a
         # startup failure that is already visible into a successful stop.
@@ -3195,10 +3284,12 @@ def _parent_control_entry(*, control_stream, output_stream, bundle_root, expecte
 
 def _emit_preowner_diagnostic(out, manifest, reason, exception_type, v2):
     """Emit only fixed non-sensitive status/diagnostic records."""
+    # Echo the requested session mode on refusal too. This grants no authority.
+    grant = os.environ.get('WD_MIND_OWNER_HISTORY_SHA256')
     status = {'schema':'wd.mind-local-owner-status.v1', 'state':'HOLD',
         'manifest_sha256':manifest, 'authority':'none',
         'caller_authentication':'UNKNOWN', 'source_authentication':'UNKNOWN',
-        'index_refresh':'NOT_SCHEDULED'}
+        'index_refresh':'OWNER_IDLE' if grant is not None else 'NOT_SCHEDULED'}
     diagnostic = {'schema':'wd.mind-local-owner-start-diagnostic.v2' if v2 else
         'wd.mind-local-owner-start-diagnostic.v1', 'reason':reason,
         'exception_type':exception_type, 'authority':'none'}

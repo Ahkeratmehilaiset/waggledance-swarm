@@ -7,6 +7,7 @@ window or model is started here.
 """
 from __future__ import annotations
 
+import ast
 import ctypes
 import hashlib
 import json
@@ -33,7 +34,8 @@ PYTHON_SHA = "C" * 64
 FAKE_HELPER = r"""
 function Start-WdMindManualOwner {
     param([switch] $Enabled, $BundleRoot, $ExpectedManifestHash, $OperatorPolicyPath, $OperatorPolicySha256,
-          $OperatorApprovalReferenceSha256, $BridgePythonPath, $BridgePythonSha256, [switch] $IncludeStartupDiagnostics)
+          $OperatorApprovalReferenceSha256, $BridgePythonPath, $BridgePythonSha256, [switch] $IncludeStartupDiagnostics,
+          [switch] $EnableHistoryOwner, $OwnerHistorySha256)
     $call = [ordered]@{
         Enabled = [bool]$Enabled; BundleRoot = $BundleRoot; ExpectedManifestHash = $ExpectedManifestHash
         OperatorPolicyPath = $OperatorPolicyPath; OperatorPolicySha256 = $OperatorPolicySha256
@@ -41,11 +43,18 @@ function Start-WdMindManualOwner {
         BridgePythonPath = $BridgePythonPath; BridgePythonSha256 = $BridgePythonSha256
         IncludeStartupDiagnostics = [bool]$IncludeStartupDiagnostics
     }
+    if ($EnableHistoryOwner -or $PSBoundParameters.ContainsKey('OwnerHistorySha256')) {
+        $call['history'] = @([bool]$EnableHistoryOwner, $OwnerHistorySha256)
+    }
     [IO.File]::WriteAllText($env:WD_TEST_OWNER_CALL, ($call | ConvertTo-Json -Compress))
     return [pscustomobject]@{ Token = 'fake' }
 }
 $global:fakeOwnerState = $env:WD_TEST_OWNER_STATE
-function Get-WdMindManualOwnerStatus { param($Owner) [pscustomobject]@{ state = $global:fakeOwnerState } }
+function Get-WdMindManualOwnerHistoryBinding {
+    param($Owner)
+    [pscustomobject]@{ child_stated_bound = $env:WD_TEST_BOUND -eq 'yes'; authority = 'none' }
+}
+function Get-WdMindManualOwnerStatus { param($Owner) [pscustomobject]@{ state = $global:fakeOwnerState; HistoryOwnerHoldReason = $env:WD_TEST_HOLD_REASON } }
 function Get-WdMindManualOwnerStartDiagnostic {
     param($Owner)
     if ($env:WD_TEST_OWNER_DIAGNOSTIC) { return [pscustomobject]@{ stage = $env:WD_TEST_OWNER_DIAGNOSTIC } }
@@ -255,6 +264,47 @@ def test_owner_window_starts_the_owner_with_the_inputs_the_package_names(tmp_pat
     }
     assert "Mind owner: STARTING" in result.stdout
     assert "A ready Mind also shows STARTING" in result.stdout
+
+
+@needs_ordinary
+@pytest.mark.parametrize("case", ["bound", "waiting", "unlisted", "tampered", "missing", "no-prefix", "rebind", "invalid-reason"])
+def test_window_history_grant(tmp_path, shell, case):
+    p = Package(tmp_path)
+    name = "wd-mind-owner-history.json"
+    prefix = b'{"schema":"wd.mind-history-prefix.v1"}'
+    if case != "no-prefix":
+        p.put("wd-mind-history-prefix.json", prefix)
+    grant = json.dumps({"schema": "wd.mind-owner-history.v1", "identifier_policy_sha256": POLICY_SHA,
+                        "refresh": "same_generation_append_only", "descriptor_sha256": sha(prefix).lower()}).encode()
+    p.put(name, grant, pin=case != "unlisted")
+    path = p.root / "deployment-manifest.json"
+    data = json.loads(path.read_bytes())
+    data["files"] = p.files
+    path.write_bytes(json.dumps(data).encode())
+    p.anchor = sha(path.read_bytes())
+    if case == "tampered":
+        (p.root / name).write_bytes(grant + b" ")
+    if case == "missing":
+        (p.root / name).unlink()
+    if case in {"rebind", "invalid-reason"}:
+        reason = "OWNER_REBIND_REQUIRED" if case == "rebind" else "untrusted-string"
+        result, call = entry(shell, p, state="FAILED", extra={"WD_TEST_HOLD_REASON": reason})
+        assert call is not None and result.returncode == 1
+        assert ("OWNER_REBIND_REQUIRED" in result.stdout) == (case == "rebind")
+        assert "untrusted-string" not in result.stdout
+        return
+    result, call = entry(shell, p, extra={"WD_TEST_BOUND": "yes" if case == "bound" else "no",
+                                         "WD_MIND_OWNER_HISTORY_SHA256": "e" * 64})
+    if case in {"missing", "tampered", "no-prefix"}:
+        assert result.returncode != 0 and call is None
+        assert "wd-mind-" in result.stdout
+        return
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    if case == "unlisted":
+        assert "history" not in call
+    else:
+        assert call["history"] == [True, sha(grant).lower()]
+    assert ("child reports history binding" in result.stdout) == (case == "bound")
 
 
 @needs_ordinary
@@ -924,3 +974,326 @@ def test_the_bundle_installs_the_owner_window_and_the_auto_wrapper_opens_it_afte
     workers = deploy.index("Open-WdWorkerLanes `")
     owner = deploy.index("Open-WdMindOwner `")
     assert workers < owner < deploy.index("if ($Auto) {", owner)
+
+
+# --- a package whose history was sealed again (fakes only; no owner, no chain) ---
+
+OLD_PREFIX = b'{"generation":"synthetic-old-head","schema":"wd.mind-history-prefix.v1"}'
+NEW_PREFIX = b'{"generation":"synthetic-new-head","schema":"wd.mind-history-prefix.v1"}'
+
+
+def _write_manifest(package: Package) -> None:
+    path = package.root / "deployment-manifest.json"
+    data = json.loads(path.read_bytes())
+    data["files"] = package.files
+    path.write_bytes(json.dumps(data).encode())
+    package.anchor = sha(path.read_bytes())
+
+
+def _stage_history(package: Package, prefix: bytes) -> bytes:
+    package.put("wd-mind-history-prefix.json", prefix)
+    grant = json.dumps({"schema": "wd.mind-owner-history.v1", "identifier_policy_sha256": POLICY_SHA,
+                        "refresh": "same_generation_append_only",
+                        "descriptor_sha256": sha(prefix).lower()}).encode()
+    package.put("wd-mind-owner-history.json", grant)
+    _write_manifest(package)
+    return grant
+
+
+@needs_ordinary
+@pytest.mark.parametrize("state,diagnostic", [("HOLD", "SYNTHETIC_OWNER_REFUSED"), ("FAILED", "")],
+                         ids=["refused-with-diagnostic", "ended"])
+def test_window_cold_start_of_an_out_of_date_history_package(tmp_path, shell, state, diagnostic):
+    """The window reads pins and never the chain: it starts the owner, and what the operator then
+    sees is whatever the child reports. A child that refuses a cold start never sent a bound line,
+    so no reason line can follow it and the window names no rebind."""
+    package = Package(tmp_path)
+    grant = _stage_history(package, OLD_PREFIX)
+    result, call = entry(shell, package, state=state, diagnostic=diagnostic,
+                         checks=5 if state == "HOLD" else 1, extra={"WD_TEST_BOUND": "no"})
+    # The preflight passes: the package is intact, only the log moved on.
+    assert call is not None and call["history"] == [True, sha(grant).lower()]
+    assert result.returncode == 1
+    assert "child reports history binding" not in result.stdout
+    assert "history binding unconfirmed" not in result.stdout
+    # Today's wording: a cold refusal shows no rebind hint. Change this line if one is added.
+    assert "OWNER_REBIND_REQUIRED" not in result.stdout
+    if state == "HOLD":
+        assert 'start diagnostic: {"stage":"SYNTHETIC_OWNER_REFUSED"}' in result.stdout
+        assert "asking it to close (cooperative; no process is terminated)" in result.stdout
+        assert "Mind owner: NOT running. the Mind owner ended (STOPPED)" in result.stdout
+        stops = package.root.parent / "owner-call.json.stop"
+        assert stops.read_text(encoding="utf-8").split() == ["stop"]
+    else:
+        assert "Mind owner: NOT running. the Mind owner ended (FAILED)" in result.stdout
+
+
+@needs_ordinary
+def test_window_after_restaging_hands_over_the_new_grant_without_any_argument_change(tmp_path, shell):
+    package = Package(tmp_path)
+    old_grant = _stage_history(package, OLD_PREFIX)
+    old_anchor = package.anchor
+    new_grant = _stage_history(package, NEW_PREFIX)
+    assert sha(new_grant) != sha(old_grant) and package.anchor != old_anchor
+    # An inherited digest of the old grant is not what the window passes on.
+    result, call = entry(shell, package, extra={"WD_TEST_BOUND": "yes",
+                                               "WD_MIND_OWNER_HISTORY_SHA256": sha(old_grant).lower()})
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert call["ExpectedManifestHash"] == package.anchor
+    assert call["history"] == [True, sha(new_grant).lower()]
+    assert "child reports history binding (no readiness claim)" in result.stdout
+    assert "OWNER_REBIND_REQUIRED" not in result.stdout
+
+
+@needs_ordinary
+def test_window_refuses_the_old_package_digest_after_restaging(tmp_path, shell):
+    package = Package(tmp_path)
+    _stage_history(package, OLD_PREFIX)
+    old_anchor = package.anchor
+    _stage_history(package, NEW_PREFIX)
+    result, call = entry(shell, package, anchor=old_anchor)
+    assert result.returncode != 0 and call is None
+
+
+# --- level 4: the real window and the real launcher around a stand-in child ---------------------
+#
+# The stand-in speaks the owner's lines for a session that was handed a history grant: the status
+# lines with this session's refresh value, the one bound line for the digest it was given, and,
+# when the marker of a synthetic seal is present, the refusal state with its one reason line. It
+# then asks for the window's cooperative close through the window's own test switch file and ends
+# as the real child does, on end of input. No Mind code, no chain and no model is involved: the
+# seal is a marker file, and this proves the launchers' side of the sequence only.
+#
+# It never waits a fixed time for the window. The test sends the window's output to a file beside
+# the close request file, and the stand-in takes its next step only when that file shows the line
+# the step depends on. Each wait has a limit; when a limit runs out the stand-in writes which line
+# it was waiting for, takes no further step of the sequence, and asks for the close, so the test
+# fails with that name and no process is left.
+HISTORY_WRAPPER = r"""
+$manifest = $env:WD_REBOOT_EXPECTED_MANIFEST_HASH.ToLowerInvariant()
+$grant = [string]$env:WD_MIND_OWNER_HISTORY_SHA256
+$stdout = [Console]::OpenStandardOutput()
+function Send-Line([string] $Text) {
+    $bytes = [Text.Encoding]::ASCII.GetBytes($Text + "`n")
+    $stdout.Write($bytes, 0, $bytes.Length)
+    $stdout.Flush()
+}
+function Send-State([string] $State) {
+    Send-Line ('{"authority":"none","caller_authentication":"UNKNOWN","index_refresh":"OWNER_IDLE",' +
+        '"manifest_sha256":"' + $manifest + '","schema":"wd.mind-local-owner-status.v1",' +
+        '"source_authentication":"UNKNOWN","state":"' + $State + '"}')
+}
+$case = Split-Path -Parent $PSScriptRoot
+$shown = Join-Path $case 'window-out.txt'
+$limitMs = 30000
+$limitFile = Join-Path $case 'level4-wait-ms.txt'
+if (Test-Path -LiteralPath $limitFile -PathType Leaf) {
+    $limitMs = [int]([IO.File]::ReadAllText($limitFile).Trim())
+}
+function Test-Shown([string] $Needle) {
+    # Shared read of a file the window still writes. A missing or busy file reads as not shown.
+    try {
+        $stream = [IO.File]::Open($shown, 'Open', 'Read', 'ReadWrite')
+        try {
+            $text = (New-Object IO.StreamReader($stream)).ReadToEnd()
+        } finally { $stream.Dispose() }
+        return $text.Replace([string][char]0, '').Contains($Needle)
+    } catch { return $false }
+}
+function Wait-Shown([string] $Needle, [string] $Step) {
+    $until = [DateTime]::UtcNow.AddMilliseconds($limitMs)
+    while ($true) {
+        if (Test-Shown $Needle) { return $true }
+        if ([DateTime]::UtcNow -ge $until) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'child-timeout.txt'), $Step)
+    return $false
+}
+Send-State 'STARTING'
+$self = [string]$PID + ' ' + (Get-Process -Id $PID).StartTime.ToFileTimeUtc()
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'child-started.txt'), $self)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'child-grant.txt'), $grant)
+Send-Line ('{"authority":"none","grant_sha256":"' + $grant + '","manifest_sha256":"' + $manifest +
+    '","schema":"wd.mind-history-owner-bound.v1"}')
+$go = Wait-Shown 'child reports history binding (no readiness claim)' 'binding statement'
+if ($go -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'synthetic-seal-seen.txt') -PathType Leaf)) {
+    Send-State 'HOLD'
+    Send-Line '{"authority":"none","reason":"OWNER_REBIND_REQUIRED","schema":"wd.mind-history-owner-hold.v1"}'
+    $go = Wait-Shown 'OWNER_REBIND_REQUIRED. Check the history and its pinned grant' 'rebind text'
+}
+[IO.File]::WriteAllText((Join-Path $case 'close-requested.txt'), 'y')
+$buffer = New-Object byte[] 1
+$count = [Console]::OpenStandardInput().Read($buffer, 0, 1)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'child-control-read.txt'), [string]$count)
+try { Send-State 'STOPPED'; $reported = 'reported' } catch { $reported = 'status-pipe-closed' }
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'child-end.txt'), $reported)
+exit 0
+"""
+LEVEL4_POLICY = b'{"synthetic": true}'
+REBIND_LINE = "OWNER_REBIND_REQUIRED. Check the history and its pinned grant before restarting."
+BOUND_LINE = "child reports history binding (no readiness claim)"
+
+
+def _stage_real_history(package: Package, prefix: bytes) -> bytes:
+    """As _stage_history, for the real launcher: the grant names the policy the package approves."""
+    package.put("wd-mind-history-prefix.json", prefix)
+    grant = json.dumps({"schema": "wd.mind-owner-history.v1",
+                        "identifier_policy_sha256": hashlib.sha256(LEVEL4_POLICY).hexdigest(),
+                        "refresh": "same_generation_append_only",
+                        "descriptor_sha256": sha(prefix).lower()}).encode()
+    package.put("wd-mind-owner-history.json", grant)
+    _write_manifest(package)
+    return grant
+
+
+LEVEL4_ELEVATED = ("level 4 is NOT RUN in an elevated session: it runs only as an ordinary user, "
+                   "and never through the ordinary-token route that changes folder access")
+
+
+def _level4_window(shell: str, package: Package, close_request: Path, shown: Path) -> SimpleNamespace:
+    """The window as this process's own child, with this process's own token. Level 4 never goes
+    through the shared window helper, so it cannot reach the ordinary-token route: an elevated
+    caller is refused here, before any process is started and before any folder is touched."""
+    if elevated():
+        raise AssertionError(LEVEL4_ELEVATED)
+    call = package.root.parent / "owner-call.json"
+    command = [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+               "-File", str(package.root / "start-wd-mind-owner.ps1"),
+               "-ExpectedManifestHash", package.anchor, "-OperatorPolicyPath", str(package.policy),
+               "-StatusIntervalSeconds", "1", "-MaxStatusChecks", "90",
+               "-CloseRequestPathForTest", str(close_request),
+               "-OwnerWindowNameForTest", own_window_name()]
+    # The window writes to a file, not a pipe, so the stand-in child can see what it has shown.
+    with shown.open("wb") as stream:
+        done = subprocess.run(command, env=clean_env(WD_TEST_OWNER_CALL=str(call), WD_TEST_OWNER_STATE="STARTING"),
+                              stdout=stream, stderr=subprocess.STDOUT, timeout=150)
+    text = shown.read_bytes().replace(b"\x00", b"").decode("utf-8", errors="replace")
+    return SimpleNamespace(returncode=done.returncode, stdout=text, stderr="")
+
+
+LEVEL4_CHILD_FILES = ("child-started.txt", "child-grant.txt", "child-control-read.txt", "child-end.txt",
+                      "child-timeout.txt")
+
+
+def _level4_run(shell: str, package: Package, tmp_path: Path, *, shown_name: str = "window-out.txt",
+                limit_ms: int | None = None):
+    """One window from start to its cooperative close. Leaves nothing of this run for the next.
+    The stand-in child watches window-out.txt; any other shown_name leaves it nothing to see."""
+    request, limit = tmp_path / "close-requested.txt", tmp_path / "level4-wait-ms.txt"
+    for stale in (request, limit, tmp_path / "window-out.txt", *(package.root / name for name in LEVEL4_CHILD_FILES)):
+        stale.unlink(missing_ok=True)
+    if limit_ms is not None:
+        limit.write_text(str(limit_ms), encoding="ascii")
+    result = _level4_window(shell, package, request, tmp_path / shown_name)
+    seen = {name: (package.root / name).read_text(encoding="utf-8")
+            for name in LEVEL4_CHILD_FILES[1:] if (package.root / name).is_file()}
+    return result, seen
+
+
+def _level4_no_give_up(seen: dict, result) -> None:
+    """Fails by name when the stand-in ran out of time waiting for a window line."""
+    if "child-timeout.txt" in seen:
+        pytest.fail("the level 4 stand-in gave up waiting for the window to show its "
+                    + seen["child-timeout.txt"] + "; window output was:\n" + result.stdout)
+
+
+@needs_ordinary
+def test_level4_bound_child_sees_a_seal_is_closed_and_restarts_on_the_restaged_package(tmp_path, shell):
+    if elevated():
+        # Reported as skipped with its reason, never as passed: nothing below has run.
+        pytest.skip(LEVEL4_ELEVATED)
+    if child_policy(shell) in {"Restricted", "AllSigned"}:
+        pytest.skip("this machine's execution policy blocks the owner's child shell")
+    package = _level4_package(tmp_path)
+    assert package.policy.read_bytes() == LEVEL4_POLICY
+    seal = package.root / "synthetic-seal-seen.txt"
+    try:
+        # 1. First start on the first head: bound, then the synthetic seal, then the reason line.
+        old_grant = _stage_real_history(package, OLD_PREFIX)
+        old_anchor = package.anchor
+        seal.write_bytes(b"synthetic")
+        first, seen = _level4_run(shell, package, tmp_path)
+        _level4_no_give_up(seen, first)
+        assert seen.get("child-grant.txt") == sha(old_grant).lower(), (first.stdout, first.stderr)
+        assert first.returncode == 2, (first.stdout, first.stderr)
+        assert BOUND_LINE in first.stdout
+        assert first.stdout.count(REBIND_LINE) == 1
+        assert first.stdout.index(BOUND_LINE) < first.stdout.index(REBIND_LINE)
+        assert "Mind owner: closing at your request (cooperative; no process is terminated)." in first.stdout
+        assert "Mind owner: closed at your request (STOPPED)." in first.stdout
+        assert seen.get("child-control-read.txt") == "0" and seen.get("child-end.txt") == "reported"
+        assert "Mind owner: READY" not in first.stdout
+
+        # 2. Re-stage for the new head: new descriptor, new grant, new manifest digest.
+        seal.unlink()
+        new_grant = _stage_real_history(package, NEW_PREFIX)
+        assert sha(new_grant) != sha(old_grant) and package.anchor != old_anchor
+
+        # 3. Restart: same window arguments apart from the manifest digest.
+        second, seen = _level4_run(shell, package, tmp_path)
+        _level4_no_give_up(seen, second)
+        assert seen.get("child-grant.txt") == sha(new_grant).lower(), (second.stdout, second.stderr)
+        assert second.returncode == 2, (second.stdout, second.stderr)
+        assert BOUND_LINE in second.stdout
+        assert "OWNER_REBIND_REQUIRED" not in second.stdout
+        assert "Mind owner: closed at your request (STOPPED)." in second.stdout
+        assert seen.get("child-control-read.txt") == "0" and seen.get("child-end.txt") == "reported"
+    finally:
+        end_leftover_child(package)
+
+
+def _level4_package(tmp_path: Path) -> Package:
+    package = protocol_package(tmp_path)
+    package.put("Invoke-WdBridgePython.ps1", HISTORY_WRAPPER.encode("utf-8"))
+    _write_manifest(package)
+    return package
+
+
+def test_level4_has_no_route_to_the_ordinary_token_helper():
+    # Static, so it also holds in an elevated session where level 4 itself is skipped: neither
+    # the level 4 test nor its helpers names the shared window helper or the ordinary-token
+    # helper, and the window helper refuses an elevated caller before it starts anything.
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    wanted = {"test_level4_bound_child_sees_a_seal_is_closed_and_restarts_on_the_restaged_package",
+              "_level4_run", "_level4_window", "_level4_package", "_stage_real_history", "_level4_no_give_up",
+              "test_level4_stand_in_that_never_sees_the_window_line_gives_up_by_name"}
+    found = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted}
+    assert set(found) == wanted
+    for name, node in found.items():
+        used = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+        assert not used & {"entry", "run_ordinary"}, (name, used & {"entry", "run_ordinary"})
+    window = found["_level4_window"]
+    first = next(n for n in window.body if not isinstance(n, ast.Expr))
+    assert isinstance(first, ast.If) and ast.unparse(first.test) == "elevated()"
+    assert isinstance(first.body[0], ast.Raise)
+    test = found["test_level4_bound_child_sees_a_seal_is_closed_and_restarts_on_the_restaged_package"]
+    guard = next(n for n in test.body if isinstance(n, ast.If))
+    assert ast.unparse(guard.test) == "elevated()" and "pytest.skip(LEVEL4_ELEVATED)" in ast.unparse(guard)
+
+
+@needs_ordinary
+def test_level4_stand_in_that_never_sees_the_window_line_gives_up_by_name(tmp_path, shell):
+    # The negative path of the bounded wait: the window's output goes to another file, so the
+    # stand-in can never see the binding statement. It must give up within its limit, say which
+    # line it waited for, take no further step of the sequence, and still close cooperatively.
+    if elevated():
+        pytest.skip(LEVEL4_ELEVATED)
+    if child_policy(shell) in {"Restricted", "AllSigned"}:
+        pytest.skip("this machine's execution policy blocks the owner's child shell")
+    package = _level4_package(tmp_path)
+    try:
+        _stage_real_history(package, OLD_PREFIX)
+        (package.root / "synthetic-seal-seen.txt").write_bytes(b"synthetic")
+        started = time.monotonic()
+        result, seen = _level4_run(shell, package, tmp_path, shown_name="window-out-elsewhere.txt", limit_ms=1500)
+        assert seen.get("child-timeout.txt") == "binding statement", (result.stdout, seen)
+        with pytest.raises(pytest.fail.Exception, match="gave up waiting for the window to show its binding statement"):
+            _level4_no_give_up(seen, result)
+        # No refusal step was taken after the give-up, although the seal marker was present.
+        assert "OWNER_REBIND_REQUIRED" not in result.stdout
+        assert result.returncode == 2, result.stdout
+        assert seen.get("child-control-read.txt") == "0" and seen.get("child-end.txt") == "reported"
+        assert time.monotonic() - started < 60
+    finally:
+        end_leftover_child(package)

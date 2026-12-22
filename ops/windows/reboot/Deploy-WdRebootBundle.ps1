@@ -352,7 +352,7 @@ function Assert-WdMindRuntimeRecords {
 }
 
 function Assert-WdMindRuntimeHistoryPrefix {
-    param($Value)
+    param($Value, [switch] $AllowChain)
     # Query-only input. The Python reader still verifies the actual split and
     # bytes. Never discover a prefix, open a live log or infer approval here.
     Assert-WdMindRuntimeKeys $Value @('schema', 'offset', 'generation', 'file_identity', 'prefix_sha256')
@@ -365,12 +365,70 @@ function Assert-WdMindRuntimeHistoryPrefix {
         $Value.generation -isnot [string]) {
         throw 'Mind history prefix binding differs'
     }
+    if ($AllowChain) {
+        # Descriptor set v4 only: an explicitly pinned sealed chain head. The
+        # chain itself is verified by the pinned Python modules, never here.
+        $chain = [regex]::Match($Value.generation, '\Awd-history-chain-v1-([1-9][0-9]{0,8})-([0-9a-f]{64})\z')
+        if ($chain.Success) {
+            # The descriptor never starts inside the sealed part of a chain.
+            $chainSealed = [int]$chain.Groups[1].Value
+            if ($chainSealed -gt $limit -or $Value.offset -lt $chainSealed) { throw 'Mind history seal differs' }
+            return 'chain'
+        }
+    }
     $token = [regex]::Match($Value.generation, '\Awd-history-v1-([1-9][0-9]{0,8})-([1-9][0-9]{0,8})-([0-9a-f]{64})\z')
     if (-not $token.Success) { throw 'Mind history generation differs' }
     $sealedSize = [int]$token.Groups[2].Value
     if ([int]$token.Groups[1].Value -ge $sealedSize -or $sealedSize -gt $limit -or
         ($Value.offset -eq $sealedSize -and $Value.prefix_sha256 -cne $token.Groups[3].Value)) {
         throw 'Mind history seal differs'
+    }
+    return 'legacy'
+}
+
+function Assert-WdMindRuntimeOwnerGrant {
+    param($Value, $Snapshot, [string] $HistoryHash)
+    # Optional history owner grant (descriptor set v4). Exactly the v1 form the
+    # manual owner launcher accepts: one bare object, four keys, bound to the
+    # history descriptor staged beside it. The policy digest is compared with
+    # the operator policy approval by Assert-WdMindRuntimeOwnerGrantPolicy.
+    $bytes = $Snapshot.Bytes
+    $end = $bytes.Length
+    while ($end -gt 0 -and ($bytes[$end - 1] -eq 10 -or $bytes[$end - 1] -eq 13)) { $end-- }
+    if ($end -lt 2 -or $bytes[0] -ne 0x7b -or $bytes[$end - 1] -ne 0x7d) { throw 'Mind owner history grant object required' }
+    Assert-WdMindRuntimeKeys $Value @('schema', 'identifier_policy_sha256', 'descriptor_sha256', 'refresh')
+    if ($Value.refresh -isnot [string] -or $Value.refresh -cne 'same_generation_append_only' -or
+        $Value.identifier_policy_sha256 -isnot [string] -or $Value.identifier_policy_sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+        $Value.descriptor_sha256 -isnot [string] -or $HistoryHash -cnotmatch '\A[0-9a-f]{64}\z' -or
+        $Value.descriptor_sha256 -cne $HistoryHash) {
+        throw 'Mind owner history grant binding differs'
+    }
+}
+
+function Assert-WdMindRuntimeOwnerGrantPolicy {
+    param($Set, $Approval)
+    if ($null -eq $Set) { return }
+    $policy = $Set.PSObject.Properties['OwnerGrantPolicy']
+    if ($null -eq $policy) { return }
+    if ($null -eq $Approval -or $Approval.PolicyHash -isnot [string] -or
+        $policy.Value -isnot [string] -or $Approval.PolicyHash -cne $policy.Value) {
+        throw 'Mind owner history grant requires the matching operator policy approval'
+    }
+}
+
+function Assert-WdMindRuntimeHistoryModules {
+    param($Set, $SourceHashes)
+    if ($null -eq $Set) { return }
+    $kind = $Set.PSObject.Properties['HistoryKind']
+    if ($null -eq $kind -or $kind.Value -cne 'chain') { return }
+    # A chain generation is only stageable with the exact reviewed chain code.
+    foreach ($pair in @(
+        @('tools-bootstrap/tools/bridge_segment_chain.py', '5b2acce3499685133b77e3c325ad307ccf1f6bd14f11ffca2014ab177e8e3928'),
+        @('tools-bootstrap/tools/bridge_chain_source.py', 'fdc993bbb2422edcce2a23d11e6642e44a1a8bc4b3c6140caae9c647c011f8ae'))) {
+        if (-not $SourceHashes.Contains($pair[0]) -or $SourceHashes[$pair[0]] -isnot [string] -or
+            $SourceHashes[$pair[0]] -ine $pair[1]) {
+            throw 'Mind history chain module differs from exact source package'
+        }
     }
 }
 
@@ -385,7 +443,7 @@ function Read-WdMindRuntimeDescriptorSet {
     Assert-WdMindRuntimeKeys $document @('schema', 'source_commit', 'files')
     if ($document.schema -isnot [string] -or $document.source_commit -isnot [string] -or
         $document.schema -cnotin @('wd.mind-runtime-descriptor-set.v1', 'wd.mind-runtime-descriptor-set.v2',
-                                   'wd.mind-runtime-descriptor-set.v3') -or
+                                   'wd.mind-runtime-descriptor-set.v3', 'wd.mind-runtime-descriptor-set.v4') -or
         $document.source_commit -cne $SourceCommit) {
         throw 'Mind descriptor set source binding differs'
     }
@@ -395,7 +453,8 @@ function Read-WdMindRuntimeDescriptorSet {
         'wd-mind-e5-encoder-binding.json' = 'wd.mind-memory-encoder-binding.v1'
     }
     $limits = @(8388608, 1048576, 65536)
-    $withHistory = $document.schema -ceq 'wd.mind-runtime-descriptor-set.v3'
+    $withOwnerGrant = $document.schema -ceq 'wd.mind-runtime-descriptor-set.v4'
+    $withHistory = $withOwnerGrant -or $document.schema -ceq 'wd.mind-runtime-descriptor-set.v3'
     $withLocation = $withHistory -or $document.schema -ceq 'wd.mind-runtime-descriptor-set.v2'
     if ($withLocation) {
         $schemas['wd-mind-runtime-location.json'] = 'wd.mind-runtime-location.v1'
@@ -405,6 +464,10 @@ function Read-WdMindRuntimeDescriptorSet {
     if ($withHistory) {
         if ($outer.Text -cnotmatch '\A[ \t\r\n]*\{') { throw 'Mind descriptor set object required' }
         $schemas['wd-mind-history-prefix.json'] = 'wd.mind-history-prefix.v1'
+        $limits += 4096
+    }
+    if ($withOwnerGrant) {
+        $schemas['wd-mind-owner-history.json'] = 'wd.mind-owner-history.v1'
         $limits += 4096
     }
     Assert-WdMindRuntimeKeys $document.files @($schemas.Keys)
@@ -425,7 +488,15 @@ function Read-WdMindRuntimeDescriptorSet {
         if ($value.schema -isnot [string] -or $value.schema -cne $schemas[$name]) { throw 'Mind descriptor payload schema differs' }
         $snapshots[$name] = $snapshot; $parsed[$name] = $value
     }
-    if ($withHistory) { Assert-WdMindRuntimeHistoryPrefix $parsed['wd-mind-history-prefix.json'] }
+    $historyKind = ''
+    if ($withHistory) {
+        $historyKind = [string](Assert-WdMindRuntimeHistoryPrefix $parsed['wd-mind-history-prefix.json'] -AllowChain:$withOwnerGrant)
+        if ($historyKind -cnotin @('legacy', 'chain')) { throw 'Mind history generation differs' }
+    }
+    if ($withOwnerGrant) {
+        Assert-WdMindRuntimeOwnerGrant -Value $parsed['wd-mind-owner-history.json'] `
+            -Snapshot $snapshots['wd-mind-owner-history.json'] -HistoryHash $snapshots['wd-mind-history-prefix.json'].Hash
+    }
     $runtime = $parsed['wd-mind-runtime-manifest.json']
     Assert-WdMindRuntimeKeys $runtime @('schema', 'generation', 'revision', 'files')
     if ($runtime.generation -isnot [string] -or $runtime.revision -isnot [string] -or
@@ -458,6 +529,11 @@ function Read-WdMindRuntimeDescriptorSet {
             $policy.dim -ne 384) { throw 'Mind encoder policy differs' }
     }
     $result = [pscustomobject]@{ Outer = $outer; Files = $snapshots }
+    if ($withHistory) { $result | Add-Member -NotePropertyName HistoryKind -NotePropertyValue $historyKind }
+    if ($withOwnerGrant) {
+        $result | Add-Member -NotePropertyName OwnerGrantPolicy `
+            -NotePropertyValue ([string]$parsed['wd-mind-owner-history.json'].identifier_policy_sha256)
+    }
     if ($withLocation) {
         $location = $parsed['wd-mind-runtime-location.json']
         Assert-WdMindRuntimeKeys $location @('schema', 'source_commit', 'runtime_root', 'interpreter_root',
@@ -2081,6 +2157,7 @@ if ($MindRuntimeDescriptorSetPath -cne '') {
             throw 'Mind history reader differs from exact source package'
         }
     }
+    Assert-WdMindRuntimeHistoryModules -Set $mindRuntimeDescriptors -SourceHashes $sourceHashes
 }
 $mindPolicyApproval = New-WdMindPolicyApprovalDescriptor -PolicyPath $MindIdentifierPolicyPath `
     -ApprovalReferenceSha256 $MindApprovalReferenceSha256
@@ -2089,6 +2166,7 @@ if ($null -ne $mindPolicyApproval -and ($null -eq $mindRuntimeDescriptors -or
     -not $mindRuntimeDescriptors.Files.Contains('wd-mind-message-policy.json'))) {
     throw 'Mind policy approval requires the complete source-bound runtime descriptor set'
 }
+Assert-WdMindRuntimeOwnerGrantPolicy -Set $mindRuntimeDescriptors -Approval $mindPolicyApproval
 $manualFleetAgents = @()
 $manualActivation = $null
 if ($null -ne $manualApprovalText) {

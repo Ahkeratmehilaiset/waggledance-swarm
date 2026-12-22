@@ -1,6 +1,6 @@
 # Bridge rolling sealed segments V1 (design note)
 
-Status: **proposal, nothing implemented**. Author: fable-5, 2026-12-20.
+This design includes implemented components and proposed rollout steps.
 This note changes no code and grants no authority. Every step below that
 touches a reader, the writer, a launcher or a gate is class (a) work: it lands
 by pull request with an explicit operator signature.
@@ -13,8 +13,8 @@ start. On 2026-12-19 the first history cut went live (pull requests 2315 to
 
 | Limit | Where it comes from (main `9961be3d`) |
 |---|---|
-| A full snapshot stops at 256 MiB and 100 000 rows | `.agent-bridge/bin/Read-AgentBridge.ps1:125-129`, `.agent-bridge/bin/BridgeIncrementalReader.ps1:229-230` |
-| The reply index has its own bounds, 1 GiB of history and a 128 MiB cache | `.agent-bridge/bin/BridgeReplyIndex.ps1:9,15` |
+| A full snapshot stops at 256 MiB and 100 000 rows | `.agent-bridge/bin/Read-AgentBridge.ps1:125-129`, `.agent-bridge/bin/BridgeIncrementalReader.ps1:230-232` |
+| The reply index has its own bounds, 1 GiB of history and a 128 MiB cache | `.agent-bridge/bin/BridgeReplyIndex.ps1:15,21` |
 | A cut needs a cold restart of every lane | the pin `WD_BRIDGE_EXPECTED_HISTORY` is set once, at launch, from the bundle descriptor: `ops/windows/reboot/BridgeCodeContext.ps1:818-844` |
 | Only one cut can exist | the token names one cut and one size: `wd-history-v1-<cut>-<size>-<sha256>` |
 | A cut can go no deeper than the oldest saved cursor | cursors are byte offsets into the one file |
@@ -204,11 +204,37 @@ as the tool prepared for the first cut, extended to name the segment.
 
 ### 6. Mind
 
-The Mind owner cannot start on a split history at all today, by design
-(`tools/wd_mind_full_runtime.py:1180-1182,1216-1219,4280`). This note does not
-change that. Whether an owner may run on a chained history is a separate
-decision, because it changes what Mind may keep in memory. Until it is made,
-the launcher should report Mind as query only instead of failed.
+On split and chained histories, `assemble_full_runtime` provides a
+`_HistoryQueryBinding` for queries. Starting a writing owner requires the
+separate `_assemble_history_owner` path and an explicit package grant.
+The history descriptor alone is insufficient.
+
+`_history_owner_anchor` in `tools/wd_mind_full_runtime.py` checks the pinned
+`wd-mind-owner-history.json` against the identifier policy, the digest of
+`wd-mind-history-prefix.json` and the `same_generation_append_only` rule.
+A Bridge reader can follow a chain from an ancestor pin. A writing owner
+requires the newest head. Appends can continue within that generation.
+A new seal invalidates the grant even if the active file regains its old size.
+
+After a seal, a query that checks the old grant before delivering an owner
+candidate can put the owner on HOLD immediately. It clears the retained
+candidate and refuses delivery. The refusal alone does not identify the
+cause. Idle checks skip an owner already on HOLD.
+
+If the idle check detects the stale grant while the owner is still READY,
+the child can report OWNER_REBIND_REQUIRED. Until then the display can
+still show a running owner. The child starts a 300-second timer when it
+first sees the service ready, idle and holding a grant. Later checks start
+at least 300 seconds after the last check finished and at least ten times
+that check's duration later. A busy service delays the check. A seal does
+not reset the timer.
+
+When the child records `OWNER_REBIND_REQUIRED`, verify the new history head
+and prepare a fresh package with a matching descriptor and grant before
+restarting. Restarting with the old grant cannot restore service. An early
+startup failure may occur before the launcher can show the rebind message.
+This describes source behavior tested against synthetic histories. Deployment
+requires a separate operator decision.
 
 ### 7. Moving today's single cut into a chain
 
@@ -333,7 +359,7 @@ decide; a cold seal is an operator action.
 - Retention: how many segments stay on disk, and who may move old ones away.
 - Whether the capacity observer and other scheduled tasks, which get no pin
   from a launcher today, read the chain or stay out of the bridge.
-- The Mind owner question above.
+- When to deploy owner support and whether to shorten the status delay after a seal.
 
 ## Limits of this note
 

@@ -253,6 +253,23 @@ try {
   # Read before the policy check, so a changed helper is named as such on any machine.
   $helper = Read-WdMindOwnerEntryPinned -Root $root -Manifest $manifest -Name 'Start-WdMindManualOwner.ps1'
 
+  # Only an explicitly packaged v4 grant requests the history owner. The
+  # manual helper and child independently bind it to the policy and prefix.
+  $historyOptions = @{}
+  $grantName = 'wd-mind-owner-history.json'
+  if ($null -ne $manifest.files.PSObject.Properties[$grantName]) {
+    foreach ($name in @($grantName, 'wd-mind-history-prefix.json')) {
+      $item = Get-Item -LiteralPath (Join-Path $root $name) -Force -ErrorAction Stop
+      if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+          $item.Length -gt 4096) { throw "the installed package has an invalid $name" }
+      $checked = Read-WdMindOwnerEntryPinned -Root $root -Manifest $manifest -Name $name
+      if ($name -ceq $grantName) {
+        $historyOptions.OwnerHistorySha256 = (Get-WdMindOwnerEntrySha256 -Bytes $checked).ToLowerInvariant()
+      }
+    }
+    $historyOptions.EnableHistoryOwner = $true
+  }
+
   $childPolicy = $ChildExecutionPolicyForTest
   if (-not $childPolicy) {
     $childPolicy = Get-WdMindOwnerChildExecutionPolicy
@@ -278,7 +295,7 @@ try {
   $owner = Start-WdMindManualOwner -Enabled -BundleRoot $root -ExpectedManifestHash $anchor `
     -OperatorPolicyPath $OperatorPolicyPath -OperatorPolicySha256 $policySha `
     -OperatorApprovalReferenceSha256 $approvalSha -BridgePythonPath $python `
-    -BridgePythonSha256 $pythonSha -IncludeStartupDiagnostics
+    -BridgePythonSha256 $pythonSha -IncludeStartupDiagnostics @historyOptions
   Write-Host 'A ready Mind also shows STARTING: the owner never reports ready on its state line.'
   Write-Host 'Keep this window open: the Mind owner lives as long as this window.'
 
@@ -301,16 +318,38 @@ try {
 
   $last = ''
   $lastDiagnostic = ''
+  $lastBinding = ''
+  $rebindReported = $false
   $lastClose = ''
   $closeRequested = $false
   $operatorClose = $false
   $checks = 0
   while ($true) {
-    $state = [string](Get-WdMindManualOwnerStatus -Owner $owner).state
+    $observed = Get-WdMindManualOwnerStatus -Owner $owner
+    $state = [string]$observed.state
+    if ($historyOptions.Count -and -not $rebindReported -and
+        $null -ne $observed.PSObject.Properties['HistoryOwnerHoldReason'] -and
+        $observed.HistoryOwnerHoldReason -is [string] -and
+        $observed.HistoryOwnerHoldReason -ceq 'OWNER_REBIND_REQUIRED') {
+      Write-Host '  OWNER_REBIND_REQUIRED. Check the history and its pinned grant before restarting.' -ForegroundColor Yellow
+      $rebindReported = $true
+    }
     if ($state -cne $last) {
       Write-Host ('{0:u} Mind owner: {1}' -f [DateTime]::UtcNow, $state)
       $last = $state
     }
+    if ($historyOptions.Count -and $state -ceq 'STARTING') {
+      $binding = Get-WdMindManualOwnerHistoryBinding -Owner $owner
+      $detail = if ($binding.child_stated_bound -is [bool] -and $binding.child_stated_bound) {
+        'child reports history binding (no readiness claim)'
+      } else {
+        'history binding unconfirmed'
+      }
+      if ($detail -cne $lastBinding) {
+        Write-Host ('{0:u} Mind owner: {1}' -f [DateTime]::UtcNow, $detail)
+        $lastBinding = $detail
+      }
+    } else { $lastBinding = '' }
     if ($state -ceq 'HOLD') {
       $diagnostic = $null
       try { $diagnostic = Get-WdMindManualOwnerStartDiagnostic -Owner $owner } catch { $diagnostic = $null }

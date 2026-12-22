@@ -16,6 +16,7 @@ runtime authority and installed delivery are separate unproven boundaries.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 import datetime as dt
 import asyncio
 import hashlib
@@ -25,9 +26,69 @@ import importlib.util
 import json
 import os
 import re
+import threading
 import unicodedata
 from pathlib import Path
 from types import FunctionType, MappingProxyType, ModuleType
+
+_IDLE_CANCEL_READ_BYTES = 1024 * 1024
+_IDLE_HISTORY_CANCEL: ContextVar[tuple[int, object] | None] = ContextVar(
+    "_wd_mind_idle_history_cancel",
+    default=None,
+)
+
+
+def _active_idle_cancel():
+    entry = _IDLE_HISTORY_CANCEL.get()
+    if entry is None:
+        return None
+    owner_tid, cancelled = entry
+    return cancelled if owner_tid == threading.get_ident() else None
+
+
+def _check_idle_cancelled():
+    """Raise ValueError('owner_stopping') when this thread's idle cancellation signals True."""
+    cancelled = _active_idle_cancel()
+    if cancelled is None:
+        return
+    stop_requested = False
+    try:
+        stop_requested = bool(cancelled())
+    except (KeyboardInterrupt, SystemExit, GeneratorExit):
+        raise
+    except Exception:
+        stop_requested = True
+    if stop_requested:
+        raise ValueError("owner_stopping")
+
+
+@contextmanager
+def _idle_history_cancellation(cancelled):
+    """Thread-scoped cooperative cancellation context for background history refreshes."""
+    if cancelled is None:
+        yield
+        return
+    if not callable(cancelled):
+        raise ValueError("invalid_idle_cancellation")
+    parent = _active_idle_cancel()
+    if parent is None:
+        effective = cancelled
+    else:
+        def effective():
+            return bool(parent()) or bool(cancelled())
+    token = _IDLE_HISTORY_CANCEL.set((threading.get_ident(), effective))
+    try:
+        yield
+    finally:
+        _IDLE_HISTORY_CANCEL.reset(token)
+
+
+def _is_active_idle_cancel_error(exc):
+    return (
+        _active_idle_cancel() is not None
+        and type(exc) is ValueError
+        and exc.args == ("owner_stopping",)
+    )
 
 SEALED_MARKERS = ("sealed", "gold", "heldout", "judge")
 
@@ -667,12 +728,19 @@ _DECISION_KEYS = frozenset(("schema", "decision", "projection_schema", "scope", 
 # Required only for an explicitly approved split, preserving intact bundles.
 _HISTORY_CODE = "tools/wd_mind_history_prefix_readonly.py"
 _HISTORY_SHA256 = "8e0aadbcaa73584cc171adbd488140f6e950fda40561eb7048ac18637820a68d"
+# Required only for an explicitly approved rolling-segment chain split.
+_CHAIN_SEGMENT_CODE = "tools/bridge_segment_chain.py"
+_CHAIN_SOURCE_CODE = "tools/bridge_chain_source.py"
+_CHAIN_PINS = {
+    _CHAIN_SEGMENT_CODE: "5b2acce3499685133b77e3c325ad307ccf1f6bd14f11ffca2014ab177e8e3928",
+    _CHAIN_SOURCE_CODE: "fdc993bbb2422edcce2a23d11e6642e44a1a8bc4b3c6140caae9c647c011f8ae",
+}
 _REQUIRED_CODE = {
     "tools/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "tools/wd_bridge_mind.py": "8555bd3fda512078ba61e3638af7f17ba3de55be11e126f6a7740ae140a67211",
     "waggledance/core/bridge_log_reader.py": "d6cae459120a3c1de54b40913ee73dcbcc0f71d6847c795ac3d6119dea4fcb79",
     "tools/wd_mind_content_prefix_readonly.py": "264696c1c315e0a87304330fd83829f3bf102ca2c538a69656e193aa127a4dd3",
-    "tools/wd_mind_absent_generation_prefix_readonly.py": "75a9bcf9ad4f0bbcc761f46195669d95f92c9ec56a1102e510e0fb281107faeb",
+    "tools/wd_mind_absent_generation_prefix_readonly.py": "343059a7baa1632c5165e6111ff3f2a7fc2c0b0cc397c140ca8fdc4e454233ff",
     "tools/bridge_compact_view.py": "f1108c4e52d7abd5bbc73333664e30a409d01e9da504267b00ba562f73e8d18f",
     "waggledance/__init__.py": "a48c64790f6d239f53960e5011fe87129555d7978197e9f0d0b43ef3b93d5e82",
     "waggledance/core/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -767,7 +835,12 @@ def _pinned_dependency(name, relative, entrypoints):
     races. There is no reload or fallback to an unverified alternate module.
     """
     expected = (Path(__file__).resolve().parents[1] / relative).resolve()
-    digest = _HISTORY_SHA256 if relative == _HISTORY_CODE else _REQUIRED_CODE[relative]
+    if relative == _HISTORY_CODE:
+        digest = _HISTORY_SHA256
+    elif relative in _CHAIN_PINS:
+        digest = _CHAIN_PINS[relative]
+    else:
+        digest = _REQUIRED_CODE[relative]
     if not hmac.compare_digest(_sha(_bounded_source_bytes(expected)), digest):
         raise ValueError("dependency_changed")
     spec = importlib.util.find_spec(name)
@@ -1031,6 +1104,8 @@ def _excluded_route(event, roster):
     while stack:
         value = stack.pop()
         count += 1
+        if not (count & 0xFF):
+            _check_idle_cancelled()
         if count > 65536:
             return True
         if type(value) is dict:
@@ -1116,6 +1191,7 @@ def _max_eager_source_bytes():
 
 
 def _projection(context, *, complete_records=False, source_budget=None):
+    _check_idle_cancelled()
     if complete_records and context["messages"]["end_cursor"].offset > _max_eager_source_bytes():
         raise ValueError("source_over_budget")
     prefix = _pinned_dependency("tools.wd_mind_content_prefix_readonly", "tools/wd_mind_content_prefix_readonly.py",
@@ -1127,17 +1203,22 @@ def _projection(context, *, complete_records=False, source_budget=None):
             raise ValueError("history_scope")
         _, absent = _narrow_dependencies()
         with _open_split(context, source_budget) as stream:
-            digest, rows = absent._scan(stream, source["end_cursor"].offset, None)
+            digest, rows = absent._scan(stream, source["end_cursor"].offset, None, history=True)
         if not hmac.compare_digest(digest, context["decision"]["source_prefix"]["sha256"]):
             raise ValueError("history_projection")
     elif all_tasks and complete_records and source["end_cursor"].generation is None:
         absent = _pinned_dependency("tools.wd_mind_absent_generation_prefix_readonly",
                                     "tools/wd_mind_absent_generation_prefix_readonly.py",
-                                    ("read_complete_generationless_prefix_rows",))
+                                    ("_sidecar_absent", "read_complete_generationless_prefix_rows"))
+        source_path = Path(source["source_path"])
+        absent._sidecar_absent(source_path.with_name("events.chain.json"))
+        absent._sidecar_absent(source_path.with_name("events.seal-intent.json"))
         args = (source["source_path"], source["generation_path"], source["end_cursor"],
                 context["decision"]["source_prefix"]["sha256"])
         rows = (absent.read_complete_generationless_prefix_rows(*args) if source_budget is None else
                 absent.read_complete_generationless_prefix_rows(*args, source_budget=source_budget))
+        absent._sidecar_absent(source_path.with_name("events.chain.json"))
+        absent._sidecar_absent(source_path.with_name("events.seal-intent.json"))
     elif all_tasks:
         if source_budget is not None:
             raise ValueError('source_budget_unsupported')
@@ -1148,8 +1229,10 @@ def _projection(context, *, complete_records=False, source_budget=None):
             raise ValueError('source_budget_unsupported')
         rows = prefix.read_prefix_rows(source["source_path"], source["generation_path"], source["end_cursor"],
                                       context["decision"]["source_prefix"]["sha256"], set(policy["approved_tasks"]))
+    _check_idle_cancelled()
     records, refused, record_bytes = [], {}, 0
     for ref in sorted(rows):
+        _check_idle_cancelled()
         event = rows[ref]
         if not _hex(ref) or type(event) is not dict or not hmac.compare_digest(_sha(_canonical(event)), ref):
             raise ValueError("source_record_mismatch")
@@ -1177,14 +1260,17 @@ def _projection(context, *, complete_records=False, source_budget=None):
             refused["encoding"] = refused.get("encoding", 0) + 1
             continue
         for index in range(len(chunks)):
+            _check_idle_cancelled()
             record = _record(ref, fields, chunks, index)
             if all_tasks and not complete_records:
                 record_bytes += len(_canonical(record))
                 if len(records) >= _ALL_TASK_MAX_RECORDS or record_bytes > _ALL_TASK_MAX_RECORD_BYTES:
                     raise ValueError("projection_limit")
             records.append(record)
+    _check_idle_cancelled()
     records.sort(key=lambda item: (item["time_utc"], item["provenance"]["source_event_ref"],
                                    item["provenance"]["chunk_index"]))
+    _check_idle_cancelled()
     messages = {"schema": _ALL_TASK_MESSAGE_SCHEMA if all_tasks else _MESSAGE_SCHEMA,
                 "authority": "none", "scope": "shared_content_projection_not_gate",
                 "policy_sha256": source["policy_sha256"], "text_encoding": "wd.content-text.v1",
@@ -1223,6 +1309,7 @@ def _verified_complete(snapshot, *, source_budget=None):
     checks sidecar absence rather than asserting continuity. Allocation errors
     and any difference refuse the complete result.
     """
+    _check_idle_cancelled()
     if type(snapshot) is not dict:
         raise ValueError("invalid_snapshot")
     inputs = dict(snapshot)
@@ -1231,10 +1318,13 @@ def _verified_complete(snapshot, *, source_budget=None):
     if type(raw) is not bytes or not raw or not _hex(digest) or not hmac.compare_digest(_sha(raw), digest):
         raise ValueError("invalid_projection_pin")
     context = _inputs(inputs, complete_source=True)
+    _check_idle_cancelled()
     projection = (_projection(context, complete_records=True) if source_budget is None else
                   _projection(context, complete_records=True, source_budget=source_budget))
+    _check_idle_cancelled()
     if not hmac.compare_digest(_serialized(projection), raw):
         raise ValueError("snapshot_mismatch")
+    _check_idle_cancelled()
     report = {"status": "MATCH", "projection_sha256": digest,
               "decision_sha256": context["decision_sha256"],
               "source_prefix": dict(context["decision"]["source_prefix"]), "doc_commit": None,
@@ -1250,13 +1340,16 @@ def rederive_message_projection(**inputs):
     """
     output = None
     succeeded = False
+    stopped = False
     try:
         output = _projection(_inputs(inputs))
         succeeded = True
-    except Exception:
-        pass
+    except Exception as exc:
+        stopped = _is_active_idle_cancel_error(exc)
     inputs = None
     if not succeeded:
+        if stopped:
+            raise ValueError("owner_stopping") from None
         _deny()
     return output
 
@@ -1271,13 +1364,16 @@ def rederive_complete_message_projection(**inputs):
     """
     output = None
     succeeded = False
+    stopped = False
     try:
         output = _projection(_inputs(inputs, complete_source=True), complete_records=True)
         succeeded = True
-    except Exception:
-        pass
+    except Exception as exc:
+        stopped = _is_active_idle_cancel_error(exc)
     inputs = None
     if not succeeded:
+        if stopped:
+            raise ValueError("owner_stopping") from None
         _deny()
     return output
 
@@ -1697,14 +1793,18 @@ def _provider_result(operation):
     # Leave our except block before denying or propagating a cancellation.
     # Python may still attach an exception already active in the caller as
     # __context__; `from None` suppresses that context from the traceback.
-    succeeded, output, problem = False, None, None
+    succeeded, output, problem, stopped = False, None, None, False
     try:
         output = operation()
         succeeded = True
     except BaseException as exc:
         problem = exc
+        stopped = _is_active_idle_cancel_error(exc)
     operation = None
     if not succeeded:
+        if stopped:
+            problem = None
+            raise ValueError("owner_stopping") from None
         cancellation = _provider_cancellation(problem)
         problem = None
         if cancellation is not None:
@@ -2543,35 +2643,180 @@ def _is_history(cursor):
     return isinstance(token, str) and token.startswith('wd-history-')
 
 
-def _history_binding(context):
+def _is_chain_history(cursor):
+    token = getattr(cursor, 'generation', None)
+    return isinstance(token, str) and token.startswith('wd-history-chain-v1-')
+
+
+def _chain_dependency():
     _narrow_dependencies()
+    segment_chain = _pinned_dependency(
+        'tools.bridge_segment_chain',
+        _CHAIN_SEGMENT_CODE,
+        ('parse_manifest', 'locate_pin', 'read_verified_segment'),
+    )
+    chain_source = _pinned_dependency(
+        'tools.bridge_chain_source',
+        _CHAIN_SOURCE_CODE,
+        ('make_chain_generation_token', 'parse_chain_generation_token',
+         'check_chain_source', 'scan_chain_source'),
+    )
+    open_fn = chain_source.__dict__.get('open_chain_source')
+    if (getattr(chain_source, 'chain', None) is not segment_chain
+            or not callable(open_fn)
+            or getattr(open_fn, '__module__', None) != 'tools.bridge_chain_source'):
+        raise ValueError('dependency_origin_mismatch')
+    return chain_source
+
+
+def _chain_split_args(context):
+    chain_source = _chain_dependency()
+    source = context['messages']
+    source_path = Path(source['source_path'])
+    sidecar_path = Path(source['generation_path'])
+    if sidecar_path != source_path.with_name('events.generation.json'):
+        raise ValueError('chain_sidecar_path')
+    cursor = source['end_cursor']
+    sealed_bytes, pinned_chain_digest = chain_source.parse_chain_generation_token(
+        cursor.generation
+    )
+    expected_sha = context['decision']['source_prefix']['sha256']
+    return chain_source, source_path, cursor, sealed_bytes, pinned_chain_digest, expected_sha
+
+
+def _history_binding(context):
+    _, absent = _narrow_dependencies()
+    source = context['messages']
+    source_path = Path(source['source_path'])
+    absent._sidecar_absent(source_path.with_name('events.chain.json'))
+    absent._sidecar_absent(source_path.with_name('events.seal-intent.json'))
     history = _pinned_dependency('tools.wd_mind_history_prefix_readonly', _HISTORY_CODE,
                                  ('open_history', 'check_history'))
-    source = context['messages']
     return history, (source['source_path'], source['generation_path'], source['end_cursor'],
                      context['decision']['source_prefix']['sha256'])
 
 
+class _CancellableSplitStream:
+    """Thin split-stream wrapper polling active thread-scoped idle cancellation."""
+
+    __slots__ = ("_stream",)
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def tell(self):
+        if _active_idle_cancel() is not None:
+            _check_idle_cancelled()
+        return self._stream.tell()
+
+    def seek(self, offset):
+        if _active_idle_cancel() is not None:
+            _check_idle_cancelled()
+        return self._stream.seek(offset)
+
+    def read(self, *args):
+        if _active_idle_cancel() is None:
+            return self._stream.read(*args)
+        _check_idle_cancelled()
+        if not args or (len(args) == 1 and type(args[0]) is int and args[0] == -1):
+            parts = []
+            while True:
+                _check_idle_cancelled()
+                part = self._stream.read(_IDLE_CANCEL_READ_BYTES)
+                _check_idle_cancelled()
+                if not part:
+                    break
+                parts.append(part)
+            return b"".join(parts)
+        if len(args) == 1 and type(args[0]) is int and args[0] > _IDLE_CANCEL_READ_BYTES:
+            remaining = args[0]
+            parts = []
+            while remaining > 0:
+                _check_idle_cancelled()
+                part = self._stream.read(min(_IDLE_CANCEL_READ_BYTES, remaining))
+                _check_idle_cancelled()
+                if not part:
+                    break
+                parts.append(part)
+                remaining -= len(part)
+            return parts[0] if len(parts) == 1 else b"".join(parts)
+        data = self._stream.read(*args)
+        _check_idle_cancelled()
+        return data
+
+    def readline(self, *args):
+        if _active_idle_cancel() is None:
+            return self._stream.readline(*args)
+        _check_idle_cancelled()
+        data = self._stream.readline(*args)
+        _check_idle_cancelled()
+        return data
+
+
+@contextmanager
+def _wrap_split_context(inner):
+    _check_idle_cancelled()
+    with inner as stream:
+        _check_idle_cancelled()
+        yield _CancellableSplitStream(stream)
+        _check_idle_cancelled()
+    _check_idle_cancelled()
+
+
 def _open_split(context, budget=None):
+    _check_idle_cancelled()
+    cursor = context['messages']['end_cursor']
+    if _is_chain_history(cursor):
+        chain_source, source_path, cursor, _, _, expected_sha = _chain_split_args(context)
+        inner = chain_source.open_chain_source(
+            source_path,
+            end_cursor=cursor,
+            expected_prefix_sha256=expected_sha,
+            legacy_generation_token=None,
+            source_budget=budget,
+            allow_rotation_extension=False,
+        )
+        return _wrap_split_context(inner)
     history, args = _history_binding(context)
-    return history.open_history(*args, source_budget=budget)
+    return _wrap_split_context(history.open_history(*args, source_budget=budget))
 
 
 def _check_narrow_source(context):
+    _check_idle_cancelled()
     messages = context['messages']
     cursor = messages['end_cursor']
     if _is_history(cursor):
+        if _is_chain_history(cursor):
+            chain_source, source_path, cursor, sealed_bytes, pinned_chain_digest, _ = (
+                _chain_split_args(context)
+            )
+            info = chain_source.check_chain_source(
+                source_path,
+                pinned_chain_digest=pinned_chain_digest,
+                expected_active_file_identity=cursor.file_identity,
+                legacy_generation_token=None,
+                end_offset=cursor.offset,
+                allow_rotation_extension=False,
+            )
+            if (info['sealed_bytes'] != sealed_bytes
+                    or info['pin_index'] != len(info['manifest']['entries']) - 1):
+                raise ValueError('chain_rotation_not_allowed')
+            _check_idle_cancelled()
+            return
         history, args = _history_binding(context)
         history.check_history(*args)
+        _check_idle_cancelled()
         return
     bridge, absent = _narrow_dependencies()
     source, sidecar = Path(messages['source_path']), Path(messages['generation_path'])
     with bridge._open_log(source) as stream:
         _narrow_fence(stream, source, sidecar, cursor, bridge, absent)
+    _check_idle_cancelled()
 
 
 @contextmanager
 def _narrow_stream(context, bridge, absent, budget):
+    _check_idle_cancelled()
     messages = context['messages']
     cursor = messages['end_cursor']
     if _is_history(cursor):
@@ -2581,7 +2826,9 @@ def _narrow_stream(context, bridge, absent, budget):
     source, sidecar = Path(messages['source_path']), Path(messages['generation_path'])
     with bridge._open_log(source) as stream:
         _narrow_fence(stream, source, sidecar, cursor, bridge, absent)
+        _check_idle_cancelled()
         yield stream, budget
+        _check_idle_cancelled()
         _narrow_fence(stream, source, sidecar, cursor, bridge, absent)
 
 
@@ -2590,6 +2837,8 @@ def _narrow_fence(stream, source, sidecar, cursor, bridge, absent):
     if _is_history(cursor):
         raise ValueError('history_requires_both_parts')
     absent._plain(source, directory=False)
+    absent._sidecar_absent(source.with_name('events.chain.json'))
+    absent._sidecar_absent(source.with_name('events.seal-intent.json'))
     if cursor.generation is None:
         if sidecar != source.with_name('events.generation.json'):
             raise ValueError('sidecar_path')
@@ -2603,34 +2852,112 @@ def _narrow_fence(stream, source, sidecar, cursor, bridge, absent):
     with bridge._open_log(source) as current:
         if bridge._file_identity(current) != cursor.file_identity or os.fstat(current.fileno()).st_size < cursor.offset:
             raise ValueError('source_replaced')
+    absent._sidecar_absent(source.with_name('events.chain.json'))
+    absent._sidecar_absent(source.with_name('events.seal-intent.json'))
     if cursor.generation is None:
         absent._sidecar_absent(sidecar)
     elif bridge._read_generation(sidecar) != cursor.generation:
         raise ValueError('generation_changed')
 
 
+_NARROW_MAX_ROW_BYTES = 4 * 1024 * 1024
+_NARROW_HISTORY_BLOCK_BYTES = 1024 * 1024
+
+
+def _narrow_history_lines(stream, absent, budget, total_bytes):
+    """Yield LF-terminated rows from a sealed/chain history stream via bounded block reads.
+
+    Reads at most _NARROW_HISTORY_BLOCK_BYTES per call and never past total_bytes,
+    keeping exact byte accounting, max-row bounds, and cooperative cancellation checks.
+    """
+    read_offset, chunk, pos, pending = 0, b'', 0, bytearray()
+    while True:
+        _check_idle_cancelled()
+        if pos >= len(chunk):
+            if read_offset >= total_bytes:
+                if pending:
+                    raise ValueError('row_bounds')
+                return
+            want = min(total_bytes - read_offset, _NARROW_HISTORY_BLOCK_BYTES)
+            data = absent._budgeted_read(stream, want, budget)
+            if not data or len(data) > total_bytes - read_offset:
+                raise ValueError('row_bounds')
+            read_offset += len(data)
+            chunk, pos = data, 0
+        nl = chunk.find(b'\n', pos)
+        if nl == -1:
+            if len(pending) + (len(chunk) - pos) > _NARROW_MAX_ROW_BYTES:
+                raise ValueError('row_bounds')
+            pending.extend(chunk[pos:])
+            pos = len(chunk)
+            continue
+        if len(pending) + (nl + 1 - pos) > _NARROW_MAX_ROW_BYTES:
+            raise ValueError('row_bounds')
+        if pending:
+            pending.extend(chunk[pos:nl + 1])
+            line = bytes(pending)
+            pending.clear()
+        else:
+            line = chunk[pos:nl + 1]
+        pos = nl + 1
+        yield line
+
+
+def _history_event_for_ref(line, starts_at_zero, ref, *, absent=None):
+    if absent is None:
+        _, absent = _narrow_dependencies()
+    matches = [event for event in absent._history_line_events(line, starts_at_zero=starts_at_zero)
+               if hmac.compare_digest(_sha(_canonical(event)), ref)]
+    if len(matches) != 1:
+        raise ValueError('event_ref')
+    return matches[0]
+
+
 def _narrow_row_index(context, references, *, source_budget=None):
     """Scan and hash the entire prefix during build; retain only row locations."""
+    _check_idle_cancelled()
     bridge, absent = _narrow_dependencies()
     cursor = context['messages']['end_cursor']
     expected = context['decision']['source_prefix']['sha256']
     entries, digest, offset = {}, hashlib.sha256(), 0
+    is_history = _is_history(cursor)
     with _narrow_stream(context, bridge, absent, source_budget) as (stream, budget):
-        while offset < cursor.offset:
-            remaining = cursor.offset - offset
-            line = absent._budgeted_read(stream, min(remaining, 4 * 1024 * 1024) + 1,
-                                         budget, line=True)
-            if (not line or len(line) > remaining or len(line) > 4 * 1024 * 1024
-                    or not line.endswith(b'\n')):
-                raise ValueError('row_bounds')
-            parsed = bridge._parse_rows(line, starts_at_zero=(offset == 0))
-            if len(parsed) != 1:
-                raise ValueError('row_count')
-            ref = _sha(_canonical(parsed[0]))
-            if ref in references and ref not in entries:
-                entries[ref] = {'offset': offset, 'length': len(line), 'raw_sha256': _sha(line)}
-            digest.update(line)
-            offset += len(line)
+        if is_history:
+            seen_pair = False
+            for line in _narrow_history_lines(stream, absent, budget, cursor.offset):
+                _check_idle_cancelled()
+                remaining = cursor.offset - offset
+                if (not line or len(line) > remaining or len(line) > _NARROW_MAX_ROW_BYTES
+                        or not line.endswith(b'\n')):
+                    raise ValueError('row_bounds')
+                parsed = absent._history_line_events(line, starts_at_zero=(offset == 0))
+                if len(parsed) == 2:
+                    if seen_pair:
+                        raise ValueError('duplicate_history_pair')
+                    seen_pair = True
+                for event in parsed:
+                    ref = _sha(_canonical(event))
+                    if ref in references and ref not in entries:
+                        entries[ref] = {'offset': offset, 'length': len(line), 'raw_sha256': _sha(line)}
+                digest.update(line)
+                offset += len(line)
+        else:
+            while offset < cursor.offset:
+                _check_idle_cancelled()
+                remaining = cursor.offset - offset
+                line = absent._budgeted_read(stream, min(remaining, _NARROW_MAX_ROW_BYTES) + 1,
+                                             budget, line=True)
+                if (not line or len(line) > remaining or len(line) > _NARROW_MAX_ROW_BYTES
+                        or not line.endswith(b'\n')):
+                    raise ValueError('row_bounds')
+                parsed = bridge._parse_rows(line, starts_at_zero=(offset == 0))
+                if len(parsed) != 1:
+                    raise ValueError('row_count')
+                ref = _sha(_canonical(parsed[0]))
+                if ref in references and ref not in entries:
+                    entries[ref] = {'offset': offset, 'length': len(line), 'raw_sha256': _sha(line)}
+                digest.update(line)
+                offset += len(line)
     if offset != cursor.offset or not hmac.compare_digest(digest.hexdigest(), expected) or set(entries) != references:
         raise ValueError('source_index_mismatch')
     return entries
@@ -2731,10 +3058,14 @@ class _NarrowReadGate:
             raise ValueError('manifest_binding')
         cacheable_manifest = type(manifest) is MappingProxyType and self._manifest_raw is not None
         if not cacheable_manifest or self._coverage != (id(self._projection_raw), id(self._manifest_raw), cursor.offset):
-            refs = {record['provenance']['source_event_ref'] for record in projection['messages']['records']}
+            refs = set()
+            for record in projection['messages']['records']:
+                _check_idle_cancelled()
+                refs.add(record['provenance']['source_event_ref'])
             if (set(manifest['entries']) != refs or any(not _hex(ref) for ref in refs)):
                 raise ValueError('manifest_coverage')
             for entry in manifest['entries'].values():
+                _check_idle_cancelled()
                 if (type(entry) not in (dict, MappingProxyType) or set(entry) != {'offset', 'length', 'raw_sha256'}
                         or type(entry['offset']) is not int or type(entry['length']) is not int
                         or entry['offset'] < 0 or not 0 < entry['length'] <= 4 * 1024 * 1024
@@ -2756,6 +3087,7 @@ class _NarrowReadGate:
         manifest = self._manifest()
         matches = {}
         for record in projection['messages']['records']:
+            _check_idle_cancelled()
             key = (_sha(record['provenance']['event_ref'].encode()), _sha(record['record_id'].encode()))
             matches.setdefault(key, []).append(record)
         bridge, absent = _narrow_dependencies()
@@ -2763,6 +3095,7 @@ class _NarrowReadGate:
         output, seen = [], set()
         with _narrow_stream(context, bridge, absent, source_budget) as (stream, budget):
             for item in results:
+                _check_idle_cancelled()
                 if (type(item) is not dict or set(item) != {'ref_sha256', 'doc_id_sha256', 'ref_kind', 'canonical_event'}
                         or not _hex(item['ref_sha256']) or not _hex(item['doc_id_sha256'])
                         or item['ref_kind'] != 'sha256_of_projected_metadata' or item['canonical_event'] is not False):
@@ -2785,10 +3118,13 @@ class _NarrowReadGate:
                 if (len(line) != entry['length'] or not line.endswith(b'\n') or b'\n' in line[:-1]
                         or not hmac.compare_digest(_sha(line), entry['raw_sha256'])):
                     raise ValueError('row_changed')
-                rows = bridge._parse_rows(line, starts_at_zero=(entry['offset'] == 0))
-                if len(rows) != 1 or not hmac.compare_digest(_sha(_canonical(rows[0])), ref):
-                    raise ValueError('event_ref')
-                row = rows[0]
+                if _is_history(cursor):
+                    row = _history_event_for_ref(line, entry['offset'] == 0, ref, absent=absent)
+                else:
+                    rows = bridge._parse_rows(line, starts_at_zero=(entry['offset'] == 0))
+                    if len(rows) != 1 or not hmac.compare_digest(_sha(_canonical(rows[0])), ref):
+                        raise ValueError('event_ref')
+                    row = rows[0]
                 fields = _fields(row, policy, context['roster'])
                 if (type(fields) is not dict or ref in policy['removed_source_refs']
                         or ('approved_source_refs' in policy and ref not in policy['approved_source_refs'])):
@@ -2875,14 +3211,17 @@ def validate_content_snapshot(**snapshot):
     """MATCH only on exact pinned v2 bytes re-derived from the anchored source."""
     report = None
     succeeded = False
+    stopped = False
     try:
         _, context, report = _verified(snapshot)
         context = None
         succeeded = True
-    except Exception:
-        pass
+    except Exception as exc:
+        stopped = _is_active_idle_cancel_error(exc)
     snapshot = None
     if not succeeded:
+        if stopped:
+            raise ValueError("owner_stopping") from None
         _deny()
     return report
 
@@ -2896,6 +3235,7 @@ def resolve_content_results(results, query_utc, *, _complete=False, **snapshot):
     """
     output = None
     succeeded = False
+    stopped = False
     try:
         when = _utc(query_utc) - dt.timedelta(seconds=1)
         if type(results) is not list or len(results) > 100:
@@ -2905,10 +3245,12 @@ def resolve_content_results(results, query_utc, *, _complete=False, **snapshot):
         projection, context, report = (_verified_complete(snapshot) if _complete else _verified(snapshot))
         matches = {}
         for record in projection["messages"]["records"]:
+            _check_idle_cancelled()
             key = (_sha(record["provenance"]["event_ref"].encode()), _sha(record["record_id"].encode()))
             matches.setdefault(key, []).append(record)
         output, seen = [], set()
         for item in results:
+            _check_idle_cancelled()
             if (type(item) is not dict or set(item) != {"ref_sha256", "doc_id_sha256", "ref_kind", "canonical_event"}
                     or not _hex(item["ref_sha256"]) or not _hex(item["doc_id_sha256"])
                     or item["ref_kind"] != "sha256_of_projected_metadata" or item["canonical_event"] is not False):
@@ -2937,10 +3279,12 @@ def resolve_content_results(results, query_utc, *, _complete=False, **snapshot):
             raise ValueError("source_changed")
         context = final_context = projection = matches = None
         succeeded = True
-    except Exception:
-        pass
+    except Exception as exc:
+        stopped = _is_active_idle_cancel_error(exc)
     snapshot = results = query_utc = None
     if not succeeded:
         output = None
+        if stopped:
+            raise ValueError("owner_stopping") from None
         _deny()
     return output

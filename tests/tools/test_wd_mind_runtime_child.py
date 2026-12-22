@@ -407,7 +407,8 @@ def test_internal_control_failure_closes_owner_with_blocked_status_output(monkey
 
 
 @pytest.mark.parametrize('diagnostics', ['off', 'startup', 'worker'])
-def test_running_service_never_publishes_ready_and_still_closes(monkeypatch, diagnostics):
+@pytest.mark.parametrize('history', [False, True, 'rebind'])
+def test_running_service_never_publishes_ready_and_still_closes(monkeypatch, diagnostics, history):
     from tools import wd_mind_full_runtime as runtime
     from tools import wd_mind_runtime_process as process
     monkeypatch.setattr(runtime, '_STARTUP_OWNER_SOURCE_BUDGET_ENABLED', True)
@@ -437,6 +438,19 @@ def test_running_service_never_publishes_ready_and_still_closes(monkeypatch, dia
             self.closed = True
             return {'state':'STOPPED', 'owned':False}
     owner = Owner()
+    checked = []
+    polls = []
+    monkeypatch.setattr(child, '_HISTORY_IDLE_SECONDS', 0.01, raising=False)
+    def poll():
+        polls.append(True)
+        if history == 'rebind':
+            return 'OWNER_REBIND_REQUIRED'
+    owner._poll_history = poll
+    monkeypatch.delenv('WD_MIND_OWNER_HISTORY_SHA256', raising=False)
+    if history:
+        monkeypatch.setenv('WD_MIND_OWNER_HISTORY_SHA256', 'd'*64)
+        owner._owner = SimpleNamespace(_binding=SimpleNamespace(
+            _check_history_anchor=lambda: checked.append(owner._history_grant)))
     class Service:
         def __init__(self): self.close_calls = 0
         def start(self): pass
@@ -460,13 +474,134 @@ def test_running_service_never_publishes_ready_and_still_closes(monkeypatch, dia
     finally:
         stop_requested.set()
         thread.join(5)
-    assert not thread.is_alive() and result == [0]
+    assert not thread.is_alive() and result == [2 if history == 'rebind' else 0]
     assert owner.closed
+    assert bool(polls) == bool(history)
+    if history:
+        assert checked == ['d'*64]
+        assert frames.pop(1) == {'schema':'wd.mind-history-owner-bound.v1',
+            'manifest_sha256':'a'*64, 'grant_sha256':'d'*64, 'authority':'none'}
+    else:
+        assert checked == []
+    if history == 'rebind':
+        assert frames.pop(2) == {'authority':'none','reason':'OWNER_REBIND_REQUIRED',
+                                 'schema':'wd.mind-history-owner-hold.v1'}
     assert [row['state'] for row in frames] == ['STARTING', 'HOLD', 'STOPPED']
+    assert all(row['index_refresh'] == ('OWNER_IDLE' if history else 'NOT_SCHEDULED') for row in frames)
     assert all(row['authority'] == 'none' for row in frames)
 
 
-@pytest.mark.parametrize('policy_mode', ['frame', 'path'])
+@pytest.mark.parametrize('case,expected', [('stop','SKIPPED'), ('memory','DEFERRED'),
+                                          ('memory_hold','OWNER_REBIND_REQUIRED'),
+                                          ('anchor','OWNER_REBIND_REQUIRED')])
+def test_history_poll_refusal(monkeypatch, case, expected):
+    from tools import wd_mind_full_runtime as runtime
+    adapter = child._LocalManifestQuery('codex-lead-1', 'synthetic', 'a'*64,
+        b'synthetic-policy', 'b'*64, 'c'*64, 1, 1, 1, admission=SimpleNamespace())
+    adapter._history_grant = 'd'*64
+    adapter._state = 'READY'
+    checks = []
+    monkeypatch.setattr(child._LocalManifestQuery, '_check_external_policy', lambda self: checks.append(1))
+    def refresh(*, cancelled):
+        if case == 'stop':
+            adapter._cancel.set()
+        if case.startswith('memory'):
+            raise runtime._OwnerMemoryBudgetRefused('OWNER_MEMORY_BUDGET')
+        raise runtime.FullRuntimeRefused('OWNER_REBIND_REQUIRED')
+    adapter._owner = SimpleNamespace(_refresh_history_if_idle=refresh,
+        status=lambda: {'state': 'READY' if case == 'memory' else 'HOLD'})
+    assert adapter._poll_history() == expected
+    if expected == 'DEFERRED':
+        assert checks == [1, 1]
+
+
+def test_stop_does_not_sample_busy_owner_during_poll(monkeypatch):
+    adapter = child._LocalManifestQuery('codex-lead-1', 'synthetic', 'a'*64,
+        b'synthetic-policy', 'b'*64, 'c'*64, 1, 1, 1, admission=SimpleNamespace())
+    adapter._history_grant = 'd'*64
+    adapter._state = 'READY'
+    entered, finish = threading.Event(), threading.Event()
+    def refresh(*, cancelled):
+        entered.set()
+        assert finish.wait(5)
+        assert cancelled()
+        return 'SKIPPED'
+    adapter._owner = SimpleNamespace(_refresh_history_if_idle=refresh,
+        status=lambda: {'state': 'READY' if finish.is_set() else 'BUSY'},
+        close=lambda: {'state': 'STOPPED', 'owned':False})
+    thread = threading.Thread(target=adapter._poll_history)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        assert adapter.close()['state'] == 'HOLD'
+        assert adapter._cancel.is_set()
+        assert adapter._preclose_runtime_state is None
+    finally:
+        finish.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert adapter.close()['state'] == 'STOPPED'
+    assert adapter._preclose_runtime_state == 'READY'
+
+
+def test_refresh_spacing_limits_downtime():
+    assert child._history_poll_delay(0.2) == 300
+    assert child._history_poll_delay(237) == 2370
+
+
+@pytest.mark.parametrize('history', [True, False])
+@pytest.mark.parametrize('v2', [True, False])
+def test_preowner_refusal_keeps_requested_refresh_mode(monkeypatch, history, v2):
+    def reserved(_):
+        raise child.LaunchRefused('owner_reservation_reserved')
+
+    monkeypatch.setattr(child, '_reserve_local_owner', reserved)
+    if history:
+        monkeypatch.setenv('WD_MIND_OWNER_HISTORY_SHA256', 'd'*64)
+    else:
+        monkeypatch.delenv('WD_MIND_OWNER_HISTORY_SHA256', raising=False)
+    output = io.BytesIO()
+    assert child._guarded_local_entry(
+        child._local_candidate_owner_entry, expected_manifest_sha256='a'*64,
+        output_stream=output, include_start_diagnostics=True,
+        include_worker_stage_diagnostics=v2) == 2
+    status, diagnostic = map(json.loads, output.getvalue().splitlines())
+    assert status['index_refresh'] == ('OWNER_IDLE' if history else 'NOT_SCHEDULED')
+    assert status['state'] == 'HOLD' and status['authority'] == 'none'
+    assert diagnostic['reason'] == 'ADMISSION_RESERVED'
+    assert diagnostic['schema'].endswith('.v2' if v2 else '.v1')
+    assert b'd'*64 not in output.getvalue()
+
+
+@pytest.mark.parametrize('grant,split,reason', [
+    (None, True, 'SPLIT_QUERY_ONLY'), ('f'*64, False, 'RUNTIME_BINDING'),
+    ('F'*64, True, 'RUNTIME_BINDING'), ('', True, 'RUNTIME_BINDING'),
+    ('a'*64, True, 'RUNTIME_BINDING'), ('f'*64, True, 'admitted'),
+])
+def test_history_grant_binds_manifest_before_worker(monkeypatch, grant, split, reason):
+    from tools import wd_mind_full_runtime as runtime
+    admission = SimpleNamespace(assert_owner=lambda owner: None)
+    adapter = child._LocalManifestQuery('codex-lead-1', 'synthetic', 'a'*64,
+        b'synthetic-policy', 'b'*64, 'c'*64, 1, 1, 1, admission=admission)
+    adapter._history_grant = grant
+    monkeypatch.setattr(child._LocalManifestQuery, '_check_policy', lambda self: None)
+    monkeypatch.setattr(runtime, '_assembly_inputs', lambda *args: (None, object() if split else None))
+    monkeypatch.setattr(runtime.startup, '_deployment_files',
+                        lambda *args: {'wd-mind-owner-history.json': 'f'*64})
+    seen = []
+    def admitted(*args):
+        seen.append('admitted')
+        raise runtime.FullRuntimeRefused()
+    monkeypatch.setattr(runtime, '_assemble_history_owner', admitted)
+    monkeypatch.setattr(runtime, 'assemble_full_runtime', lambda **kw: seen.append('flat'))
+    adapter._prepare()
+    assert adapter._owner is None
+    assert seen == (['admitted'] if reason == 'admitted' else [])
+    if not seen:
+        assert adapter._start_failure['reason'] == reason
+
+
+@pytest.mark.parametrize('policy_mode', ['frame', 'path', 'history'])
 @pytest.mark.parametrize('stop_byte,expected_exit', [(b'S', 0), (b'', 0), (b'X', 2)])
 def test_local_candidate_owner_shares_one_owner_for_five_lanes_and_holds_on_close(monkeypatch, tmp_path, stop_byte, expected_exit, policy_mode):
     from tools import wd_mind_full_runtime as runtime
@@ -514,6 +649,11 @@ def test_local_candidate_owner_shares_one_owner_for_five_lanes_and_holds_on_clos
             self.closes += 1
             return {'state':'HOLD', 'owned':None} if self.closes == 1 else {'state':'STOPPED', 'owned':False}
     owner = Owner()
+    checks = []
+    monkeypatch.delenv('WD_MIND_OWNER_HISTORY_SHA256', raising=False)
+    if policy_mode == 'history':
+        monkeypatch.setenv('WD_MIND_OWNER_HISTORY_SHA256', 'f'*64)
+        owner._binding = SimpleNamespace(_check_history_anchor=lambda: checks.append('checked'))
     class Service:
         def __init__(self, adapter): self.adapter, self.closes = adapter, 0
         def start(self):
@@ -549,12 +689,17 @@ def test_local_candidate_owner_shares_one_owner_for_five_lanes_and_holds_on_clos
     result = entry(child._local_candidate_owner_entry, control_stream=Input(), output_stream=Output(),
         bundle_root='synthetic', expected_manifest_sha256='a'*64,
         policy_sha256=hashlib.sha256(policy).hexdigest(), approval_reference_sha256='c'*64,
-        policy_path=str(policy_path) if policy_mode == 'path' else None)
+        policy_path=str(policy_path) if policy_mode != 'frame' else None)
     assert result == expected_exit and starts == ['owner'] and len(requests) == 5
+    if policy_mode == 'history':
+        assert checks == ['checked']
+        assert statuses.pop(1) == {'authority':'none', 'grant_sha256':'f'*64,
+            'manifest_sha256':'a'*64, 'schema':'wd.mind-history-owner-bound.v1'}
     assert marker.read_bytes() == child._OWNER_RESERVATION_MAGIC + b'C'
     assert [row['state'] for row in statuses] == ['STARTING','HOLD','STOPPED']
     assert all(row['authority'] == 'none' and row['caller_authentication'] == 'UNKNOWN'
-               and row['source_authentication'] == 'UNKNOWN' and row['index_refresh'] == 'NOT_SCHEDULED'
+               and row['source_authentication'] == 'UNKNOWN'
+               and row['index_refresh'] == ('OWNER_IDLE' if policy_mode == 'history' else 'NOT_SCHEDULED')
                for row in statuses)
     assert policy.decode() not in json.dumps(statuses)
 

@@ -449,3 +449,79 @@ def test_snapshot_or_tasks_mutated_during_verification_are_refused(fixture, monk
 def test_source_budgets_are_enforced(fixture, monkeypatch, name, limit):
     monkeypatch.setattr(reader, name, limit)
     _refused(lambda: _observe(fixture))
+
+
+@pytest.mark.parametrize("kind", ["digest", "upper", "invalid_dir"])
+def test_generationless_reader_refuses_unbound_archive(fixture, kind):
+    source = fixture["source"]
+    snapshot = _observe(fixture)
+    archive = source.parent / "archive"
+    if kind == "invalid_dir":
+        archive.write_bytes(b"")
+    else:
+        archive.mkdir()
+        (archive / "notes.txt").write_bytes(b"unrelated")
+        assert _observe(fixture).rows == snapshot.rows
+        name = "a" * 64 + ".jsonl"
+        (archive / (name.upper() if kind == "upper" else name)).write_bytes(b"{}\n")
+    _refused(lambda: _observe(fixture))
+    _refused(lambda: _verify(fixture, snapshot))
+    _refused(lambda: reader.read_complete_generationless_prefix_rows(
+        str(source), str(fixture["sidecar"]), _anchored_cursor(source),
+        hashlib.sha256(source.read_bytes()).hexdigest()))
+
+
+@pytest.mark.parametrize("sidecar", ["events.chain.json", "events.seal-intent.json"])
+def test_split_archive_does_not_imply_other_sidecars_exist(fixture, sidecar):
+    archive = fixture["source"].parent / "archive"
+    archive.mkdir()
+    (archive / ("a" * 64 + ".jsonl")).write_bytes(b"{}\n")
+    reader._sidecar_absent(fixture["source"].with_name(sidecar))
+
+
+def test_generationless_archive_guard_matches_sidecar_path_comparison(fixture):
+    source = fixture["source"]
+    alternate = fixture["sidecar"].with_name("EVENTS.GENERATION.JSON")
+    cursor = _anchored_cursor(source)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+
+    def read_alternate():
+        return reader.read_complete_generationless_prefix_rows(
+            str(source), str(alternate), cursor, digest)
+
+    if alternate == fixture["sidecar"]:
+        assert len(read_alternate()) == len(fixture["rows"])
+    else:
+        _refused(read_alternate)
+    archive = source.parent / "archive"
+    archive.mkdir()
+    (archive / ("a" * 64 + ".jsonl")).write_bytes(b"{}\n")
+    _refused(read_alternate)
+
+
+@pytest.mark.parametrize("operation", ["lstat", "scandir"])
+def test_generationless_archive_access_error_is_not_absence(fixture, monkeypatch, operation):
+    source = fixture["source"]
+    snapshot = _observe(fixture)
+    archive = source.parent / "archive"
+    archive.mkdir()
+    original = getattr(reader.os, operation)
+    attempts = []
+
+    def denied(path, *args, **kwargs):
+        if path == archive:
+            attempts.append(path)
+            raise PermissionError("synthetic archive refusal")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(reader.os, operation, denied)
+    for check in (
+        lambda: _observe(fixture),
+        lambda: _verify(fixture, snapshot),
+        lambda: reader.read_complete_generationless_prefix_rows(
+            str(source), str(fixture["sidecar"]), _anchored_cursor(source),
+            hashlib.sha256(source.read_bytes()).hexdigest()),
+    ):
+        attempts.clear()
+        _refused(check)
+        assert attempts == [archive]

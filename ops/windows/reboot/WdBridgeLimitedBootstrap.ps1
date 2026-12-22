@@ -144,7 +144,21 @@ function Get-WdBridgeReconcileVerdict {
             $reasons.Add("the $Mode summary line has no action list")
         }
         else {
-            foreach ($action in @($text.Substring($at + 4) -split '; ')) {
+            $actions = @($text.Substring($at + 4) -split '; ')
+            for ($i = 0; $i -lt $actions.Count; $i++) {
+                $action = $actions[$i]
+                # A verified process replacement is distinct from stopping a scheduled task.
+                if ($Mode -ceq 'APPLY' -and $action -cmatch '\ASTOPPED stale-generation watcher:(codex-tools-1|claude-rco-[12]|fable-5) pid=([1-9][0-9]*)\z') {
+                    $watcher = $Matches[1]
+                    $oldPid = $Matches[2]
+                    if ($i + 1 -lt $actions.Count -and $actions[$i + 1] -cmatch "\ARELAUNCHED watcher:$watcher pid=([1-9][0-9]*) out-of-task-job\z") {
+                        $newPid = $Matches[1]
+                        # Verification follows the whole batch of watcher replacements.
+                        $normal = [array]::LastIndexOf($actions, "VERIFIED watcher:$watcher pid=$newPid")
+                        $indexed = [array]::LastIndexOf($actions, "VERIFIED indexed watcher:$watcher pid=$newPid")
+                        if ($newPid -cne $oldPid -and [Math]::Max($normal, $indexed) -gt ($i + 1)) { continue }
+                    }
+                }
                 if ($action -cmatch '^CONFLICT\s') { $reasons.Add('conflict: ' + $action) }
                 elseif ($action -cmatch '^(DISABLED|STOPPED)\s') { $reasons.Add('a scheduled task was mutated: ' + $action) }
                 elseif ($Mode -ceq 'dry-run' -and $action -cmatch '^WOULD-') { $reasons.Add('still to reconcile: ' + $action) }

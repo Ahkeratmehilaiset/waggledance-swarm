@@ -314,7 +314,8 @@ try {{$p.WaitForExit();if($p.ExitCode -ne 0){{throw 'fake receiver failed'}}}} f
         assert args[:2] == ['resume', 'synthetic-thread']
         assert args[args.index('--cd') + 1] == 'C:\\Fake Worktree\\'
         if lane == 'codex-tools-1':
-            assert args[args.index('--add-dir') + 1] == 'C:\\Fake writable\\'
+            assert '--add-dir' not in args
+            assert 'sandbox_workspace_write.writable_roots=' + json.dumps(['C:\\Fake writable\\']) in args
     else:
         assert ('--resume' in args) is delivered
         assert args[args.index('--name') + 1] == lane

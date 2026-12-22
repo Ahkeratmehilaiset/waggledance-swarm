@@ -463,7 +463,12 @@ function Get-WdNativeToolsArguments {
     if ($Model -cne 'native') {
         $nativeArguments += @('--model', $Model, '-c', ('model_reasoning_effort="{0}"' -f $Effort))
     }
-    foreach ($root in $WritableRoots) { $nativeArguments += @('--add-dir', $root) }
+    # Codex 0.179 cannot confirm --add-dir on an unloaded saved thread (#69148).
+    # Pass the same validated roots as a single per-process TOML string array.
+    if ($WritableRoots) {
+        $roots = ConvertTo-Json -Compress -InputObject ([string[]]$WritableRoots)
+        $nativeArguments += @('-c', ('sandbox_workspace_write.writable_roots=' + $roots))
+    }
     if (-not $Saved.initial_context_delivered) { $nativeArguments += @('--image', $ImagePath) }
     $nativeArguments += ($Prompt + ' This is the standard interactive Codex terminal for codex-tools-1. ' +
         'The former custom window, Automation button and managed turn receipts are historical. ' +

@@ -101,6 +101,28 @@ def test_recognition_does_not_provision_a_fifth_watcher(ps):
 
 
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS, ids=lambda p: Path(p).stem)
+def test_only_verified_stale_watcher_replacements_are_process_stops(ps):
+    result = run(ps, r"""
+$stop='STOPPED stale-generation watcher:codex-tools-1 pid=30852'
+$start='RELAUNCHED watcher:codex-tools-1 pid=33856 out-of-task-job'
+$verify='VERIFIED watcher:codex-tools-1 pid=33856'
+$good="$stop; $start; $verify"
+$indexed=$good.Replace('VERIFIED watcher:', 'VERIFIED indexed watcher:')
+$cases=@($good, $indexed, $stop, "$stop; $verify", "$stop; $start", "$good; STOPPED WD-BridgeMergeDriver",
+    "$good; DISABLED WD-Supervisor", $good.Replace('33856','30852'), $good.Replace('codex-tools-1','other'),
+    "$stop; $start; VERIFIED watcher:codex-tools-1 pid=99", "$good; CONFLICT watcher:codex-tools-1 count=2")
+$results=foreach($mode in 'APPLY','dry-run'){
+    foreach($case in $cases){
+        $line="[2026-12-22T18:33:07Z] [$mode] host=x :: $case"
+        (Get-WdBridgeReconcileVerdict -Run ([pscustomobject]@{exit_code=0;lines=@($line)}) -Mode $mode).ok
+    }
+}
+ConvertTo-Json -InputObject $results -Compress
+""")
+    assert result == [True, True] + [False] * 20
+
+
+@pytest.mark.parametrize('ps', LANE_TEST_SHELLS, ids=lambda p: Path(p).stem)
 @pytest.mark.parametrize('case,ok,stage,runs', [
     ('ready', True, 'done', ['True', 'False']), ('elevated', False, 'decision', []),
     ('apply_failed', False, 'apply', ['True']), ('apply_conflict', False, 'apply', ['True']),

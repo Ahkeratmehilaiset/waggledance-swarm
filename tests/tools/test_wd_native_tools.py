@@ -80,17 +80,24 @@ def test_native_tools_resume_arguments_keep_scoped_permissions_and_history(ps):
     script = load(TOOLS, "Get-WdNativeToolsArguments") + f"""
 $s=[pscustomobject]@{{thread_id='{THREAD}';initial_context_delivered=$true}}
 $a=Get-WdNativeToolsArguments -Saved $s -Worktree 'C:\\Tools Space' -Model gpt-5.6-terra -Effort high `
- -Prompt 'Restore claims' -ImagePath 'image.png' -WritableRoots @('C:\\bridge\\outbox') -NetworkAccess $true
+ -Prompt 'Restore claims' -ImagePath 'image.png' -WritableRoots @('C:\\bridge\\outbox','C:\\space here\\spool') -NetworkAccess $true
 ConvertTo-Json -InputObject $a
 """
     args = json.loads(_run_powershell(script, executable=ps).stdout)
     assert args[:2] == ["resume", THREAD]
     assert args[args.index("--sandbox") + 1] == "workspace-write"
     assert args[args.index("--ask-for-approval") + 1] == "never"
-    assert args[args.index("--add-dir") + 1] == r"C:\bridge\outbox"
+    assert "--add-dir" not in args
+    roots = [arg.split("=", 1)[1] for i, arg in enumerate(args)
+             if args[i-1] == "-c" and arg.startswith("sandbox_workspace_write.writable_roots=")]
+    assert len(roots) == 1
+    assert json.loads(roots[0]) == [r"C:\bridge\outbox", r"C:\space here\spool"]
     assert "sandbox_workspace_write.network_access=true" in args
     assert "--image" not in args and "--last" not in args and "app-server" not in args
     assert "standard interactive Codex terminal" in args[-1]
+    empty = script.replace(r"@('C:\bridge\outbox','C:\space here\spool')", "@()")
+    args = json.loads(_run_powershell(empty, executable=ps).stdout)
+    assert not any(arg.startswith("sandbox_workspace_write.writable_roots=") for arg in args)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows native argv semantics")

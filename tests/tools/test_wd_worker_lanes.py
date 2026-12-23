@@ -237,7 +237,13 @@ def test_fleet_brainstorm_contract():
     for text in [rules, *(flat(read(f"ops/windows/reboot/wd-worker-role-{a}.md")) for a in WORKERS)]:
         assert "`fleet-brainstorm`" in text and "`-Mode read-only`" in text
         assert "`request_id`" in text and "`expected_responders`" in text
-        assert "other six" in text and "bound reply" in text
+        assert "`expected_responders` must name exactly the other six lanes" in text
+        assert "one bound reply per lane" in text
+        assert "Wait for every lane's answer before the next round" in text
+        assert "of the same brainstorm" in text and "a separate brainstorm" in text
+        assert "next eligible coordinator" in text
+        assert "Expiry alone never authorizes continuation." in text
+        assert "regardless of timestamp" in text
         assert "first valid canonical request" in text and "finite UTC deadline" in text
         assert "at most 30 minutes later" in text and "`-CloseRequestEventJson`" in text
         assert "reject overlapping requests" in text.lower()

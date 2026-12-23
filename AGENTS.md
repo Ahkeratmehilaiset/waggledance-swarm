@@ -97,19 +97,24 @@ coordinate offline, read-only fleet brainstorms. All seven lanes (these four,
   or lease loss, do not open another round.
 - Use that task ID, a fresh `request_id`, nonce and a finite UTC deadline
   in the request. Require a deadline after the request timestamp and at most 30 minutes later.
-  Include your proposal and address the other six. Verify
-  all six `expected_responders` and canonical publication. Release the claim.
-- The first valid canonical request in log order owns the round. Its original
-  requester alone coordinates beyond the 120-second opening lease. No takeover.
-  Ignore queued requests and reject overlapping requests, including delayed
-  publications whose request timestamp falls within an earlier round.
-  End on a bound requester closeout, six valid answers or the UTC deadline,
-  whichever comes first. Missing answers at expiry mean incomplete even if
-  the owner vanished. On timeout the requester should cancel the outstanding
-  request with `-CloseRequestEventJson`. Late answers never count in a new round.
+  Include your proposal. `expected_responders` must name exactly the other six lanes.
+  Verify canonical publication and release the claim. Only the original requester
+  coordinates beyond the 120-second opening lease. No takeover.
+- The first valid canonical request in log order owns the round. Ignore queued
+  requests. Reject overlapping requests regardless of timestamp, including
+  delayed publications. Count at most one bound reply per lane.
+- End on six valid answers, a bound requester closeout or the UTC deadline.
+  Missing answers mean incomplete. On timeout the requester should cancel
+  with `-CloseRequestEventJson`. Late replies never count in a new round.
+  Wait for every lane's answer before the next round of the same brainstorm
+  (operator, 2026-12-07). Expiry alone never authorizes continuation.
+  If a lane cannot answer, the next eligible coordinator or the operator must
+  explicitly record the gap and the decision to continue in a fresh request.
+  Once a round ends, any eligible coordinator may open a separate brainstorm
+  without waiting for the former owner. Keep previous gaps visible.
 - Check the full request, sender, deadline, scope and responder identity before a
-  bound reply with reasons. Apply normal Bridge binding checks. Count each
-  responder once. ACKs and blockers are not answers. RCOs give only defects,
+  bound reply with reasons. Apply normal Bridge binding checks.
+  ACKs and blockers are not answers. RCOs give only defects,
   risks and required properties. Rule 12 eligibility still applies.
 - Ideas only. Route implementation, tests and docs through `codex-lead-1` or
   `fable-5`. No worker push, merge, deploy, restart, RCO vote or veto.

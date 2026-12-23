@@ -199,3 +199,18 @@ def test_penalty_and_paired_deltas_can_disagree():
     delta = compare_arms(report)["deltas"]["A"]
     assert delta["penalized_d_wall_s"] < 0 < delta["both_valid_d_wall_s"]
     assert not any("win" in key for key in delta)
+
+
+@pytest.mark.parametrize("seeded", [True, False])
+def test_proof_cannot_borrow_testability_from_an_escaped_group(seeded):
+    case = BenchCase("split", "a" * 40, (
+        SliceSpec("caught", 1, True, False, False, seeded),
+        SliceSpec("missed", 1, True, True, False, not seeded),
+        SliceSpec("clean", 1, False, True, False),
+    ), 42)
+    row = ArmResult("A", case.case_id, 1, 1, 1, 0, 1, "", int(seeded), int(not seeded))
+    with pytest.raises(ValueError, match="impossible defect counts"):
+        run_bench([case], {"A": lambda c: row})
+    valid = row._replace(seeded_caught=int(not seeded), unseeded_caught=int(seeded))
+    report = run_bench([case], {"A": lambda c: valid})
+    assert report["summary"]["A"]["total_proof_verified"] == 1

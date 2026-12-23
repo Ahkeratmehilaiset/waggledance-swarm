@@ -81,8 +81,13 @@ def _validate_result(res: ArmResult, arm: str, case: BenchCase) -> None:
     defects = sum(sl.has_defect for sl in case.slices)
     seeded = sum(sl.is_seeded for sl in case.slices)
     caught = res.seeded_caught + res.unseeded_caught
+    # A proof needs a testable catch in its own group. Aggregate counts
+    # only establish an upper bound, not which individual slices were caught.
+    testable_seeded = sum(sl.is_seeded and sl.testable for sl in case.slices)
+    testable_other = sum(sl.has_defect and not sl.is_seeded and sl.testable for sl in case.slices)
+    max_proofs = min(res.seeded_caught, testable_seeded) + min(res.unseeded_caught, testable_other)
     if (res.seeded_caught > seeded or res.unseeded_caught > defects - seeded
-            or res.escapes + caught > defects or res.proof_verified > caught):
+            or res.escapes + caught > defects or res.proof_verified > max_proofs):
         raise ValueError("impossible defect counts")
     if not isinstance(res.invalid_reason, str):
         raise ValueError("invalid reason must be text")

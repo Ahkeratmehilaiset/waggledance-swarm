@@ -27,9 +27,11 @@ any held signed rows. All results identify the input, including its supplied
 time, and require a fresh gate check. A digest cannot establish freshness.
 Only ready repairs with landed prerequisites preempt ordinary work. An older
 ordinary PR reserves shared paths and declared contracts across both classes
-except against its own prerequisites, including indirect waits through older rows.
+unless that reservation would close a cycle of dependencies and earlier waits.
+Only the new reservation yields. Unlanded dependencies always block.
 Unready ordinary A also holds overlapping B.
-Conflicts outside a signed set or prepared shelf are reported for rechecking.
+Path conflicts are reported for rechecking. A signed head retains priority
+regardless of external contract overlaps, even if blocked is empty.
 A younger row alone cannot displace an already prepared or signed head.
 No live evidence is collected or validated. Independently recheck all gates,
 votes, CI and required operator signatures on the exact head before landing.
@@ -145,34 +147,42 @@ def next_landing(queue, now, landed=(), shelf=(), signer_away=False, train=2, b_
                 and all(k in ready and not deps[k] for k in keys))
 
     signed = sorted(k for k, row in queue.items() if row["signature"] == "signed")
-    # An older dependent cannot reserve a path or contract against its own prerequisites.
-    older = {}
+    # Reverse wait graph. Include hard dependencies of later and unready
+    # rows up front. Add reservations in priority order, never deleting an edge.
+    dependents = {k: set() for k in queue}
+    for k, required in deps.items():
+        for dep in required.intersection(queue):
+            dependents[dep].add(k)
+
+    def waiting_on(k):
+        seen = set()
+        todo = list(dependents[k])
+        while todo:
+            row = todo.pop()
+            if row not in seen:
+                seen.add(row)
+                todo.extend(dependents[row] - seen)
+        return seen
+
+    older = []
     repairs = []
     a, b = [], []
-    def prerequisites_of(k):
-        needs = set()
-        todo = list(deps[k])
-        while todo:
-            dep = todo.pop()
-            if dep not in needs:
-                needs.add(dep)
-                todo.extend(deps.get(dep, ()))
-        return needs
-
-    unready_a = {k: prerequisites_of(k) for k in class_a - ready.keys() - urgent}
+    unready_a = sorted(class_a - ready.keys() - urgent)
     for k in sorted(ready, key=lambda key: (key not in urgent, ready[key], key)):
-        needs = prerequisites_of(k)
-        reasons = ["dependency cycle"] if k in needs else []
+        # No reservation against a row already needed by the holder.
+        # Adding outgoing waits from k cannot change who reaches k.
+        waiting = waiting_on(k)
+        reasons = ["dependency cycle"] if k in waiting else []
         reasons.extend("unlanded: " + dep for dep in sorted(deps[k]))
         if k not in class_a and queue[k]["signature"] == "needed":
             reasons.append("signature unresolved")
         if k not in class_a and k not in urgent and k not in signed:
-            for prior in sorted(unready_a):
-                if overlap(k, prior) and k not in unready_a[prior]:
+            for prior in unready_a:
+                if prior not in waiting and overlap(k, prior):
                     reasons.append("overlap: " + prior)
-                    needs.update(unready_a[prior])
-        for prior, prerequisites in older.items():
-            if k in prerequisites or k in signed:
+                    dependents[prior].add(k)
+        for prior in older:
+            if prior in waiting or k in signed:
                 continue
             before = len(reasons)
             if overlap(k, prior):
@@ -182,11 +192,9 @@ def next_landing(queue, now, landed=(), shelf=(), signer_away=False, train=2, b_
             elif contracts[k] & contracts[prior]:
                 reasons.append("shared contract: " + prior)
             if len(reasons) > before:
-                # A row waiting through a path or contract must yield to the
-                # same prerequisites as the row holding it back.
-                needs.update(prerequisites)
+                dependents[prior].add(k)
         if k not in urgent or not reasons:
-            older[k] = needs
+            older.append(k)
         if reasons:
             blocked[k] = reasons
         elif k in urgent:

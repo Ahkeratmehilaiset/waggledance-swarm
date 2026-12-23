@@ -216,3 +216,32 @@ def test_contract_reservation_yields_to_own_prerequisite(via):
     if via:
         queue["mid"] = pr("z", ready=2, depends_on=["new"])
     check(queue, "prepare one head", ["new"])
+
+
+@pytest.mark.parametrize("kind", ["contract", "path", "mixed"])
+def test_crossed_reservations_yield_only_when_closing_a_wait_cycle(kind):
+    from itertools import permutations, product
+
+    for classes in product("AB", repeat=4):
+        rows = {k: pr(k, cls, i, depends_on={"a": ["d"], "b": ["c"]}.get(k, []))
+                for i, (k, cls) in enumerate(zip("abcd", classes), 1)}
+        for left, right in ("ac", "bd"):
+            if kind == "path" or (kind == "mixed" and left == "a"):
+                rows[right]["paths"] = rows[left]["paths"]
+            else:
+                rows[right]["contract"] = rows[left]["contract"] = [left]
+        for order in permutations(rows):
+            r = next_landing({k: rows[k] for k in order}, 9)
+            assert r["next"] == ["d"], (classes, order, r)
+            assert set(r["blocked"]) == {"a", "b", "c"}
+        rows["d"]["depends_on"] = ["missing"]
+        check(rows, "none", [])
+        rows["d"]["depends_on"] = ["a"]
+        check(rows, "none", [])
+
+
+def test_age_cycle_yield_keeps_an_independent_reservation():
+    q = {"a": pr("x", depends_on=["d"]), "b": pr("y", ready=2, depends_on=["c"]),
+         "c": pr("x", ready=3), "d": pr("y", ready=4, contract=["z"]),
+         "hold": pr("other", depends_on=["missing"], contract=["z"])}
+    assert check(q, "none", [])["blocked"]["d"] == ["shared contract: hold"]

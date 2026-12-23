@@ -26,8 +26,9 @@ The action describes a suggestion only. For action "none", next identifies
 any held signed rows. All results identify the input, including its supplied
 time, and require a fresh gate check. A digest cannot establish freshness.
 Only ready repairs with landed prerequisites preempt ordinary work. An older
-ordinary PR reserves overlaps except against its own prerequisites, including
-indirect waits through older rows. Unready ordinary A also holds overlapping B.
+ordinary PR reserves shared paths and declared contracts across both classes
+except against its own prerequisites, including indirect waits through older rows.
+Unready ordinary A also holds overlapping B.
 Conflicts outside a signed set or prepared shelf are reported for rechecking.
 A younger row alone cannot displace an already prepared or signed head.
 No live evidence is collected or validated. Independently recheck all gates,
@@ -178,7 +179,7 @@ def next_landing(queue, now, landed=(), shelf=(), signer_away=False, train=2, b_
                 reasons.append("overlap: " + prior)
             elif k not in class_a and prior in class_a and (k in unknown or prior in unknown):
                 reasons.append("unknown contract: " + prior)
-            elif k not in class_a and prior in class_a and contracts[k] & contracts[prior]:
+            elif contracts[k] & contracts[prior]:
                 reasons.append("shared contract: " + prior)
             if len(reasons) > before:
                 # A row waiting through a path or contract must yield to the

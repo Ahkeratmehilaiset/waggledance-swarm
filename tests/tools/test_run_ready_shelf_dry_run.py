@@ -196,3 +196,23 @@ def test_competing_rows_visible_even_for_signed_or_shelf():
     assert check(q, "keep ready", ["a"], shelf=["a"])["path_conflicts"] == [["a", "b"]]
     q["b"] = signed("x")
     assert check(q, "land", ["b"])["path_conflicts"] == [["a", "b"]]
+
+
+@pytest.mark.parametrize("old_class", ["A", "B"])
+@pytest.mark.parametrize("new_class", ["A", "B"])
+def test_known_contract_reservation_is_independent_of_class(old_class, new_class):
+    queue = {"older": pr("x", old_class, depends_on=["absent"], contract=["schema"]),
+             "younger": pr("y", new_class, 2, contract=["other", "schema"])}
+    result = check(queue, "none", [])
+    assert result["blocked"]["younger"] == ["shared contract: older"]
+    queue["younger"]["contract"] = ["other"]
+    check(queue, "prepare one head" if new_class == "A" else "land", ["younger"])
+
+
+@pytest.mark.parametrize("via", [False, True])
+def test_contract_reservation_yields_to_own_prerequisite(via):
+    queue = {"older": pr("x", depends_on=["mid" if via else "new"], contract=["schema"]),
+             "new": pr("y", ready=3, contract=["schema"])}
+    if via:
+        queue["mid"] = pr("z", ready=2, depends_on=["new"])
+    check(queue, "prepare one head", ["new"])

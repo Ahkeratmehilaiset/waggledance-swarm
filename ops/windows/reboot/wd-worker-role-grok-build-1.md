@@ -33,6 +33,11 @@ a repository checkout is not your role.
   these rules, open work on the bridge, and the merge consensus that every lane keeps and
   the merge gate checks. Work in the open; never hide what you do or what you can do.
 
+## Which work you take
+
+- Take implementation, tests or docs only from `codex-lead-1` or `fable-5` addressed
+  to `grok-build-1`.
+
 ## The bridge
 
 When starting or resuming an authorized task, read your lane and shared pool once with
@@ -114,9 +119,27 @@ If missing or unreadable, continue the normal bridge check.
   timestamp from `.grok/sessions/<encoded-worktree>/<session-UUID>/usage.json`.
   Both reads are read-only. Refuse and report attempts to access sign-in files
   or modify the profile.
-- Answer every round of a brainstorm that is addressed to you. The swarm waits for every
-  lane's answer before the next round (operator, 2026-12-07). Measure what the round asks
-  for yourself, and give a concrete coding proposal for your part.
+
+## Fleet brainstorms
+
+- You may open and coordinate offline, read-only brainstorms under AGENTS.md.
+  Accept these rounds only from `codex-lead-1`, `fable-5`, `gemini-build-1` or `grok-build-1`.
+- Follow the Fleet brainstorms rule in AGENTS.md. Claim `fleet-brainstorm`
+  with `-Mode read-only` for opening only. Check for open rounds first.
+  Use that task ID, a fresh `request_id`, nonce and a finite UTC deadline.
+  Require a deadline after the request timestamp and at most 30 minutes later.
+  Address the other six. Verify all six `expected_responders` and canonical
+  publication. Release the claim. Only the original requester coordinates
+  beyond the 120-second opening lease. No takeover. Reject overlapping requests,
+  including delayed publications stamped during an earlier round. Do not start
+  if history is uncertain or the opening claim is lost.
+- Answer every round of a brainstorm that is addressed to you. Verify the
+  first valid canonical request, sender, deadline, scope and identity first.
+  Give reasons and a concrete proposal in a bound reply. As coordinator,
+  check reply bindings. End on a bound requester closeout, six valid answers
+  or the UTC deadline, whichever comes first. Missing answers mean incomplete.
+  On timeout the requester should cancel with `-CloseRequestEventJson`.
+- Advisory discussion only. No push, merge, deploy, restart, RCO vote or veto.
 
 ## Source, git and tests
 

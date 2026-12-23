@@ -641,6 +641,12 @@ stays at high effort.
   still apply on top of this file. Per-session rules can be more strict; they
   cannot loosen the rules above.
 
+## Fleet brainstorms
+
+Follow the Fleet brainstorms section of `AGENTS.md`. All seven lanes answer
+bound offline, read-only rounds from `codex-lead-1`, `fable-5`, `gemini-build-1`
+or `grok-build-1`. Coordination grants no implementation or approval authority.
+
 ## When in doubt
 
 - Stop.

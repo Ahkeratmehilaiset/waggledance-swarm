@@ -1952,3 +1952,26 @@ def test_vote_order_both_gates(case):
         events=events, task_id=TASK, merging_agent="codex-lead-1",
     )["clear_to_merge"] is expected
     assert check_rco_pass_present(events=events, task_id=TASK, head=HEAD)["ok"] is expected
+
+
+@pytest.mark.parametrize("withdrawal", ["valid", "stale", "forged", "missing"])
+def test_historical_withdrawal_survives_head_change(withdrawal):
+    from tools.idle_consensus_auto_merge import verify_bridge_consensus
+
+    veto = _rco_event(ts="2026-06-03T10:00:00Z", status="changes_requested",
+                      payload={"exact_head": OTHER_HEAD})
+    prior = _rco_event(ts="2026-06-03T10:05:00Z", payload={"exact_head": OTHER_HEAD})
+    current = _rco_event(ts="2026-06-03T10:10:00Z", payload={"exact_head": HEAD}, message=HEAD)
+    if withdrawal == "stale":
+        prior["ts_utc"] = veto["ts_utc"]
+    if withdrawal == "forged":
+        prior["agent_uuid"] = AGENT_UUIDS["claude-rco-2"]
+    events = [veto] + ([] if withdrawal == "missing" else [prior])
+    assert not check_rco_pass_present(events=events, task_id=TASK, head=HEAD)["ok"]
+    events.append(current)
+    expected = withdrawal == "valid"
+    assert check_rco_pass_present(events=events, task_id=TASK, head=HEAD)["ok"] is expected
+    tools = _rco_event(agent="codex-tools-1", status="build_consensus_pass",
+                       payload={"head": HEAD}, message=HEAD)
+    assert verify_bridge_consensus(events=[tools, *events], task_id=TASK, head_sha=HEAD,
+                                   author_agent="codex-lead-1")["ok"] is expected

@@ -31,6 +31,7 @@ from tools.check_bridge_changes_requested import (  # noqa: E402
     RCO_RETRACTION_EVENT_TYPES as _BRIDGE_RCO_DECISION_EVENT_TYPES,
     _history_text,
     _can_retract,
+    _vote_heads,
     _review_records,
     _is_blocking_status as _bridge_is_blocking_status,
     _is_clear_status as _bridge_is_clear_status,
@@ -39,6 +40,7 @@ from tools.check_bridge_changes_requested import (  # noqa: E402
 )
 from tools.check_rco_pass_present import (  # noqa: E402
     DEFAULT_RCO_AGENTS,
+    _historical_pass,
     check_rco_pass_present,
     scan_recognized_rco_vetoes,
 )
@@ -1829,6 +1831,13 @@ def verify_bridge_consensus(
         # Approvals remain type-restricted to decision/rco_review/finding.
         if event_type not in DECISION_EVENT_TYPES:
             continue
+        # Retire a compatible earlier head's veto without granting a current vote.
+        if (agent in recognized_rco_agents and scoped and agent != author_agent
+                and _historical_pass(event, agent)):
+            pending_blocks[agent] = [
+                block for block in pending_blocks.get(agent, ())
+                if not _vote_heads(block) or not _can_retract(block, event, vote_clock)
+            ]
         if not binds_head:
             continue
         if agent in recognized_rco_agents:

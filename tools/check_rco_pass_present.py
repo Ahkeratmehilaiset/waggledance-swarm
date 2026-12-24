@@ -57,6 +57,7 @@ from tools.check_bridge_changes_requested import (  # noqa: E402
     APPROVAL_DISQUALIFYING_TOKENS as _BRIDGE_APPROVAL_DISQUALIFYING_TOKENS,
     INFORMATIONAL_FINDING_STATUSES,
     _can_retract,
+    _vote_heads,
     _author_task_id_aliases,
     _read_events as _read_events,
     _is_blocking_status as _bridge_is_blocking_status,
@@ -530,16 +531,21 @@ def check_rco_pass_present(
 
     # Find qualifying head-bound passes (type-restricted, status=rco_pass, bound to exact head)
     qualifying: list[tuple[int, Mapping[str, Any]]] = []
+    withdrawals: list[tuple[int, Mapping[str, Any]]] = []
     enrollment_context = load_rco_enrollment_context()
     for idx, ev in rco_events:
         agent = str(ev.get("agent", ""))
         if agent not in eligible_rco_agents:
             continue
-        if _is_qualifying_rco_pass(ev, head, agent) and (
-            agent != "claude-rco-3"
-            or rco_event_enrollment_matches(ev, context=enrollment_context)
+        if agent == "claude-rco-3" and not rco_event_enrollment_matches(
+            ev, context=enrollment_context
         ):
+            continue
+        if _is_qualifying_rco_pass(ev, head, agent):
             qualifying.append((idx, ev))
+            withdrawals.append((idx, ev))
+        elif _historical_pass(ev, agent):
+            withdrawals.append((idx, ev))
 
     stale_rco_pass_events = _stale_rco_pass_events(
         rco_events=rco_events,
@@ -577,7 +583,8 @@ def check_rco_pass_present(
         for idx, veto in rco_events
         if _is_rco_veto_event(veto) and not any(
             pos > idx and _can_retract(veto, positive, now)
-            for pos, positive in qualifying
+            for pos, positive in withdrawals
+            if _vote_heads(veto) or _is_qualifying_rco_pass(positive, head, str(veto["agent"]))
         )
     })
 
@@ -814,6 +821,13 @@ def _normalize_rco_agents(value: str | Sequence[str] | None) -> tuple[str, ...]:
         if agent not in normalized:
             normalized.append(agent)
     return tuple(normalized)
+
+
+def _historical_pass(event: Mapping[str, Any], agent: str) -> bool:
+    heads = _vote_heads(event)
+    return len(heads) == 1 and any(
+        SHA_RE.fullmatch(h) and _is_qualifying_rco_pass(event, h, agent) for h in heads
+    )
 
 
 def _is_qualifying_rco_pass(

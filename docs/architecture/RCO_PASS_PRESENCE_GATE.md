@@ -80,10 +80,22 @@ python tools/check_rco_pass_present.py \
 
 ## Integration note
 
+Pass the full reviewed commit to the peer scanner. A recognized RCO may retire
+its earlier veto by approving the repaired head. A build approval alone cannot
+withdraw a veto at a different commit. The same build lane must first post a
+decision with status changes_requested_retracted at the blocked full SHA,
+then approve the repair. This keeps a build vote from silently withdrawing an
+unrelated outstanding objection. Both append order and timestamps must advance.
+A short or contradictory structured head stays blocked for manual examination.
+
+The train caller now sends --head for each resolved task. Older installed
+scanners reject that argument. Keep trains paused between merge and verified
+installation, and never retry by omitting the argument.
+
 In an autonomous merge step the two RCO checks are conjunctive:
 
 ```
-python tools/check_bridge_changes_requested.py --task-id "$TASK" --from-agent "$MERGER" ...
+python tools/check_bridge_changes_requested.py --head "$HEAD" --task-id "$TASK" --from-agent "$MERGER" ...
 # and
 python tools/check_rco_pass_present.py --task-id "$TASK" --head "$HEAD" ...
 # only if both return 0, and other charter conditions (CI, receipts, build-consensus

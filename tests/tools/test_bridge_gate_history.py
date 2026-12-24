@@ -325,3 +325,26 @@ def test_idle_waiver_keeps_physical_line_numbers(tmp_path, monkeypatch, line_bre
         rows, invalid = idle_check._read_events(path, waived_line_sha256={number: digest})
         assert invalid == expected
         assert [row["_line_no"] for row in rows] == [1]
+
+
+@pytest.mark.parametrize("at,head,current,allowed", [
+    ("2026-01-01T00:00:00.7604023Z", HEAD, HEAD, False),
+    ("2026-01-01T00:00:02.7604023Z", "b" * 40, HEAD, False),
+    ("2026-01-01T00:00:02.7604023Z", HEAD, HEAD, True),
+    ("2026-01-01T00:00:02.7604023Z", "b" * 40, "b" * 40, True),
+])
+def test_split_prose_veto_survives_delayed_or_unrelated_pass(tmp_path, monkeypatch, at, head, current, allowed):
+    block = dict(json.loads(row("changes_requested")), payload={}, message=f"veto at {HEAD}",
+                 ts_utc="2026-01-01T00:00:01.7604023Z")
+    positive = dict(json.loads(row("rco_pass")), payload={"exact_head": head}, ts_utc=at)
+    _, active, _ = setup_split(tmp_path, monkeypatch, json.dumps(block).encode() + b"\n",
+                                json.dumps(positive).encode() + b"\n")
+    for reader in (veto._read_events, approval._read_events):
+        events = reader(active)
+        assert events == [block, positive]
+        assert veto.check_bridge_clear_to_merge(
+            events=events, task_id=TASK, merging_agent=AUTHOR, head=current,
+        )["clear_to_merge"] is allowed
+        assert approval.check_rco_pass_present(
+            events=events, task_id=TASK, author_agent=AUTHOR, head=current,
+        )["ok"] is allowed

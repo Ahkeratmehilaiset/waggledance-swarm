@@ -4247,3 +4247,72 @@ def test_rco_neutral_record_matrix_in_bridge_consensus() -> None:
                     assert report["ok"] is expect_ok, (case, report["reasons"])
                     if not expect_ok:
                         assert _cause_b_rco_vetoed(report, agent), case
+
+
+@pytest.mark.parametrize("agent", ["claude-rco-1", "codex-tools-1"])
+@pytest.mark.parametrize("signal", ["pass", "clear"])
+def test_delayed_signal_cannot_lift_newer_consensus_block(agent, signal):
+    from tools.idle_consensus_auto_merge import verify_bridge_consensus
+
+    veto = _bridge_event(agent=agent, type_="decision", status="changes_requested",
+                         ts="2026-05-18T02:00:00Z")
+    build = _bridge_event(agent="codex-tools-1", type_="decision",
+                          status="build_consensus_pass") | {"payload": {"head": HEAD}, "message": HEAD}
+    votes = [build, _rco_pass()]
+    delayed = _bridge_event(agent=agent, type_="decision", status="cleared")
+    events = [veto, *votes] if signal == "pass" else [*votes, veto, delayed]
+    result = verify_bridge_consensus(events=events, task_id="idle-consensus-001",
+                                     head_sha=HEAD, author_agent="codex-lead-1")
+    assert result["ok"] is False
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_build_repair_requires_own_withdrawal_at_blocked_commit(withdraw):
+    from tools.check_bridge_changes_requested import check_bridge_clear_to_merge
+    from tools.idle_consensus_auto_merge import verify_bridge_consensus
+
+    task = "idle-consensus-001"
+    old = "c" * 40
+    def signal(status, head, second):
+        return _bridge_event(agent="codex-tools-1", type_="decision", status=status,
+                             ts=f"2026-05-18T02:00:0{second}Z") | {
+                                 "payload": {"head": head}, "message": head}
+    events = [signal("changes_requested", old, 1)]
+    if withdraw:
+        events.append(signal("changes_requested_retracted", old, 2))
+    events.extend([signal("build_consensus_pass", HEAD, 3), _rco_pass()])
+    assert check_bridge_clear_to_merge(
+        events=events, task_id=task, head=HEAD, merging_agent="codex-lead-1",
+    )["clear_to_merge"] is withdraw
+    assert verify_bridge_consensus(
+        events=events, task_id=task, head_sha=HEAD, author_agent="codex-lead-1",
+    )["ok"] is withdraw
+
+
+@pytest.mark.parametrize("kind", ["both", "partial", "pass_then_veto", "reverse"])
+def test_build_separate_withdrawals(kind):
+    from tools.idle_consensus_auto_merge import verify_bridge_consensus
+
+    old = "c" * 40
+    events = []
+
+    def signal(status, head):
+        events.append(_bridge_event(agent="codex-tools-1", type_="decision", status=status,
+                                    ts=f"2026-05-18T02:00:0{len(events)}Z") |
+                      {"payload": {"head": head}, "message": head})
+
+    signal("changes_requested", HEAD)
+    if kind == "pass_then_veto":
+        signal("build_consensus_pass", HEAD)
+    signal("changes_requested", old)
+    if kind == "both":
+        signal("changes_requested_retracted", HEAD)
+    if kind != "partial":
+        signal("changes_requested_retracted", old)
+    if kind == "reverse":
+        signal("changes_requested_retracted", HEAD)
+    signal("build_consensus_pass", HEAD)
+    events.append(_rco_pass())
+    result = verify_bridge_consensus(events=events, task_id="idle-consensus-001",
+                                     head_sha=HEAD, author_agent="codex-lead-1")
+    assert result["ok"] is (kind != "partial"), result["reasons"]

@@ -716,7 +716,7 @@ def test_configured_rco_type_veto_cannot_be_siloed_by_other_rco_pass() -> None:
         report["gate_results"]["peer_veto"]["latest_blocking_event"]["agent"]
         == "fable-5"
     )
-    assert report["gate_results"]["rco_pass"]["ok"] is True
+    assert report["gate_results"]["rco_pass"]["ok"] is False
 
 
 def test_unverified_configured_rco_type_veto_remains_fail_closed() -> None:

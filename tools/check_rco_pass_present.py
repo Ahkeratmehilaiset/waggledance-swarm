@@ -542,8 +542,7 @@ def check_rco_pass_present(
         if agent not in eligible_rco_agents:
             # Author retraction is distinct from supplying an independent pass.
             if (agent == author_agent and str(ev.get("type", "")).lower() in DECISION_TYPES_FOR_PASS
-                    and _bridge_is_clear_status(str(ev.get("status", "")).lower())
-                    and (not _vote_heads(ev) or _vote_heads(ev) == {head})):
+                    and _bridge_is_clear_status(str(ev.get("status", "")).lower())):
                 withdrawals.append((idx, ev))
             continue
         if _is_qualifying_rco_pass(ev, head, agent):
@@ -589,7 +588,8 @@ def check_rco_pass_present(
         if _is_rco_veto_event(veto) and not any(
             pos > idx and _can_retract(veto, positive, now, head)
             for pos, positive in withdrawals
-            if (_vote_heads(veto) or positive.get("agent") == author_agent
+            if (_vote_heads(veto) or (positive.get("agent") == author_agent
+                and (not _vote_heads(positive) or _vote_heads(positive) == {head}))
                 or _is_qualifying_rco_pass(positive, head, str(veto["agent"])))
         )
     })

@@ -1851,6 +1851,7 @@ def verify_bridge_consensus(
                 continue
             if agent != author_agent and status in RCO_PASS_STATUSES:
                 if can_lift(agent, event):
+                    pending_blocks.pop(agent, None)
                     latest_rco_approval[agent] = (index, event)
         elif status in BUILD_CONSENSUS_STATUSES:
             if not _build_consensus_task_scope_match(event, task_id=task_id):

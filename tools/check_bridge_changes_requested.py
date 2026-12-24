@@ -26,7 +26,7 @@ ANDed with ``tools/check_rco_pass_present.py``. Absence of a peer block is not
 an approval signal by itself.
 
     python tools/check_bridge_changes_requested.py \\
-        --task-id <task_id> --from-agent claude --bridge-root .agent-bridge
+        --task-id <task_id> --head <reviewed_sha> --from-agent claude --bridge-root .agent-bridge
 
 Exit codes:
   0  no peer block found, safe to merge

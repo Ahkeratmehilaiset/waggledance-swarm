@@ -4264,3 +4264,26 @@ def test_delayed_signal_cannot_lift_newer_consensus_block(agent, signal):
     result = verify_bridge_consensus(events=events, task_id="idle-consensus-001",
                                      head_sha=HEAD, author_agent="codex-lead-1")
     assert result["ok"] is False
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_build_repair_requires_own_withdrawal_at_blocked_commit(withdraw):
+    from tools.check_bridge_changes_requested import check_bridge_clear_to_merge
+    from tools.idle_consensus_auto_merge import verify_bridge_consensus
+
+    task = "idle-consensus-001"
+    old = "c" * 40
+    def signal(status, head, second):
+        return _bridge_event(agent="codex-tools-1", type_="decision", status=status,
+                             ts=f"2026-05-18T02:00:0{second}Z") | {
+                                 "payload": {"head": head}, "message": head}
+    events = [signal("changes_requested", old, 1)]
+    if withdraw:
+        events.append(signal("changes_requested_retracted", old, 2))
+    events.extend([signal("build_consensus_pass", HEAD, 3), _rco_pass()])
+    assert check_bridge_clear_to_merge(
+        events=events, task_id=task, head=HEAD, merging_agent="codex-lead-1",
+    )["clear_to_merge"] is withdraw
+    assert verify_bridge_consensus(
+        events=events, task_id=task, head_sha=HEAD, author_agent="codex-lead-1",
+    )["ok"] is withdraw

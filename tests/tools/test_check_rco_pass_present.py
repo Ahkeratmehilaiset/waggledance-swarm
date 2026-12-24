@@ -2006,12 +2006,14 @@ def test_review_of_repaired_head(kind):
                                        merging_agent="codex-lead-1")["clear_to_merge"] is expected
 
 
-@pytest.mark.parametrize("kind", ["valid", "stale", "forged", "wrong", "alone", "chatter"])
+@pytest.mark.parametrize("kind", ["valid", "stale", "forged", "wrong", "alone", "chatter", "history"])
 def test_author_can_retract_but_never_supply_own_vote(kind):
     author = "claude-rco-1"
     veto = _rco_event(status="changes_requested", payload={"head": HEAD})
     clear = _rco_event(status="changes_requested_retracted", ts="2026-06-03T12:05:00Z",
                        payload={"head": OTHER_HEAD if kind == "wrong" else HEAD})
+    if kind == "history":
+        veto["payload"]["head"] = clear["payload"]["head"] = OTHER_HEAD
     if kind == "stale":
         clear["ts_utc"] = veto["ts_utc"]
     if kind == "forged":
@@ -2022,4 +2024,20 @@ def test_author_can_retract_but_never_supply_own_vote(kind):
     if kind != "alone":
         events.append(_rco_event(agent="claude-rco-2", payload={"exact_head": HEAD}))
     result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD, author_agent=author)
-    assert result["ok"] is (kind == "valid")
+    assert result["ok"] is (kind in {"valid", "history"})
+
+
+def test_repaired_then_retracted_second_veto():
+    from tools.idle_consensus_auto_merge import verify_bridge_consensus
+
+    def event(i, status, head=HEAD, agent="claude-rco-1"):
+        return _rco_event(agent=agent, status=status, ts=f"2026-06-03T10:00:0{i}Z",
+                          payload={"exact_head": head}, message=head)
+
+    events = [event(1, "changes_requested", OTHER_HEAD), event(2, "rco_pass"),
+              event(3, "changes_requested"), event(4, "changes_requested_retracted"),
+              event(5, "rco_pass", agent="claude-rco-2"),
+              event(6, "build_consensus_pass", agent="codex-tools-1")]
+    result = verify_bridge_consensus(events=events, task_id=TASK, head_sha=HEAD,
+                                     author_agent="codex-lead-1")
+    assert result["ok"], result["reasons"]

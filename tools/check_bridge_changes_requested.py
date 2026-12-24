@@ -26,7 +26,7 @@ ANDed with ``tools/check_rco_pass_present.py``. Absence of a peer block is not
 an approval signal by itself.
 
     python tools/check_bridge_changes_requested.py \\
-        --task-id <task_id> --from-agent claude --bridge-root .agent-bridge
+        --task-id <task_id> --head <reviewed_sha> --from-agent claude --bridge-root .agent-bridge
 
 Exit codes:
   0  no peer block found, safe to merge
@@ -36,6 +36,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -347,12 +348,16 @@ def build_parser() -> argparse.ArgumentParser:
             "repo-local .agent-bridge."
         ),
     )
+    parser.add_argument("--head", default="", help="Exact current reviewed commit for RCO repairs")
     parser.add_argument("--json", action="store_true")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.head and not re.fullmatch("[0-9a-f]{40}", args.head):
+        print("--head must be a full lowercase SHA", file=sys.stderr)
+        return 2
     if not args.task_id or not args.task_id.strip():
         print("--task-id must not be empty", file=sys.stderr)
         return 2
@@ -425,6 +430,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         events=events,
         task_id=args.task_id,
         merging_agent=args.from_agent,
+        head=args.head,
         author_agent=args.author_agent,
         pr_number=args.pr_number,
     )
@@ -453,6 +459,54 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0 if result["clear_to_merge"] else 3
 
 
+def _vote_time(event: Mapping[str, Any]) -> datetime | None:
+    raw = event.get("ts_utc")
+    if not isinstance(raw, str) or not re.fullmatch(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", raw
+    ):
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _vote_heads(event: Mapping[str, Any]) -> set[str]:
+    payload = event.get("payload")
+    if isinstance(payload, Mapping):
+        claims = {
+            payload[key].strip().lower() if isinstance(payload[key], str) else ""
+            for key in ("exact_head", "head") if key in payload
+        }
+        if claims:
+            return claims
+    # A prose-only exact SHA still scopes the veto. Ambiguous prose alone cannot prove a historical match.
+    return set(re.findall(r"\b[0-9a-f]{40}\b", str(event.get("message", "")).lower()))
+
+
+def _can_retract(block: Mapping[str, Any], positive: Mapping[str, Any], now: datetime,
+                 current_head: str = "") -> bool:
+    """An appended signal can only lift its own strictly older, compatible veto."""
+    before, after = _vote_time(block), _vote_time(positive)
+    if before is None or after is None or not before < after <= now:
+        return False
+    heads = _vote_heads(block)
+    # Rule 12 permits a reviewer to approve a repair without approving
+    # the defective version. Only a verified current RCO pass can do this.
+    if (re.fullmatch("[0-9a-f]{40}", current_head)
+            and _vote_heads(positive) == {current_head}
+            and str(positive.get("status", "")).lower() == "rco_pass"):
+        payload = block.get("payload")
+        if isinstance(payload, Mapping) and ("exact_head" in payload or "head" in payload):
+            if len(heads) != 1 or not re.fullmatch("[0-9a-f]{40}", next(iter(heads))):
+                return False
+        return block.get("agent") == positive.get("agent")
+    if heads and (len(heads) != 1 or not re.fullmatch("[0-9a-f]{40}", next(iter(heads)))
+                  or _vote_heads(positive) != heads):
+        return False
+    return block.get("agent") == positive.get("agent")
+
+
 def check_bridge_clear_to_merge(
     *,
     events: Sequence[Mapping[str, Any]],
@@ -462,6 +516,7 @@ def check_bridge_clear_to_merge(
     pr_number: int | None = None,
     identity_registry: Mapping[str, str] | None = None,
     recognized_rco_agents: Sequence[str] | None = None,
+    head: str = "",
 ) -> dict[str, Any]:
     """Return the latest peer decision for task_id and whether it permits merge.
 
@@ -469,8 +524,8 @@ def check_bridge_clear_to_merge(
     recent authoritative signal. ``author_agent`` is asymmetric: author
     approval signals are ignored as self-review, author clear/retraction
     signals can clear that author's own prior block, and author-originated
-    blocking or changes-requested signals still count. If the most recent
-    authoritative signal is blocking, we refuse. Otherwise we permit.
+    blocking or changes-requested signals still count. Every standing veto requires a later
+    verified signal from its issuer in both append and timestamp order.
     """
     author_agent = (author_agent or "").strip()
     additional_rco_agents: Sequence[str] = ()
@@ -505,6 +560,24 @@ def check_bridge_clear_to_merge(
             "decision": "invalid_identity_registry",
             "error": str(exc),
         }
+    now = datetime.now(timezone.utc)
+    outstanding: dict[str, list[tuple[int, Mapping[str, Any]]]] = {}
+
+    def record_block(agent, index, event):
+        outstanding.setdefault(agent, []).append((index, event))
+        peer_signals[agent] = (index, "block", event)
+
+    def retract(agent, event):
+        remaining = [(idx, veto) for idx, veto in outstanding.get(agent, ())
+                     if not _can_retract(veto, event, now,
+                                         head if agent in recognized_rco_agent_set else "")]
+        outstanding[agent] = remaining
+        if remaining:
+            idx, veto = remaining[-1]
+            peer_signals[agent] = (idx, "block", veto)
+            return False
+        return True
+
     peer_signals: dict[str, tuple[int, str, Mapping[str, Any]]] = {}
     enrollment_context = load_rco_enrollment_context()
     ignored_identity_mismatch_events: list[dict[str, Any]] = []
@@ -567,7 +640,7 @@ def check_bridge_clear_to_merge(
                     summary["identity_binding_status"] = binding_status
                     summary["unverified_veto_fail_closed"] = True
                     unverified_rco_block_events.append(summary)
-                peer_signals[agent] = (index, "block", event)
+                record_block(agent, index, event)
                 continue
             summary = _summarize_event(event)
             if summary is not None:
@@ -596,7 +669,7 @@ def check_bridge_clear_to_merge(
                 and not _is_informational_finding_status(status)
             )
         ):
-            peer_signals[agent] = (index, "block", event)
+            record_block(agent, index, event)
             continue
         # Enrollment gates positive authority only. Never drop a veto because
         # the new role has not yet been provisioned, or let an unenrolled pass
@@ -617,7 +690,7 @@ def check_bridge_clear_to_merge(
                 if agent in recognized_rco_agent_set
                 else CLEAR_EVENT_TYPES
             )
-            if event_type in clear_event_types:
+            if event_type in clear_event_types and retract(agent, event):
                 if author_event:
                     peer_signals[agent] = (index, "clear", event)
                     continue
@@ -626,7 +699,7 @@ def check_bridge_clear_to_merge(
                     peer_signals[agent] = (index, "clear", event)
             continue
         if _is_blocking_status(status, event_type=event_type):
-            peer_signals[agent] = (index, "block", event)
+            record_block(agent, index, event)
             continue
         # Cause-B C1/C2: a recognized RCO's decision/review that is not an exact
         # approval or clear is that RCO's block. It must neither read as an
@@ -636,7 +709,7 @@ def check_bridge_clear_to_merge(
             and event_type in RCO_RETRACTION_EVENT_TYPES
             and _is_rco_decision_block_status(status)
         ):
-            peer_signals[agent] = (index, "block", event)
+            record_block(agent, index, event)
             continue
         # A recognized RCO's standing veto can be retracted only by a later
         # verified decision/review event. Operational ``done``/``test`` events
@@ -665,7 +738,8 @@ def check_bridge_clear_to_merge(
                 if summary is not None:
                     ignored_author_events.append(summary)
                 continue
-            peer_signals[agent] = (index, "approval", event)
+            if retract(agent, event):
+                peer_signals[agent] = (index, "approval", event)
 
     blocking_events = [
         (index, event)

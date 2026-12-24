@@ -30,6 +30,8 @@ from tools.bridge_diff_privacy import find_diff_private_marker  # noqa: E402
 from tools.check_bridge_changes_requested import (  # noqa: E402
     RCO_RETRACTION_EVENT_TYPES as _BRIDGE_RCO_DECISION_EVENT_TYPES,
     _history_text,
+    _can_retract,
+    _vote_heads,
     _review_records,
     _is_blocking_status as _bridge_is_blocking_status,
     _is_clear_status as _bridge_is_clear_status,
@@ -38,6 +40,7 @@ from tools.check_bridge_changes_requested import (  # noqa: E402
 )
 from tools.check_rco_pass_present import (  # noqa: E402
     DEFAULT_RCO_AGENTS,
+    _historical_pass,
     check_rco_pass_present,
     scan_recognized_rco_vetoes,
 )
@@ -490,6 +493,7 @@ def evaluate_auto_merge_gate(
         else ""
     )
     bridge_peer_gate = _bridge_peer_gate(
+        head=head_sha,
         events=events,
         task_id=bridge_gate_task_id,
         pr_number=pr_number,
@@ -1700,6 +1704,14 @@ def verify_bridge_consensus(
             ],
         }
 
+    vote_clock = datetime.now(timezone.utc)
+    pending_blocks: dict[str, list[Mapping[str, Any]]] = {}
+
+    def can_lift(agent: str, positive: Mapping[str, Any]) -> bool:
+        return all(_can_retract(block, positive, vote_clock,
+                                head_sha if agent in recognized_rco_agents else "")
+                   for block in pending_blocks.get(agent, ()))
+
     latest_build_approval: dict[str, tuple[int, Mapping[str, Any]]] = {}
     latest_build_block: dict[str, int] = {}
     latest_build_task_mismatch: dict[str, str] = {}
@@ -1767,6 +1779,16 @@ def verify_bridge_consensus(
                 canonical_scope=scoped,
             ):
                 continue
+            # A head-scoped withdrawal can clear one of several objections.
+            remaining = [
+                block for block in pending_blocks.get(agent, ())
+                if not _can_retract(block, event, vote_clock,
+                                    head_sha if agent in recognized_rco_agents else "")
+            ]
+            if remaining:
+                pending_blocks[agent] = remaining
+                continue
+            pending_blocks.pop(agent, None)
             if agent in recognized_rco_agents:
                 latest_rco_block.pop(agent, None)
             else:
@@ -1788,6 +1810,7 @@ def verify_bridge_consensus(
                 canonical_scope=scoped,
             ):
                 continue
+            pending_blocks.setdefault(agent, []).append(event)
             if agent in recognized_rco_agents:
                 latest_rco_block[agent] = index
             else:
@@ -1817,18 +1840,33 @@ def verify_bridge_consensus(
         # Approvals remain type-restricted to decision/rco_review/finding.
         if event_type not in DECISION_EVENT_TYPES:
             continue
+        # Retire a compatible earlier head's veto without granting a current vote.
+        if (agent in recognized_rco_agents and scoped and agent != author_agent
+                and _historical_pass(event, agent)):
+            pending_blocks[agent] = [
+                block for block in pending_blocks.get(agent, ())
+                if not _vote_heads(block) or not _can_retract(block, event, vote_clock)
+            ]
+            if not pending_blocks[agent] and agent in latest_rco_block:
+                if latest_rco_approval.get(agent, (-1,))[0] < latest_rco_block[agent]:
+                    latest_rco_approval.pop(agent, None)
+                latest_rco_block.pop(agent)
         if not binds_head:
             continue
         if agent in recognized_rco_agents:
             if not scoped:
                 continue
             if agent != author_agent and status in RCO_PASS_STATUSES:
-                latest_rco_approval[agent] = (index, event)
+                if can_lift(agent, event):
+                    pending_blocks.pop(agent, None)
+                    latest_rco_approval[agent] = (index, event)
         elif status in BUILD_CONSENSUS_STATUSES:
             if not _build_consensus_task_scope_match(event, task_id=task_id):
                 latest_build_task_mismatch[agent] = str(event.get("task_id", ""))
                 continue
-            latest_build_approval[agent] = (index, event)
+            if can_lift(agent, event):
+                pending_blocks.pop(agent, None)
+                latest_build_approval[agent] = (index, event)
 
     reasons: list[str] = []
     identities: dict[str, Any] = {}
@@ -3125,6 +3163,7 @@ def _bridge_peer_gate(
     from_agent: str,
     author_agent: str,
     checked: bool,
+    head: str = "",
 ) -> dict[str, Any]:
     if not checked:
         return {
@@ -3139,6 +3178,7 @@ def _bridge_peer_gate(
             "latest_approval_event": None,
         }
     return check_bridge_clear_to_merge(
+        head=head,
         events=events,
         task_id=task_id,
         merging_agent=from_agent,

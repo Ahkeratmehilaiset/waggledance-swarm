@@ -448,6 +448,7 @@ def _evaluate_promotion_eligibility(
     )
     try:
         peer_gate = check_bridge_clear_to_merge(
+            head=approval_head,
             events=gate_events,
             task_id=task_id,
             merging_agent=from_agent,

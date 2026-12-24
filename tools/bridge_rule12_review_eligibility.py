@@ -472,6 +472,7 @@ def evaluate_rule12_review_eligibility(
     expected_prompt_sha256: str = "",
     expected_files_total: int = 0,
     expected_nonce: str = "",
+    verified_changed_paths: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Evaluate the Rule 12 review slots for ``task_id`` at ``head``.
 
@@ -681,6 +682,26 @@ def evaluate_rule12_review_eligibility(
             rco_slot["holders"] = [pool["holder"]]
         elif pool["available"]:
             rco_slot["state"] = "pending"
+
+    # Offline proposal only. No live caller supplies a path proof yet.
+    # A caller must derive the complete old/new paths from the exact base/head.
+    if (isinstance(verified_changed_paths, (list, tuple)) and verified_changed_paths
+            and all(isinstance(path, str) and re.fullmatch(r"[a-z0-9_./-]+", path)
+                    and not set(path.split("/")).intersection({"", ".", ".."})
+                    for path in verified_changed_paths)):
+        from tools.check_standing_consensus_sign_class import classify_ab
+
+        authors = {c["agent"] for c in contributor_list if c["role"] == "author"}
+        if (len(authors) == 1 and classify_ab(verified_changed_paths)["ab_class"] == "b"
+                and not blocking and not pool["holder"] and not pool["blocking"]
+                and not {"conflicting", "enrollment_unknown"}.intersection(rco_slot["standing"].values())):
+            family = FAMILIES[next(iter(authors))]
+            readers = [agent for agent in rco_slot["holders"]
+                       if agent not in implementers and FAMILIES[agent] != family]
+            if readers:
+                rco_slot.update(required_count=1, missing_rco_pass=[], state="held")
+                opposite_slot.update(state="held", holders=readers)
+                result["class_b_witness"] = readers[0]
 
     slots = {SLOT_OPPOSITE_FAMILY: opposite_slot, SLOT_RCO: rco_slot}
     result["slots"] = slots

@@ -897,3 +897,35 @@ def test_untimed_or_future_recusal_without_approval_neither_vacates_nor_conflict
     assert result["slots"]["opposite_family"]["standing"]["codex-lead-1"] == "eligible"
     assert result["slots"]["opposite_family"]["state"] == "pending"
     assert result["grok_fallback"]["filled"] == []
+
+
+@pytest.mark.parametrize("variant,expected", [
+    ("clean", "satisfied"), ("other_idea_family", "satisfied"),
+    ("veto", "blocked"), ("recused", "not_satisfied"),
+    ("design", "not_satisfied"), ("wrong_head", "not_satisfied"),
+    ("sensitive", "not_satisfied"), ("unknown", "not_satisfied"),
+    ("missing", "not_satisfied"), ("path_escape", "not_satisfied"),
+])
+def test_class_b_independent_reader(variant, expected):
+    lead, reader = "codex-lead-1", "claude-rco-2"
+    contributors = [{"agent": lead, "role": "author"}]
+    if variant == "design":
+        contributors.append({"agent": reader, "role": "design"})
+    if variant == "other_idea_family":
+        contributors.append({"agent": "fable-5", "role": "concept"})
+    events = [rco_pass(reader, OLD if variant == "wrong_head" else H),
+              recused("fable-5"), recused("claude-rco-1")]
+    if variant == "veto":
+        events.append(ev("claude-rco-1", "decision", "changes_requested"))
+    if variant == "recused":
+        events.append(recused(reader))
+    paths = {"sensitive": ["tools/idle_consensus_auto_merge.py"],
+             "unknown": ["other.txt"], "missing": [],
+             "path_escape": ["docs/runs/../rules.md"]}.get(variant, ["tools/run_ready_shelf_dry_run.py"])
+    result = r12.evaluate_rule12_review_eligibility(
+        task_id=TASK, head=H, contributors=contributors, events=events,
+        now_utc=NOW, verified_changed_paths=paths)
+    assert result["decision"] == expected
+    if expected == "satisfied":
+        assert result["slots"]["opposite_family"]["holders"] == [reader]
+        assert result["slots"]["rco"]["holders"] == [reader]

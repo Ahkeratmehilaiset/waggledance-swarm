@@ -697,6 +697,8 @@ def evaluate_rule12_review_eligibility(
                     _rco_vetoes(event_list, peer, task_id, head, now, enrollment_context)
                     for peer in RCO_POOL_FALLBACK
                 )
+                and all(standing(peer, OPPOSITE_FAMILY_APPROVAL_STATUSES) != "conflicting"
+                        for peer in RCO_POOL_FALLBACK)
                 and all(state not in {"conflicting", "enrollment_unknown"}
                         for slot in (rco_slot, opposite_slot) for state in slot["standing"].values())):
             family = FAMILIES[next(iter(authors))]

@@ -900,6 +900,7 @@ def test_untimed_or_future_recusal_without_approval_neither_vacates_nor_conflict
 
 
 @pytest.mark.parametrize("variant,expected", [
+    ("pool_conflict", "not_satisfied"),
     ("build_veto", "not_satisfied"), ("conflict", "not_satisfied"),
     ("mixed", "not_satisfied"), ("authors", "not_satisfied"),
     ("clean", "satisfied"), ("other_idea_family", "satisfied"),
@@ -917,6 +918,8 @@ def test_class_b_independent_reader(variant, expected):
         contributors.append({"agent": "fable-5", "role": "concept"})
     events = [rco_pass(reader, OLD if variant == "wrong_head" else H),
               recused("fable-5"), recused("claude-rco-1")]
+    if variant == "pool_conflict":
+        events.extend([recused("codex-tools-1"), build_pass("codex-tools-1")])
     if variant == "build_veto":
         events.append(ev("codex-tools-1", "decision", "changes_requested"))
     if variant == "conflict":

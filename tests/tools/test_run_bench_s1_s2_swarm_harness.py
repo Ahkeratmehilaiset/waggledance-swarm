@@ -214,3 +214,60 @@ def test_proof_cannot_borrow_testability_from_an_escaped_group(seeded):
     valid = row._replace(seeded_caught=int(not seeded), unseeded_caught=int(seeded))
     report = run_bench([case], {"A": lambda c: valid})
     assert report["summary"]["A"]["total_proof_verified"] == 1
+
+
+def test_false_alarms_bounded_by_clean_slices() -> None:
+    no_clean = [BenchCase("c0", "a" * 40, (SliceSpec("s0", 10.0, True, True, True, False),), 1)]
+    with pytest.raises(ValueError, match="impossible defect counts"):
+        run_bench(no_clean, {"A": lambda c: ArmResult("A", c.case_id, 10.0, 10.0, 0, 50, 1, "", 0, 1)})
+    one_clean = [BenchCase("c1", "a" * 40, (SliceSpec("s0", 10.0, False, True, False, False),), 2)]
+    with pytest.raises(ValueError, match="impossible defect counts"):
+        run_bench(one_clean, {"A": lambda c: ArmResult("A", c.case_id, 10.0, 10.0, 0, 2, 0, "", 0, 0)})
+    rep = run_bench(one_clean, {"A": lambda c: ArmResult("A", c.case_id, 10.0, 10.0, 0, 1, 0, "", 0, 0)})
+    assert rep["summary"]["A"]["total_false_alarms"] == 1
+
+
+def test_invalid_or_timeout_row_clears_false_alarms() -> None:
+    clean_9 = tuple(SliceSpec(f"s{i}", 1.0, False, True, False, False) for i in range(9))
+    cases = [BenchCase("c1", "a" * 40, clean_9, 1)]
+    rep_timeout = run_bench(
+        cases,
+        {"A": lambda c: ArmResult("A", c.case_id, 0.0, 0.0, 0, 9, 0, "timeout")},
+        wall_cap_s=100.0,
+        active_cap_s=100.0,
+    )
+    assert rep_timeout["summary"]["A"]["total_false_alarms"] == 0
+    assert rep_timeout["rows_by_arm"]["A"][0]["false_alarms"] == 0
+
+    rep_cap = run_bench(
+        cases,
+        {"A": lambda c: ArmResult("A", c.case_id, 200.0, 10.0, 0, 9, 0, "")},
+        wall_cap_s=100.0,
+        active_cap_s=100.0,
+    )
+    assert rep_cap["summary"]["A"]["total_false_alarms"] == 0
+    assert rep_cap["rows_by_arm"]["A"][0]["invalid_reason"] == "budget_exceeded"
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"catch_real": -0.1, "catch_seeded": 0.5, "fa_rate": 0.1, "extra_s_per_slice": 1.0},
+    {"catch_real": 1.1, "catch_seeded": 0.5, "fa_rate": 0.1, "extra_s_per_slice": 1.0},
+    {"catch_real": 0.5, "catch_seeded": float("nan"), "fa_rate": 0.1, "extra_s_per_slice": 1.0},
+    {"catch_real": 0.5, "catch_seeded": 0.5, "fa_rate": float("inf"), "extra_s_per_slice": 1.0},
+    {"catch_real": True, "catch_seeded": 0.5, "fa_rate": 0.1, "extra_s_per_slice": 1.0},
+    {"catch_real": 0.5, "catch_seeded": 0.5, "fa_rate": 0.1, "extra_s_per_slice": -1.0},
+    {"catch_real": 0.5, "catch_seeded": 0.5, "fa_rate": 0.1, "extra_s_per_slice": 1.0, "false_alarm_s": -1.0},
+])
+def test_make_seeded_arm_rejects_invalid_probabilities_and_timings(kwargs) -> None:
+    with pytest.raises(ValueError):
+        make_seeded_arm("A", **kwargs)
+
+
+def test_is_critical_changes_report_digest() -> None:
+    c_true = [BenchCase("c1", "a" * 40, (SliceSpec("s0", 10.0, True, True, True, False),), 1)]
+    c_false = [BenchCase("c1", "a" * 40, (SliceSpec("s0", 10.0, True, True, False, False),), 1)]
+    runner = {"A": lambda c: ArmResult("A", c.case_id, 10.0, 10.0, 0, 0, 1, "", 0, 1)}
+    r_true = run_bench(c_true, runner)
+    r_false = run_bench(c_false, runner)
+    assert r_true["cases_sha256"] != r_false["cases_sha256"]
+    assert r_true["report_sha256"] != r_false["report_sha256"]

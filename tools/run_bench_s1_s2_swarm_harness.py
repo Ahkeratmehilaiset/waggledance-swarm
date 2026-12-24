@@ -54,6 +54,10 @@ def _duration(value: float) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
+def _prob(value: float) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and 0.0 <= value <= 1.0
+
+
 def _validate_cases(cases: Sequence[BenchCase]) -> None:
     seen = set()
     for case in cases:
@@ -79,6 +83,7 @@ def _validate_result(res: ArmResult, arm: str, case: BenchCase) -> None:
     if any(type(n) is not int or n < 0 for n in counts):
         raise ValueError("invalid count")
     defects = sum(sl.has_defect for sl in case.slices)
+    clean = len(case.slices) - defects
     seeded = sum(sl.is_seeded for sl in case.slices)
     caught = res.seeded_caught + res.unseeded_caught
     # A proof needs a testable catch in its own group. Aggregate counts
@@ -87,7 +92,8 @@ def _validate_result(res: ArmResult, arm: str, case: BenchCase) -> None:
     testable_other = sum(sl.has_defect and not sl.is_seeded and sl.testable for sl in case.slices)
     max_proofs = min(res.seeded_caught, testable_seeded) + min(res.unseeded_caught, testable_other)
     if (res.seeded_caught > seeded or res.unseeded_caught > defects - seeded
-            or res.escapes + caught > defects or res.proof_verified > max_proofs):
+            or res.escapes + caught > defects or res.proof_verified > max_proofs
+            or res.false_alarms > clean):
         raise ValueError("impossible defect counts")
     if not isinstance(res.invalid_reason, str):
         raise ValueError("invalid reason must be text")
@@ -113,7 +119,7 @@ def _penalize(res: ArmResult, case: BenchCase, wall_cap_s: float, active_cap_s: 
         wall_s=max(res.wall_s, wall_cap_s),
         active_s=max(res.active_s, active_cap_s),
         escapes=defects,
-        false_alarms=res.false_alarms,
+        false_alarms=0,
         proof_verified=0,
         invalid_reason=reason,
         seeded_caught=0,
@@ -175,6 +181,22 @@ def _run_bench(cases, arms, wall_cap_s, active_cap_s, *, demo):
             "seeded_catch_pct": round(100.0 * seeded_hits / total_seeded, 2) if total_seeded else None,
         }
 
+    cases_raw = json.dumps(
+        [
+            {
+                "case_id": c.case_id,
+                "head_sha": c.head_sha,
+                "seed": c.seed,
+                "slices": [sl._asdict() for sl in c.slices],
+            }
+            for c in cases
+        ],
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    cases_sha256 = hashlib.sha256(cases_raw).hexdigest()
+
     report = {
         "schema": "wd.bench-s1-s2-swarm.v4",
         "advisory_only": True,
@@ -182,6 +204,7 @@ def _run_bench(cases, arms, wall_cap_s, active_cap_s, *, demo):
         "input_source": "synthetic_demo" if demo is not None else "caller_provided",
         "assumptions": demo,
         "case_count": len(cases),
+        "cases_sha256": cases_sha256,
         "wall_cap_s": wall_cap_s,
         "active_cap_s": active_cap_s,
         "summary": summary,
@@ -248,6 +271,13 @@ def make_seeded_arm(
     false_alarm_s: float = 30.0,
 ) -> ArmRunner:
     """Synthetic deterministic arm runner for offline dry-run testing (never a live model)."""
+    if not isinstance(arm_name, str) or not arm_name.strip():
+        raise ValueError("missing arm name")
+    if any(not _prob(p) for p in (catch_real, catch_seeded, fa_rate)):
+        raise ValueError("probabilities must be in [0, 1]")
+    if not _duration(extra_s_per_slice) or not _duration(false_alarm_s):
+        raise ValueError("invalid timing")
+
     def _run(case: BenchCase) -> ArmResult:
         rng = random.Random(case.seed)
         wall = 0.0

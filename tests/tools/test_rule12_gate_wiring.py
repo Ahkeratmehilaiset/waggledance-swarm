@@ -619,3 +619,41 @@ def test_merge_executor_legacy_passes_no_rule12_arguments(
 )
 def test_rule12_files_are_a_class_for_standing_sign(path: str) -> None:
     assert classify_ab([path])["ab_class"] == "a"
+
+@pytest.mark.usefixtures("private_queue")
+@pytest.mark.parametrize("verified,green,ready", [(True, True, True), (False, True, False),
+                                                  (True, False, False)])
+def test_class_b_independent_rco_gate(tmp_path, monkeypatch, verified, green, ready):
+    install_synthetic_enrollment(tmp_path, monkeypatch, provisioned=False)
+    lead = "codex-lead-1"
+    task = lead + "/fixture"
+    paths = ["tools/run_ready_shelf_dry_run.py"]
+    status = _status(lead, head_ref=task, changed_paths=paths)
+    if not green:
+        status["checks"][0]["state"] = "failure"
+    events = [_claim(lead), _rule12_events()[-1]]
+    for event in events:
+        event["task_id"] = task
+
+    def proof(base, head, snapshot):
+        assert (base, head, list(snapshot)) == (BASE, HEAD, paths)
+        return tuple(paths) if verified else ()
+
+    monkeypatch.setattr("tools.idle_consensus_auto_merge._verified_review_paths", proof)
+    report = _gate(tmp_path, events, pr_status=status, bridge_task_id=task,
+                   consensus_proposal_id=task)
+    assert (report["decision"] == "auto_merge_plan_ready") is ready, report["reasons"]
+    assert report["bridge_consensus"]["rule12"].get("class_b_witness") == (
+        "claude-rco-2" if verified else None
+    )
+    if ready:
+        receipt = write_bridge_consensus_merge_receipt(
+            pr_status=status, events_path=_events_path(tmp_path, events),
+            out_dir=tmp_path / "receipt", expected_head=HEAD, expected_base_sha=BASE,
+            consensus_proposal_id=task, repo="example/repo", bridge_task_id=task,
+            now_utc=NOW, review_policy=REVIEW_POLICY_RULE12,
+        )
+        manifest = Path(receipt["receipt_bundle_path"])
+        assert verify_manifest(manifest)["ok"]
+        evaluation = json.loads((manifest.parent / "evaluation-001-merge.json").read_text())
+        assert evaluation["solver_selection"] == ["claude-rco-2"]

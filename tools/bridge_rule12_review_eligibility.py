@@ -47,8 +47,9 @@ count and its slot is not vacant. A primary is absent only when a
 head, got no answer from it for ``ABSENCE_SECONDS``; any event of the primary
 on the task bound to the head, or later than the request, is an answer.
 
-The two slots are held by distinct identities: a recognized RCO that sits in
-the RCO slot is never also the opposite-family approver.
+Distinct reviewers hold the two slots by default. For verified Class B only,
+one independent other-family RCO can cover a missing condition. Preserve
+all already satisfied distinct slots and record that reviewer only once.
 
 A recognized-RCO veto is evaluated over ALL recognized RCOs, including
 implementers and recused ones, and outranks every pass including Grok. Order
@@ -472,6 +473,7 @@ def evaluate_rule12_review_eligibility(
     expected_prompt_sha256: str = "",
     expected_files_total: int = 0,
     expected_nonce: str = "",
+    verified_changed_paths: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Evaluate the Rule 12 review slots for ``task_id`` at ``head``.
 
@@ -633,7 +635,7 @@ def evaluate_rule12_review_eligibility(
 
     # 3. Opposite-family slot: one approval from a lane outside every implementer
     #    family that does not already sit in the RCO slot, so one identity never
-    #    holds both slots (Rule 9a distinct identities; RCO1 F1 on 0aabaaab).
+    #    holds both ordinary slots. The verified Class B exception follows.
     candidates = [
         agent
         for agent, family in FAMILIES.items()
@@ -681,6 +683,34 @@ def evaluate_rule12_review_eligibility(
             rco_slot["holders"] = [pool["holder"]]
         elif pool["available"]:
             rco_slot["state"] = "pending"
+
+    # A caller must derive the complete old/new paths from the exact base/head.
+    if (isinstance(verified_changed_paths, (list, tuple)) and verified_changed_paths
+            and all(isinstance(path, str) and re.fullmatch(r"[a-z0-9_./-]+", path)
+                    and not set(path.split("/")).intersection({"", ".", ".."})
+                    for path in verified_changed_paths)):
+        from tools.check_standing_consensus_sign_class import classify_ab
+
+        authors = {c["agent"] for c in contributor_list if c["role"] == "author"}
+        if (len(authors) == 1 and classify_ab(verified_changed_paths)["ab_class"] == "b"
+                and (rco_slot["state"] != "held" or opposite_slot["state"] != "held")
+                and not blocking and not pool["holder"] and not pool["blocking"]
+                and not any(
+                    _rco_vetoes(event_list, peer, task_id, head, now, enrollment_context)
+                    for peer in RCO_POOL_FALLBACK
+                )
+                and all(standing(peer, OPPOSITE_FAMILY_APPROVAL_STATUSES) != "conflicting"
+                        for peer in RCO_POOL_FALLBACK)
+                and all(state not in {"conflicting", "enrollment_unknown"}
+                        for slot in (rco_slot, opposite_slot) for state in slot["standing"].values())):
+            family = FAMILIES[next(iter(authors))]
+            readers = [agent for agent in rco_slot["holders"]
+                       if agent not in implementers and FAMILIES[agent] != family]
+            if readers:
+                rco_slot.update(required_count=1, missing_rco_pass=[], state="held")
+                if not opposite_slot["holders"]:
+                    opposite_slot.update(state="held", holders=readers[:1])
+                result["class_b_witness"] = readers[0]
 
     slots = {SLOT_OPPOSITE_FAMILY: opposite_slot, SLOT_RCO: rco_slot}
     result["slots"] = slots

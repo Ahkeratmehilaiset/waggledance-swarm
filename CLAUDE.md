@@ -318,6 +318,18 @@ with the session they were said in and the bridge event that relayed them
 
 The rule text:
 
+* **Class B exception (operator decision, 2026-12-24).** For one builder and
+  a complete verified Class B diff, one independent recognized RCO from a
+  different model family than the builder may satisfy both review conditions
+  with an exact-head pass. Preserve distinct approvals already present and
+  count each person or lane once in the receipt. An idea source may share
+  the reader's family. Reporting facts, measurements or properties alone
+  does not constitute design or coding. Anyone who designed or coded the
+  change remains ineligible. Recorded recusals, vetoes, green CI, exact-head
+  verification and the existing fallback rules still apply. This exception
+  changes neither Class A signatures nor Rule 10. Until the installed gate
+  enforces it, the stricter installed requirements continue to govern.
+
 * **Full autonomy, any PR class including (a).** A merge needs
   **best-available consensus** at the exact head, and no per-PR operator
   signature:
@@ -327,9 +339,13 @@ The rule text:
     Grok (below). When the implementation mixes both families, the approver is
     chosen case by case so that no approver approves a part it authored;
   - `RCO_PASS` from two distinct recognized RCOs when at least two are eligible
-    (not the author or a concept, design or measurement source of the change),
-    otherwise the one that is; when none is eligible or
-    present, a Grok fallback fills the RCO slot;
+    (excluding the author and concept, design or measurement sources of
+    the change). Designing a measurement counts as a contribution. Merely
+    reporting existing measurements, facts or properties does not. Keep
+    recorded contributor roles and recusals in force. The verified Class B
+    exception above applies only to its stated scope. When just one RCO
+    is eligible, require that pass. When none is eligible or present,
+    apply the existing fallback rules below.
   - all required CI checks green;
   - no unretracted veto or finding from any recognized RCO;
   - the charter checks pass;

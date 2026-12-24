@@ -585,6 +585,10 @@ def evaluate_auto_merge_gate(
             head_sha=head_sha,
             author_resolution=author_resolution,
             now=gate_now,
+            verified_changed_paths=(
+                _verified_review_paths(expected_base_sha, expected_head, changed_paths)
+                if expected_base_sha == snapshot_base_sha and expected_head == head_sha else ()
+            ),
             grok_reports_root=(
                 (GROK_REPORTS_ROOT if _grok_reports_root is None else _grok_reports_root)
                 if grok_fallback
@@ -2381,6 +2385,37 @@ def _evaluate_bridge_consensus(
     return result
 
 
+def _verified_review_paths(base: str, head: str, snapshot: Sequence[str]) -> tuple[str, ...]:
+    """Only a complete, ordinary-file diff against an ancestor can reduce review seats."""
+    if not snapshot or not SHA_RE.fullmatch(base) or not SHA_RE.fullmatch(head) or head == base:
+        return ()
+
+    def git(*args: str) -> bytes:
+        return subprocess.check_output(
+            ["git", "--no-replace-objects", *args], timeout=30, stderr=subprocess.PIPE,
+        )
+
+    try:
+        for oid in (base, head):
+            if git("cat-file", "-t", oid).strip() != b"commit":
+                return ()
+        git("merge-base", "--is-ancestor", base, head)
+        raw = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                  "--raw", "--no-abbrev", "-z", base, head, "--").decode("utf-8").split("\0")
+        if raw.pop() or not raw or len(raw) % 2:
+            return ()
+        paths = []
+        for header, path in zip(raw[::2], raw[1::2]):
+            old, new, _, _, status = header.split()
+            if (old not in {":000000", ":100644", ":100755"}
+                    or new not in {"000000", "100644", "100755"} or status not in {"A", "M", "D"}):
+                return ()
+            paths.append(path)
+        return tuple(paths) if sorted(paths) == sorted(snapshot) else ()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ()
+
+
 def _evaluate_rule12_review(
     *,
     events: Sequence[Mapping[str, Any]],
@@ -2389,6 +2424,7 @@ def _evaluate_rule12_review(
     head_sha: str,
     author_resolution: Mapping[str, Any],
     now: datetime,
+    verified_changed_paths: Sequence[str] = (),
     grok_reports_root: Path | None = None,
     changed_paths: Sequence[str] = (),
     diff_text: str = "",
@@ -2552,6 +2588,7 @@ def _evaluate_rule12_review(
         contributors=contributors,
         events=bound_events,
         now_utc=result["now_utc"],
+        verified_changed_paths=verified_changed_paths,
         **grok_kwargs,
     )
     result["rule12"] = evaluation

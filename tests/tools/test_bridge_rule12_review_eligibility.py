@@ -929,3 +929,31 @@ def test_class_b_independent_reader(variant, expected):
     if expected == "satisfied":
         assert result["slots"]["opposite_family"]["holders"] == [reader]
         assert result["slots"]["rco"]["holders"] == [reader]
+
+
+def test_verified_review_paths_requires_both_sides_of_rename(tmp_path, monkeypatch):
+    import subprocess
+    from tools.idle_consensus_auto_merge import _verified_review_paths
+
+    monkeypatch.chdir(tmp_path)
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "-c", "commit.gpgsign=false", *args], cwd=tmp_path, text=True,
+        ).strip()
+
+    git("init", "-q")
+    old, new = "gate.py", "tools/run_demo_dry_run.py"
+    (tmp_path / old).write_text("pass")
+    git("add", old)
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    (tmp_path / "tools").mkdir()
+    git("mv", old, new)
+    git("commit", "-qm", "rename")
+    head = git("rev-parse", "HEAD")
+    assert _verified_review_paths(base, head, [new]) == ()
+    assert sorted(_verified_review_paths(base, head, [old, new])) == [old, new]
+    assert _verified_review_paths(head, base, [new, old]) == ()
+    assert _verified_review_paths(base, "0" * 40, [new]) == ()

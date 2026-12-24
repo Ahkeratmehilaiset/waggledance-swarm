@@ -683,7 +683,6 @@ def evaluate_rule12_review_eligibility(
         elif pool["available"]:
             rco_slot["state"] = "pending"
 
-    # Offline proposal only. No live caller supplies a path proof yet.
     # A caller must derive the complete old/new paths from the exact base/head.
     if (isinstance(verified_changed_paths, (list, tuple)) and verified_changed_paths
             and all(isinstance(path, str) and re.fullmatch(r"[a-z0-9_./-]+", path)

@@ -758,6 +758,13 @@ def evaluate_merge_ready(
         return result
 
     head_sha = str(snapshot.get("head_sha", ""))
+    if not result["preflight_clear"] and head_matches(approved_head, head_sha):
+        repaired = check_bridge_clear_to_merge(
+            events=events, task_id=task, merging_agent=agent, pr_number=pr, head=head_sha
+        )
+        if repaired.get("clear_to_merge"):
+            result["preflight_clear"] = True
+            result["blockers"].remove("peer_block_or_changes_requested")
     mergeable = str(snapshot.get("mergeable", ""))
     result["snapshot_head"] = head_sha
     result["mergeable"] = mergeable

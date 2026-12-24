@@ -493,6 +493,7 @@ def evaluate_auto_merge_gate(
         else ""
     )
     bridge_peer_gate = _bridge_peer_gate(
+        head=head_sha,
         events=events,
         task_id=bridge_gate_task_id,
         pr_number=pr_number,
@@ -1707,7 +1708,8 @@ def verify_bridge_consensus(
     pending_blocks: dict[str, list[Mapping[str, Any]]] = {}
 
     def can_lift(agent: str, positive: Mapping[str, Any]) -> bool:
-        return all(_can_retract(block, positive, vote_clock)
+        return all(_can_retract(block, positive, vote_clock,
+                                head_sha if agent in recognized_rco_agents else "")
                    for block in pending_blocks.get(agent, ()))
 
     latest_build_approval: dict[str, tuple[int, Mapping[str, Any]]] = {}
@@ -1838,6 +1840,10 @@ def verify_bridge_consensus(
                 block for block in pending_blocks.get(agent, ())
                 if not _vote_heads(block) or not _can_retract(block, event, vote_clock)
             ]
+            if not pending_blocks[agent] and agent in latest_rco_block:
+                if latest_rco_approval.get(agent, (-1,))[0] < latest_rco_block[agent]:
+                    latest_rco_approval.pop(agent, None)
+                latest_rco_block.pop(agent)
         if not binds_head:
             continue
         if agent in recognized_rco_agents:
@@ -3148,6 +3154,7 @@ def _bridge_peer_gate(
     from_agent: str,
     author_agent: str,
     checked: bool,
+    head: str = "",
 ) -> dict[str, Any]:
     if not checked:
         return {
@@ -3162,6 +3169,7 @@ def _bridge_peer_gate(
             "latest_approval_event": None,
         }
     return check_bridge_clear_to_merge(
+        head=head,
         events=events,
         task_id=task_id,
         merging_agent=from_agent,

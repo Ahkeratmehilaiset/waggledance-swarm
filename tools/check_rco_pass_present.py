@@ -582,7 +582,7 @@ def check_rco_pass_present(
         str(veto["agent"])
         for idx, veto in rco_events
         if _is_rco_veto_event(veto) and not any(
-            pos > idx and _can_retract(veto, positive, now)
+            pos > idx and _can_retract(veto, positive, now, head)
             for pos, positive in withdrawals
             if _vote_heads(veto) or _is_qualifying_rco_pass(positive, head, str(veto["agent"]))
         )

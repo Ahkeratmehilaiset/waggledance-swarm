@@ -327,12 +327,13 @@ def test_idle_waiver_keeps_physical_line_numbers(tmp_path, monkeypatch, line_bre
         assert [row["_line_no"] for row in rows] == [1]
 
 
-@pytest.mark.parametrize("at,head,allowed", [
-    ("2026-01-01T00:00:00.7604023Z", HEAD, False),
-    ("2026-01-01T00:00:02.7604023Z", "b" * 40, False),
-    ("2026-01-01T00:00:02.7604023Z", HEAD, True),
+@pytest.mark.parametrize("at,head,current,allowed", [
+    ("2026-01-01T00:00:00.7604023Z", HEAD, HEAD, False),
+    ("2026-01-01T00:00:02.7604023Z", "b" * 40, HEAD, False),
+    ("2026-01-01T00:00:02.7604023Z", HEAD, HEAD, True),
+    ("2026-01-01T00:00:02.7604023Z", "b" * 40, "b" * 40, True),
 ])
-def test_split_prose_veto_survives_delayed_or_unrelated_pass(tmp_path, monkeypatch, at, head, allowed):
+def test_split_prose_veto_survives_delayed_or_unrelated_pass(tmp_path, monkeypatch, at, head, current, allowed):
     block = dict(json.loads(row("changes_requested")), payload={}, message=f"veto at {HEAD}",
                  ts_utc="2026-01-01T00:00:01.7604023Z")
     positive = dict(json.loads(row("rco_pass")), payload={"exact_head": head}, ts_utc=at)
@@ -342,8 +343,8 @@ def test_split_prose_veto_survives_delayed_or_unrelated_pass(tmp_path, monkeypat
         events = reader(active)
         assert events == [block, positive]
         assert veto.check_bridge_clear_to_merge(
-            events=events, task_id=TASK, merging_agent=AUTHOR,
+            events=events, task_id=TASK, merging_agent=AUTHOR, head=current,
         )["clear_to_merge"] is allowed
         assert approval.check_rco_pass_present(
-            events=events, task_id=TASK, author_agent=AUTHOR, head=head,
+            events=events, task_id=TASK, author_agent=AUTHOR, head=current,
         )["ok"] is allowed

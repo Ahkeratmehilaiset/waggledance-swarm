@@ -479,12 +479,23 @@ def _vote_heads(event: Mapping[str, Any]) -> set[str]:
     return set(re.findall(r"\b[0-9a-f]{40}\b", str(event.get("message", "")).lower()))
 
 
-def _can_retract(block: Mapping[str, Any], positive: Mapping[str, Any], now: datetime) -> bool:
+def _can_retract(block: Mapping[str, Any], positive: Mapping[str, Any], now: datetime,
+                 current_head: str = "") -> bool:
     """An appended signal can only lift its own strictly older, compatible veto."""
     before, after = _vote_time(block), _vote_time(positive)
     if before is None or after is None or not before < after <= now:
         return False
     heads = _vote_heads(block)
+    # Rule 12 permits a reviewer to approve a repair without approving
+    # the defective version. Only a verified current RCO pass can do this.
+    if (re.fullmatch("[0-9a-f]{40}", current_head)
+            and _vote_heads(positive) == {current_head}
+            and str(positive.get("status", "")).lower() == "rco_pass"):
+        payload = block.get("payload")
+        if isinstance(payload, Mapping) and ("exact_head" in payload or "head" in payload):
+            if len(heads) != 1 or not re.fullmatch("[0-9a-f]{40}", next(iter(heads))):
+                return False
+        return block.get("agent") == positive.get("agent")
     if heads and (len(heads) != 1 or not re.fullmatch("[0-9a-f]{40}", next(iter(heads)))
                   or _vote_heads(positive) != heads):
         return False
@@ -500,6 +511,7 @@ def check_bridge_clear_to_merge(
     pr_number: int | None = None,
     identity_registry: Mapping[str, str] | None = None,
     recognized_rco_agents: Sequence[str] | None = None,
+    head: str = "",
 ) -> dict[str, Any]:
     """Return the latest peer decision for task_id and whether it permits merge.
 
@@ -552,7 +564,8 @@ def check_bridge_clear_to_merge(
 
     def retract(agent, event):
         remaining = [(idx, veto) for idx, veto in outstanding.get(agent, ())
-                     if not _can_retract(veto, event, now)]
+                     if not _can_retract(veto, event, now,
+                                         head if agent in recognized_rco_agent_set else "")]
         outstanding[agent] = remaining
         if remaining:
             idx, veto = remaining[-1]

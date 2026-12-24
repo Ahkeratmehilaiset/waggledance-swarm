@@ -1961,7 +1961,8 @@ def test_historical_withdrawal_survives_head_change(withdrawal):
     veto = _rco_event(ts="2026-06-03T10:00:00Z", status="changes_requested",
                       payload={"exact_head": OTHER_HEAD})
     prior = _rco_event(ts="2026-06-03T10:05:00Z", payload={"exact_head": OTHER_HEAD})
-    current = _rco_event(ts="2026-06-03T10:10:00Z", payload={"exact_head": HEAD}, message=HEAD)
+    current = _rco_event(ts="2026-06-03T10:10:00Z", agent="claude-rco-2",
+                         payload={"exact_head": HEAD}, message=HEAD)
     if withdrawal == "stale":
         prior["ts_utc"] = veto["ts_utc"]
     if withdrawal == "forged":
@@ -1975,3 +1976,31 @@ def test_historical_withdrawal_survives_head_change(withdrawal):
                        payload={"head": HEAD}, message=HEAD)
     assert verify_bridge_consensus(events=[tools, *events], task_id=TASK, head_sha=HEAD,
                                    author_agent="codex-lead-1")["ok"] is expected
+
+@pytest.mark.parametrize("kind", ["repair", "multiple_prose", "third", "invalid", "late"])
+def test_review_of_repaired_head(kind):
+    from tools.check_bridge_changes_requested import check_bridge_clear_to_merge
+    from tools.idle_consensus_auto_merge import verify_bridge_consensus
+
+    veto = _rco_event(ts="2026-06-03T10:00:00Z", status="changes_requested",
+                      payload={"exact_head": OTHER_HEAD}, message=OTHER_HEAD)
+    if kind == "multiple_prose":
+        veto.update(payload={}, message=f"head {OTHER_HEAD} base {'c'*40}")
+    if kind == "invalid":
+        veto.update(payload={"head": OTHER_HEAD, "exact_head": HEAD})
+    reviewed = "c"*40 if kind == "third" else HEAD
+    positive = _rco_event(ts="2026-06-03T10:05:00Z", payload={"exact_head": reviewed},
+                          message=reviewed)
+    if kind == "late":
+        positive["ts_utc"] = "2026-06-03T09:50:00Z"
+    other = _rco_event(agent="claude-rco-2", ts="2026-06-03T10:06:00Z",
+                       payload={"exact_head": HEAD}, message=HEAD)
+    tools = _rco_event(agent="codex-tools-1", status="build_consensus_pass",
+                       payload={"head": HEAD}, message=HEAD)
+    events = [tools, veto, positive, other]
+    expected = kind in {"repair", "multiple_prose"}
+    assert check_rco_pass_present(events=events, task_id=TASK, head=HEAD)["ok"] is expected
+    assert verify_bridge_consensus(events=events, task_id=TASK, head_sha=HEAD,
+                                   author_agent="codex-lead-1")["ok"] is expected
+    assert check_bridge_clear_to_merge(events=events, task_id=TASK, head=HEAD,
+                                       merging_agent="codex-lead-1")["clear_to_merge"] is expected

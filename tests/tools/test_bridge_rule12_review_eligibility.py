@@ -994,3 +994,15 @@ def test_class_b_keeps_distinct_approvals_in_full_record():
     assert r12.evaluate_rule12_review_eligibility(
         **evidence, verified_changed_paths=["tools/run_ready_shelf_dry_run.py"]
     ) == original
+
+
+def test_class_b_keeps_existing_opposite_holder_with_one_rco():
+    result = r12.evaluate_rule12_review_eligibility(
+        task_id=TASK, head=H, now_utc=NOW,
+        contributors=[{"agent": "codex-lead-1", "role": "author"}],
+        events=[build_pass("fable-5"), BOTH_RCO[0]],
+        verified_changed_paths=["tools/run_ready_shelf_dry_run.py"],
+    )
+    assert result["decision"] == "satisfied"
+    assert result["slots"]["opposite_family"]["holders"] == ["fable-5"]
+    assert result["slots"]["rco"]["holders"] == [BOTH_RCO[0]["agent"]]

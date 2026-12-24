@@ -339,9 +339,13 @@ The rule text:
     Grok (below). When the implementation mixes both families, the approver is
     chosen case by case so that no approver approves a part it authored;
   - `RCO_PASS` from two distinct recognized RCOs when at least two are eligible
-    (not the author or a concept, design or measurement source of the change),
-    otherwise the one that is; when none is eligible or
-    present, a Grok fallback fills the RCO slot;
+    (excluding the author and concept, design or measurement sources of
+    the change). Designing a measurement counts as a contribution. Merely
+    reporting existing measurements, facts or properties does not. Keep
+    recorded contributor roles and recusals in force. The verified Class B
+    exception above applies only to its stated scope. When just one RCO
+    is eligible, require that pass. When none is eligible or present,
+    apply the existing fallback rules below.
   - all required CI checks green;
   - no unretracted veto or finding from any recognized RCO;
   - the charter checks pass;

@@ -30,6 +30,7 @@ from tools.bridge_diff_privacy import find_diff_private_marker  # noqa: E402
 from tools.check_bridge_changes_requested import (  # noqa: E402
     RCO_RETRACTION_EVENT_TYPES as _BRIDGE_RCO_DECISION_EVENT_TYPES,
     _history_text,
+    _can_retract,
     _review_records,
     _is_blocking_status as _bridge_is_blocking_status,
     _is_clear_status as _bridge_is_clear_status,
@@ -1700,6 +1701,13 @@ def verify_bridge_consensus(
             ],
         }
 
+    vote_clock = datetime.now(timezone.utc)
+    pending_blocks: dict[str, list[Mapping[str, Any]]] = {}
+
+    def can_lift(agent: str, positive: Mapping[str, Any]) -> bool:
+        return all(_can_retract(block, positive, vote_clock)
+                   for block in pending_blocks.get(agent, ()))
+
     latest_build_approval: dict[str, tuple[int, Mapping[str, Any]]] = {}
     latest_build_block: dict[str, int] = {}
     latest_build_task_mismatch: dict[str, str] = {}
@@ -1767,6 +1775,9 @@ def verify_bridge_consensus(
                 canonical_scope=scoped,
             ):
                 continue
+            if not can_lift(agent, event):
+                continue
+            pending_blocks.pop(agent, None)
             if agent in recognized_rco_agents:
                 latest_rco_block.pop(agent, None)
             else:
@@ -1788,6 +1799,7 @@ def verify_bridge_consensus(
                 canonical_scope=scoped,
             ):
                 continue
+            pending_blocks.setdefault(agent, []).append(event)
             if agent in recognized_rco_agents:
                 latest_rco_block[agent] = index
             else:
@@ -1823,12 +1835,14 @@ def verify_bridge_consensus(
             if not scoped:
                 continue
             if agent != author_agent and status in RCO_PASS_STATUSES:
-                latest_rco_approval[agent] = (index, event)
+                if can_lift(agent, event):
+                    latest_rco_approval[agent] = (index, event)
         elif status in BUILD_CONSENSUS_STATUSES:
             if not _build_consensus_task_scope_match(event, task_id=task_id):
                 latest_build_task_mismatch[agent] = str(event.get("task_id", ""))
                 continue
-            latest_build_approval[agent] = (index, event)
+            if can_lift(agent, event):
+                latest_build_approval[agent] = (index, event)
 
     reasons: list[str] = []
     identities: dict[str, Any] = {}

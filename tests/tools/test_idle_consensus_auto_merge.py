@@ -4247,3 +4247,20 @@ def test_rco_neutral_record_matrix_in_bridge_consensus() -> None:
                     assert report["ok"] is expect_ok, (case, report["reasons"])
                     if not expect_ok:
                         assert _cause_b_rco_vetoed(report, agent), case
+
+
+@pytest.mark.parametrize("agent", ["claude-rco-1", "codex-tools-1"])
+@pytest.mark.parametrize("signal", ["pass", "clear"])
+def test_delayed_signal_cannot_lift_newer_consensus_block(agent, signal):
+    from tools.idle_consensus_auto_merge import verify_bridge_consensus
+
+    veto = _bridge_event(agent=agent, type_="decision", status="changes_requested",
+                         ts="2026-05-18T02:00:00Z")
+    build = _bridge_event(agent="codex-tools-1", type_="decision",
+                          status="build_consensus_pass") | {"payload": {"head": HEAD}, "message": HEAD}
+    votes = [build, _rco_pass()]
+    delayed = _bridge_event(agent=agent, type_="decision", status="cleared")
+    events = [veto, *votes] if signal == "pass" else [*votes, veto, delayed]
+    result = verify_bridge_consensus(events=events, task_id="idle-consensus-001",
+                                     head_sha=HEAD, author_agent="codex-lead-1")
+    assert result["ok"] is False

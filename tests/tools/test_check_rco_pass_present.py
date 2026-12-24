@@ -845,7 +845,7 @@ def test_veto_from_other_recognized_rco_blocks_backup_set() -> None:
     assert result["blocking_rco_agents"] == ["claude-rco-2"]
 
 
-def test_stale_other_rco_veto_before_fresh_pass_does_not_block_rco_slot() -> None:
+def test_stale_other_rco_veto_before_fresh_pass_blocks_rco_slot() -> None:
     events = [
         _rco_event(
             ts="2026-06-03T09:00:00Z",
@@ -872,10 +872,10 @@ def test_stale_other_rco_veto_before_fresh_pass_does_not_block_rco_slot() -> Non
 
     result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD)
 
-    assert result["ok"] is True
-    assert result["decision"] == "rco_pass_present"
+    assert result["ok"] is False
+    assert result["decision"] == "vetoed_after_pass"
     assert result["satisfying_rco_agent"] == "claude-rco-1"
-    assert result["blocking_rco_agents"] == []
+    assert result["blocking_rco_agents"] == ["claude-rco-2"]
     assert result["has_stale_rco_pass_at_other_head"] is True
 
 
@@ -1912,3 +1912,43 @@ def test_rco_slot_neutral_record_neither_blocks_nor_clears(
         else:
             assert result["decision"] == "vetoed_after_pass", position
             assert result["blocking_rco_agents"] == [agent], position
+
+@pytest.mark.parametrize("case", [
+    "chronological", "delayed", "duplicate", "tie", "bad_pass", "missing_pass",
+    "bad_veto", "other_reviewer", "other_head", "withdrawal", "split_replay",
+    "older_veto_replayed", "offset_tie", "conflicting_heads", "future",
+])
+def test_vote_order_both_gates(case):
+    from tools.check_bridge_changes_requested import check_bridge_clear_to_merge
+
+    def vote(at, status="rco_pass", agent="claude-rco-1", head=HEAD):
+        return _rco_event(ts=at, status=status, agent=agent,
+                          payload={"exact_head": head, "head": head})
+
+    early = vote("2026-06-03T10:00:00Z")
+    veto = vote("2026-06-03T10:05:00Z", "changes_requested")
+    late = vote("2026-06-03T10:10:00Z")
+    late["payload"]["withdraws_veto_ts_utc"] = veto["ts_utc"]
+    cases = {
+        "chronological": [early, veto],
+        "delayed": [veto, early],
+        "duplicate": [early, veto, dict(early)],
+        "tie": [veto, vote(veto["ts_utc"])],
+        "bad_pass": [veto, vote("bad")],
+        "missing_pass": [veto, {k: v for k, v in late.items() if k != "ts_utc"}],
+        "bad_veto": [dict(veto, ts_utc="bad"), late],
+        "other_reviewer": [veto, vote(late["ts_utc"], agent="claude-rco-2")],
+        "other_head": [veto, vote(late["ts_utc"], head=OTHER_HEAD)],
+        "withdrawal": [veto, late],
+        "split_replay": [veto] + [dict(early)],
+        "older_veto_replayed": [veto, dict(veto, ts_utc="2026-06-03T09:00:00Z"), early],
+        "offset_tie": [veto, vote("2026-06-03T12:05:00+02:00")],
+        "conflicting_heads": [veto, dict(late, payload={"head": OTHER_HEAD, "exact_head": HEAD})],
+        "future": [veto, vote("2099-06-03T10:10:00Z")],
+    }
+    events = cases[case]
+    expected = case == "withdrawal"
+    assert check_bridge_clear_to_merge(
+        events=events, task_id=TASK, merging_agent="codex-lead-1",
+    )["clear_to_merge"] is expected
+    assert check_rco_pass_present(events=events, task_id=TASK, head=HEAD)["ok"] is expected

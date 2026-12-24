@@ -693,7 +693,12 @@ def evaluate_rule12_review_eligibility(
         authors = {c["agent"] for c in contributor_list if c["role"] == "author"}
         if (len(authors) == 1 and classify_ab(verified_changed_paths)["ab_class"] == "b"
                 and not blocking and not pool["holder"] and not pool["blocking"]
-                and not {"conflicting", "enrollment_unknown"}.intersection(rco_slot["standing"].values())):
+                and not any(
+                    _rco_vetoes(event_list, peer, task_id, head, now, enrollment_context)
+                    for peer in RCO_POOL_FALLBACK
+                )
+                and all(state not in {"conflicting", "enrollment_unknown"}
+                        for slot in (rco_slot, opposite_slot) for state in slot["standing"].values())):
             family = FAMILIES[next(iter(authors))]
             readers = [agent for agent in rco_slot["holders"]
                        if agent not in implementers and FAMILIES[agent] != family]

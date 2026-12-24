@@ -2387,6 +2387,8 @@ def _evaluate_bridge_consensus(
 
 def _verified_review_paths(base: str, head: str, snapshot: Sequence[str]) -> tuple[str, ...]:
     """Only a complete, ordinary-file diff against an ancestor can reduce review seats."""
+    if not isinstance(base, str) or not isinstance(head, str):
+        return ()
     if not snapshot or not SHA_RE.fullmatch(base) or not SHA_RE.fullmatch(head) or head == base:
         return ()
 
@@ -2400,7 +2402,7 @@ def _verified_review_paths(base: str, head: str, snapshot: Sequence[str]) -> tup
             if git("cat-file", "-t", oid).strip() != b"commit":
                 return ()
         git("merge-base", "--is-ancestor", base, head)
-        raw = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+        raw = git("diff", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-renames",
                   "--raw", "--no-abbrev", "-z", base, head, "--").decode("utf-8").split("\0")
         if raw.pop() or not raw or len(raw) % 2:
             return ()

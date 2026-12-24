@@ -900,6 +900,8 @@ def test_untimed_or_future_recusal_without_approval_neither_vacates_nor_conflict
 
 
 @pytest.mark.parametrize("variant,expected", [
+    ("build_veto", "not_satisfied"), ("conflict", "not_satisfied"),
+    ("mixed", "not_satisfied"), ("authors", "not_satisfied"),
     ("clean", "satisfied"), ("other_idea_family", "satisfied"),
     ("veto", "blocked"), ("recused", "not_satisfied"),
     ("design", "not_satisfied"), ("wrong_head", "not_satisfied"),
@@ -915,11 +917,17 @@ def test_class_b_independent_reader(variant, expected):
         contributors.append({"agent": "fable-5", "role": "concept"})
     events = [rco_pass(reader, OLD if variant == "wrong_head" else H),
               recused("fable-5"), recused("claude-rco-1")]
+    if variant == "build_veto":
+        events.append(ev("codex-tools-1", "decision", "changes_requested"))
+    if variant == "conflict":
+        events.append(build_pass("fable-5"))
+    if variant == "authors":
+        contributors.append({"agent": "codex-tools-1", "role": "author"})
     if variant == "veto":
         events.append(ev("claude-rco-1", "decision", "changes_requested"))
     if variant == "recused":
         events.append(recused(reader))
-    paths = {"sensitive": ["tools/idle_consensus_auto_merge.py"],
+    paths = {"mixed": ["tools/run_demo_dry_run.py", "CLAUDE.md"], "sensitive": ["tools/idle_consensus_auto_merge.py"],
              "unknown": ["other.txt"], "missing": [],
              "path_escape": ["docs/runs/../rules.md"]}.get(variant, ["tools/run_ready_shelf_dry_run.py"])
     result = r12.evaluate_rule12_review_eligibility(
@@ -957,3 +965,11 @@ def test_verified_review_paths_requires_both_sides_of_rename(tmp_path, monkeypat
     assert sorted(_verified_review_paths(base, head, [old, new])) == [old, new]
     assert _verified_review_paths(head, base, [new, old]) == ()
     assert _verified_review_paths(base, "0" * 40, [new]) == ()
+
+    git("config", "diff.relative", "true")
+    monkeypatch.chdir(tmp_path / "tools")
+    assert _verified_review_paths(base, head, ["run_demo_dry_run.py"]) == ()
+    assert sorted(_verified_review_paths(base, head, [old, new])) == [old, new]
+    assert _verified_review_paths(base, head, [old, new, "extra"]) == ()
+    assert _verified_review_paths(head, head, [new]) == ()
+    assert _verified_review_paths(None, head, [new]) == ()

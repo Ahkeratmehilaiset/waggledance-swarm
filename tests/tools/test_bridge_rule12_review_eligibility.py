@@ -983,3 +983,14 @@ def test_verified_review_paths_requires_both_sides_of_rename(tmp_path, monkeypat
     git("update-index", "--add", "--cacheinfo", f"160000,{base},vendor")
     git("commit", "-qm", "also change a gitlink")
     assert _verified_review_paths(head, git("rev-parse", "HEAD"), [new]) == ()
+
+
+def test_class_b_keeps_distinct_approvals_in_full_record():
+    evidence = dict(task_id=TASK, head=H, now_utc=NOW,
+                    contributors=[{"agent": "codex-lead-1", "role": "author"}],
+                    events=[build_pass("fable-5"), *BOTH_RCO])
+    original = r12.evaluate_rule12_review_eligibility(**evidence)
+    assert original["decision"] == "satisfied"
+    assert r12.evaluate_rule12_review_eligibility(
+        **evidence, verified_changed_paths=["tools/run_ready_shelf_dry_run.py"]
+    ) == original

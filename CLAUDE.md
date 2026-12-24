@@ -318,6 +318,18 @@ with the session they were said in and the bridge event that relayed them
 
 The rule text:
 
+* **Class B exception (operator decision, 2026-12-24).** For one builder and
+  a complete verified Class B diff, one independent recognized RCO from a
+  different model family than the builder may satisfy both review conditions
+  with an exact-head pass. Preserve distinct approvals already present and
+  count each person or lane once in the receipt. An idea source may share
+  the reader's family. Reporting facts, measurements or properties alone
+  does not constitute design or coding. Anyone who designed or coded the
+  change remains ineligible. Recorded recusals, vetoes, green CI, exact-head
+  verification and the existing fallback rules still apply. This exception
+  changes neither Class A signatures nor Rule 10. Until the installed gate
+  enforces it, the stricter installed requirements continue to govern.
+
 * **Full autonomy, any PR class including (a).** A merge needs
   **best-available consensus** at the exact head, and no per-PR operator
   signature:

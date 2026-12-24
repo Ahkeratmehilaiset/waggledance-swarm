@@ -2059,3 +2059,14 @@ def test_non_author_withdrawal_is_not_approval(kind):
         events.append(_rco_event(agent="claude-rco-2", payload={"exact_head": HEAD}))
     result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD)
     assert result["ok"] is (kind == "valid")
+
+
+@pytest.mark.parametrize("binding", [None, HEAD, OTHER_HEAD])
+def test_headless_veto_needs_task_or_current_withdrawal(binding):
+    events = [
+        _rco_event(status="changes_requested"),
+        _rco_event(status="changes_requested_retracted", ts="2026-06-03T12:05:00Z",
+                   payload={"head": binding} if binding else {}),
+        _rco_event(agent="claude-rco-2", payload={"exact_head": HEAD}),
+    ]
+    assert check_rco_pass_present(events=events, task_id=TASK, head=HEAD)["ok"] is (binding != OTHER_HEAD)

@@ -595,14 +595,15 @@ def check_rco_pass_present(
         if _is_rco_veto_event(veto) and not any(
             pos > idx and _can_retract(veto, positive, now, head)
             for pos, positive in withdrawals
-            if (_vote_heads(veto) or (positive.get("agent") == author_agent
-                and (not _vote_heads(positive) or _vote_heads(positive) == {head}))
-                or _is_qualifying_rco_pass(positive, head, str(veto["agent"])))
+            if (_vote_heads(veto) or not _vote_heads(positive)
+                or _vote_heads(positive) == {head})
         )
     })
 
-    if not active and not base["blocking_rco_agents"]:
-        base["blocking_rco_agents"] = sorted({str(ev["agent"]) for _, ev in qualifying})
+    # A reviewer who revoked an exact-head pass must renew it personally.
+    # An explicit withdrawal alone never renews a revoked approval.
+    revoked = {str(ev["agent"]) for _, ev in qualifying} - {str(ev["agent"]) for _, ev in active}
+    base["blocking_rco_agents"] = sorted(set(base["blocking_rco_agents"]) | revoked)
     if base["blocking_rco_agents"]:
         base["ok"] = False
         base["decision"] = "vetoed_after_pass"

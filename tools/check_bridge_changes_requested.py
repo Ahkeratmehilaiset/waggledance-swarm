@@ -468,9 +468,15 @@ def _vote_time(event: Mapping[str, Any]) -> datetime | None:
 
 def _vote_heads(event: Mapping[str, Any]) -> set[str]:
     payload = event.get("payload")
-    if not isinstance(payload, Mapping):
-        return set()
-    return {str(payload[key]).strip().lower() for key in ("exact_head", "head") if key in payload}
+    if isinstance(payload, Mapping):
+        claims = {
+            payload[key].strip().lower() if isinstance(payload[key], str) else ""
+            for key in ("exact_head", "head") if key in payload
+        }
+        if claims:
+            return claims
+    # A prose-only exact SHA still scopes the veto. Ambiguity stays blocked.
+    return set(re.findall(r"\b[0-9a-f]{40}\b", str(event.get("message", "")).lower()))
 
 
 def _can_retract(block: Mapping[str, Any], positive: Mapping[str, Any], now: datetime) -> bool:

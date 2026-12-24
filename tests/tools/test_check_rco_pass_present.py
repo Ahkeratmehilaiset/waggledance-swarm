@@ -2004,3 +2004,22 @@ def test_review_of_repaired_head(kind):
                                    author_agent="codex-lead-1")["ok"] is expected
     assert check_bridge_clear_to_merge(events=events, task_id=TASK, head=HEAD,
                                        merging_agent="codex-lead-1")["clear_to_merge"] is expected
+
+
+@pytest.mark.parametrize("kind", ["valid", "stale", "forged", "wrong", "alone", "chatter"])
+def test_author_can_retract_but_never_supply_own_vote(kind):
+    author = "claude-rco-1"
+    veto = _rco_event(status="changes_requested", payload={"head": HEAD})
+    clear = _rco_event(status="changes_requested_retracted", ts="2026-06-03T12:05:00Z",
+                       payload={"head": OTHER_HEAD if kind == "wrong" else HEAD})
+    if kind == "stale":
+        clear["ts_utc"] = veto["ts_utc"]
+    if kind == "forged":
+        clear["agent_uuid"] = AGENT_UUIDS["claude-rco-2"]
+    if kind == "chatter":
+        clear["type"] = "message"
+    events = [veto, clear]
+    if kind != "alone":
+        events.append(_rco_event(agent="claude-rco-2", payload={"exact_head": HEAD}))
+    result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD, author_agent=author)
+    assert result["ok"] is (kind == "valid")

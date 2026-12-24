@@ -535,11 +535,16 @@ def check_rco_pass_present(
     enrollment_context = load_rco_enrollment_context()
     for idx, ev in rco_events:
         agent = str(ev.get("agent", ""))
-        if agent not in eligible_rco_agents:
-            continue
         if agent == "claude-rco-3" and not rco_event_enrollment_matches(
             ev, context=enrollment_context
         ):
+            continue
+        if agent not in eligible_rco_agents:
+            # Author retraction is distinct from supplying an independent pass.
+            if (agent == author_agent and str(ev.get("type", "")).lower() in DECISION_TYPES_FOR_PASS
+                    and _bridge_is_clear_status(str(ev.get("status", "")).lower())
+                    and (not _vote_heads(ev) or _vote_heads(ev) == {head})):
+                withdrawals.append((idx, ev))
             continue
         if _is_qualifying_rco_pass(ev, head, agent):
             qualifying.append((idx, ev))
@@ -584,7 +589,8 @@ def check_rco_pass_present(
         if _is_rco_veto_event(veto) and not any(
             pos > idx and _can_retract(veto, positive, now, head)
             for pos, positive in withdrawals
-            if _vote_heads(veto) or _is_qualifying_rco_pass(positive, head, str(veto["agent"]))
+            if (_vote_heads(veto) or positive.get("agent") == author_agent
+                or _is_qualifying_rco_pass(positive, head, str(veto["agent"])))
         )
     })
 

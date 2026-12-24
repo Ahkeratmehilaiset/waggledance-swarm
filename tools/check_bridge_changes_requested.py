@@ -348,12 +348,16 @@ def build_parser() -> argparse.ArgumentParser:
             "repo-local .agent-bridge."
         ),
     )
+    parser.add_argument("--head", default="", help="Exact current reviewed commit for RCO repairs")
     parser.add_argument("--json", action="store_true")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.head and not re.fullmatch("[0-9a-f]{40}", args.head):
+        print("--head must be a full lowercase SHA", file=sys.stderr)
+        return 2
     if not args.task_id or not args.task_id.strip():
         print("--task-id must not be empty", file=sys.stderr)
         return 2
@@ -426,6 +430,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         events=events,
         task_id=args.task_id,
         merging_agent=args.from_agent,
+        head=args.head,
         author_agent=args.author_agent,
         pr_number=args.pr_number,
     )
@@ -475,7 +480,7 @@ def _vote_heads(event: Mapping[str, Any]) -> set[str]:
         }
         if claims:
             return claims
-    # A prose-only exact SHA still scopes the veto. Ambiguity stays blocked.
+    # A prose-only exact SHA still scopes the veto. Ambiguous prose alone cannot prove a historical match.
     return set(re.findall(r"\b[0-9a-f]{40}\b", str(event.get("message", "")).lower()))
 
 

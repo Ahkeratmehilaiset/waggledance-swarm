@@ -416,6 +416,7 @@ def _run_veto_scan_for_task(
     pr_number: int | None = None,
     bridge_root: Path | None,
     scanner_spec: Mapping[str, Any],
+    head: str | None = None,
 ) -> dict[str, Any]:
     """Run the installed pinned veto scanner read-only for one task_id."""
     scanner_args = [
@@ -427,6 +428,8 @@ def _run_veto_scan_for_task(
         author_agent,
         "--json",
     ]
+    if head:
+        scanner_args.extend(["--head", head])
     if pr_number is not None:
         scanner_args.extend(["--pr-number", str(pr_number)])
     if bridge_root is not None:
@@ -821,17 +824,22 @@ def check_train_parity(
 
     # Build deterministic veto scan task ID list (train task + every constituent task)
     veto_scan_targets: list[tuple[str, int | None, str | None]] = []
+    veto_heads = {}
     seen_veto_tasks: set[str] = set()
     if train_task_id and train_task_id.strip():
         ttid = train_task_id.strip()
         t_auth = train_author.strip() if isinstance(train_author, str) and train_author.strip() else None
         veto_scan_targets.append((ttid, train_pr_number, t_auth))
+        veto_heads[ttid] = recorded_train_head_sha
         seen_veto_tasks.add(ttid)
     for item in resolved_items:
         tid = item["task_id"]
         if tid not in seen_veto_tasks:
             veto_scan_targets.append((tid, item["pr_number"], item["author"]))
+            veto_heads[tid] = item["head"]
             seen_veto_tasks.add(tid)
+        elif veto_heads[tid] != item["head"]:
+            veto_heads[tid] = None
     veto_task_ids = [tid for tid, _, _ in veto_scan_targets]
 
     veto_scan_results: list[dict[str, Any]] = []
@@ -881,6 +889,7 @@ def check_train_parity(
                 pr_number=pr_num,
                 bridge_root=bridge_root,
                 scanner_spec=scanner_spec,
+                head=veto_heads[tid],
             )
             veto_scan_results.append(res)
             if not res["ok"]:

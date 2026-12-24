@@ -2041,3 +2041,21 @@ def test_repaired_then_retracted_second_veto():
     result = verify_bridge_consensus(events=events, task_id=TASK, head_sha=HEAD,
                                      author_agent="codex-lead-1")
     assert result["ok"], result["reasons"]
+
+
+@pytest.mark.parametrize("kind", ["valid", "stale", "forged", "wrong", "alone", "chatter"])
+def test_non_author_withdrawal_is_not_approval(kind):
+    veto = _rco_event(status="changes_requested", payload={"head": OTHER_HEAD})
+    clear = _rco_event(status="changes_requested_retracted", ts="2026-06-03T12:05:00Z",
+                       payload={"head": HEAD if kind == "wrong" else OTHER_HEAD})
+    if kind == "stale":
+        clear["ts_utc"] = veto["ts_utc"]
+    if kind == "forged":
+        clear["agent_uuid"] = AGENT_UUIDS["claude-rco-2"]
+    if kind == "chatter":
+        clear["type"] = "message"
+    events = [veto, clear]
+    if kind != "alone":
+        events.append(_rco_event(agent="claude-rco-2", payload={"exact_head": HEAD}))
+    result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD)
+    assert result["ok"] is (kind == "valid")

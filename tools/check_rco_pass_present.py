@@ -539,11 +539,13 @@ def check_rco_pass_present(
             ev, context=enrollment_context
         ):
             continue
+        # A verified withdrawal retires only that reviewer's compatible
+        # objection. It cannot provide an independent approval.
+        if (str(ev.get("type", "")).lower() in DECISION_TYPES_FOR_PASS
+                and _bridge_is_clear_status(str(ev.get("status", "")).lower())):
+            withdrawals.append((idx, ev))
+            continue
         if agent not in eligible_rco_agents:
-            # Author retraction is distinct from supplying an independent pass.
-            if (agent == author_agent and str(ev.get("type", "")).lower() in DECISION_TYPES_FOR_PASS
-                    and _bridge_is_clear_status(str(ev.get("status", "")).lower())):
-                withdrawals.append((idx, ev))
             continue
         if _is_qualifying_rco_pass(ev, head, agent):
             qualifying.append((idx, ev))
@@ -574,7 +576,12 @@ def check_rco_pass_present(
         base["has_qualifying_rco_pass_at_head"] = False
         return base
 
-    latest_pass_idx, latest_pass_ev = max(qualifying, key=lambda item: item[0])
+    # Retraction removes an objection but cannot resurrect that reviewer's
+    # earlier approval. Other independent reviewers keep their own passes.
+    last_veto = {str(ev["agent"]): idx for idx, ev in rco_events if _is_rco_veto_event(ev)}
+    active = [(idx, ev) for idx, ev in qualifying if idx > last_veto.get(str(ev["agent"]), -1)]
+    # Keep historical pass evidence for diagnostics even on a blocked result.
+    _, latest_pass_ev = max(active or qualifying, key=lambda item: item[0])
     base["rco_pass_event"] = _summarize_event(latest_pass_ev)
     base["satisfying_rco_agent"] = str(latest_pass_ev.get("agent", ""))
     base["has_qualifying_rco_pass_at_head"] = True
@@ -594,6 +601,8 @@ def check_rco_pass_present(
         )
     })
 
+    if not active and not base["blocking_rco_agents"]:
+        base["blocking_rco_agents"] = sorted({str(ev["agent"]) for _, ev in qualifying})
     if base["blocking_rco_agents"]:
         base["ok"] = False
         base["decision"] = "vetoed_after_pass"

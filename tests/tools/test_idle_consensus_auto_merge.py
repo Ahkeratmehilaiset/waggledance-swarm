@@ -4287,3 +4287,32 @@ def test_build_repair_requires_own_withdrawal_at_blocked_commit(withdraw):
     assert verify_bridge_consensus(
         events=events, task_id=task, head_sha=HEAD, author_agent="codex-lead-1",
     )["ok"] is withdraw
+
+
+@pytest.mark.parametrize("kind", ["both", "partial", "pass_then_veto", "reverse"])
+def test_build_separate_withdrawals(kind):
+    from tools.idle_consensus_auto_merge import verify_bridge_consensus
+
+    old = "c" * 40
+    events = []
+
+    def signal(status, head):
+        events.append(_bridge_event(agent="codex-tools-1", type_="decision", status=status,
+                                    ts=f"2026-05-18T02:00:0{len(events)}Z") |
+                      {"payload": {"head": head}, "message": head})
+
+    signal("changes_requested", HEAD)
+    if kind == "pass_then_veto":
+        signal("build_consensus_pass", HEAD)
+    signal("changes_requested", old)
+    if kind == "both":
+        signal("changes_requested_retracted", HEAD)
+    if kind != "partial":
+        signal("changes_requested_retracted", old)
+    if kind == "reverse":
+        signal("changes_requested_retracted", HEAD)
+    signal("build_consensus_pass", HEAD)
+    events.append(_rco_pass())
+    result = verify_bridge_consensus(events=events, task_id="idle-consensus-001",
+                                     head_sha=HEAD, author_agent="codex-lead-1")
+    assert result["ok"] is (kind != "partial"), result["reasons"]

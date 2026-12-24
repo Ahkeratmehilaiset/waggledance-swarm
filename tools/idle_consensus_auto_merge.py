@@ -1779,7 +1779,14 @@ def verify_bridge_consensus(
                 canonical_scope=scoped,
             ):
                 continue
-            if not can_lift(agent, event):
+            # A head-scoped withdrawal can clear one of several objections.
+            remaining = [
+                block for block in pending_blocks.get(agent, ())
+                if not _can_retract(block, event, vote_clock,
+                                    head_sha if agent in recognized_rco_agents else "")
+            ]
+            if remaining:
+                pending_blocks[agent] = remaining
                 continue
             pending_blocks.pop(agent, None)
             if agent in recognized_rco_agents:
@@ -1858,6 +1865,7 @@ def verify_bridge_consensus(
                 latest_build_task_mismatch[agent] = str(event.get("task_id", ""))
                 continue
             if can_lift(agent, event):
+                pending_blocks.pop(agent, None)
                 latest_build_approval[agent] = (index, event)
 
     reasons: list[str] = []

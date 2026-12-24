@@ -2402,7 +2402,7 @@ def _verified_review_paths(base: str, head: str, snapshot: Sequence[str]) -> tup
             if git("cat-file", "-t", oid).strip() != b"commit":
                 return ()
         git("merge-base", "--is-ancestor", base, head)
-        raw = git("diff", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-renames",
+        raw = git("diff", "--ignore-submodules=none", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-renames",
                   "--raw", "--no-abbrev", "-z", base, head, "--").decode("utf-8").split("\0")
         if raw.pop() or not raw or len(raw) % 2:
             return ()

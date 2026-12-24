@@ -646,3 +646,14 @@ def test_class_b_independent_rco_gate(tmp_path, monkeypatch, verified, green, re
     assert report["bridge_consensus"]["rule12"].get("class_b_witness") == (
         "claude-rco-2" if verified else None
     )
+    if ready:
+        receipt = write_bridge_consensus_merge_receipt(
+            pr_status=status, events_path=_events_path(tmp_path, events),
+            out_dir=tmp_path / "receipt", expected_head=HEAD, expected_base_sha=BASE,
+            consensus_proposal_id=task, repo="example/repo", bridge_task_id=task,
+            now_utc=NOW, review_policy=REVIEW_POLICY_RULE12,
+        )
+        manifest = Path(receipt["receipt_bundle_path"])
+        assert verify_manifest(manifest)["ok"]
+        evaluation = json.loads((manifest.parent / "evaluation-001-merge.json").read_text())
+        assert evaluation["solver_selection"] == ["claude-rco-2"]

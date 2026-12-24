@@ -976,3 +976,10 @@ def test_verified_review_paths_requires_both_sides_of_rename(tmp_path, monkeypat
     assert _verified_review_paths(base, head, [old, new, "extra"]) == ()
     assert _verified_review_paths(head, head, [new]) == ()
     assert _verified_review_paths(None, head, [new]) == ()
+
+    git("config", "diff.ignoreSubmodules", "all")
+    (tmp_path / new).write_text("pass\n")
+    git("add", new)
+    git("update-index", "--add", "--cacheinfo", f"160000,{base},vendor")
+    git("commit", "-qm", "also change a gitlink")
+    assert _verified_review_paths(head, git("rev-parse", "HEAD"), [new]) == ()

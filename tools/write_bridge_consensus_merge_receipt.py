@@ -574,7 +574,7 @@ def _solver_selection(
         )
         if grok_evidence is not None:
             holders.append(str(grok_evidence.get("reviewer", "")))
-        return [agent for agent in holders if agent] or [
+        return list(dict.fromkeys(agent for agent in holders if agent)) or [
             "bridge_rule12_review_eligibility"
         ]
     identities = bridge_consensus.get("identities")

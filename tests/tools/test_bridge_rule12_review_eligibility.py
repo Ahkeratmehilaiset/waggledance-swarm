@@ -897,3 +897,112 @@ def test_untimed_or_future_recusal_without_approval_neither_vacates_nor_conflict
     assert result["slots"]["opposite_family"]["standing"]["codex-lead-1"] == "eligible"
     assert result["slots"]["opposite_family"]["state"] == "pending"
     assert result["grok_fallback"]["filled"] == []
+
+
+@pytest.mark.parametrize("variant,expected", [
+    ("pool_conflict", "not_satisfied"),
+    ("build_veto", "not_satisfied"), ("conflict", "not_satisfied"),
+    ("mixed", "not_satisfied"), ("authors", "not_satisfied"),
+    ("clean", "satisfied"), ("other_idea_family", "satisfied"),
+    ("veto", "blocked"), ("recused", "not_satisfied"),
+    ("design", "not_satisfied"), ("wrong_head", "not_satisfied"),
+    ("sensitive", "not_satisfied"), ("unknown", "not_satisfied"),
+    ("missing", "not_satisfied"), ("path_escape", "not_satisfied"),
+])
+def test_class_b_independent_reader(variant, expected):
+    lead, reader = "codex-lead-1", "claude-rco-2"
+    contributors = [{"agent": lead, "role": "author"}]
+    if variant == "design":
+        contributors.append({"agent": reader, "role": "design"})
+    if variant == "other_idea_family":
+        contributors.append({"agent": "fable-5", "role": "concept"})
+    events = [rco_pass(reader, OLD if variant == "wrong_head" else H),
+              recused("fable-5"), recused("claude-rco-1")]
+    if variant == "pool_conflict":
+        events.extend([recused("codex-tools-1"), build_pass("codex-tools-1")])
+    if variant == "build_veto":
+        events.append(ev("codex-tools-1", "decision", "changes_requested"))
+    if variant == "conflict":
+        events.append(build_pass("fable-5"))
+    if variant == "authors":
+        contributors.append({"agent": "codex-tools-1", "role": "author"})
+    if variant == "veto":
+        events.append(ev("claude-rco-1", "decision", "changes_requested"))
+    if variant == "recused":
+        events.append(recused(reader))
+    paths = {"mixed": ["tools/run_demo_dry_run.py", "CLAUDE.md"], "sensitive": ["tools/idle_consensus_auto_merge.py"],
+             "unknown": ["other.txt"], "missing": [],
+             "path_escape": ["docs/runs/../rules.md"]}.get(variant, ["tools/run_ready_shelf_dry_run.py"])
+    result = r12.evaluate_rule12_review_eligibility(
+        task_id=TASK, head=H, contributors=contributors, events=events,
+        now_utc=NOW, verified_changed_paths=paths)
+    assert result["decision"] == expected
+    if expected == "satisfied":
+        assert result["slots"]["opposite_family"]["holders"] == [reader]
+        assert result["slots"]["rco"]["holders"] == [reader]
+
+
+def test_verified_review_paths_requires_both_sides_of_rename(tmp_path, monkeypatch):
+    import subprocess
+    from tools.idle_consensus_auto_merge import _verified_review_paths
+
+    monkeypatch.chdir(tmp_path)
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "-c", "commit.gpgsign=false", *args], cwd=tmp_path, text=True,
+        ).strip()
+
+    git("init", "-q")
+    old, new = "gate.py", "tools/run_demo_dry_run.py"
+    (tmp_path / old).write_text("pass")
+    git("add", old)
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    (tmp_path / "tools").mkdir()
+    git("mv", old, new)
+    git("commit", "-qm", "rename")
+    head = git("rev-parse", "HEAD")
+    assert _verified_review_paths(base, head, [new]) == ()
+    assert sorted(_verified_review_paths(base, head, [old, new])) == [old, new]
+    assert _verified_review_paths(head, base, [new, old]) == ()
+    assert _verified_review_paths(base, "0" * 40, [new]) == ()
+
+    git("config", "diff.relative", "true")
+    monkeypatch.chdir(tmp_path / "tools")
+    assert _verified_review_paths(base, head, ["run_demo_dry_run.py"]) == ()
+    assert sorted(_verified_review_paths(base, head, [old, new])) == [old, new]
+    assert _verified_review_paths(base, head, [old, new, "extra"]) == ()
+    assert _verified_review_paths(head, head, [new]) == ()
+    assert _verified_review_paths(None, head, [new]) == ()
+
+    git("config", "diff.ignoreSubmodules", "all")
+    (tmp_path / new).write_text("pass\n")
+    git("add", new)
+    git("update-index", "--add", "--cacheinfo", f"160000,{base},vendor")
+    git("commit", "-qm", "also change a gitlink")
+    assert _verified_review_paths(head, git("rev-parse", "HEAD"), [new]) == ()
+
+
+def test_class_b_keeps_distinct_approvals_in_full_record():
+    evidence = dict(task_id=TASK, head=H, now_utc=NOW,
+                    contributors=[{"agent": "codex-lead-1", "role": "author"}],
+                    events=[build_pass("fable-5"), *BOTH_RCO])
+    original = r12.evaluate_rule12_review_eligibility(**evidence)
+    assert original["decision"] == "satisfied"
+    assert r12.evaluate_rule12_review_eligibility(
+        **evidence, verified_changed_paths=["tools/run_ready_shelf_dry_run.py"]
+    ) == original
+
+
+def test_class_b_keeps_existing_opposite_holder_with_one_rco():
+    result = r12.evaluate_rule12_review_eligibility(
+        task_id=TASK, head=H, now_utc=NOW,
+        contributors=[{"agent": "codex-lead-1", "role": "author"}],
+        events=[build_pass("fable-5"), BOTH_RCO[0]],
+        verified_changed_paths=["tools/run_ready_shelf_dry_run.py"],
+    )
+    assert result["decision"] == "satisfied"
+    assert result["slots"]["opposite_family"]["holders"] == ["fable-5"]
+    assert result["slots"]["rco"]["holders"] == [BOTH_RCO[0]["agent"]]

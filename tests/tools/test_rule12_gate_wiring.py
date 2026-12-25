@@ -619,3 +619,143 @@ def test_merge_executor_legacy_passes_no_rule12_arguments(
 )
 def test_rule12_files_are_a_class_for_standing_sign(path: str) -> None:
     assert classify_ab([path])["ab_class"] == "a"
+
+
+@pytest.mark.parametrize("protected", [
+    "tools/verify_path_resolver_adoption.py",
+    "tests/test_migrate_to_vector_root.py",
+    "tools/runtime_read_path_probe.py",
+    "tools/bridge_pr_author.py",
+    "tools/pr_status_snapshot.py",
+    "tools/bridge_rco_enrollment.py",
+    "tools/rule12_grok_ledger_adapter.py",
+    "tools/operator_path_exception.py",
+    "tools/__init__.py",
+    "tools/bridge_chain_source.py",
+    "tools/bridge_diff_privacy.py",
+    "tools/bridge_named_mutex.py",
+    "tools/bridge_next_action.py",
+    "tools/bridge_segment_chain.py",
+    "tools/idle_check.py",
+    "tools/idle_consensus_artifact.py",
+    "tools/wd_grok_helper.py",
+    "waggledance/core/idle_protocol.py",
+    "waggledance/core/magma/evaluation_result.py",
+    "waggledance/core/magma/schema_validation.py",
+])
+def test_rule12_protected_inputs(tmp_path, monkeypatch, protected):
+    install_synthetic_enrollment(tmp_path, monkeypatch, provisioned=False)
+    status = _status(changed_paths=["tools/idle_daily_summary.py", protected])
+    report = _gate(tmp_path, pr_status=status)
+    assert not report["ok"]
+    assert "path gate failed: denylist hit" in report["reasons"]
+
+
+
+
+@pytest.mark.parametrize("protected", [
+    "waggledance/core/magma/__init__.py",
+    "waggledance/core/magma/confidence_decay.py",
+    "schemas/v3_13_0/evaluation_result.v0.json",
+    "schemas/v3_13_0/evaluation_result.v1.json",
+    "schemas/v3_13_0/magma_receipt.v1.json",
+    "tools/migrate_to_vector_root.py",
+    "tests/phase10/test_truth_regression.py",
+    "tests/conftest.py",
+    "tests/tools/test_bridge_pr_author.py",
+    "tests/tools/test_idle_consensus_auto_merge.py",
+    "tests/tools/test_merge_with_bridge_receipt.py",
+    "tests/tools/test_verify_magma_receipt.py",
+    "tests/tools/test_write_bridge_consensus_merge_receipt.py",
+    "tests/unit/test_idle_consensus_charter.py",
+    "tools/merge_with_bridge_receipt/__init__.py",
+    "tools/bridge_pr_author/__init__.py",
+])
+def test_consensus_cannot_modify_its_own_inputs(protected):
+    from waggledance.core.idle_consensus_charter import evaluate_paths, load_charter
+
+    assert evaluate_paths(load_charter(), [protected]).reason == "denylist hit"
+
+
+
+
+def test_rule12_import_and_test_support_closure():
+    from test_bridge_code_package_closure import REPO_ROOT, _closure
+    from waggledance.core.idle_consensus_charter import evaluate_paths, load_charter
+
+    charter = load_charter()
+    paths = {
+        "tools/merge_with_bridge_receipt.py", "tools/idle_consensus_to_pr.py",
+        "tools/check_bridge_changes_requested.py", "tools/check_rco_pass_present.py",
+        "tools/operator_path_exception.py",
+    }
+    while True:
+        prior = paths.copy()
+        reached, missing = _closure(sorted(paths))
+        assert not missing, missing
+        paths.update(reached)
+        for file in list(paths):
+            for parent in Path(file).parents:
+                init = parent / "__init__.py"
+                if (REPO_ROOT / init).is_file():
+                    paths.add(init.as_posix())
+        if prior == paths:
+            break
+
+    for file in list(paths):
+        if file.startswith("tools/"):
+            regression = "tests/tools/test_" + Path(file).name
+            if (REPO_ROOT / regression).is_file():
+                paths.add(regression)
+    paths.update({
+        "schemas/v3_13_0/policy_surface.v0.json",
+        "tests/tools/test_cause_b_rco_finding_blocks_by_type.py",
+        "tests/unit/test_charter_gate_policy_denylist.py",
+        "tests/tools/test_wd_mind_cache_builder_integration.py",
+        "tests/tools/test_wd_mind_content_query_readonly.py",
+        "tests/tools/test_wd_reboot_bundle.py",
+        "tests/tools/wd_mind_owned_compat.py",
+        "tests/tools/test_bridge_code_package_closure.py",
+        "tests/tools/test_rule12_pool_rco_fallback.py",
+        "tests/tools/test_rule12_grok_gate_wiring.py",
+        "tools/bridge_pr_author.cp313-win_amd64.pyd", "tools/bridge_pr_author.so",
+        "tools/bridge_pr_author.pyd", "tools/json.py", "tools/json/__init__.py",
+    })
+    for test in paths.union(charter.file_denylist):
+        if test.startswith("tests/") and test.endswith(".py"):
+            for parent in Path(test).parents:
+                if parent.parts:
+                    paths.update((parent / name).as_posix() for name in ("conftest.py", "__init__.py"))
+    exposed = sorted(p for p in paths if evaluate_paths(charter, [p]).allowed)
+    assert not exposed, ", ".join(exposed)
+
+
+@pytest.mark.parametrize("path,allowed", [
+    ("tools/__pycache__/bridge_pr_author.cpython-313.pyc", False),
+    ("tests/tools/pytest.ini", False), ("tests/pytest.ini", False),
+    ("tools/queue.json", True), ("tools/profile.md", True), ("tools/trace.txt", True),
+    ("tools/yaml.py", False), ("tools/yaml/__init__.py", False),
+    ("tools/pydantic.py", False), ("tests/tools/pydantic.py", False),
+    ("tools/pytest.py", False), ("tests/pytest.py", False),
+    ("tools/jsonschema.py", False), ("tools/jsonschema/__init__.py", False),
+    ("tools/vendor/subprocess.py", False), ("tools/vendor/jsonschema/__init__.py", False),
+    ("tools/vendor/custom.py", True), ("tools/vendor/subprocess.md", True),
+    ("tests/tools/nested/conftest.py", False), ("tests/tools/test_extra.py", True),
+    ("tools/argparse.py", False), ("tools/queue.pyd", False),
+    ("tests/waggledance/__init__.py", False),
+    ("tests/waggledance.py", False),
+    ("tests/jsonschema.py", False),
+    ("tests/filecmp.py", False), ("tests/tools/hashlib.py", False),
+    ("tests/tools/yaml/__init__.py", False), ("tests/tools/queue.pyd", False),
+    ("tests/tools/queue.json", True), ("tests/tools/test_filecmp.py", True),
+    ("tests/tools.py", False),
+    ("tests/tools/pytest.toml", False),
+    ("tests/tools/.pytest.toml", False),
+    ("tests/tools/tools/__init__.py", False), ("tests/tools/waggledance/__init__.py", False),
+    ("tests/tools/test_verify_path_resolver_adoption.py", False),
+    ("tests/tools/test_runtime_read_path_probe.py", False),
+])
+def test_rule12_import_path_boundaries(path, allowed):
+    from waggledance.core.idle_consensus_charter import evaluate_paths, load_charter
+
+    assert evaluate_paths(load_charter(), [path]).allowed is allowed

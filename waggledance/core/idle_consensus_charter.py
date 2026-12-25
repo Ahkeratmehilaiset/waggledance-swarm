@@ -156,10 +156,10 @@ def evaluate_paths(
         importable = name.endswith((".py", ".pyd", ".pyc", ".so"))
         shadow = (
             importable and parts[0] == "tools" and len(parts) > 1
-            and parts[1].split(".", 1)[0] in _PROTECTED_IMPORTS
+            and any(part.split(".", 1)[0] in _PROTECTED_IMPORTS for part in parts[1:])
         )
         test_override = parts[0] == "tests" and (
-            name in {"pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml",
+            name in {"conftest.py", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml",
                      "pyproject.toml", "setup.cfg", "tox.ini"}
             or (importable and len(parts) > 1 and (
                 any(part.split(".", 1)[0] in _PROTECTED_IMPORTS | {"waggledance"}

@@ -3414,6 +3414,12 @@ def _validate_evaluate_inputs(
                 "invalid_input",
                 "now_utc must be omitted when apply is true under rule12",
             )
+        if apply is True:
+            # Only the receipt executor binds recorded and fresh Rule 12 authority.
+            raise _invalid(
+                "invalid_input",
+                "direct Rule 12 apply requires merge_with_bridge_receipt",
+            )
     if utc_date is not None:
         try:
             parsed_date = datetime.strptime(utc_date, "%Y-%m-%d").date()

@@ -962,3 +962,22 @@ def test_rule12_rco_withdrawal_requires_same_base_in_both_scans(tmp_path, bindin
     assert report["rco_pass_gate"]["ok"] is cleared
     # The other RCO passed. A withdrawal still cannot supply the missing approval.
     assert not report["ok"] and "merge_authority" not in report
+
+
+@pytest.mark.parametrize("with_writer", [False, True])
+def test_direct_rule12_apply_refuses_unbound_receipt(tmp_path, private_queue, with_writer):
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps({"merge_authority": {
+        "basis": "rule12_consensus", "scope": "merge_only",
+        "head_sha": HEAD, "base_sha": "0" * 40,
+    }}), encoding="utf-8")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("direct Rule 12 apply attempted I/O")
+
+    with pytest.raises(AutoMergeGateError) as error:
+        _gate(tmp_path, now_utc=None, apply=True, runner=unexpected,
+              receipt_bundle_path=str(path), artifact_writer=unexpected if with_writer else None)
+    assert error.value.report["errors"] == [
+        "direct Rule 12 apply requires merge_with_bridge_receipt"
+    ]

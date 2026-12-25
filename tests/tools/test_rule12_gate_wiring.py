@@ -934,3 +934,24 @@ def test_stale_rco_pass_does_not_fill_receipt(tmp_path):
     for event in events[2:]:
         event["payload"]["base"] = "d" * 40
     assert not _gate(tmp_path, events)["rco_pass_gate"]["ok"]
+
+
+@pytest.mark.parametrize("binding,cleared", [
+    ({"base": BASE}, True),
+    ({"base_sha": BASE}, True),
+    ({"base": "d" * 40}, False),
+    ({"base": BASE, "base_sha": "d" * 40}, False),
+    ({}, False),
+])
+def test_rule12_rco_withdrawal_requires_same_base_in_both_scans(tmp_path, binding, cleared):
+    events = _rule12_events()
+    events[2] = _event("claude-rco-1", "finding", "changes_requested", "2026-06-07T17:11:00Z")
+    clear = _event("claude-rco-1", "rco_review", "changes_requested_withdrawn", "2026-06-07T17:19:00Z")
+    clear["payload"].pop("base")
+    clear["payload"].update(binding)
+    events.insert(3, clear)
+    report = _gate(tmp_path, events)
+    assert report["bridge_peer_gate"]["clear_to_merge"] is cleared
+    assert report["rco_pass_gate"]["ok"] is cleared
+    # The other RCO passed. A withdrawal still cannot supply the missing approval.
+    assert not report["ok"] and "merge_authority" not in report

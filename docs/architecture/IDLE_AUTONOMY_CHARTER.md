@@ -326,6 +326,12 @@ The following always escalate to operator review regardless of consensus, even w
 4. **Unresolved write-scope conflict** — two agents claim overlapping write scope without bridge-resolved consensus.
 5. **Legally / security sensitive** — license changes, atomic-flip cutover (per `CLAUDE.md` rule #10), security advisories, public-disclosure surfaces.
 
+## Rule 12 review evidence
+
+For Rule 12, include the full reviewed base commit in `payload.base` or `payload.base_sha` on approvals and withdrawals. If both fields are present they must agree. Keep the reviewed head in `payload.head`. After the base moves, review the new comparison and submit fresh evidence. A peer withdrawing an objection to an older head must identify that blocked head and the current base. A withdrawal alone never supplies an RCO approval. A standalone peer scan without a base cannot certify Rule 12 eligibility.
+
+For Grok fallback, use the same reviewed_base for the request payload and the hashed prompt. The request requires payload.base even when payload.base_sha is present.
+
 ## Daily rate-limit details
 
 The default limit is **5 autonomous merges per UTC day**. The explicitly selected Rule 12 merge policy retains the UTC count for audit without applying a daily cap. Its rate report uses `null` for `quota_total`. All other checks still apply. The draft gate retains its default limit. The counter resets at UTC midnight.

@@ -504,12 +504,18 @@ def evaluate_auto_merge_gate(
         reviewed_base = expected_base_sha or snapshot_base_sha
         if reviewed_base:
             _validate_sha(reviewed_base, "base_sha")
-            pass_events = [
-                e for e in events
-                if not (str(e.get("type", "")).lower() in RULE12_PASS_EVENT_TYPES
-                        and str(e.get("status", "")).lower() in OPPOSITE_FAMILY_APPROVAL_STATUSES)
-                or _matches_review_base(e, reviewed_base)
-            ]
+            pass_events = []
+            for event in events:
+                status = str(event.get("status", "")).lower()
+                # Filter only positive decision/review evidence. Findings remain
+                # vetoes even if their status looks like a withdrawal.
+                if (
+                    str(event.get("type", "")).lower() in RULE12_PASS_EVENT_TYPES
+                    and (status in OPPOSITE_FAMILY_APPROVAL_STATUSES or _bridge_is_clear_status(status))
+                    and not _matches_review_base(event, reviewed_base)
+                ):
+                    continue
+                pass_events.append(event)
     bridge_peer_gate = _bridge_peer_gate(
         reviewed_base=reviewed_base,
         head=head_sha,

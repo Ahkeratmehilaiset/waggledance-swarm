@@ -704,16 +704,17 @@ POOL_EVIDENCE = {
 
 
 def _execute(tmp_path, monkeypatch, receipt_evidence, fresh_evidence):
+    authority = dict(basis="rule12_consensus", scope="merge_only", head_sha=GHEAD, base_sha=BASE)
     seen: dict[str, list] = {"commands": []}
     monkeypatch.setattr(merge_tool, "build_pr_status_snapshot", lambda **_: _status())
     monkeypatch.setattr(
         merge_tool, "write_bridge_consensus_merge_receipt",
         lambda **_: {"receipt_bundle_path": str(tmp_path / "m.json"),
-                     "gate_report": {"ok": True, "pool_rco_fallback_evidence": receipt_evidence}},
+                     "gate_report": {"ok": True, "merge_authority": authority, "pool_rco_fallback_evidence": receipt_evidence}},
     )
     monkeypatch.setattr(
         merge_tool, "evaluate_auto_merge_gate",
-        lambda **_: {"ok": True, "reasons": [], "pool_rco_fallback_evidence": fresh_evidence},
+        lambda **_: {"ok": True, "reasons": [], "merge_authority": authority, "pool_rco_fallback_evidence": fresh_evidence},
     )
 
     def runner(command):

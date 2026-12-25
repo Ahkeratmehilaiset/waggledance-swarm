@@ -88,6 +88,7 @@ from waggledance.core.idle_consensus_charter import (  # noqa: E402
     evaluate_diff_content,
     evaluate_paths,
     load_charter,
+    merge_utc_day,
 )
 from waggledance.core.bridge_identity_registry import (  # noqa: E402
     AGENT_ID_PATTERN,
@@ -463,9 +464,12 @@ def evaluate_auto_merge_gate(
                 "now_utc must fall on the rate-limit UTC date under rule12",
             )
     quota_used = _count_daily_auto_merges(events, rate_date)
-    quota_total = int(charter.daily_quota)
+    quota_total = (
+        None if review_policy == REVIEW_POLICY_RULE12
+        else int(charter.daily_quota)
+    )
     rate_gate = {
-        "allowed": quota_used < quota_total,
+        "allowed": quota_total is None or quota_used < quota_total,
         "utc_date": rate_date,
         "quota_used": quota_used,
         "quota_total": quota_total,
@@ -762,6 +766,15 @@ def evaluate_auto_merge_gate(
         "reasons": ["all auto-merge gates passed"],
         "standing_consensus_sign": standing_sign_gate,
     }
+    # Set only after every blocker has been evaluated. No operator identity
+    # or permission for an installation or runtime switch is implied.
+    if not apply and review_policy == REVIEW_POLICY_RULE12 and expected_base_sha:
+        report["merge_authority"] = {
+            "basis": "rule12_consensus",
+            "scope": "merge_only",
+            "head_sha": expected_head,
+            "base_sha": expected_base_sha,
+        }
     if not apply:
         return report
 
@@ -3614,13 +3627,16 @@ def _read_bridge_events(events_path: Path) -> list[dict[str, Any]]:
 def _count_daily_auto_merges(events: Sequence[Mapping[str, Any]], utc_date: str) -> int:
     count = 0
     for event in events:
-        if not str(event.get("ts_utc", "")).startswith(utc_date):
-            continue
         payload = (
             event.get("payload") if isinstance(event.get("payload"), Mapping) else {}
         )
         if _is_auto_merge_event(event, payload):
-            count += 1
+            try:
+                day = merge_utc_day(event.get("ts_utc"))
+            except (ValueError, OverflowError) as exc:
+                raise _invalid("invalid_events", "invalid merge timestamp") from exc
+            if day == utc_date:
+                count += 1
     return count
 
 

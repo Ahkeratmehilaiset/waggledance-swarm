@@ -50,6 +50,8 @@ An autonomous merge is permitted to modify files **only** within these paths. Ev
 
 ## Denylist (file paths)
 
+The loader also rejects package directories and compiled replacements for protected Python modules, and Python modules under tools named for the running interpreter's standard library or jsonschema. Compiled bytecode and nested pytest settings require operator review. Static import checks do not cover dynamically constructed imports, arbitrary data dependencies or PowerShell callers. These rules and the Rule 12 budget take effect in the installed gate only after operator deployment.
+
 An autonomous merge **must refuse** to modify files matching any denylist entry. The DRAFT PR remains and the `operator-review-required` label is applied. Operator must merge manually.
 
 * `CLAUDE.md` (operator rules)
@@ -57,6 +59,113 @@ An autonomous merge **must refuse** to modify files matching any denylist entry.
 * `.agent-bridge/bin/**` (bridge gate scripts themselves)
 * `configs/bridge_event_validation_waivers.json` (waiver state)
 * `docs/architecture/STAGE2_CUTOVER_RFC.md`
+* `waggledance/core/magma/__init__.py` (gate input or regression test)
+* `waggledance/core/magma/confidence_decay.py` (gate input or regression test)
+* `schemas/v3_13_0/evaluation_result.v0.json` (gate input or regression test)
+* `schemas/v3_13_0/evaluation_result.v1.json` (gate input or regression test)
+* `schemas/v3_13_0/magma_receipt.v1.json` (gate input or regression test)
+* `tools/migrate_to_vector_root.py` (gate input or regression test)
+* `tests/phase10/test_truth_regression.py` (gate input or regression test)
+* `tests/__init__.py` (gate regression or test support)
+* `tests/phase10/__init__.py` (gate regression or test support)
+* `tests/phase10/conftest.py` (gate regression or test support)
+* `tests/security/__init__.py` (gate regression or test support)
+* `tests/security/conftest.py` (gate regression or test support)
+* `tests/security/p4c_corpus/__init__.py` (gate regression or test support)
+* `tests/security/p4c_corpus/conftest.py` (gate regression or test support)
+* `tests/tools/__init__.py` (gate regression or test support)
+* `tests/tools/conftest.py` (gate regression or test support)
+* `tests/tools/test_bridge_chain_source.py` (gate regression or test support)
+* `tests/tools/test_bridge_code_package_closure.py` (gate regression or test support)
+* `tests/tools/test_bridge_diff_privacy.py` (gate regression or test support)
+* `tests/tools/test_bridge_event_taxonomy.py` (gate regression or test support)
+* `tests/tools/test_bridge_named_mutex.py` (gate regression or test support)
+* `tests/tools/test_bridge_next_action.py` (gate regression or test support)
+* `tests/tools/test_bridge_rco_enrollment.py` (gate regression or test support)
+* `tests/tools/test_bridge_segment_chain.py` (gate regression or test support)
+* `tests/tools/test_check_bridge_changes_requested.py` (gate regression or test support)
+* `tests/tools/test_check_rco_pass_present.py` (gate regression or test support)
+* `tests/tools/test_idle_check.py` (gate regression or test support)
+* `tests/tools/test_idle_consensus_artifact.py` (gate regression or test support)
+* `tests/tools/test_idle_consensus_to_pr.py` (gate regression or test support)
+* `tests/tools/test_operator_path_exception.py` (gate regression or test support)
+* `tests/tools/test_pr_status_snapshot.py` (gate regression or test support)
+* `tests/tools/test_rule12_grok_gate_wiring.py` (gate regression or test support)
+* `tests/tools/test_rule12_grok_ledger_adapter.py` (gate regression or test support)
+* `tests/tools/test_rule12_pool_rco_fallback.py` (gate regression or test support)
+* `tests/tools/test_wd_grok_helper.py` (gate regression or test support)
+* `tests/unit/__init__.py` (gate regression or test support)
+* `tests/unit/conftest.py` (gate regression or test support)
+* `tests/contracts/test_bridge_peer_block_status_contract.py` (gate evidence)
+* `tests/tools/test_bridge_chain_gate_pin.py` (gate evidence)
+* `tests/tools/test_bridge_chain_requests.py` (gate evidence)
+* `tests/tools/test_bridge_closeout_gate_invariants.py` (gate evidence)
+* `tests/tools/test_bridge_consensus_approver.py` (gate evidence)
+* `tests/tools/test_bridge_drain_replay_backoff.py` (gate evidence)
+* `tests/tools/test_bridge_gate_history.py` (gate evidence)
+* `tests/tools/test_bridge_identity_registry_reverse_binding.py` (gate evidence)
+* `tests/tools/test_bridge_loop_tick.py` (gate evidence)
+* `tests/tools/test_bridge_ordered_refusal.py` (gate evidence)
+* `tests/tools/test_bridge_queue_chain_proof.py` (gate evidence)
+* `tests/tools/test_wd_mind_cache_builder_integration.py` (gate test dependency)
+* `tests/tools/test_wd_mind_content_query_readonly.py` (gate test dependency)
+* `tests/tools/test_wd_reboot_bundle.py` (gate test dependency)
+* `tests/tools/wd_mind_owned_compat.py` (gate test dependency)
+* `tests/tools/test_bridge_reply_chain.py` (gate evidence)
+* `tests/tools/test_bridge_sequence_integration.py` (gate evidence)
+* `tests/tools/test_bridge_strict_history.py` (gate evidence)
+* `tests/tools/test_bridge_v2_contract_kernel.py` (gate evidence)
+* `tests/tools/test_bridge_write_agent_event.py` (gate evidence)
+* `tests/tools/test_build_bridge_message_template.py` (gate evidence)
+* `tests/tools/test_build_promotion_snapshot.py` (gate evidence)
+* `tests/tools/test_cause_b_rco_finding_blocks_by_type.py` (gate evidence)
+* `tests/tools/test_check_proven_safe_autosign_class.py` (gate evidence)
+* `tests/tools/test_check_rco_pass_present_conformance.py` (gate evidence)
+* `tests/tools/test_check_signing_package_routes.py` (gate evidence)
+* `tests/tools/test_check_status_name_safe.py` (gate evidence)
+* `tests/tools/test_idle_consensus_auto_merge_operator_gate.py` (gate evidence)
+* `tests/tools/test_idle_consensus_draft_pr_history.py` (gate evidence)
+* `tests/tools/test_standing_sign_receipt_replay_canary.py` (gate evidence)
+* `tests/tools/test_wd_bridge_code_context.py` (gate evidence)
+* `tests/tools/test_wd_bridge_mind.py` (gate evidence)
+* `tests/tools/test_wd_mind_chain_query.py` (gate evidence)
+* `tests/tools/test_wd_mind_full_runtime.py` (gate evidence)
+* `tests/tools/test_wd_mind_sealed_owner_integration.py` (gate evidence)
+* `tests/tools/test_wd_mind_selected_chain.py` (gate evidence)
+* `tests/tools/test_wd_worker_lanes.py` (gate evidence)
+* `tests/unit/test_charter_gate_policy_denylist.py` (gate evidence)
+* `tests/contracts/conftest.py` (gate evidence)
+* `tests/contracts/__init__.py` (gate evidence)
+* `schemas/v3_13_0/policy_surface.v0.json` (gate evidence)
+* `tests/conftest.py` (gate input or regression test)
+* `tests/tools/test_bridge_pr_author.py` (gate input or regression test)
+* `tests/tools/test_idle_consensus_auto_merge.py` (gate input or regression test)
+* `tests/tools/test_merge_with_bridge_receipt.py` (gate input or regression test)
+* `tests/tools/test_verify_magma_receipt.py` (gate input or regression test)
+* `tests/tools/test_write_bridge_consensus_merge_receipt.py` (gate input or regression test)
+* `tests/unit/test_idle_consensus_charter.py` (gate input or regression test)
+* `tests/tools/test_verify_path_resolver_adoption.py` (reserved Stage-2 evidence)
+* `tests/tools/test_runtime_read_path_probe.py` (reserved Stage-2 evidence)
+* `tools/verify_path_resolver_adoption.py` (Stage-2 evidence)
+* `tests/test_migrate_to_vector_root.py` (Stage-2 evidence)
+* `tools/runtime_read_path_probe.py` (Stage-2 evidence)
+* `tools/bridge_pr_author.py` (merge verdict input)
+* `tools/pr_status_snapshot.py` (merge verdict input)
+* `tools/bridge_rco_enrollment.py` (merge verdict input)
+* `tools/rule12_grok_ledger_adapter.py` (merge verdict input)
+* `tools/operator_path_exception.py` (merge verdict input)
+* `tools/__init__.py` (merge verdict input)
+* `tools/bridge_chain_source.py` (merge verdict input)
+* `tools/bridge_diff_privacy.py` (merge verdict input)
+* `tools/bridge_named_mutex.py` (merge verdict input)
+* `tools/bridge_next_action.py` (merge verdict input)
+* `tools/bridge_segment_chain.py` (merge verdict input)
+* `tools/idle_check.py` (merge verdict input)
+* `tools/idle_consensus_artifact.py` (merge verdict input)
+* `tools/wd_grok_helper.py` (merge verdict input)
+* `waggledance/core/idle_protocol.py` (merge verdict input)
+* `waggledance/core/magma/evaluation_result.py` (merge verdict input)
+* `waggledance/core/magma/schema_validation.py` (merge verdict input)
 * `docs/architecture/HUMAN_APPROVAL*.yaml*`
 * `docs/architecture/IDLE_PROTOCOL_V1.md` (protocol bounds)
 * `docs/architecture/MAGMA_SUBSTRATE_AUDIT_2026_05_17.md` (intellectual-honesty audit)
@@ -162,7 +271,7 @@ All eight conditions must hold. Failure of any one downgrades the PR to operator
 1. **Consensus**: soft or hard convergence reached in an idle-protocol instance (`waggledance/core/idle_protocol.detect_idle_convergence` returns `soft_convergence` or `hard_convergence`).
 2. **CI green**: all required GitHub status checks pass.
 3. **Receipt verified**: a MAGMA receipt bundle is written for the consensus and `verify_manifest` returns `ok=True` (via `waggledance/core/magma/receipt_bundle.write_receipt_bundle`).
-4. **Rate limit**: within the UTC-day cap of `DEFAULT_MAX_AUTONOMOUS_MERGES_PER_DAY = 5` (matches `tools/idle_protocol_activate.DEFAULT_MAX_INSTANCES_PER_DAY`).
+4. **Rate limit**: the default UTC-day limit is 5. Explicit Rule 12 merges have no daily count limit.
 5. **Mergeable clean**: GitHub reports `mergeable: clean` (no conflicts).
 6. **Allowlist match**: every changed file path in the diff matches an allowlist entry.
 7. **No denylist hit**: no changed file path matches the file denylist and no diff content matches the code-pattern denylist.
@@ -219,11 +328,11 @@ The following always escalate to operator review regardless of consensus, even w
 
 ## Daily rate-limit details
 
-The rate-limit is **5 autonomous merges per UTC day**. The counter resets at UTC midnight.
+The default limit is **5 autonomous merges per UTC day**. The explicitly selected Rule 12 merge policy retains the UTC count for audit without applying a daily cap. Its rate report uses `null` for `quota_total`. All other checks still apply. The draft gate retains its default limit. The counter resets at UTC midnight.
 
 The autonomous-merge tool must increment the counter only on successful merge (not on DRAFT creation, not on refused merge). The counter is maintained in `docs/handoffs/idle_auto_merges_{YYYY-MM-DD}.md` (Slice 6 future) and cross-referenced in the receipt bundle of each autonomous merge.
 
-A sixth attempt in the same UTC day is refused with `rate_limited` exit code; the DRAFT PR remains for operator review.
+An attempt after the applicable limit in the same UTC day is refused with `rate_limited` exit code; the DRAFT PR remains for operator review.
 
 Scope of the counter (clarified 2026-10-28): `_count_daily_auto_merges` / `_is_auto_merge_event` in `tools/idle_consensus_auto_merge.py` count a bridge event only when its payload carries `auto_merged: true` or, as a legacy fallback, when it is a `done` event whose status contains `auto_merge`; a `message`/`merged` event that lacks both markers (the ordinary Rule 9a bridge-consensus record, including a merge executed under an operator's head-exact signature) is not counted toward this limit, and the code inspects no signature and does not verify that every such merge lacks the marker.
 

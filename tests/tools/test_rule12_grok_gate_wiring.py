@@ -912,17 +912,18 @@ EVIDENCE = {
 
 
 def _execute(tmp_path, monkeypatch, receipt_evidence, fresh_evidence, **kwargs):
+    authority = dict(basis="rule12_consensus", scope="merge_only", head_sha=HEAD, base_sha=BASE)
     seen: dict[str, list] = {"receipt": [], "gate": [], "commands": []}
     monkeypatch.setattr(merge_tool, "build_pr_status_snapshot", lambda **_: _status())
 
     def fake_receipt(**receipt_kwargs):
         seen["receipt"].append(receipt_kwargs)
         return {"receipt_bundle_path": str(tmp_path / "m.json"),
-                "gate_report": {"ok": True, "grok_fallback_evidence": receipt_evidence}}
+                "gate_report": {"ok": True, "merge_authority": authority, "grok_fallback_evidence": receipt_evidence}}
 
     def fake_gate(**gate_kwargs):
         seen["gate"].append(gate_kwargs)
-        return {"ok": True, "reasons": [], "grok_fallback_evidence": fresh_evidence}
+        return {"ok": True, "reasons": [], "merge_authority": authority, "grok_fallback_evidence": fresh_evidence}
 
     def runner(command):
         seen["commands"].append(list(command))

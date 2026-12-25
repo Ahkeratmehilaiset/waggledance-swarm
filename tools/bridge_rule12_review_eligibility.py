@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BUSL-1.1
-"""CLAUDE.md Rule 12 review-eligibility evaluator (pure, fail-closed, UNWIRED).
+"""CLAUDE.md Rule 12 review-eligibility evaluator (fail-closed).
 
 Computes, for one task at one exact head, whether the Rule 12 review slots are
 held by eligible approvers:
@@ -37,7 +37,7 @@ held by eligible approvers:
   work (before Grok), not a recognized RCO.
 
 Implementers are every author / concept / design / measurement source of the
-change; Grok counts as one only when it authored code (advice, a design choice
+change; grok-build-1 counts for every listed role. Any Grok implementer rules out all Grok fallback routes. The scout counts only for authored code (advice, a design choice
 and read-only review never do). A recusal is a self-posted ``type=message`` event with a status in
 ``RECUSAL_STATUSES`` bound to the task and the exact head; anything else (for
 example an effort setting such as ``medium``) is not a recusal. A lane that
@@ -70,9 +70,7 @@ Trust boundary: callers must pass identity-verified events (agent + agent_uuid
 checked against the bridge identity registry), the full event log for the task
 and the gate's own clock; this function cannot see forged or missing events.
 
-This module is NOT read by any merge gate yet. It decides nothing on its own;
-wiring it into ``tools/idle_consensus_auto_merge.py`` and the receipt writer is
-a separate (a)-class gate-code PR.
+The idle consensus auto-merge gate calls this evaluator. The legacy wired field remains false for compatibility and does not indicate caller integration or authorize a merge.
 """
 
 from __future__ import annotations
@@ -93,6 +91,7 @@ FAMILIES: Mapping[str, str] = {
     "claude-rco-3": "claude",
     "grok-scout-1": "grok",
 }
+CONTRIBUTOR_FAMILIES = {**FAMILIES, "gemini-build-1": "gemini", "grok-build-1": "grok"}
 GROK_AGENT = "grok-scout-1"
 # The ordinary review pool; Grok is only the fallback after it.
 REVIEW_POOL: tuple[str, ...] = (
@@ -491,7 +490,7 @@ def evaluate_rule12_review_eligibility(
         "head": head,
         "decision": "refused",
         "reasons": [],
-        "wired": False,
+        "wired": False,  # Legacy field, not evidence of gate integration.
     }
     reasons: list[str] = result["reasons"]
     if not isinstance(task_id, str) or not task_id.strip():
@@ -508,7 +507,7 @@ def evaluate_rule12_review_eligibility(
     for contributor in contributor_list:
         agent = _text(contributor.get("agent")) if isinstance(contributor, Mapping) else ""
         role = _text(contributor.get("role")) if isinstance(contributor, Mapping) else ""
-        if agent not in FAMILIES:
+        if agent not in CONTRIBUTOR_FAMILIES:
             reasons.append(f"unknown contributor agent {agent!r}")
         if role not in IMPLEMENTER_ROLES:
             reasons.append(f"unknown contributor role {role!r} for {agent!r}")
@@ -520,7 +519,7 @@ def evaluate_rule12_review_eligibility(
         return result
     assert now is not None
 
-    implementer_families = {FAMILIES[agent] for agent in implementers}
+    implementer_families = {CONTRIBUTOR_FAMILIES[agent] for agent in implementers}
     result["implementers"] = sorted(implementers)
     result["implementer_families"] = sorted(implementer_families)
 
@@ -753,7 +752,7 @@ def evaluate_rule12_review_eligibility(
             "answer_sha256": consultation["answer_sha256"],
         }
 
-    if GROK_AGENT in implementers:
+    if FAMILIES[GROK_AGENT] in implementer_families:
         grok["reasons"].append("Grok is an implementer of this change")
     elif whole_pool_ineligible:
         consultation = qualifying(SLOT_EXTERNAL_REVIEW)

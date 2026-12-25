@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BUSL-1.1
-"""Tests for tools/bridge_rule12_review_eligibility.py (Rule 12, unwired)."""
+"""Tests for tools/bridge_rule12_review_eligibility.py (Rule 12)."""
 
 from __future__ import annotations
 
@@ -897,3 +897,65 @@ def test_untimed_or_future_recusal_without_approval_neither_vacates_nor_conflict
     assert result["slots"]["opposite_family"]["standing"]["codex-lead-1"] == "eligible"
     assert result["slots"]["opposite_family"]["state"] == "pending"
     assert result["grok_fallback"]["filled"] == []
+
+@pytest.mark.parametrize("route", ["opposite_family", "rco", "external_review"])
+def test_worker_family_exclusion(route):
+    authors = [*FABLE_AUTHOR]
+    events = [*GPT_RECUSED, *BOTH_RCO]
+    consultation = grok(slot=route)
+    if route == "external_review":
+        events = ALL_POOL_RECUSED
+    elif route == "rco":
+        authors = [{"agent":"codex-lead-1","role":"author"},{"agent":"codex-tools-1","role":"design"}]
+        events = [recused("claude-rco-1"), recused("claude-rco-2"), build_pass("fable-5")]
+        consultation = grok(slot=route, requester="fable-5")
+    control = evaluate(events, authors, [consultation])
+    assert control["grok_fallback"]["filled"] == [route]
+    assert control["decision"] == "satisfied"
+    out = evaluate(events, authors + [{"agent":"grok-build-1","role":"author"}], [consultation])
+    assert out["grok_fallback"]["filled"] == []
+    assert out["decision"] == "not_satisfied"
+
+@pytest.mark.parametrize("lane", ["gemini-build-1", "grok-build-1"])
+@pytest.mark.parametrize("event_type", ["decision", "rco_review"])
+def test_no_seats(lane, event_type):
+    build = ev("codex-lead-1", event_type, "build_consensus_pass")
+    review = ev("claude-rco-1", event_type, "rco_pass")
+    second = rco_pass("claude-rco-2")
+    accepted = [build, review, second]
+    assert evaluate(accepted)["decision"] == "satisfied"
+    assert lane not in r12.FAMILIES
+    for i, slot in enumerate(("opposite_family", "rco")):
+        replaced = accepted.copy()
+        replaced[i] = dict(accepted[i], agent=lane)
+        out = evaluate(replaced)
+        assert out["decision"] == "not_satisfied"
+        assert lane not in out["slots"][slot]["holders"]
+        assert evaluate(replaced + [replaced[i]])["decision"] == "not_satisfied"
+    veto = ev("claude-rco-1", "finding", "changes_requested", ts="2026-10-06T16:55:00Z")
+    assert evaluate(accepted + [veto])["decision"] == "blocked"
+    assert evaluate(accepted + [dict(veto, agent=lane)])["decision"] == "satisfied"
+
+
+@pytest.mark.parametrize("lane,family", [("gemini-build-1","gemini"), ("grok-build-1","grok")])
+@pytest.mark.parametrize("role", ["author", "concept", "design", "measurement"])
+def test_worker_contributor_only(lane, family, role):
+    out = evaluate([], [{"agent": lane, "role": role}])
+    assert out["decision"] == "not_satisfied"
+    assert out["implementers"] == [lane]
+    assert out["implementer_families"] == [family]
+    assert evaluate([], [{"agent": lane, "role": "review"}])["decision"] == "refused"
+    assert evaluate([], [{"agent": lane+"x", "role": role}])["decision"] == "refused"
+
+
+@pytest.mark.parametrize("role", ["concept", "design", "measurement"])
+def test_worker_family_external_control(role):
+    events = [*ALL_POOL_RECUSED, recused("fable-5")]
+    author = [{"agent": "gemini-build-1", "role": "author"}]
+    ledger = [grok(slot="external_review")]
+    positive = evaluate(events, author, ledger)
+    assert positive["decision"] == "satisfied"
+    assert positive["grok_fallback"]["filled"] == ["external_review"]
+    blocked = evaluate(events, author + [{"agent": "grok-build-1", "role": role}], ledger)
+    assert blocked["decision"] == "not_satisfied"
+    assert blocked["grok_fallback"]["filled"] == []

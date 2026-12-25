@@ -893,3 +893,37 @@ def test_stale_pass_cannot_clear_own_veto(tmp_path):
     report = _gate(tmp_path, events)
     assert report["bridge_consensus"]["blocking_rco_agents"] == ["claude-rco-2"]
     assert "merge_authority" not in report
+
+
+@pytest.mark.parametrize("recused", [False, True])
+def test_old_pass_still_proves_presence(tmp_path, monkeypatch, recused):
+    install_synthetic_enrollment(tmp_path, monkeypatch, provisioned=False)
+    events = _rule12_events()
+    request = _event("codex-tools-1", "message", "requested", "2026-06-07T16:30:00Z")
+    request.update(to="claude-rco-2", request_id="test-absence")
+    events.insert(1, request)
+    events[-1]["payload"]["base"] = "d" * 40
+    if recused:
+        events.append(_event("claude-rco-2", "message", "rco_recused", "2026-06-07T17:35:00Z"))
+    report = _gate(tmp_path, events)
+    slot = report["bridge_consensus"]["rule12"]["slots"]["rco"]
+    assert slot["standing"]["claude-rco-2"] == ("conflicting" if recused else "eligible")
+    assert slot["required_count"] == 2 and slot["holders"] == ["claude-rco-1"]
+    assert not report["ok"] and "merge_authority" not in report
+
+
+def test_stale_peer_approval_does_not_clear_block(tmp_path):
+    events = _rule12_events()
+    events.append(_event("codex-tools-1", "finding", "changes_requested", "2026-06-07T17:31:00Z"))
+    events.append(_event("codex-tools-1", "decision", "build_consensus_pass", "2026-06-07T17:32:00Z"))
+    events[-1]["payload"]["base"] = "d" * 40
+    report = _gate(tmp_path, events)
+    assert any("unresolved peer bridge block" in reason for reason in report["reasons"])
+    assert "merge_authority" not in report
+
+
+def test_stale_rco_pass_does_not_fill_receipt(tmp_path):
+    events = _rule12_events()
+    for event in events[2:]:
+        event["payload"]["base"] = "d" * 40
+    assert not _gate(tmp_path, events)["rco_pass_gate"]["ok"]

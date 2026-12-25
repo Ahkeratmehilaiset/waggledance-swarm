@@ -30,6 +30,7 @@ from tools.bridge_diff_privacy import find_diff_private_marker  # noqa: E402
 from tools.check_bridge_changes_requested import (  # noqa: E402
     RCO_RETRACTION_EVENT_TYPES as _BRIDGE_RCO_DECISION_EVENT_TYPES,
     _history_text,
+    _matches_review_base,
     _can_retract,
     _vote_heads,
     _review_records,
@@ -497,7 +498,20 @@ def evaluate_auto_merge_gate(
         if author_resolution.get("ok") is True
         else ""
     )
+    reviewed_base = ""
+    pass_events = events
+    if review_policy == REVIEW_POLICY_RULE12:
+        reviewed_base = expected_base_sha or snapshot_base_sha
+        if reviewed_base:
+            _validate_sha(reviewed_base, "base_sha")
+            pass_events = [
+                e for e in events
+                if not (str(e.get("type", "")).lower() in RULE12_PASS_EVENT_TYPES
+                        and str(e.get("status", "")).lower() in OPPOSITE_FAMILY_APPROVAL_STATUSES)
+                or _matches_review_base(e, reviewed_base)
+            ]
     bridge_peer_gate = _bridge_peer_gate(
+        reviewed_base=reviewed_base,
         head=head_sha,
         events=events,
         task_id=bridge_gate_task_id,
@@ -521,7 +535,7 @@ def evaluate_auto_merge_gate(
     checks = _checks(pr_status)
     artifact_hook_configured = artifact_writer is not None
     rco_pass_gate = _bridge_rco_pass_gate(
-        events=events,
+        events=pass_events,
         task_id=bridge_gate_task_id,
         pr_number=pr_number,
         head_sha=head_sha,
@@ -624,7 +638,7 @@ def evaluate_auto_merge_gate(
         _grok_rco_slot_lift(
             bridge_consensus=bridge_consensus,
             bridge_peer_gate=bridge_peer_gate,
-            events=events,
+            events=pass_events,
             task_id=bridge_gate_task_id,
             author_agent=author_agent,
             checked=events_path is not None,
@@ -639,7 +653,7 @@ def evaluate_auto_merge_gate(
         _pool_rco_slot_lift(
             bridge_consensus=bridge_consensus,
             bridge_peer_gate=bridge_peer_gate,
-            events=events,
+            events=pass_events,
             task_id=bridge_gate_task_id,
             author_agent=author_agent,
             checked=events_path is not None,
@@ -2546,6 +2560,7 @@ def _evaluate_rule12_review(
         )
         return result
 
+    stale_passes: list[Mapping[str, Any]] = []
     bound_events: list[Mapping[str, Any]] = []
     for event in events:
         if not isinstance(event, Mapping):
@@ -2573,11 +2588,8 @@ def _evaluate_rule12_review(
             continue
         # Base changes invalidate positive evidence only. Keep vetoes and recusals.
         if reviewed_base and _rule12_is_pass_status(event, OPPOSITE_FAMILY_APPROVAL_STATUSES):
-            payload = event.get("payload")
-            if not isinstance(payload, Mapping):
-                continue
-            bases = [payload[key] for key in ("base", "base_sha") if key in payload]
-            if not bases or any(value != reviewed_base for value in bases):
+            if not _matches_review_base(event, reviewed_base):
+                stale_passes.append(event)
                 continue
         bound_events.append(event)
 
@@ -2614,6 +2626,7 @@ def _evaluate_rule12_review(
         head=head_sha,
         contributors=contributors,
         events=bound_events,
+        stale_passes=stale_passes,
         now_utc=result["now_utc"],
         **grok_kwargs,
     )
@@ -3182,6 +3195,7 @@ def _accepted_queue_preflight(
 
 def _bridge_peer_gate(
     *,
+    reviewed_base: str = "",
     events: Sequence[Mapping[str, Any]],
     task_id: str,
     pr_number: int,
@@ -3203,6 +3217,7 @@ def _bridge_peer_gate(
             "latest_approval_event": None,
         }
     return check_bridge_clear_to_merge(
+        reviewed_base=reviewed_base,
         head=head,
         events=events,
         task_id=task_id,

@@ -19,12 +19,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import posixpath
 import re
+import sys
 from typing import Sequence
 
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CHARTER_PATH = ROOT / "docs" / "architecture" / "IDLE_AUTONOMY_CHARTER.md"
 DEFAULT_DAILY_QUOTA = 5
+_PROTECTED_IMPORTS = {name.casefold() for name in sys.stdlib_module_names} | {"jsonschema", "yaml", "pydantic", "pytest"}
 _PRIVACY_CANARY_MARKERS = frozenset(
     ("PRIVATE" + "_MARKER", "_DO" + "_NOT" + "_LEAK")
 )
@@ -116,9 +118,42 @@ def evaluate_paths(
 
     blocked: list[str] = []
     unmatched: list[str] = []
+    # A same-name package can take precedence over a protected module.
+    modules = {
+        pattern[:-3].casefold() for pattern in charter.file_denylist
+        if pattern.endswith(".py")
+    }
+    denied = charter.file_denylist + tuple(
+        pattern[:-3] + "/**"
+        for pattern in charter.file_denylist
+        if pattern.endswith(".py")
+    )
     for changed in changed_paths:
         normalized = _normalize_changed_path(changed)
-        if _matches_any(normalized, charter.file_denylist):
+        path = normalized.casefold()
+        parent, _, name = path.rpartition("/")
+        stem = name.split(".", 1)[0]
+        compiled = name.endswith((".pyd", ".so", ".pyc")) and f"{parent}/{stem}" in modules
+        parts = path.split("/")
+        importable = name.endswith((".py", ".pyd", ".pyc", ".so"))
+        shadow = (
+            importable and parts[0] == "tools" and len(parts) > 1
+            and any(part.split(".", 1)[0] in _PROTECTED_IMPORTS for part in parts[1:])
+        )
+        test_override = parts[0] == "tests" and (
+            name in {"conftest.py", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml",
+                     "pyproject.toml", "setup.cfg", "tox.ini"}
+            or (importable and len(parts) > 1 and (
+                any(part.split(".", 1)[0] in _PROTECTED_IMPORTS | {"waggledance"}
+                    for part in parts[1:])
+                or (len(parts) == 2 and stem == "tools")
+            ))
+            or (importable and any(
+                part.split(".", 1)[0] in {"tools", "waggledance", "jsonschema"}
+                for part in parts[2:]
+            ))
+        )
+        if compiled or shadow or test_override or name.endswith(".pyc") or _matches_any(normalized, denied):
             blocked.append(normalized)
             continue
         if not _matches_any(normalized, charter.allowlist):

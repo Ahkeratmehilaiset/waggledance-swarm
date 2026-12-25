@@ -150,7 +150,7 @@ def _event(agent: str, type_: str, status: str, ts: str, *, head: str | None = H
         "status": status,
         "task_id": task_id,
         "message": f"{status} exact head {head}" if head is not None else "",
-        "payload": payload if payload is not None else ({"pr": 478, "head": head} if head else {}),
+        "payload": payload if payload is not None else ({"pr": 478, "head": head, "base": BASE} if head else {}),
     }
     event["agent_uuid"] = AGENT_UUIDS.get(agent, "") if uuid is None else uuid
     return event
@@ -164,7 +164,7 @@ def _claim() -> dict:
 
 def _request(agent: str = "codex-tools-1", nonce: str = NONCE, slot: str = "rco",
              ts: str = "2026-06-07T17:20:00Z") -> dict:
-    payload = adapter.rule12_grok_request_payload(head=HEAD, slot=slot, nonce=nonce)
+    payload = adapter.rule12_grok_request_payload(head=HEAD, reviewed_base=BASE, slot=slot, nonce=nonce)
     return _event(agent, "message", adapter.REQUEST_STATUS, ts, payload=payload)
 
 
@@ -190,7 +190,7 @@ def _run(root: Path, answer: str = "APPROVE\nNo concrete defect.", *, nonce: str
          slot: str = "rco", at: datetime = RUN_AT, diff: str = DIFF, command=COMMAND,
          requested_by: str = "codex-tools-1") -> dict:
     _HelperClock.current = at + timedelta(seconds=30)
-    prompt = adapter.build_rule12_grok_prompt(task_id=TASK, head=HEAD, slot=slot, nonce=nonce,
+    prompt = adapter.build_rule12_grok_prompt(task_id=TASK, head=HEAD, reviewed_base=BASE, slot=slot, nonce=nonce,
                                               diff_text=diff, changed_paths=[PATH])
     return helper.consult(root, TASK, prompt, list(command), now=at, requested_by=requested_by,
                           runner=lambda *a, **k: SimpleNamespace(returncode=0, stdout=answer))
@@ -912,17 +912,18 @@ EVIDENCE = {
 
 
 def _execute(tmp_path, monkeypatch, receipt_evidence, fresh_evidence, **kwargs):
+    authority = dict(basis="rule12_consensus", scope="merge_only", head_sha=HEAD, base_sha=BASE)
     seen: dict[str, list] = {"receipt": [], "gate": [], "commands": []}
     monkeypatch.setattr(merge_tool, "build_pr_status_snapshot", lambda **_: _status())
 
     def fake_receipt(**receipt_kwargs):
         seen["receipt"].append(receipt_kwargs)
         return {"receipt_bundle_path": str(tmp_path / "m.json"),
-                "gate_report": {"ok": True, "grok_fallback_evidence": receipt_evidence}}
+                "gate_report": {"ok": True, "merge_authority": dict(authority), "grok_fallback_evidence": receipt_evidence}}
 
     def fake_gate(**gate_kwargs):
         seen["gate"].append(gate_kwargs)
-        return {"ok": True, "reasons": [], "grok_fallback_evidence": fresh_evidence}
+        return {"ok": True, "reasons": [], "merge_authority": dict(authority), "grok_fallback_evidence": fresh_evidence}
 
     def runner(command):
         seen["commands"].append(list(command))
@@ -990,3 +991,49 @@ def test_executor_refuses_the_switch_without_rule12(tmp_path):
 )
 def test_grok_wiring_files_are_a_class_for_standing_sign(path):
     assert classify_ab([path])["ab_class"] == "a"
+
+
+@pytest.mark.parametrize("base", [None, "d" * 40])
+def test_grok_request_must_bind_reviewed_base(tmp_path, root, base):
+    _run(root)
+    request = _request()
+    request["payload"]["base"] = base
+    report = _gate(tmp_path, root, _events(requests=[request]))
+    _blocked_on_rco(report)
+    assert "merge_authority" not in report
+    assert any("missing or mismatched reviewed base" in reason
+               for reason in report["bridge_consensus"]["grok_adapter"]["reasons"])
+
+
+def test_relabelled_request_cannot_reuse_grok_answer_after_base_change(tmp_path, root):
+    _run(root)
+    other = "d" * 40
+    events = _events()
+    for event in events:
+        event["payload"]["base"] = other
+    report = _gate(tmp_path, root, events, expected_base_sha=other,
+                   pr_status=_status(base_sha=other, base_tip_sha=other))
+    _blocked_on_rco(report)
+    assert any("no helper run with the gate-built prompt" in reason
+               for reason in report["bridge_consensus"]["grok_adapter"]["reasons"])
+    assert "merge_authority" not in report
+
+
+@pytest.mark.usefixtures("private_queue")
+@pytest.mark.parametrize("old_base", ["d" * 40, None, "invalid", "conflict"])
+def test_first_attempt_is_scoped_to_reviewed_base(tmp_path, root, monkeypatch, old_base):
+    with monkeypatch.context() as patch:
+        patch.setitem(_run.__globals__, "BASE", "d" * 40)
+        _run(root)
+        old = _request()
+    if old_base == "conflict":
+        old["payload"]["base_sha"] = BASE
+    else:
+        old["payload"]["base"] = old_base
+    _run(root, nonce=NONCE2, at=RUN_AT + timedelta(minutes=5))
+    fresh = _request(nonce=NONCE2, ts="2026-06-07T17:33:00Z")
+    report = _gate(tmp_path, root, _events(requests=[old, fresh]))
+    if old_base == "d" * 40:
+        assert report["decision"] == "auto_merge_plan_ready", report["reasons"]
+    else:
+        _blocked_on_rco(report)

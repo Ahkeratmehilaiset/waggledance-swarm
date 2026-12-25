@@ -271,7 +271,7 @@ All eight conditions must hold. Failure of any one downgrades the PR to operator
 1. **Consensus**: soft or hard convergence reached in an idle-protocol instance (`waggledance/core/idle_protocol.detect_idle_convergence` returns `soft_convergence` or `hard_convergence`).
 2. **CI green**: all required GitHub status checks pass.
 3. **Receipt verified**: a MAGMA receipt bundle is written for the consensus and `verify_manifest` returns `ok=True` (via `waggledance/core/magma/receipt_bundle.write_receipt_bundle`).
-4. **Rate limit**: within the UTC-day cap of `DEFAULT_MAX_AUTONOMOUS_MERGES_PER_DAY = 5` (matches `tools/idle_protocol_activate.DEFAULT_MAX_INSTANCES_PER_DAY`).
+4. **Rate limit**: the default UTC-day limit is 5. Explicit Rule 12 merges have no daily count limit.
 5. **Mergeable clean**: GitHub reports `mergeable: clean` (no conflicts).
 6. **Allowlist match**: every changed file path in the diff matches an allowlist entry.
 7. **No denylist hit**: no changed file path matches the file denylist and no diff content matches the code-pattern denylist.
@@ -326,13 +326,19 @@ The following always escalate to operator review regardless of consensus, even w
 4. **Unresolved write-scope conflict** — two agents claim overlapping write scope without bridge-resolved consensus.
 5. **Legally / security sensitive** — license changes, atomic-flip cutover (per `CLAUDE.md` rule #10), security advisories, public-disclosure surfaces.
 
+## Rule 12 review evidence
+
+For Rule 12, include the full reviewed base commit in `payload.base` or `payload.base_sha` on approvals and withdrawals. If both fields are present they must agree. Keep the reviewed head in `payload.head`. After the base moves, review the new comparison and submit fresh evidence. A peer withdrawing an objection to an older head must identify that blocked head and the current base. A withdrawal alone never supplies an RCO approval. A standalone peer scan without a base cannot certify Rule 12 eligibility.
+
+For Grok fallback, use the same reviewed_base for the request payload and the hashed prompt. The request requires payload.base even when payload.base_sha is present.
+
 ## Daily rate-limit details
 
-The rate-limit is **5 autonomous merges per UTC day**. The counter resets at UTC midnight.
+The default limit is **5 autonomous merges per UTC day**. The explicitly selected Rule 12 merge policy retains the UTC count for audit without applying a daily cap. Its rate report uses `null` for `quota_total`. All other checks still apply. The draft gate retains its default limit. The counter resets at UTC midnight.
 
 The autonomous-merge tool must increment the counter only on successful merge (not on DRAFT creation, not on refused merge). The counter is maintained in `docs/handoffs/idle_auto_merges_{YYYY-MM-DD}.md` (Slice 6 future) and cross-referenced in the receipt bundle of each autonomous merge.
 
-A sixth attempt in the same UTC day is refused with `rate_limited` exit code; the DRAFT PR remains for operator review.
+An attempt after the applicable limit in the same UTC day is refused with `rate_limited` exit code; the DRAFT PR remains for operator review.
 
 Scope of the counter (clarified 2026-10-28): `_count_daily_auto_merges` / `_is_auto_merge_event` in `tools/idle_consensus_auto_merge.py` count a bridge event only when its payload carries `auto_merged: true` or, as a legacy fallback, when it is a `done` event whose status contains `auto_merge`; a `message`/`merged` event that lacks both markers (the ordinary Rule 9a bridge-consensus record, including a merge executed under an operator's head-exact signature) is not counted toward this limit, and the code inspects no signature and does not verify that every such merge lacks the marker.
 

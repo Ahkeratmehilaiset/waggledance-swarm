@@ -507,6 +507,16 @@ def _can_retract(block: Mapping[str, Any], positive: Mapping[str, Any], now: dat
     return block.get("agent") == positive.get("agent")
 
 
+def _matches_review_base(event: Mapping[str, Any], base: str) -> bool:
+    if not base:
+        return True
+    payload = event.get("payload")
+    if not isinstance(payload, Mapping):
+        return False
+    bases = [payload[key] for key in ("base", "base_sha") if key in payload]
+    return bool(bases) and all(value == base for value in bases)
+
+
 def check_bridge_clear_to_merge(
     *,
     events: Sequence[Mapping[str, Any]],
@@ -517,6 +527,7 @@ def check_bridge_clear_to_merge(
     identity_registry: Mapping[str, str] | None = None,
     recognized_rco_agents: Sequence[str] | None = None,
     head: str = "",
+    reviewed_base: str = "",
 ) -> dict[str, Any]:
     """Return the latest peer decision for task_id and whether it permits merge.
 
@@ -681,6 +692,8 @@ def check_bridge_clear_to_merge(
         ):
             continue
         if _is_clear_status(status):
+            if not _matches_review_base(event, reviewed_base):
+                continue
             # ``recognized_rco_agent_set`` is the union of the canonical
             # ``_RECOGNIZED_RCOS`` and any caller-provided extensions (built
             # above); an empty or partial extension can never remove a
@@ -733,6 +746,8 @@ def check_bridge_clear_to_merge(
             peer_signals.pop(agent, None)
             continue
         if _is_approval_status(status):
+            if not _matches_review_base(event, reviewed_base):
+                continue
             if author_event:
                 summary = _summarize_event(event)
                 if summary is not None:

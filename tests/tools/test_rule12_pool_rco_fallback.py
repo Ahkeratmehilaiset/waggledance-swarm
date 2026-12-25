@@ -477,7 +477,7 @@ def _event(agent: str, type_: str, status: str, ts: str, *, head: str | None = G
         "status": status,
         "task_id": GTASK,
         "message": f"{status} exact head {head}" if head is not None else "",
-        "payload": {"pr": 479, "head": head, **(extra_payload or {})} if head else {},
+        "payload": {"pr": 479, "head": head, "base": BASE, **(extra_payload or {})} if head else {},
         "agent_uuid": AGENT_UUIDS.get(agent, "") if uuid is None else uuid,
     }
 
@@ -704,16 +704,17 @@ POOL_EVIDENCE = {
 
 
 def _execute(tmp_path, monkeypatch, receipt_evidence, fresh_evidence):
+    authority = dict(basis="rule12_consensus", scope="merge_only", head_sha=GHEAD, base_sha=BASE)
     seen: dict[str, list] = {"commands": []}
     monkeypatch.setattr(merge_tool, "build_pr_status_snapshot", lambda **_: _status())
     monkeypatch.setattr(
         merge_tool, "write_bridge_consensus_merge_receipt",
         lambda **_: {"receipt_bundle_path": str(tmp_path / "m.json"),
-                     "gate_report": {"ok": True, "pool_rco_fallback_evidence": receipt_evidence}},
+                     "gate_report": {"ok": True, "merge_authority": dict(authority), "pool_rco_fallback_evidence": receipt_evidence}},
     )
     monkeypatch.setattr(
         merge_tool, "evaluate_auto_merge_gate",
-        lambda **_: {"ok": True, "reasons": [], "pool_rco_fallback_evidence": fresh_evidence},
+        lambda **_: {"ok": True, "reasons": [], "merge_authority": dict(authority), "pool_rco_fallback_evidence": fresh_evidence},
     )
 
     def runner(command):

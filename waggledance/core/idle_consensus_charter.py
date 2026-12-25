@@ -16,6 +16,7 @@ charter remains banned by the charter itself.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 import posixpath
 import re
@@ -74,6 +75,23 @@ class _DiffFileSection:
     @property
     def known_paths(self) -> tuple[str, ...]:
         return tuple(path for path in (self.source_path, self.target_path) if path)
+
+
+def merge_utc_day(value: object) -> str:
+    """Require a complete merge instant with an explicit UTC offset."""
+    if not isinstance(value, str):
+        raise ValueError("invalid merge timestamp")
+    if not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"(?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+        value,
+    ):
+        raise ValueError("invalid merge timestamp")
+    raw = value
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    stamp = datetime.fromisoformat(raw)
+    return stamp.astimezone(timezone.utc).date().isoformat()
 
 
 def load_charter(path: Path | None = None) -> IdleAutonomyCharter:

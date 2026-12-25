@@ -471,6 +471,7 @@ def evaluate_rule12_review_eligibility(
     expected_prompt_sha256: str = "",
     expected_files_total: int = 0,
     expected_nonce: str = "",
+    stale_passes: Iterable[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Evaluate the Rule 12 review slots for ``task_id`` at ``head``.
 
@@ -530,7 +531,11 @@ def evaluate_rule12_review_eligibility(
     )]
     result["blocking_rcos"] = blocking
 
-    def approved(agent: str, statuses: frozenset[str]) -> bool:
+    # Invalidated passes still prove presence and can conflict with a recusal.
+    # Never use them for a slot, attestation or veto retraction.
+    responses = event_list + list(stale_passes)
+
+    def approved(agent: str, statuses: frozenset[str], *, include_stale: bool = False) -> bool:
         return any(
             _on_task(event, agent, task_id)
             and _is_pass_status(event, statuses)
@@ -540,7 +545,7 @@ def evaluate_rule12_review_eligibility(
                 agent != "claude-rco-3"
                 or rco_event_enrollment_matches(event, context=enrollment_context)
             )
-            for event in event_list
+            for event in (responses if include_stale else event_list)
         )
 
     def attested(agent: str) -> bool:
@@ -575,12 +580,12 @@ def evaluate_rule12_review_eligibility(
                                if event.get("agent") != agent
                                or rco_event_enrollment_matches(event, context=enrollment_context)]
         if _self_recused(standing_events, agent, task_id, head, now, timed=False) and approved(
-            agent, statuses
+            agent, statuses, include_stale=True
         ):
             return "conflicting"
         if _self_recused(standing_events, agent, task_id, head, now, timed=True):
             return "recused"
-        if _absent(event_list, agent, task_id, head, now, implementers):
+        if _absent(responses, agent, task_id, head, now, implementers):
             return "absent"
         return "eligible"
 

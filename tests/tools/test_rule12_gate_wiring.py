@@ -102,7 +102,7 @@ def _event(agent: str, type_: str, status: str, ts: str, *, head: str | None = H
         "status": status,
         "task_id": task_id,
         "message": f"{status} exact head {head}" if head is not None else "",
-        "payload": {"pr": 477, "head": head} if head is not None else {"pr": 477},
+        "payload": {"pr": 477, "head": head, "base": BASE} if head is not None else {"pr": 477},
     }
     event["agent_uuid"] = AGENT_UUIDS.get(agent, "") if uuid is None else uuid
     return event
@@ -859,3 +859,37 @@ def test_rule12_import_path_boundaries(path, allowed):
     from waggledance.core.idle_consensus_charter import evaluate_paths, load_charter
 
     assert evaluate_paths(load_charter(), [path]).allowed is allowed
+
+
+def test_rule12_changed_base_requires_fresh_approvals(tmp_path):
+    other = "d" * 40
+    report = _gate(tmp_path, pr_status=_status(base_sha=other, base_tip_sha=other),
+                   expected_base_sha=other)
+    assert not report["ok"] and "merge_authority" not in report
+
+
+@pytest.mark.parametrize("index", [1, 2, 3])
+@pytest.mark.parametrize("binding", [{}, {"base": None}, {"base": BASE, "base_sha": "d" * 40}])
+def test_rule12_each_pass_needs_unambiguous_base(tmp_path, index, binding):
+    events = _rule12_events()
+    events[index]["payload"].pop("base")
+    events[index]["payload"].update(binding)
+    assert not _gate(tmp_path, events)["ok"]
+
+
+def test_rule12_base_filter_does_not_hide_veto(tmp_path):
+    veto = _event("claude-rco-2", "finding", "changes_requested", "2026-06-07T17:40:00Z")
+    veto["payload"].pop("base")
+    report = _gate(tmp_path, _rule12_events() + [veto])
+    assert report["bridge_consensus"]["blocking_rco_agents"] == ["claude-rco-2"]
+    assert "merge_authority" not in report
+
+
+def test_stale_pass_cannot_clear_own_veto(tmp_path):
+    events = _rule12_events()
+    veto = _event("claude-rco-2", "finding", "changes_requested", "2026-06-07T17:23:00Z")
+    events.insert(-1, veto)
+    events[-1]["payload"]["base"] = "d" * 40
+    report = _gate(tmp_path, events)
+    assert report["bridge_consensus"]["blocking_rco_agents"] == ["claude-rco-2"]
+    assert "merge_authority" not in report

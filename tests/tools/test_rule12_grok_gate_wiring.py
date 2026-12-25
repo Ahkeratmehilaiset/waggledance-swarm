@@ -150,7 +150,7 @@ def _event(agent: str, type_: str, status: str, ts: str, *, head: str | None = H
         "status": status,
         "task_id": task_id,
         "message": f"{status} exact head {head}" if head is not None else "",
-        "payload": payload if payload is not None else ({"pr": 478, "head": head} if head else {}),
+        "payload": payload if payload is not None else ({"pr": 478, "head": head, "base": BASE} if head else {}),
     }
     event["agent_uuid"] = AGENT_UUIDS.get(agent, "") if uuid is None else uuid
     return event
@@ -164,7 +164,7 @@ def _claim() -> dict:
 
 def _request(agent: str = "codex-tools-1", nonce: str = NONCE, slot: str = "rco",
              ts: str = "2026-06-07T17:20:00Z") -> dict:
-    payload = adapter.rule12_grok_request_payload(head=HEAD, slot=slot, nonce=nonce)
+    payload = adapter.rule12_grok_request_payload(head=HEAD, reviewed_base=BASE, slot=slot, nonce=nonce)
     return _event(agent, "message", adapter.REQUEST_STATUS, ts, payload=payload)
 
 
@@ -190,7 +190,7 @@ def _run(root: Path, answer: str = "APPROVE\nNo concrete defect.", *, nonce: str
          slot: str = "rco", at: datetime = RUN_AT, diff: str = DIFF, command=COMMAND,
          requested_by: str = "codex-tools-1") -> dict:
     _HelperClock.current = at + timedelta(seconds=30)
-    prompt = adapter.build_rule12_grok_prompt(task_id=TASK, head=HEAD, slot=slot, nonce=nonce,
+    prompt = adapter.build_rule12_grok_prompt(task_id=TASK, head=HEAD, reviewed_base=BASE, slot=slot, nonce=nonce,
                                               diff_text=diff, changed_paths=[PATH])
     return helper.consult(root, TASK, prompt, list(command), now=at, requested_by=requested_by,
                           runner=lambda *a, **k: SimpleNamespace(returncode=0, stdout=answer))
@@ -991,3 +991,23 @@ def test_executor_refuses_the_switch_without_rule12(tmp_path):
 )
 def test_grok_wiring_files_are_a_class_for_standing_sign(path):
     assert classify_ab([path])["ab_class"] == "a"
+
+
+@pytest.mark.parametrize("base", [None, "d" * 40])
+def test_grok_request_must_bind_reviewed_base(tmp_path, root, base):
+    _run(root)
+    request = _request()
+    request["payload"]["base"] = base
+    _blocked_on_rco(_gate(tmp_path, root, _events(requests=[request])))
+
+
+def test_relabelled_request_cannot_reuse_grok_answer_after_base_change(tmp_path, root):
+    _run(root)
+    other = "d" * 40
+    events = _events()
+    events[1]["payload"]["base"] = other
+    events[-1]["payload"]["base"] = other
+    report = _gate(tmp_path, root, events, expected_base_sha=other,
+                   pr_status=_status(base_sha=other, base_tip_sha=other))
+    _blocked_on_rco(report)
+    assert "merge_authority" not in report

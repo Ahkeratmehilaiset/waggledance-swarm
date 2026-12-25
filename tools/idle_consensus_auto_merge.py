@@ -55,6 +55,7 @@ from tools.bridge_rco_enrollment import (  # noqa: E402
 )
 from tools.bridge_rule12_review_eligibility import (  # noqa: E402
     FAMILIES as RULE12_FAMILIES,
+    OPPOSITE_FAMILY_APPROVAL_STATUSES,
     GROK_AGENT as RULE12_GROK_AGENT,
     PASS_EVENT_TYPES as RULE12_PASS_EVENT_TYPES,
     POOL_FALLBACK_STATE as RULE12_POOL_FALLBACK_STATE,
@@ -591,6 +592,7 @@ def evaluate_auto_merge_gate(
             events_path=events_path,
             task_id=bridge_gate_task_id,
             head_sha=head_sha,
+            reviewed_base=expected_base_sha or snapshot_base_sha,
             author_resolution=author_resolution,
             now=gate_now,
             grok_reports_root=(
@@ -2441,6 +2443,7 @@ def _evaluate_rule12_review(
     author_resolution: Mapping[str, Any],
     now: datetime,
     grok_reports_root: Path | None = None,
+    reviewed_base: str = '',
     changed_paths: Sequence[str] = (),
     diff_text: str = "",
 ) -> dict[str, Any]:
@@ -2568,6 +2571,14 @@ def _evaluate_rule12_review(
                 }
             )
             continue
+        # Base changes invalidate positive evidence only. Keep vetoes and recusals.
+        if reviewed_base and _rule12_is_pass_status(event, OPPOSITE_FAMILY_APPROVAL_STATUSES):
+            payload = event.get("payload")
+            if not isinstance(payload, Mapping):
+                continue
+            bases = [payload[key] for key in ("base", "base_sha") if key in payload]
+            if not bases or any(value != reviewed_base for value in bases):
+                continue
         bound_events.append(event)
 
     grok_kwargs: dict[str, Any] = {}
@@ -2576,6 +2587,7 @@ def _evaluate_rule12_review(
             task_id=task_id,
             head=head_sha,
             request_events=bound_events,
+            reviewed_base=reviewed_base,
             diff_text=diff_text,
             changed_paths=list(changed_paths),
             reports_root=grok_reports_root,

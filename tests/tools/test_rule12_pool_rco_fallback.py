@@ -477,7 +477,7 @@ def _event(agent: str, type_: str, status: str, ts: str, *, head: str | None = G
         "status": status,
         "task_id": GTASK,
         "message": f"{status} exact head {head}" if head is not None else "",
-        "payload": {"pr": 479, "head": head, **(extra_payload or {})} if head else {},
+        "payload": {"pr": 479, "head": head, "base": BASE, **(extra_payload or {})} if head else {},
         "agent_uuid": AGENT_UUIDS.get(agent, "") if uuid is None else uuid,
     }
 

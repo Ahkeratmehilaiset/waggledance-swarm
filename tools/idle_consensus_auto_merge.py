@@ -30,6 +30,7 @@ from tools.bridge_diff_privacy import find_diff_private_marker  # noqa: E402
 from tools.check_bridge_changes_requested import (  # noqa: E402
     RCO_RETRACTION_EVENT_TYPES as _BRIDGE_RCO_DECISION_EVENT_TYPES,
     _history_text,
+    _matches_review_base,
     _can_retract,
     _vote_heads,
     _review_records,
@@ -55,6 +56,7 @@ from tools.bridge_rco_enrollment import (  # noqa: E402
 )
 from tools.bridge_rule12_review_eligibility import (  # noqa: E402
     FAMILIES as RULE12_FAMILIES,
+    OPPOSITE_FAMILY_APPROVAL_STATUSES,
     GROK_AGENT as RULE12_GROK_AGENT,
     PASS_EVENT_TYPES as RULE12_PASS_EVENT_TYPES,
     POOL_FALLBACK_STATE as RULE12_POOL_FALLBACK_STATE,
@@ -88,6 +90,7 @@ from waggledance.core.idle_consensus_charter import (  # noqa: E402
     evaluate_diff_content,
     evaluate_paths,
     load_charter,
+    merge_utc_day,
 )
 from waggledance.core.bridge_identity_registry import (  # noqa: E402
     AGENT_ID_PATTERN,
@@ -463,9 +466,12 @@ def evaluate_auto_merge_gate(
                 "now_utc must fall on the rate-limit UTC date under rule12",
             )
     quota_used = _count_daily_auto_merges(events, rate_date)
-    quota_total = int(charter.daily_quota)
+    quota_total = (
+        None if review_policy == REVIEW_POLICY_RULE12
+        else int(charter.daily_quota)
+    )
     rate_gate = {
-        "allowed": quota_used < quota_total,
+        "allowed": quota_total is None or quota_used < quota_total,
         "utc_date": rate_date,
         "quota_used": quota_used,
         "quota_total": quota_total,
@@ -492,7 +498,26 @@ def evaluate_auto_merge_gate(
         if author_resolution.get("ok") is True
         else ""
     )
+    reviewed_base = ""
+    pass_events = events
+    if review_policy == REVIEW_POLICY_RULE12:
+        reviewed_base = expected_base_sha or snapshot_base_sha
+        if reviewed_base:
+            _validate_sha(reviewed_base, "base_sha")
+            pass_events = []
+            for event in events:
+                status = str(event.get("status", "")).lower()
+                # Filter only positive decision/review evidence. Findings remain
+                # vetoes even if their status looks like a withdrawal.
+                if (
+                    str(event.get("type", "")).lower() in RULE12_PASS_EVENT_TYPES
+                    and (status in OPPOSITE_FAMILY_APPROVAL_STATUSES or _bridge_is_clear_status(status))
+                    and not _matches_review_base(event, reviewed_base)
+                ):
+                    continue
+                pass_events.append(event)
     bridge_peer_gate = _bridge_peer_gate(
+        reviewed_base=reviewed_base,
         head=head_sha,
         events=events,
         task_id=bridge_gate_task_id,
@@ -516,7 +541,7 @@ def evaluate_auto_merge_gate(
     checks = _checks(pr_status)
     artifact_hook_configured = artifact_writer is not None
     rco_pass_gate = _bridge_rco_pass_gate(
-        events=events,
+        events=pass_events,
         task_id=bridge_gate_task_id,
         pr_number=pr_number,
         head_sha=head_sha,
@@ -587,6 +612,7 @@ def evaluate_auto_merge_gate(
             events_path=events_path,
             task_id=bridge_gate_task_id,
             head_sha=head_sha,
+            reviewed_base=expected_base_sha or snapshot_base_sha,
             author_resolution=author_resolution,
             now=gate_now,
             grok_reports_root=(
@@ -618,7 +644,7 @@ def evaluate_auto_merge_gate(
         _grok_rco_slot_lift(
             bridge_consensus=bridge_consensus,
             bridge_peer_gate=bridge_peer_gate,
-            events=events,
+            events=pass_events,
             task_id=bridge_gate_task_id,
             author_agent=author_agent,
             checked=events_path is not None,
@@ -633,7 +659,7 @@ def evaluate_auto_merge_gate(
         _pool_rco_slot_lift(
             bridge_consensus=bridge_consensus,
             bridge_peer_gate=bridge_peer_gate,
-            events=events,
+            events=pass_events,
             task_id=bridge_gate_task_id,
             author_agent=author_agent,
             checked=events_path is not None,
@@ -762,6 +788,15 @@ def evaluate_auto_merge_gate(
         "reasons": ["all auto-merge gates passed"],
         "standing_consensus_sign": standing_sign_gate,
     }
+    # Set only after every blocker has been evaluated. No operator identity
+    # or permission for an installation or runtime switch is implied.
+    if not apply and review_policy == REVIEW_POLICY_RULE12 and expected_base_sha:
+        report["merge_authority"] = {
+            "basis": "rule12_consensus",
+            "scope": "merge_only",
+            "head_sha": expected_head,
+            "base_sha": expected_base_sha,
+        }
     if not apply:
         return report
 
@@ -2428,6 +2463,7 @@ def _evaluate_rule12_review(
     author_resolution: Mapping[str, Any],
     now: datetime,
     grok_reports_root: Path | None = None,
+    reviewed_base: str = '',
     changed_paths: Sequence[str] = (),
     diff_text: str = "",
 ) -> dict[str, Any]:
@@ -2530,6 +2566,7 @@ def _evaluate_rule12_review(
         )
         return result
 
+    stale_passes: list[Mapping[str, Any]] = []
     bound_events: list[Mapping[str, Any]] = []
     for event in events:
         if not isinstance(event, Mapping):
@@ -2555,6 +2592,11 @@ def _evaluate_rule12_review(
                 }
             )
             continue
+        # Base changes invalidate positive evidence only. Keep vetoes and recusals.
+        if reviewed_base and _rule12_is_pass_status(event, OPPOSITE_FAMILY_APPROVAL_STATUSES):
+            if not _matches_review_base(event, reviewed_base):
+                stale_passes.append(event)
+                continue
         bound_events.append(event)
 
     grok_kwargs: dict[str, Any] = {}
@@ -2563,6 +2605,7 @@ def _evaluate_rule12_review(
             task_id=task_id,
             head=head_sha,
             request_events=bound_events,
+            reviewed_base=reviewed_base,
             diff_text=diff_text,
             changed_paths=list(changed_paths),
             reports_root=grok_reports_root,
@@ -2589,6 +2632,7 @@ def _evaluate_rule12_review(
         head=head_sha,
         contributors=contributors,
         events=bound_events,
+        stale_passes=stale_passes,
         now_utc=result["now_utc"],
         **grok_kwargs,
     )
@@ -3157,6 +3201,7 @@ def _accepted_queue_preflight(
 
 def _bridge_peer_gate(
     *,
+    reviewed_base: str = "",
     events: Sequence[Mapping[str, Any]],
     task_id: str,
     pr_number: int,
@@ -3178,6 +3223,7 @@ def _bridge_peer_gate(
             "latest_approval_event": None,
         }
     return check_bridge_clear_to_merge(
+        reviewed_base=reviewed_base,
         head=head,
         events=events,
         task_id=task_id,
@@ -3614,13 +3660,16 @@ def _read_bridge_events(events_path: Path) -> list[dict[str, Any]]:
 def _count_daily_auto_merges(events: Sequence[Mapping[str, Any]], utc_date: str) -> int:
     count = 0
     for event in events:
-        if not str(event.get("ts_utc", "")).startswith(utc_date):
-            continue
         payload = (
             event.get("payload") if isinstance(event.get("payload"), Mapping) else {}
         )
         if _is_auto_merge_event(event, payload):
-            count += 1
+            try:
+                day = merge_utc_day(event.get("ts_utc"))
+            except (ValueError, OverflowError) as exc:
+                raise _invalid("invalid_events", "invalid merge timestamp") from exc
+            if day == utc_date:
+                count += 1
     return count
 
 

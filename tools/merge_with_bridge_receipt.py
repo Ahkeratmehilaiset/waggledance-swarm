@@ -434,6 +434,35 @@ def merge_with_bridge_receipt(
             },
         )
     receipt_gate_report = receipt_report.get("gate_report")
+    if review_policy == REVIEW_POLICY_RULE12:
+        expected_authority = {
+            "basis": "rule12_consensus",
+            "scope": "merge_only",
+            "head_sha": expected_head,
+            "base_sha": expected_base_sha,
+        }
+        exception = fresh_gate.get("operator_path_exception")
+        # Observations are recorded at separate instants. Bind every grant
+        # field, including expiry and digest, after both independent checks.
+        def grant_fields(value: object) -> object:
+            if isinstance(value, Mapping):
+                return {k: v for k, v in value.items() if k != "observed_at_utc"}
+            return value
+
+        if exception:
+            expected_authority = None
+        if (
+            not isinstance(receipt_gate_report, Mapping)
+            or grant_fields(receipt_gate_report.get("operator_path_exception")) != grant_fields(exception)
+            or receipt_gate_report.get("merge_authority") != expected_authority
+            or fresh_gate.get("merge_authority") != expected_authority
+        ):
+            return _blocked(
+                decision="apply_gate_recheck_failed",
+                errors=["Rule 12 merge authority missing or inconsistent"],
+                stage="apply_recheck",
+                pr_number=pr_number,
+            )
     receipt_evidence = (
         receipt_gate_report.get("grok_fallback_evidence")
         if isinstance(receipt_gate_report, Mapping)

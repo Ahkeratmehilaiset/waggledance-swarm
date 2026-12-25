@@ -24,6 +24,7 @@ from waggledance.core.idle_consensus_charter import (  # noqa: E402
     evaluate_diff_content,
     evaluate_paths,
     load_charter,
+    merge_utc_day,
 )
 from waggledance.core.idle_protocol import (  # noqa: E402
     detect_idle_convergence,
@@ -384,11 +385,18 @@ def _already_used(events: Sequence[Mapping[str, Any]], ids: set[str]) -> bool:
 def _count_daily_auto_merges(events: Sequence[Mapping[str, Any]], utc_date: str) -> int:
     count = 0
     for event in events:
-        if not str(event.get("ts_utc", "")).startswith(utc_date):
-            continue
         payload = event.get("payload") if isinstance(event.get("payload"), Mapping) else {}
         if _is_auto_merge_event(event, payload):
-            count += 1
+            try:
+                day = merge_utc_day(event.get("ts_utc"))
+            except (ValueError, OverflowError) as exc:
+                raise ConsensusToPrGateError({
+                    **_base_report(decision="invalid_events"),
+                    "errors": ["invalid merge timestamp"],
+                    "exit_code": 2,
+                }) from exc
+            if day == utc_date:
+                count += 1
     return count
 
 

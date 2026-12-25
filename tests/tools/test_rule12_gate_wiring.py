@@ -102,7 +102,7 @@ def _event(agent: str, type_: str, status: str, ts: str, *, head: str | None = H
         "status": status,
         "task_id": task_id,
         "message": f"{status} exact head {head}" if head is not None else "",
-        "payload": {"pr": 477, "head": head} if head is not None else {"pr": 477},
+        "payload": {"pr": 477, "head": head, "base": BASE} if head is not None else {"pr": 477},
     }
     event["agent_uuid"] = AGENT_UUIDS.get(agent, "") if uuid is None else uuid
     return event
@@ -452,6 +452,12 @@ def test_rule12_receipt_names_the_policy_and_slot_holders(tmp_path: Path) -> Non
     directory = manifest.parent
     payload = json.loads((directory / "payload-001-merge.json").read_text())
     assert payload["review_policy"] == REVIEW_POLICY_RULE12
+    assert payload["merge_authority"] == {
+        "basis": "rule12_consensus",
+        "scope": "merge_only",
+        "head_sha": HEAD,
+        "base_sha": BASE,
+    }
     assert payload["rule12_review"]["now_utc"] == "2026-06-07T18:00:00Z"
     assert payload["rule12_review"]["evaluation"]["decision"] == "satisfied"
     assert [ref["agent"] for ref in payload["rule12_review"]["rco_pass_refs"]] == [
@@ -651,6 +657,95 @@ def test_rule12_protected_inputs(tmp_path, monkeypatch, protected):
     assert "path gate failed: denylist hit" in report["reasons"]
 
 
+@pytest.mark.parametrize("count", [4, 5, 19, 20, 21, 100])
+def test_rule12_daily_budget(tmp_path, monkeypatch, count):
+    install_synthetic_enrollment(tmp_path, monkeypatch, provisioned=False)
+    history = [
+        {"ts_utc": DATE + "T10:00:00Z", "type": "done",
+         "payload": {"auto_merged": True, "pr_number": i + 1}}
+        for i in range(count)
+    ]
+    report = _gate(tmp_path, history + _rule12_events())
+    assert report["ok"], report["reasons"]
+    assert report["rate_gate"]["quota_used"] == count
+    assert report["rate_gate"]["quota_total"] is None
+
+
+@pytest.mark.parametrize("stamp,expected", [
+    ("2026-06-06T23:30:00-02:00", 1),
+    ("2026-06-07T00:30:00+02:00", 0),
+    ("2026-06-07T23:30:00-02:00", 0),
+    ("2026-06-08T01:10:00+02:00", 1),
+    ("2026-06-07T00:00:00Z", 1),
+    ("2026-06-07T23:59:59.9999999Z", 1),
+])
+def test_daily_marker_utc_parity(stamp, expected):
+    from tools import idle_consensus_auto_merge, idle_consensus_to_pr
+
+    for module in (idle_consensus_auto_merge, idle_consensus_to_pr):
+        for marker in ({"payload": {"auto_merged": True}},
+                       {"type": "done", "status": "idle_auto_merge_done"}):
+            events = [{"ts_utc": stamp, **marker}, {"type": "message"}]
+            assert module._count_daily_auto_merges(events, DATE) == expected
+            with pytest.raises(ValueError, match="invalid merge timestamp"):
+                module._count_daily_auto_merges([marker], DATE)
+
+
+@pytest.mark.parametrize("drift", ["receipt", "fresh", "both", "absent", "valid", "clock", "grant"])
+def test_executor_binds_rule12_authority(tmp_path, monkeypatch, drift):
+    authority = dict(basis="rule12_consensus", scope="merge_only", head_sha=HEAD, base_sha=BASE)
+    wrong = dict(authority, base_sha="0" * 40)
+    recorded = wrong if drift in ("receipt", "both") else authority
+    current = wrong if drift in ("fresh", "both") else authority
+    before, after = {}, {}
+    if drift in ("clock", "grant"):
+        recorded = current = None
+        original = {"grant": {"paths": ["ops/x"]}, "observed_at_utc": "2026-06-07T18:00:00Z"}
+        updated = dict(original, observed_at_utc="2026-06-07T18:00:01Z")
+        if drift == "grant":
+            updated["grant"] = {"paths": ["ops/y"]}
+        before["operator_path_exception"] = original
+        after["operator_path_exception"] = updated
+    if drift == "absent":
+        recorded = current = None
+    monkeypatch.setattr(merge_tool, "build_pr_status_snapshot", lambda **_: _status())
+    monkeypatch.setattr(merge_tool, "write_bridge_consensus_merge_receipt", lambda **_: {
+        "receipt_bundle_path": str(tmp_path / "manifest.json"),
+        "gate_report": {"merge_authority": recorded, **before},
+    })
+    monkeypatch.setattr(merge_tool, "evaluate_auto_merge_gate", lambda **_: {
+        "ok": True, "merge_authority": current, **after,
+    })
+    commands = []
+    report = merge_tool.merge_with_bridge_receipt(
+        pr_number=477, repo="example/repo", events_path=tmp_path / "events.jsonl",
+        out_dir=tmp_path / "out", expected_head=HEAD, expected_base_sha=BASE,
+        consensus_proposal_id=TASK, apply=True, review_policy=REVIEW_POLICY_RULE12,
+        runner=commands.append,
+    )
+    if drift in ("valid", "clock"):
+        assert commands and "merge" in commands[0]
+    else:
+        assert not commands
+        assert report["decision"] == "apply_gate_recheck_failed"
+
+
+def test_rule12_receipt_requires_explicit_base(tmp_path):
+    with pytest.raises(BridgeConsensusMergeReceiptError) as error:
+        write_bridge_consensus_merge_receipt(
+            pr_status=_status(),
+            events_path=_events_path(tmp_path, _rule12_events()),
+            out_dir=tmp_path / "receipt",
+            expected_head=HEAD,
+            consensus_proposal_id=TASK,
+            repo="example/repo",
+            bridge_task_id=TASK,
+            now_utc=NOW,
+            review_policy=REVIEW_POLICY_RULE12,
+        )
+    assert error.value.report["decision"] == "invalid_input"
+    assert "expected_base_sha" in error.value.report["errors"][0]
+    assert not (tmp_path / "receipt").exists()
 
 
 @pytest.mark.parametrize("protected", [
@@ -677,6 +772,16 @@ def test_consensus_cannot_modify_its_own_inputs(protected):
     assert evaluate_paths(load_charter(), [protected]).reason == "denylist hit"
 
 
+@pytest.mark.parametrize("stamp", ["2026-06-07", "2026-06-07Z", "2026-06-07T12:15:00",
+                                   "2026-06-07X18:00:00Z", "2026-06-07T15:00:00+00:60"])
+def test_ambiguous_merge_marker_cannot_free_quota(stamp):
+    from tools import idle_consensus_auto_merge, idle_consensus_to_pr
+
+    for module in (idle_consensus_auto_merge, idle_consensus_to_pr):
+        for marker in ({"payload": {"auto_merged": True}},
+                       {"type": "done", "status": "idle_auto_merge_done"}):
+            with pytest.raises(ValueError, match="invalid merge timestamp"):
+                module._count_daily_auto_merges([{"ts_utc": stamp, **marker}], DATE)
 
 
 def test_rule12_import_and_test_support_closure():
@@ -759,3 +864,101 @@ def test_rule12_import_path_boundaries(path, allowed):
     from waggledance.core.idle_consensus_charter import evaluate_paths, load_charter
 
     assert evaluate_paths(load_charter(), [path]).allowed is allowed
+
+
+def test_rule12_changed_base_requires_fresh_approvals(tmp_path):
+    other = "d" * 40
+    report = _gate(tmp_path, pr_status=_status(base_sha=other, base_tip_sha=other),
+                   expected_base_sha=other)
+    assert not report["ok"] and "merge_authority" not in report
+
+
+@pytest.mark.parametrize("index", [1, 2, 3])
+@pytest.mark.parametrize("binding", [{}, {"base": None}, {"base": BASE, "base_sha": "d" * 40}])
+def test_rule12_each_pass_needs_unambiguous_base(tmp_path, index, binding):
+    events = _rule12_events()
+    events[index]["payload"].pop("base")
+    events[index]["payload"].update(binding)
+    assert not _gate(tmp_path, events)["ok"]
+
+
+def test_rule12_base_filter_does_not_hide_veto(tmp_path):
+    veto = _event("claude-rco-2", "finding", "changes_requested", "2026-06-07T17:40:00Z")
+    veto["payload"].pop("base")
+    report = _gate(tmp_path, _rule12_events() + [veto])
+    assert report["bridge_consensus"]["blocking_rco_agents"] == ["claude-rco-2"]
+    assert "merge_authority" not in report
+
+
+def test_stale_pass_cannot_clear_own_veto(tmp_path):
+    events = _rule12_events()
+    veto = _event("claude-rco-2", "finding", "changes_requested", "2026-06-07T17:23:00Z")
+    events.insert(-1, veto)
+    events[-1]["payload"]["base"] = "d" * 40
+    report = _gate(tmp_path, events)
+    assert report["bridge_consensus"]["blocking_rco_agents"] == ["claude-rco-2"]
+    assert "merge_authority" not in report
+
+
+@pytest.mark.parametrize("recused", [False, True])
+def test_old_pass_still_proves_presence(tmp_path, monkeypatch, recused):
+    install_synthetic_enrollment(tmp_path, monkeypatch, provisioned=False)
+    events = _rule12_events()
+    request = _event("codex-tools-1", "message", "requested", "2026-06-07T16:30:00Z")
+    request.update(to="claude-rco-2", request_id="test-absence")
+    events.insert(1, request)
+    events[-1]["payload"]["base"] = "d" * 40
+    if recused:
+        events.append(_event("claude-rco-2", "message", "rco_recused", "2026-06-07T17:35:00Z"))
+    report = _gate(tmp_path, events)
+    slot = report["bridge_consensus"]["rule12"]["slots"]["rco"]
+    assert slot["standing"]["claude-rco-2"] == ("conflicting" if recused else "eligible")
+    assert slot["required_count"] == 2 and slot["holders"] == ["claude-rco-1"]
+    assert not report["ok"] and "merge_authority" not in report
+
+
+@pytest.mark.parametrize("status", [
+    "build_consensus_pass", "no_changes_requested_approved", "changes_requested_withdrawn",
+])
+def test_stale_peer_approval_does_not_clear_block(tmp_path, status):
+    events = _rule12_events()
+    events.append(_event("codex-tools-1", "finding", "changes_requested", "2026-06-07T17:31:00Z"))
+    events.append(_event("codex-tools-1", "decision", status, "2026-06-07T17:32:00Z"))
+    events[-1]["payload"]["base"] = "d" * 40
+    report = _gate(tmp_path, events)
+    assert any("unresolved peer bridge block" in reason for reason in report["reasons"])
+    assert "merge_authority" not in report
+    events[-1]["payload"]["base"] = BASE
+    assert _gate(tmp_path, events)["ok"]
+    events[-1]["payload"].pop("base")
+    assert not _gate(tmp_path, events)["ok"]
+
+
+def test_stale_rco_pass_does_not_fill_receipt(tmp_path):
+    events = _rule12_events()
+    for event in events[2:]:
+        event["payload"]["base"] = "d" * 40
+    report = _gate(tmp_path, events)
+    assert not report["rco_pass_gate"]["ok"]
+    assert not report["ok"] and "merge_authority" not in report
+
+
+@pytest.mark.parametrize("binding,cleared", [
+    ({"base": BASE}, True),
+    ({"base_sha": BASE}, True),
+    ({"base": "d" * 40}, False),
+    ({"base": BASE, "base_sha": "d" * 40}, False),
+    ({}, False),
+])
+def test_rule12_rco_withdrawal_requires_same_base_in_both_scans(tmp_path, binding, cleared):
+    events = _rule12_events()
+    events[2] = _event("claude-rco-1", "finding", "changes_requested", "2026-06-07T17:11:00Z")
+    clear = _event("claude-rco-1", "rco_review", "changes_requested_withdrawn", "2026-06-07T17:19:00Z")
+    clear["payload"].pop("base")
+    clear["payload"].update(binding)
+    events.insert(3, clear)
+    report = _gate(tmp_path, events)
+    assert report["bridge_peer_gate"]["clear_to_merge"] is cleared
+    assert report["rco_pass_gate"]["ok"] is cleared
+    # The other RCO passed. A withdrawal still cannot supply the missing approval.
+    assert not report["ok"] and "merge_authority" not in report

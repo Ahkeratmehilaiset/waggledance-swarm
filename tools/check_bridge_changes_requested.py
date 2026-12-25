@@ -692,6 +692,8 @@ def check_bridge_clear_to_merge(
         ):
             continue
         if _is_clear_status(status):
+            if not _matches_review_base(event, reviewed_base):
+                continue
             # ``recognized_rco_agent_set`` is the union of the canonical
             # ``_RECOGNIZED_RCOS`` and any caller-provided extensions (built
             # above); an empty or partial extension can never remove a

@@ -912,14 +912,21 @@ def test_old_pass_still_proves_presence(tmp_path, monkeypatch, recused):
     assert not report["ok"] and "merge_authority" not in report
 
 
-def test_stale_peer_approval_does_not_clear_block(tmp_path):
+@pytest.mark.parametrize("status", [
+    "build_consensus_pass", "no_changes_requested_approved", "changes_requested_withdrawn",
+])
+def test_stale_peer_approval_does_not_clear_block(tmp_path, status):
     events = _rule12_events()
     events.append(_event("codex-tools-1", "finding", "changes_requested", "2026-06-07T17:31:00Z"))
-    events.append(_event("codex-tools-1", "decision", "build_consensus_pass", "2026-06-07T17:32:00Z"))
+    events.append(_event("codex-tools-1", "decision", status, "2026-06-07T17:32:00Z"))
     events[-1]["payload"]["base"] = "d" * 40
     report = _gate(tmp_path, events)
     assert any("unresolved peer bridge block" in reason for reason in report["reasons"])
     assert "merge_authority" not in report
+    events[-1]["payload"]["base"] = BASE
+    assert _gate(tmp_path, events)["ok"]
+    events[-1]["payload"].pop("base")
+    assert not _gate(tmp_path, events)["ok"]
 
 
 def test_stale_rco_pass_does_not_fill_receipt(tmp_path):

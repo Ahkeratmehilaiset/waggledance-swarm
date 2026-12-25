@@ -513,6 +513,32 @@ def _win32_close_handle(handle: int) -> None:
     k32.CloseHandle(handle)
 
 
+def test_fixture_interpreter_rejects_missing_venv_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(sys, "_base_executable", sys.executable, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "missing.exe"))
+    with pytest.raises(RuntimeError, match="direct interpreter"):
+        _fixture_interpreter()
+
+
+def _fixture_interpreter() -> str:
+    # A Windows venv redirector can put the real interpreter outside the
+    # assigned job. The fixture stands in for a directly launched native exe.
+    base = Path(getattr(sys, "_base_executable", None) or sys.executable)
+    error = "direct interpreter required for containment test"
+    if not base.is_absolute() or not base.is_file():
+        raise RuntimeError(error)
+    if sys.prefix != sys.base_prefix:
+        try:
+            if base.samefile(sys.executable):
+                raise RuntimeError(error)
+        except OSError as exc:
+            raise RuntimeError(error) from exc
+    return str(base)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Win32 Job Object containment is Windows-only")
 def test_contained_gemini_normal_completion_kills_detached_child_before_handle_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -557,7 +583,7 @@ def test_contained_gemini_normal_completion_kills_detached_child_before_handle_r
 
     lock = _win32_open_share_read(target)
     try:
-        res = collect_gemini_usage(agy_executable=sys.executable, timeout_seconds=10.0, clock=lambda: RECEIVED_AT)
+        res = collect_gemini_usage(agy_executable=_fixture_interpreter(), timeout_seconds=10.0, clock=lambda: RECEIVED_AT)
         assert gc_pid_file.exists()
         gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
         # Detached child must ALREADY be exited before the FileShare.Read handle is released.
@@ -618,7 +644,7 @@ def test_contained_gemini_timeout_kills_root_and_detached_child_before_handle_re
 
     lock = _win32_open_share_read(target)
     try:
-        raw, err = read_usage_json(sys.executable, timeout_seconds=3.0, contain_children=True)
+        raw, err = read_usage_json(_fixture_interpreter(), timeout_seconds=3.0, contain_children=True)
         assert raw == b""
         assert err == "timeout"
         assert root_pid_file.exists()
@@ -871,7 +897,7 @@ def test_contained_gemini_releases_every_handle_after_success_and_timeout(
     def run(kind: str) -> tuple[bytes, str | None]:
         monkeypatch.chdir(folders[kind])
         return read_usage_json(
-            sys.executable, timeout_seconds=10.0 if kind == "success" else 2.0, contain_children=True,
+            _fixture_interpreter(), timeout_seconds=10.0 if kind == "success" else 2.0, contain_children=True,
         )
 
     # Warm up both paths once (module-level ctypes setup), then measure.

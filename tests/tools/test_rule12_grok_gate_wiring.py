@@ -1017,3 +1017,23 @@ def test_relabelled_request_cannot_reuse_grok_answer_after_base_change(tmp_path,
     assert any("no helper run with the gate-built prompt" in reason
                for reason in report["bridge_consensus"]["grok_adapter"]["reasons"])
     assert "merge_authority" not in report
+
+
+@pytest.mark.usefixtures("private_queue")
+@pytest.mark.parametrize("old_base", ["d" * 40, None, "invalid", "conflict"])
+def test_first_attempt_is_scoped_to_reviewed_base(tmp_path, root, monkeypatch, old_base):
+    with monkeypatch.context() as patch:
+        patch.setitem(_run.__globals__, "BASE", "d" * 40)
+        _run(root)
+        old = _request()
+    if old_base == "conflict":
+        old["payload"]["base_sha"] = BASE
+    else:
+        old["payload"]["base"] = old_base
+    _run(root, nonce=NONCE2, at=RUN_AT + timedelta(minutes=5))
+    fresh = _request(nonce=NONCE2, ts="2026-06-07T17:33:00Z")
+    report = _gate(tmp_path, root, _events(requests=[old, fresh]))
+    if old_base == "d" * 40:
+        assert report["decision"] == "auto_merge_plan_ready", report["reasons"]
+    else:
+        _blocked_on_rco(report)

@@ -25,7 +25,7 @@ Flow (design: GROK_ADAPTER_DESIGN.md, 2026-10-06):
    at high effort.
 3. The gate passes the identity-verified request events, the diff and the
    helper root to :func:`collect_rule12_grok_consultations`. Every request
-   record at the head is an attempt; the FIRST one fixes ``expected_nonce`` and
+   record for this head and base is an attempt; the FIRST one fixes ``expected_nonce`` and
    ``expected_prompt_sha256``, so a REJECT can never be dropped and re-asked.
 
 The module never calls Grok and writes nothing.
@@ -328,6 +328,24 @@ def collect_rule12_grok_consultations(
     entries = ledger.get("entries", [])
     started = [entry for entry in entries if entry.get("event") == "started"]
     finished = [entry for entry in entries if entry.get("event") == "finished"]
+
+    if reviewed_base:
+        # Only unambiguous records for another base belong to a different
+        # comparison. Missing or conflicting bases must still consume an attempt.
+        current = []
+        for record in records:
+            payload = record["payload"]
+            base = payload.get("base")
+            if (
+                type(base) is str and SHA1_RE.fullmatch(base)
+                and base != reviewed_base and payload.get("base_sha", base) == base
+            ):
+                continue
+            current.append(record)
+        if not current:
+            reasons.append("missing or mismatched reviewed base")
+            return result
+        records = current
 
     timed = sorted(
         ((_parse_utc(record.get("ts_utc")), index, record) for index, record in enumerate(records)),

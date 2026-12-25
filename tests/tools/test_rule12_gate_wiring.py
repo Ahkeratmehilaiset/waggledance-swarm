@@ -687,8 +687,8 @@ def test_daily_marker_utc_parity(stamp, expected):
                        {"type": "done", "status": "idle_auto_merge_done"}):
             events = [{"ts_utc": stamp, **marker}, {"type": "message"}]
             assert module._count_daily_auto_merges(events, DATE) == expected
-        with pytest.raises(ValueError, match="invalid merge timestamp"):
-            module._count_daily_auto_merges([{"payload": {"auto_merged": True}}], DATE)
+            with pytest.raises(ValueError, match="invalid merge timestamp"):
+                module._count_daily_auto_merges([marker], DATE)
 
 
 @pytest.mark.parametrize("drift", ["receipt", "fresh", "both", "absent", "valid", "clock", "grant"])
@@ -778,8 +778,10 @@ def test_ambiguous_merge_marker_cannot_free_quota(stamp):
     from tools import idle_consensus_auto_merge, idle_consensus_to_pr
 
     for module in (idle_consensus_auto_merge, idle_consensus_to_pr):
-        with pytest.raises(ValueError, match="invalid merge timestamp"):
-            module._count_daily_auto_merges([{"ts_utc": stamp, "payload": {"auto_merged": True}}], DATE)
+        for marker in ({"payload": {"auto_merged": True}},
+                       {"type": "done", "status": "idle_auto_merge_done"}):
+            with pytest.raises(ValueError, match="invalid merge timestamp"):
+                module._count_daily_auto_merges([{"ts_utc": stamp, **marker}], DATE)
 
 
 def test_rule12_import_and_test_support_closure():
@@ -936,7 +938,9 @@ def test_stale_rco_pass_does_not_fill_receipt(tmp_path):
     events = _rule12_events()
     for event in events[2:]:
         event["payload"]["base"] = "d" * 40
-    assert not _gate(tmp_path, events)["rco_pass_gate"]["ok"]
+    report = _gate(tmp_path, events)
+    assert not report["rco_pass_gate"]["ok"]
+    assert not report["ok"] and "merge_authority" not in report
 
 
 @pytest.mark.parametrize("binding,cleared", [

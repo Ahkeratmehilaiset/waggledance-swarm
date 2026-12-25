@@ -710,11 +710,11 @@ def _execute(tmp_path, monkeypatch, receipt_evidence, fresh_evidence):
     monkeypatch.setattr(
         merge_tool, "write_bridge_consensus_merge_receipt",
         lambda **_: {"receipt_bundle_path": str(tmp_path / "m.json"),
-                     "gate_report": {"ok": True, "merge_authority": authority, "pool_rco_fallback_evidence": receipt_evidence}},
+                     "gate_report": {"ok": True, "merge_authority": dict(authority), "pool_rco_fallback_evidence": receipt_evidence}},
     )
     monkeypatch.setattr(
         merge_tool, "evaluate_auto_merge_gate",
-        lambda **_: {"ok": True, "reasons": [], "merge_authority": authority, "pool_rco_fallback_evidence": fresh_evidence},
+        lambda **_: {"ok": True, "reasons": [], "merge_authority": dict(authority), "pool_rco_fallback_evidence": fresh_evidence},
     )
 
     def runner(command):

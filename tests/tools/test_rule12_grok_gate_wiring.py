@@ -919,11 +919,11 @@ def _execute(tmp_path, monkeypatch, receipt_evidence, fresh_evidence, **kwargs):
     def fake_receipt(**receipt_kwargs):
         seen["receipt"].append(receipt_kwargs)
         return {"receipt_bundle_path": str(tmp_path / "m.json"),
-                "gate_report": {"ok": True, "merge_authority": authority, "grok_fallback_evidence": receipt_evidence}}
+                "gate_report": {"ok": True, "merge_authority": dict(authority), "grok_fallback_evidence": receipt_evidence}}
 
     def fake_gate(**gate_kwargs):
         seen["gate"].append(gate_kwargs)
-        return {"ok": True, "reasons": [], "merge_authority": authority, "grok_fallback_evidence": fresh_evidence}
+        return {"ok": True, "reasons": [], "merge_authority": dict(authority), "grok_fallback_evidence": fresh_evidence}
 
     def runner(command):
         seen["commands"].append(list(command))
@@ -998,16 +998,22 @@ def test_grok_request_must_bind_reviewed_base(tmp_path, root, base):
     _run(root)
     request = _request()
     request["payload"]["base"] = base
-    _blocked_on_rco(_gate(tmp_path, root, _events(requests=[request])))
+    report = _gate(tmp_path, root, _events(requests=[request]))
+    _blocked_on_rco(report)
+    assert "merge_authority" not in report
+    assert any("missing or mismatched reviewed base" in reason
+               for reason in report["bridge_consensus"]["grok_adapter"]["reasons"])
 
 
 def test_relabelled_request_cannot_reuse_grok_answer_after_base_change(tmp_path, root):
     _run(root)
     other = "d" * 40
     events = _events()
-    events[1]["payload"]["base"] = other
-    events[-1]["payload"]["base"] = other
+    for event in events:
+        event["payload"]["base"] = other
     report = _gate(tmp_path, root, events, expected_base_sha=other,
                    pr_status=_status(base_sha=other, base_tip_sha=other))
     _blocked_on_rco(report)
+    assert any("no helper run with the gate-built prompt" in reason
+               for reason in report["bridge_consensus"]["grok_adapter"]["reasons"])
     assert "merge_authority" not in report

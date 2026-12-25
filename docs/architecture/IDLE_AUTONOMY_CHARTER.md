@@ -50,7 +50,7 @@ An autonomous merge is permitted to modify files **only** within these paths. Ev
 
 ## Denylist (file paths)
 
-The loader also rejects package directories and compiled replacements for protected Python modules, and Python modules under tools named for the running interpreter's standard library or jsonschema. Compiled bytecode and nested pytest settings require operator review. Static import checks do not cover dynamically constructed imports, arbitrary data dependencies or PowerShell callers. These rules and the Rule 12 budget take effect in the installed gate only after operator deployment.
+The loader also rejects package directories and compiled replacements for protected Python modules, and compiled bytecode. For importable files (.py, .pyc, .pyd or .so) under tools or tests, the loader checks every directory and file name before the first dot, ignoring case. Names from the running interpreter's standard library, jsonschema, yaml, pydantic or pytest require operator review. Under tests, the same restriction covers waggledance at any depth, a top-level tools module and nested tools names below the first directory. Ordinary files under tests/tools remain eligible. All conftest.py files and pytest configuration files under tests require operator review. Static import checks do not cover dynamically constructed imports, arbitrary data dependencies or PowerShell callers. These rules and the Rule 12 budget take effect in the installed gate only after operator deployment.
 
 An autonomous merge **must refuse** to modify files matching any denylist entry. The DRAFT PR remains and the `operator-review-required` label is applied. Operator must merge manually.
 

@@ -674,12 +674,12 @@ _COMPLETE_SOURCE_PREFIX_BYTES = 10 * 1024**3
 # 2026-11-25 peaked at 1455.6 MB commit against about 218.5 MB of source,
 # about 6.7x (operator run record 2185-run01, observer recording; the model
 # worker's memory is separate and does not scale with the source). Rule:
-# twice the larger measured peak. 16 covers the first start (13.4); a
-# refresh, with an old and a new index alive, is estimated, not measured.
-# Limit 640 MiB (2026-11-26, Mind train 2 item 3). Denser input than the real
-# log can exceed the estimate; a measured runtime memory check is a later item.
+# twice the larger observed ratio, rounded up. On 2026-12-25 the owner
+# reached 2,223,796,224 private bytes around a refresh of 272,932,152
+# source bytes (8.148x). Sampling gives a lower bound on peak memory.
+# Keep the separate runtime headroom checks for denser inputs.
 _EAGER_MEMORY_BUDGET_BYTES = 10 * 1024**3
-_EAGER_MEMORY_BYTES_PER_SOURCE_BYTE = 16
+_EAGER_MEMORY_BYTES_PER_SOURCE_BYTE = 17
 _ALL_TASK_MAX_RECORDS = 65536
 # Separate from the serialized-projection and semantic-query limits below.
 # The bounded increase covers the 35,195,141-byte wide-policy diagnostic;

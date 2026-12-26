@@ -381,7 +381,7 @@ class FullRuntimeRefused(ValueError):
 
 
 class _EagerSourceBudgetRefused(FullRuntimeRefused):
-    """The local source exceeds the effective eager projection limit (640 MiB)."""
+    """The local source exceeds the effective eager projection limit."""
 
 
 class _OwnerMemoryBudgetRefused(FullRuntimeRefused):

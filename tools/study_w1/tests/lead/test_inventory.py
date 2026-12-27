@@ -22,7 +22,7 @@ TOOLS = {
 SCHEMAS = ("public_task", "private_oracle", "meter_row", "submission", "template")
 TEMPLATES = "templates/combined-2b.json"
 REQUIRED = {
-    "STUDY-PROTOCOL-v1.md", "OPERATOR-RUN-SHEET.md", ".gitattributes", TEMPLATES,
+    "STUDY-PROTOCOL-v1.md", "OPERATOR-RUN-SHEET.md", ".gitattributes", TEMPLATES, "tests/fable-5/unknown-run-cost.txt",
     *(f"{name}.py" for name in TOOLS),
     *(f"schemas/{name}.schema.json" for name in SCHEMAS),
     *(f"templates/{name}.json" for name in FAMILIES),
@@ -83,7 +83,7 @@ def inventory(root):
         if path.suffix == ".py":
             allowed = set(sys.stdlib_module_names)
             if name.startswith("tests/"):
-                allowed.update(TOOLS | {"make_fixtures", "test_wd_meter_gemini", "w1_reference", "test_wd_study_gen_i1"})
+                allowed.update(TOOLS | {"make_fixtures", "test_wd_meter_gemini", "w1_reference", "unknown_run_cost", "test_wd_study_gen_i1"})
             for node in ast.walk(ast.parse(data, filename=name)):
                 if isinstance(node, ast.Import):
                     modules = [alias.name for alias in node.names]

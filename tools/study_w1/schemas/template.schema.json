@@ -7,12 +7,14 @@
     },
     "templates": {
       "type": "array",
+      "minItems": 2,
+      "maxItems": 32,
       "items": {
         "type": "object",
         "properties": {
           "class_id": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-z][a-z0-9_]*$"
           },
           "author_family": {
             "enum": [
@@ -27,6 +29,22 @@
             "type": "string",
             "minLength": 1
           },
+          "params": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]*$"
+            },
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "$comment": "Generator checks ordered bounds, declared parameters and placeholder references."
+          },
           "correct": {
             "type": "string",
             "minLength": 1
@@ -34,24 +52,429 @@
           "mutant": {
             "type": "string",
             "minLength": 1
+          },
+          "correct_expr": {
+            "$ref": "#/$defs/scalar"
+          },
+          "mutant_expr": {
+            "$ref": "#/$defs/scalar"
           }
         },
         "required": [
           "class_id",
           "author_family",
           "description",
+          "params",
           "correct",
-          "mutant"
+          "mutant",
+          "correct_expr",
+          "mutant_expr"
         ],
         "additionalProperties": false
-      },
-      "minItems": 2,
-      "maxItems": 32
+      }
     }
   },
   "required": [
     "schema",
     "templates"
   ],
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "list": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "stream": {
+              "const": "inputs"
+            }
+          },
+          "required": [
+            "stream"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "non_null",
+                "unique"
+              ]
+            },
+            "items": {
+              "$ref": "#/$defs/list"
+            }
+          },
+          "required": [
+            "op",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "filter"
+              ]
+            },
+            "items": {
+              "$ref": "#/$defs/list"
+            },
+            "where": {
+              "$ref": "#/$defs/bool"
+            }
+          },
+          "required": [
+            "op",
+            "items",
+            "where"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "map"
+              ]
+            },
+            "items": {
+              "$ref": "#/$defs/list"
+            },
+            "expr": {
+              "$ref": "#/$defs/scalar"
+            }
+          },
+          "required": [
+            "op",
+            "items",
+            "expr"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "scalar": {
+      "oneOf": [
+        {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "param": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]*$"
+            }
+          },
+          "required": [
+            "param"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "var": {
+              "enum": [
+                "x",
+                "acc",
+                "idx",
+                "upstream"
+              ]
+            }
+          },
+          "required": [
+            "var"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "len",
+                "sum"
+              ]
+            },
+            "items": {
+              "$ref": "#/$defs/list"
+            }
+          },
+          "required": [
+            "op",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "max",
+                "min"
+              ]
+            },
+            "items": {
+              "$ref": "#/$defs/list"
+            },
+            "default": {
+              "$ref": "#/$defs/scalar"
+            }
+          },
+          "required": [
+            "op",
+            "items",
+            "default"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "fold"
+              ]
+            },
+            "items": {
+              "$ref": "#/$defs/list"
+            },
+            "init": {
+              "$ref": "#/$defs/scalar"
+            },
+            "step": {
+              "$ref": "#/$defs/scalar"
+            }
+          },
+          "required": [
+            "op",
+            "items",
+            "init",
+            "step"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "neg",
+                "abs"
+              ]
+            },
+            "x": {
+              "$ref": "#/$defs/scalar"
+            }
+          },
+          "required": [
+            "op",
+            "x"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "coalesce"
+              ]
+            },
+            "x": {
+              "$ref": "#/$defs/scalar"
+            },
+            "default": {
+              "$ref": "#/$defs/scalar"
+            }
+          },
+          "required": [
+            "op",
+            "x",
+            "default"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "add",
+                "sub",
+                "mul",
+                "floordiv",
+                "mod"
+              ]
+            },
+            "a": {
+              "$ref": "#/$defs/scalar"
+            },
+            "b": {
+              "$ref": "#/$defs/scalar"
+            }
+          },
+          "required": [
+            "op",
+            "a",
+            "b"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "clamp"
+              ]
+            },
+            "x": {
+              "$ref": "#/$defs/scalar"
+            },
+            "lo": {
+              "$ref": "#/$defs/scalar"
+            },
+            "hi": {
+              "$ref": "#/$defs/scalar"
+            }
+          },
+          "required": [
+            "op",
+            "x",
+            "lo",
+            "hi"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "if"
+              ]
+            },
+            "cond": {
+              "$ref": "#/$defs/bool"
+            },
+            "then": {
+              "$ref": "#/$defs/scalar"
+            },
+            "else": {
+              "$ref": "#/$defs/scalar"
+            }
+          },
+          "required": [
+            "op",
+            "cond",
+            "then",
+            "else"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "bool": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "is_null"
+              ]
+            },
+            "x": {
+              "$ref": "#/$defs/scalar"
+            }
+          },
+          "required": [
+            "op",
+            "x"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "ge",
+                "gt",
+                "le",
+                "lt",
+                "eq",
+                "ne"
+              ]
+            },
+            "a": {
+              "$ref": "#/$defs/scalar"
+            },
+            "b": {
+              "$ref": "#/$defs/scalar"
+            }
+          },
+          "required": [
+            "op",
+            "a",
+            "b"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "and",
+                "or"
+              ]
+            },
+            "a": {
+              "$ref": "#/$defs/bool"
+            },
+            "b": {
+              "$ref": "#/$defs/bool"
+            }
+          },
+          "required": [
+            "op",
+            "a",
+            "b"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "enum": [
+                "not"
+              ]
+            },
+            "x": {
+              "$ref": "#/$defs/bool"
+            }
+          },
+          "required": [
+            "op",
+            "x"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
 }

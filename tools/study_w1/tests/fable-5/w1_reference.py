@@ -224,10 +224,48 @@ def bounded_outcomes(team, other, team_unknown, other_unknown):
     return run(Fraction(0), Fraction(1)), run(Fraction(1), Fraction(0))
 
 
+def bound_p(team, other, team_unknown, other_unknown):
+    """One upper bound of a comparison's p-value over every way of filling its unknown runs.
+
+    Returns (bound, sign). sign is +1 or -1 when the mean difference has that
+    sign under both extremes, and then the bound is the larger of the two
+    extreme p-values. Otherwise the sign is 0 and the bound is 1.
+
+    Why the extremes are enough when the sign is the same at both: raising one
+    task's difference while the sum stays on the same side of zero never raises
+    the sign-flip p-value (tests/fable-5/test_protocol_numbers.py checks this by
+    listing every sign pattern), so no filling in between has a larger p-value
+    than the extreme that works against the printed direction.
+    """
+    (p_low, mean_low), (p_high, mean_high) = bounded_outcomes(team, other, team_unknown, other_unknown)
+    if mean_low > 0 and mean_high > 0:
+        return max(p_low, p_high), 1
+    if mean_low < 0 and mean_high < 0:
+        return max(p_low, p_high), -1
+    return Fraction(1), 0
+
+
 def final_outcomes(comparisons, alpha=Fraction(5, 100)):
-    """Apply Holm across all comparisons at both extremes; flip means no answer.
+    """Holm once, on one upper-bound p-value per comparison.
 
     comparisons: list of (team, other, team_unknown, other_unknown).
+
+    A comparison rejected here is rejected, with the same sign, under every way
+    of filling the unknown runs of all comparisons together, because Holm never
+    rejects more when any p-value is made larger.
+    """
+    bounds = [bound_p(*c) for c in comparisons]
+    rejected = holm([b for b, _ in bounds], alpha)
+    return [outcome(sign, rej) for (_, sign), rej in zip(bounds, rejected)]
+
+
+def final_outcomes_two_runs(comparisons, alpha=Fraction(5, 100)):
+    """The rule of the first protocol text, kept only to show where it fails.
+
+    Holm with every unknown run set against the team, Holm again with every
+    unknown run set for the team; an outcome is printed when both agree. This
+    does not cover a filling that is against the team in one comparison and for
+    the team in another.
     """
     worst, best = zip(*(bounded_outcomes(*c) for c in comparisons))
     out = []

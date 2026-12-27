@@ -443,6 +443,11 @@ def validate_arm_meter_evidence(
     if expected_arm in ("A1", "A2") and len(models_seen) != 1:
         return False, "homogeneous_arm_vendor_or_model_drift"
 
+    if expected_arm in ("A3", "A4"):
+        if any(row["vendor"] != VENDORS[row["slot"]] for row in rows):
+            return False, "mixed_arm_slot_vendor_mismatch"
+        if len(models_seen) != len(VENDORS):
+            return False, "mixed_arm_model_drift"
     return True, "ok"
 
 
@@ -608,11 +613,23 @@ def analyze_paired_study(
     holm_low = holm_bonferroni(worst_p_for_holm, alpha=alpha_f)
     holm_high = holm_bonferroni(best_p_for_holm, alpha=alpha_f)
 
+    # For a fixed sign, the exact two-sided sign-flip tail is monotone
+    # towards zero: count subsets whose signed sum is nonpositive, doubled.
+    # A crossing interval can reach p=1. Holm is monotone in all four p's.
+    # Use their simultaneous upper envelope even if extrema cannot co-occur.
+    upper = {
+        label: (Fraction(1) if s["_low_mean_f"] <= 0 <= s["_high_mean_f"]
+                else max(s["_p_low_f"], s["_p_high_f"]))
+        for label, s in primary_raw.items()
+    }
+    conservative = holm_bonferroni(upper, alpha=alpha_f)
     primary_out: dict[str, Any] = {}
     for label, stats in primary_raw.items():
         out_low, reason_low = _outcome_label(stats["_low_mean_f"], holm_low[label]["reject"])
         out_high, reason_high = _outcome_label(stats["_high_mean_f"], holm_high[label]["reject"])
-        if out_low == out_high:
+        if not conservative[label]["reject"]:
+            verdict, verdict_reason = "no answer", "holm_not_robust_to_unknowns"
+        elif out_low == out_high:
             verdict = out_low
             verdict_reason = reason_low if reason_low == reason_high else f"{reason_low}/{reason_high}"
         else:
@@ -622,6 +639,7 @@ def analyze_paired_study(
         clean_stats = {k: v for k, v in stats.items() if not k.startswith("_")}
         primary_out[label] = {
             **clean_stats,
+            "holm_conservative": conservative[label],
             "holm_manski_low": holm_low[label],
             "holm_manski_high": holm_high[label],
             "verdict": verdict,
@@ -706,13 +724,25 @@ def _load_runs_and_independent_meters(
         subdirs = sorted(p for p in runs_path.iterdir() if p.is_dir())
         if subdirs:
             for sd in subdirs:
-                comp = sd / "complete.json"
-                if comp.is_file():
-                    doc = json.loads(comp.read_text(encoding="utf-8"))
-                    if isinstance(doc, dict):
-                        runs_by_task[sd.name] = doc
-                else:
-                    runs_by_task[sd.name] = {}
+                block = json.loads((sd / "block.json").read_text(encoding="utf-8"))
+                if block.get("task_id") != sd.name:
+                    raise ValueError(f"Block identity mismatch: {sd.name}")
+                recovered = {}
+                for arm in ARMS:
+                    path = sd / f"{arm}-result.json"
+                    if not path.is_file():
+                        continue
+                    entry = json.loads(path.read_text(encoding="utf-8"))
+                    sub = entry.get("submission") or {}
+                    if sub.get("task_id") != sd.name or sub.get("arm") != arm:
+                        raise ValueError(f"Journal identity mismatch: {path}")
+                    recovered[arm] = entry
+                complete = sd / "complete.json"
+                if complete.is_file():
+                    doc = json.loads(complete.read_text(encoding="utf-8"))
+                    if set(recovered) != set(ARMS) or doc != recovered:
+                        raise ValueError(f"Conflicting journal results: {sd.name}")
+                runs_by_task[sd.name] = recovered
         else:
             for rf in sorted(runs_path.glob("*.json")):
                 doc = json.loads(rf.read_text(encoding="utf-8"))
@@ -748,10 +778,11 @@ def _load_runs_and_independent_meters(
             raise FileNotFoundError(f"Meters path not found: {meters_path}")
 
         for item in raw_list:
-            if isinstance(item, dict):
-                all_rows_for_sid_check.append(item)
-                key = (str(item.get("task_id", "")), str(item.get("arm", "")))
-                ext_meters.setdefault(key, []).append(item)
+            if not isinstance(item, dict):
+                raise ValueError("Malformed external meter row")
+            all_rows_for_sid_check.append(item)
+            key = (str(item.get("task_id", "")), str(item.get("arm", "")))
+            ext_meters.setdefault(key, []).append(item)
     else:
         for arm_map in runs_by_task.values():
             if not isinstance(arm_map, dict):
@@ -817,7 +848,20 @@ def _summarize_co_reported_arms(
                     planted_sum += int(d["planted"])
                     false_alarms_sum += int(d["false_alarms"])
 
+            clean = [per_task_details[t][arm] for t in tids
+                     if per_task_details[t][arm]["meter_valid"]
+                     and per_task_details[t][arm]["planted"] == 0]
+            false_positive = sum(d["false_alarms"] > 0 for d in clean)
+            observed_counts = {}
+            for field in ("crash_count", "timeout_count", "over_limit_count"):
+                values = [per_task_details[t][arm][field] for t in tids]
+                observed_counts[field] = sum(v for v in values if v is not None)
+                observed_counts[field + "_unknown_tasks"] = values.count(None)
             reg_summary[arm] = {
+                **observed_counts,
+                "clean_observed": len(clean),
+                "clean_false_positive_count": false_positive,
+                "clean_false_positive_rate": false_positive / len(clean) if clean else None,
                 "n_tasks": n_reg,
                 "n_observed": len(m1_obs),
                 "n_observed_faulted": len(m2_obs),
@@ -838,6 +882,29 @@ def _summarize_co_reported_arms(
     return out
 
 
+def verify_commitments(public, private, addendum, budget_ms):
+    """Check the operator-provided freeze before reading submissions."""
+    manifest = json.loads((public / "public_manifest.json").read_bytes())
+    key = json.loads((private / "key_manifest.json").read_bytes())
+    seed = bytes.fromhex((private / "seed.txt").read_text(encoding="ascii").strip())
+    commitment = hashlib.sha256(seed).hexdigest()
+    if (len(seed) != 32 or addendum["seed_commitment_sha256"] != commitment
+            or manifest["seed_commitment_sha256"] != commitment
+            or manifest["templates_sha256"] != addendum["templates_sha256"]
+            or addendum["budget_ms"] != budget_ms or not 0 < budget_ms <= 600000
+            or addendum["best_solo"] not in VENDORS or set(addendum["models"]) != set(VENDORS)
+            or not all(isinstance(v, str) and v.strip() for v in addendum["models"].values())):
+        raise ValueError("Invalid study commitment or model freeze")
+    for field in ("seed_commitment_sha256", "templates_sha256", "n_w", "n_l", "task_public_sha256"):
+        if key[field] != manifest[field]:
+            raise ValueError(f"Key manifest mismatch for {field}")
+    for directory, expected in ((private / "oracles", key["task_oracle_sha256"]),
+                                (public / "tasks", manifest["task_public_sha256"])):
+        actual = {p.stem: hashlib.sha256(p.read_bytes()).hexdigest() for p in directory.glob("*.json")}
+        if actual != expected or set(actual) != set(manifest["task_public_sha256"]):
+            raise ValueError("Committed file mismatch")
+
+
 def score_study_directory(
     *,
     tasks_dir: Path | str,
@@ -848,6 +915,7 @@ def score_study_directory(
     expected_n_w: int | None = None,
     expected_n_l: int | None = None,
     strict_committed: bool = False,
+    addendum: dict | None = None,
 ) -> dict[str, Any]:
     """Offline end-to-end scorer enforcing `public_sha256`, full meter binding/coverage, and Manski bounds."""
     t_root = Path(tasks_dir)
@@ -861,6 +929,8 @@ def score_study_directory(
         pub_manifest = json.loads(pub_manifest_path.read_text(encoding="utf-8"))
 
     if strict_committed:
+        if m_path is None:
+            raise ValueError("Committed scoring requires independent meter rows")
         expected_n_w = 48 if expected_n_w is None else expected_n_w
         expected_n_l = 48 if expected_n_l is None else expected_n_l
         if expected_n_w != 48 or expected_n_l != 48:
@@ -871,12 +941,21 @@ def score_study_directory(
         if expected_n_l is None:
             expected_n_l = int(pub_manifest["n_l"]) if pub_manifest is not None else 48
 
+    if strict_committed:
+        if not addendum:
+            raise ValueError("Stage 3 requires the frozen addendum")
+        verify_commitments(t_root, k_root, addendum, budget_ms)
+        if (pub_manifest["n_w"], pub_manifest["n_l"]) != (48, 48):
+            raise ValueError("Wrong manifest sample size")
+
     task_files = sorted((t_root / "tasks").glob("*.json")) if (t_root / "tasks").is_dir() else sorted(t_root.glob("*.json"))
     if not task_files:
         raise ValueError(f"Zero public task files found in {t_root}")
 
     runs_by_task, ext_meters, duplicate_sids = _load_runs_and_independent_meters(r_path, m_path)
 
+    if ext_meters is not None and any(t not in runs_by_task or a not in ARMS for t, a in ext_meters):
+        raise ValueError("Unattributed external meter rows")
     paired_records: list[dict[str, Any]] = []
     per_task_details: dict[str, dict[str, Any]] = {}
     regimes_by_task: dict[str, str] = {}
@@ -885,6 +964,8 @@ def score_study_directory(
     ora_dir = (k_root / "oracles") if (k_root / "oracles").is_dir() else k_root
     oracle_files = {p.stem for p in ora_dir.glob("*.json") if p.name != "key_manifest.json" and p.name != "leak_screen_oracle.json"}
 
+    class_hits = {arm: {} for arm in ARMS}
+    frozen_models = {}
     seen_public_ids: set[str] = set()
     for tf in task_files:
         if tf.name in ("public_manifest.json", "leak_screen_public.json"):
@@ -893,6 +974,8 @@ def score_study_directory(
         pub_sha = hashlib.sha256(pub_bytes).hexdigest()
         pub_doc = json.loads(pub_bytes.decode("utf-8"))
         tid = pub_doc["task_id"]
+        if tid != tf.stem:
+            raise ValueError("Public filename and task ID disagree")
         if tid in seen_public_ids:
             raise ValueError(f"Duplicate public task_id: {tid}")
         seen_public_ids.add(tid)
@@ -919,6 +1002,14 @@ def score_study_directory(
         for arm in ARMS:
             entry = arm_entries.get(arm) if isinstance(arm_entries, dict) else None
             ext_rows = ext_meters.get((tid, arm), []) if ext_meters is not None else None
+            if entry is None and r_path.is_dir() and (r_path / tid / "block.json").is_file():
+                ext_rows = []  # interrupted before an atomic arm result
+            counters = {}
+            for field in ("crash_count", "timeout_count", "over_limit_count"):
+                value = entry.get(field) if isinstance(entry, dict) else None
+                if value is not None and not _is_nonneg_int(value):
+                    raise ValueError(f"Invalid {field}")
+                counters[field] = value
             meter_ok, meter_reason = validate_arm_meter_evidence(
                 entry if isinstance(entry, dict) else {},
                 expected_task_id=tid,
@@ -930,11 +1021,24 @@ def score_study_directory(
             if not meter_ok:
                 scores_m1[arm] = None
                 task_arm_detail[arm] = {
-                    "meter_valid": False,
+                    "meter_valid": False, **counters,
                     "m1_f1": None,
                     "reason": f"unknown_meter:{meter_reason}",
                 }
                 continue
+
+            rows = ext_rows if ext_rows is not None else entry.get("meter_rows", entry.get("meter"))
+            for row in rows:
+                # The solo model must stay identical in A1 and A2 across
+                # all tasks. Each mixed vendor keeps one model across passes.
+                key = "solo" if arm in ("A1", "A2") else row["vendor"]
+                identity = (row["vendor"], row["model"])
+                if strict_committed:
+                    required = addendum["best_solo"] if key == "solo" else key
+                    if identity != (required, addendum["models"][required]):
+                        raise ValueError("Model or vendor differs from addendum")
+                if frozen_models.setdefault(key, identity) != identity:
+                    raise ValueError(f"Model drift for {key} at {tid}/{arm}")
 
             scored = score_single_submission(
                 pub_doc,
@@ -943,10 +1047,21 @@ def score_study_directory(
                 expected_arm=arm,
             )
             scores_m1[arm] = scored["m1_f1"]
-            task_arm_detail[arm] = {"meter_valid": True, **scored}
+            tokens = {}
+            for row in rows:
+                vendor = row["vendor"]
+                tokens[vendor] = tokens.get(vendor, 0) + row["usage"]["total_tokens"]
+            task_arm_detail[arm] = {
+                "meter_valid": True, **scored, **counters, "tokens_by_vendor": tokens,
+                "charged_ms": entry.get("charged_ms") if entry else None,
+                "pool": entry.get("pool") if entry else None,
+            }
 
             matched_set = set(scored["matched_fault_ids"])
             for f in ora_doc["faults"]:
+                counts = class_hits[arm].setdefault(f["class_id"], {"hits": 0, "planted": 0})
+                counts["planted"] += 1
+                counts["hits"] += int(f["fault_id"] in matched_set)
                 fam = fault_family_by_id[f["fault_id"]]
                 bucket = strata_hits[arm].setdefault(fam, [0, 0])
                 bucket[1] += 1
@@ -985,6 +1100,13 @@ def score_study_directory(
         }
         for arm, fams in strata_hits.items()
     }
+    for classes in class_hits.values():
+        for counts in classes.values():
+            counts["recall"] = counts["hits"] / counts["planted"]
+    if strict_committed and "solo" in frozen_models:
+        vendor, model = frozen_models["solo"]
+        if vendor in frozen_models and frozen_models[vendor][1] != model:
+            raise ValueError("Solo and mixed model disagree for the selected vendor")
     is_synthetic_run = (not strict_committed) or (expected_n_w != 48) or (expected_n_l != 48)
     return {
         **analysis,
@@ -993,9 +1115,85 @@ def score_study_directory(
         "evaluation_mode": "synthetic_fixture_non_study" if is_synthetic_run else "confirmatory_48x2",
         "tasks_scored": len(paired_records),
         "arm_summaries": arm_summaries,
+        "class_stratification": class_hits,
+        "observed_models": frozen_models,
         "author_family_stratification": author_strata_recall,
         "per_task_details": per_task_details,
     }
+
+
+def score_practice(tasks_dir, key_dir, runs_path, meters_path, screen_path, budget_ms):
+    """Grade only solo practice. Each vendor/replicate directory holds A1 evidence."""
+    root = Path(tasks_dir)
+    key = Path(key_dir)
+    screens = json.loads(Path(screen_path).read_bytes())
+    if set(screens) != set(VENDORS) or not 0 < budget_ms <= 600000:
+        raise ValueError("Invalid screen vendors or practice budget")
+    manifest = json.loads((root / "public_manifest.json").read_bytes())
+    tasks = {}
+    counts = {"W": [0, 0], "L": [0, 0]}
+    for path in sorted((root / "tasks").glob("*.json")):
+        data = path.read_bytes()
+        task = json.loads(data)
+        tid = path.stem
+        oracle = json.loads((key / "oracles" / path.name).read_bytes())
+        digest = hashlib.sha256(data).hexdigest()
+        if (task["task_id"] != tid or oracle["task_id"] != tid
+                or digest != oracle["public_sha256"]
+                or digest != manifest["task_public_sha256"][tid]):
+            raise ValueError("Practice task identity")
+        counts[task["regime"]][0] += 1
+        counts[task["regime"]][1] += int(not oracle["faults"])
+        tasks[tid] = (task, oracle)
+    if set(tasks) != set(manifest["task_public_sha256"]) or list(counts.values()) != [[12, 3], [12, 3]]:
+        raise ValueError("Practice requires 12W + 12L with 3 clean each")
+    sessions = set()
+    reports = {}
+    ranks = {}
+    for vendor in VENDORS:
+        screen = evaluate_leak_screen(**screens[vendor])
+        scores = [[], []]
+        exact = elapsed = 0
+        models = set()
+        strata = {}
+        for repeat in (1, 2):
+            name = f"{vendor}-{repeat}"
+            runs, meters, duplicates = _load_runs_and_independent_meters(
+                Path(runs_path) / (name + ".json"), Path(meters_path) / (name + ".jsonl"))
+            if set(runs) != set(tasks) or set(meters) != {(t, "A1") for t in tasks}:
+                raise ValueError("Incomplete practice evidence")
+            for tid, (task, oracle) in tasks.items():
+                if set(runs[tid]) != {"A1"}:
+                    raise ValueError("Solo practice only")
+                entry = runs[tid]["A1"]
+                rows = meters[tid, "A1"]
+                ok, reason = validate_arm_meter_evidence(
+                    entry, expected_task_id=tid, expected_arm="A1", duplicate_session_ids=duplicates,
+                    external_meter_rows=rows, budget_ms=budget_ms)
+                if not ok or "charged_ms" not in entry:
+                    raise ValueError(f"Stop practice {name}/{tid}: {reason}")
+                for row in rows:
+                    if row["vendor"] != vendor or row["session_id"] in sessions:
+                        raise ValueError("Practice vendor or session mismatch")
+                    sessions.add(row["session_id"])
+                    models.add(row["model"])
+                scored = score_single_submission(task, oracle, entry.get("submission"), expected_arm="A1")
+                scores[repeat-1].append(_to_exact_fraction(scored["m1_f1"]))
+                exact += scored["m3_exact"]
+                elapsed += entry["charged_ms"]
+                for fault in oracle["faults"]:
+                    bucket = strata.setdefault(fault["author_family"], {"hits": 0, "planted": 0})
+                    bucket["planted"] += 1
+                    bucket["hits"] += int(fault["fault_id"] in scored["matched_fault_ids"])
+        if len(models) != 1:
+            raise ValueError("Practice model drift")
+        spread = evaluate_paired_repeat_sd(*scores)
+        mean = sum(scores[0] + scores[1]) / 48
+        ranks[vendor] = (mean, exact, -elapsed)
+        reports[vendor] = dict(model=models.pop(), mean_m1=float(mean), mean_m3=exact/48,
+                               mean_ms=elapsed/48, strata=strata, screen=screen, spread=spread)
+    stop = any(not r["screen"]["pass"] or r["spread"]["stop_triggered"] for r in reports.values())
+    return dict(vendors=reports, stop=stop, best_solo=None if stop else max(VENDORS, key=ranks.get))
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -1009,7 +1207,19 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-n-l", type=int, default=48)
     parser.add_argument("--synthetic-fixture", action="store_true", help="Allow synthetic non-48 fixture size")
     parser.add_argument("--out", default=None)
+    parser.add_argument("--addendum", help="Frozen Stage 3 commitments JSON")
+    parser.add_argument("--practice-screen", help="Stage 2 vendor leak counts JSON, A1 only")
     args = parser.parse_args(argv)
+    if args.practice_screen:
+        if not args.meters or args.synthetic_fixture:
+            parser.error("Practice requires independent meters and no fixture overrides")
+        result = score_practice(args.tasks_dir, args.key_dir, args.runs, args.meters,
+                                args.practice_screen, args.budget_ms)
+        output = json.dumps(result, indent=2) + "\n"
+        if args.out:
+            Path(args.out).write_text(output, encoding="utf-8")
+        sys.stdout.write(output)
+        return int(result["stop"])
 
     report = score_study_directory(
         tasks_dir=args.tasks_dir,
@@ -1020,6 +1230,7 @@ def _main(argv: list[str] | None = None) -> int:
         expected_n_w=args.expected_n_w,
         expected_n_l=args.expected_n_l,
         strict_committed=not args.synthetic_fixture,
+        addendum=json.loads(Path(args.addendum).read_bytes()) if args.addendum else None,
     )
     rendered = json.dumps(report, indent=2) + "\n"
     if args.out:

@@ -1,0 +1,18 @@
+setup: N=48 pairs, differences normal(gain, spread) on a 1/60 grid, exact two-sided sign-flip test at 0.05/4, 4000 simulated studies, seed 20261227
+gain 0.10 spread 0.20 worst_fill -0.60 : power with 0..5 unknown runs = 0.80 0.52 0.22 0.06 0.01 0.00
+gain 0.10 spread 0.20 worst_fill -1.00 : power with 0..5 unknown runs = 0.80 0.27 0.02 0.00 0.00 0.00
+gain 0.15 spread 0.30 worst_fill -0.60 : power with 0..5 unknown runs = 0.80 0.64 0.44 0.26 0.12 0.04
+gain 0.15 spread 0.30 worst_fill -1.00 : power with 0..5 unknown runs = 0.80 0.48 0.17 0.03 0.00 0.00
+sessions per arm: {'A1': 1, 'A2': 4, 'A3': 4, 'A4': 8}; an unknown session ends its block, later arms of the block are unknown
+one session in 2000 unknown -> power at gain 0.10 spread 0.20: A3-A1 fill -0.6: 0.72; A3-A1 fill -1.0: 0.65; expected unknown pairs 0.31; A3-A2 fill -0.6: 0.71; A3-A2 fill -1.0: 0.64; expected unknown pairs 0.33
+one session in 1000 unknown -> power at gain 0.10 spread 0.20: A3-A1 fill -0.6: 0.63; A3-A1 fill -1.0: 0.52; expected unknown pairs 0.62; A3-A2 fill -0.6: 0.62; A3-A2 fill -1.0: 0.51; expected unknown pairs 0.67
+one session in 500 unknown -> power at gain 0.10 spread 0.20: A3-A1 fill -0.6: 0.48; A3-A1 fill -1.0: 0.33; expected unknown pairs 1.23; A3-A2 fill -0.6: 0.46; A3-A2 fill -1.0: 0.31; expected unknown pairs 1.33
+one session in 200 unknown -> power at gain 0.10 spread 0.20: A3-A1 fill -0.6: 0.18; A3-A1 fill -1.0: 0.08; expected unknown pairs 3.02; A3-A2 fill -0.6: 0.15; A3-A2 fill -1.0: 0.06; expected unknown pairs 3.24
+one session in 100 unknown -> power at gain 0.10 spread 0.20: A3-A1 fill -0.6: 0.02; A3-A1 fill -1.0: 0.01; expected unknown pairs 5.83; A3-A2 fill -0.6: 0.02; A3-A2 fill -1.0: 0.00; expected unknown pairs 6.27
+one session in 50 unknown -> power at gain 0.10 spread 0.20: A3-A1 fill -0.6: 0.00; A3-A1 fill -1.0: 0.00; expected unknown pairs 10.92; A3-A2 fill -0.6: 0.00; A3-A2 fill -1.0: 0.00; expected unknown pairs 11.71
+one planted fault, k of 4 slots witness it with own inputs: k=1:1.00 k=2:0.67 k=3:0.50 k=4:0.40
+pool mean over slot success p is at most 0.664, reached at p=0.416; at p=1 it is 0.40
+pool mean falls below a solo run of the same p from p=0.606 upward
+four perfect slots, 1 fault(s), own inputs: 4 traces, 4 kept, hits 1..1, M1 0.40..0.40, solo 1.00
+four perfect slots, 2 fault(s), own inputs: 8 traces, 6 kept, hits 2..2, M1 0.50..0.50, solo 1.00
+four perfect slots, 3 fault(s), own inputs: 12 traces, 6 kept, hits 2..3, M1 0.44..0.67, solo 1.00

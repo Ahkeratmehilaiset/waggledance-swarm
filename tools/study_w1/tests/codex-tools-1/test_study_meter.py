@@ -163,3 +163,22 @@ class Traps(unittest.TestCase):
         data = json.loads((ROOT / "templates/codex-tools-1.json").read_bytes())
         self.assertEqual([(t["class_id"], t["author_family"]) for t in data["templates"]],
                          [("boundary", "codex"), ("aggregation", "codex")])
+
+    def test_reconciliation_after_exit(self):
+        self.s.begin(**self.args)
+        self.now = 70000
+        self.s.stop("s")
+        self.now = 90000
+        self.s.expire(self.fail)
+        with self.assertRaises(ValueError):
+            self.s.stop("s")
+        row = self.s.finish("s", [snapshot(1)], 10)
+        self.assertEqual((row["reason"], row["elapsed_ms"]), ("complete", 70000))
+
+    def test_cutoff_latches_deadline(self):
+        self.s.begin(**self.args)
+        self.now = 76000
+        self.s.expire(lambda sid: None)
+        self.now = 90000
+        row = self.s.finish("s", [snapshot(1)], 10)
+        self.assertEqual((row["reason"], row["elapsed_ms"]), ("cutoff", 75000))

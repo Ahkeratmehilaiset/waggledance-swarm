@@ -71,23 +71,25 @@ def validate(task):
     return ids
 
 
-def handoff(task, ids, covered, traces, replay):
-    failures = []
+def handoff(task, ids, traces, replay):
+    """Report public discrepancies only. Worker expectations remain untrusted.
+
+    Coverage means directly replayed targets, never self-reported activity.
+    """
+    covered = set()
+    discrepancies = []
     if replay is not None:
-        # A participant's claimed expected value cannot establish a failure.
-        examples = {encode(t) for t in task.get("public_examples", [])}
         for t in traces:
-            if encode(t) not in examples:
-                continue
             actual = replay(copy_json(task), copy_json(t))
             if not scalar(actual):
                 raise ValueError("invalid replay")
+            covered.add(t["module_id"])
             if actual != t["expected"]:
-                failures.append(t)
-    return dict(coverage=[int(i in covered) for i in ids], traces=failures)
+                discrepancies.append(t)
+    return dict(coverage=[int(i in covered) for i in ids], traces=discrepancies)
 
 
-def collect(row, ids, covered, traces):
+def collect(row, ids, traces):
     items = row.get("traces")
     seen = row.get("covered", [])
     verdict = row.get("verdict")
@@ -97,7 +99,6 @@ def collect(row, ids, covered, traces):
             or verdict not in ("CLEAN", "NONE", "FAULTS")
             or bool(items) != (verdict == "FAULTS")):
         return "invalid"
-    covered.update(seen)
     for t in items:
         traces[encode(t)] = copy_json(t)
     return verdict
@@ -107,7 +108,8 @@ def run_block(public_task, journal_dir, worker, *, best, quota_ok, order=None,
               budget_ms=600000, overhead_ms=1, reducer_ms=1, handoff_ms=1,
               replay=None, retries=1):
     """Return all four arm results. On interruption preserve the partial block
-    and refuse automatic redispatch. Supply order to replay an allocation.
+    and refuse automatic redispatch. On unknown usage return only the
+    journaled prefix, ending with an unknown arm and no complete.json. Supply order to replay an allocation.
     """
     ids = validate(public_task)
     task = copy_json(public_task)
@@ -132,15 +134,16 @@ def run_block(public_task, journal_dir, worker, *, best, quota_ok, order=None,
         charged = overhead_ms + reducer_ms + (handoff_ms if passes == 2 else 0)
         limit = (budget_ms - charged) // (passes * len(vendors))
         shared = None
-        covered, traces = set(), {}
+        traces = {}
         clean = False
         supporters = {}
         contributing = set()
         raw_count = 0
+        crashes = timeouts = over_limit = 0
         meter = "ok"
         for phase in range(passes):
             if phase:
-                shared = handoff(task, ids, covered, [traces[k] for k in sorted(traces)], replay)
+                shared = handoff(task, ids, [traces[k] for k in sorted(traces)], replay)
                 record(root, arm + "-handoff", shared)
             for slot, vendor in enumerate(vendors):
                 remaining = limit
@@ -161,16 +164,21 @@ def run_block(public_task, journal_dir, worker, *, best, quota_ok, order=None,
                         elapsed, status, meter = remaining, "crash", "unknown"
                     if row.get("meter") != "ok":
                         meter = "unknown"
-                    if elapsed > remaining:
+                    if elapsed > remaining or (elapsed == remaining and status in ("ok", "retry")):
                         status = "timeout"
                     if status not in ("retry", "ok", "timeout", "crash"):
                         status, meter = "crash", "unknown"
+                    crashes += status == "crash"
+                    timeouts += status == "timeout"
+                    over_limit += status == "ok" and type(row.get("traces")) is list and len(row["traces"]) > 6
                     cost = min(elapsed, remaining)
                     charged += cost
                     remaining -= cost
-                    verdict = collect(row, ids, covered, traces) if status == "ok" else "NONE"
+                    verdict = collect(row, ids, traces) if status == "ok" and meter == "ok" else "NONE"
                     record(root, name + "-end", dict(status=status, charged_ms=cost,
                                                      elapsed_ms=elapsed, meter=meter, verdict=verdict))
+                    if meter == "unknown":
+                        break
                     if status == "retry" and remaining and attempt < retries:
                         continue
                     if verdict in ("CLEAN", "FAULTS"):
@@ -180,20 +188,27 @@ def run_block(public_task, journal_dir, worker, *, best, quota_ok, order=None,
                         for trace in row["traces"]:
                             supporters.setdefault(encode(trace), set()).add(slot)
                     break
+                if meter == "unknown":
+                    break
+            if meter == "unknown":
+                break
         # Only valid outputs contribute. A4 passes share one vote per slot.
         # Canonical JSON bytes order ties without comparing null to integers.
         ranked = sorted(traces, key=lambda k: (-len(supporters[k]), k.encode("utf-8")))
-        selected = ranked[:6]
+        selected = ranked[:6] if meter == "ok" else []
         items = [traces[k] for k in selected]
-        verdict = "FAULTS" if items else "CLEAN" if clean else "NONE"
+        verdict = "FAULTS" if items else "CLEAN" if clean and meter == "ok" else "NONE"
         # Count repeated observations separately from distinct traces cut by K.
         pool = dict(raw=raw_count, distinct=len(ranked), redundant=raw_count-len(ranked),
-                    truncated=len(ranked)-len(selected),
+                    truncated=max(0, len(ranked)-6),
                     support=[len(supporters[k]) for k in selected],
                     excluded_slots=sorted(set(range(len(vendors))) - contributing))
         submission = dict(schema="wd.study.submission.v1", task_id=task["task_id"],
                           arm=arm, verdict=verdict, traces=items)
-        results[arm] = dict(submission=submission, meter=meter, charged_ms=charged, pool=pool)
+        results[arm] = dict(submission=submission, meter=meter, charged_ms=charged, pool=pool,
+                            crash_count=crashes, timeout_count=timeouts, over_limit_count=over_limit)
         record(root, arm + "-result", results[arm])
+        if meter == "unknown":
+            return results
     record(root, "complete", results)
     return results

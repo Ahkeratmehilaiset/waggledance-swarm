@@ -35,6 +35,17 @@ class Runner(unittest.TestCase):
         return r.run_block(TASK, self.path, worker, best="claude", quota_ok=True,
                            order=["A1","A2","A3","A4"], **kw)
 
+    def test_arm_counts_and_deadline(self):
+        def worker(job):
+            return [attempt(elapsed_ms=job["remaining_ms"]), attempt(status="crash"),
+                    attempt("FAULTS", [TRACE]*7), attempt()][job["slot"]]
+        result = self.block(worker)
+        for arm, expected in zip(r.ARMS, ((0,1,0), (1,1,1), (1,1,1), (2,2,2))):
+            row = json.loads((self.path / (arm + "-result.json")).read_bytes())
+            self.assertEqual(row, result[arm])
+            self.assertEqual((row["crash_count"], row["timeout_count"], row["over_limit_count"]), expected)
+        self.assertEqual(result["A1"]["submission"]["verdict"], "NONE")
+
     def test_schedule(self):
         result = self.block(reducer_ms=1001, handoff_ms=1000, overhead_ms=100)
         self.assertEqual(len(self.calls), 17)
@@ -107,10 +118,10 @@ class Runner(unittest.TestCase):
             self.block()
         self.assertEqual(len(self.calls), 1)
 
-    def test_bad_expectation_is_not_public_evidence(self):
+    def test_untrusted_discrepancy_not_in_examples(self):
         false = dict(TRACE, expected=9)
-        self.block(lambda j: attempt("FAULTS", [false]), replay=lambda t,x: 3)
-        self.assertEqual(self.calls[-1]["handoff"]["traces"], [])
+        self.block(lambda j: attempt("FAULTS", [false], covered=["4"]), replay=lambda t,x: 3)
+        self.assertEqual(self.calls[-1]["handoff"], dict(traces=[false], coverage=[1,0,0,0,0]))
 
     def test_job_isolation(self):
         def mutate(job):
@@ -123,7 +134,10 @@ class Runner(unittest.TestCase):
     def test_retry_unknown_is_sticky(self):
         result = self.block(lambda j: attempt() if j["attempt"] else
                             attempt(status="retry", meter="unknown"))
-        self.assertTrue(all(v["meter"] == "unknown" for v in result.values()))
+        self.assertEqual(list(result), ["A1"])
+        self.assertEqual(result["A1"]["meter"], "unknown")
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse((self.path / "complete.json").exists())
 
     def test_pooled_overflow(self):
         result = self.block(lambda j: attempt("FAULTS",
@@ -152,13 +166,13 @@ class Runner(unittest.TestCase):
 
     def test_partial_failure_charged(self):
         def worker(job):
-            return [attempt(status="crash", meter="unknown"), attempt(status="timeout"),
+            return [attempt(status="crash"), attempt(status="timeout"),
                     attempt("FAULTS", [TRACE]*7), attempt("FAULTS", [TRACE])][job["slot"]]
         result = self.block(worker)
         self.assertEqual(result["A1"]["submission"]["verdict"], "NONE")
         for arm in ("A2", "A3", "A4"):
             row = result[arm]
-            self.assertEqual(row["meter"], "unknown")
+            self.assertEqual(row["meter"], "ok")
             self.assertEqual(row["charged_ms"], 83 if arm == "A4" else 42)
             self.assertEqual(row["submission"]["traces"], [TRACE])
             self.assertEqual(row["pool"]["excluded_slots"], [0, 1, 2])
@@ -185,3 +199,32 @@ class Runner(unittest.TestCase):
         row = self.block(worker)["A3"]
         self.assertEqual(row["submission"]["traces"][0], winner)
         self.assertEqual(row["pool"]["support"], [3, 1, 1, 1, 1, 1])
+
+    def test_unknown_stops_mid_arm(self):
+        def worker(job):
+            return attempt(meter="unknown" if job["arm"] == "A2" and job["slot"] == 1 else "ok")
+        result = self.block(worker)
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(result["A2"]["charged_ms"], 22)
+        self.assertEqual(result["A2"]["submission"]["verdict"], "NONE")
+        self.assertEqual(result["A2"]["meter"], "unknown")
+        for arm in ("A1", "A2"):
+            self.assertEqual(json.loads((self.path / (arm+"-result.json")).read_bytes()), result[arm])
+        self.assertFalse((self.path / "complete.json").exists())
+
+    def test_interruption_preserves_completed_arms(self):
+        def worker(job):
+            if job["arm"] == "A3":
+                raise KeyboardInterrupt
+            return attempt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.block(worker)
+        for arm in ("A1","A2"):
+            row = json.loads((self.path / (arm+"-result.json")).read_bytes())
+            self.assertEqual(row["submission"]["verdict"], "CLEAN")
+        self.assertFalse((self.path / "A3-result.json").exists())
+        self.assertFalse((self.path / "complete.json").exists())
+
+    def test_no_self_reported_coverage(self):
+        self.block(lambda j: attempt(covered=["0","1"]))
+        self.assertEqual(self.calls[-1]["handoff"]["coverage"], [0]*5)

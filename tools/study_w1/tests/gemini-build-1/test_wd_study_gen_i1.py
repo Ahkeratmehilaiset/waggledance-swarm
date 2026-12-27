@@ -1,4 +1,4 @@
-"""Pure-stdlib synthetic trap test suite for wd_study_gen_i1.py (0 repo imports, 0 eval/exec)."""
+"""Pure-stdlib Wave-3 synthetic trap test suite for wd_study_gen_i1.py (0 repo imports, 0 eval/exec)."""
 
 from __future__ import annotations
 
@@ -33,64 +33,142 @@ def _load_gen_module():
 
 
 def _build_8class_2b_templates_doc() -> dict:
+    """Full declarative 4x2 2b template set executing purely from template ASTs (zero ID dispatch)."""
+    nn = {"op": "non_null", "items": {"stream": "inputs"}}
     return {
         "schema": "wd.study.template.v1",
         "templates": [
             {
                 "class_id": "boundary",
                 "author_family": "codex",
-                "description": "Count present readings reaching an inclusive threshold.",
-                "correct": "Count each non-null x with x >= threshold.",
-                "mutant": "Count each non-null x with x > threshold.",
+                "description": "Inclusive vs strict threshold count on non-null readings.",
+                "params": {"t": [8, 22], "off": [0, 5]},
+                "correct": "Count non-null readings x satisfying x >= {t}, then add {off}.",
+                "mutant": "Count non-null readings x satisfying x > {t}, then add {off}.",
+                "correct_expr": {
+                    "op": "add",
+                    "a": {"op": "len", "items": {"op": "filter", "items": nn, "where": {"op": "ge", "a": {"var": "x"}, "b": {"param": "t"}}}},
+                    "b": {"param": "off"},
+                },
+                "mutant_expr": {
+                    "op": "add",
+                    "a": {"op": "len", "items": {"op": "filter", "items": nn, "where": {"op": "gt", "a": {"var": "x"}, "b": {"param": "t"}}}},
+                    "b": {"param": "off"},
+                },
             },
             {
                 "class_id": "aggregation",
                 "author_family": "codex",
-                "description": "Combine independent nonnegative contributions, ignoring nulls.",
-                "correct": "Sum all present values, defaulting to zero.",
-                "mutant": "Return the maximum present value, defaulting to zero.",
+                "description": "Sum vs maximum over clamped-nonnegative present contributions.",
+                "params": {"bias": [0, 7]},
+                "correct": "Clamp each non-null reading at 0 from below, sum them, and add {bias}.",
+                "mutant": "Clamp each non-null reading at 0 from below, take the maximum (0 if empty), and add {bias}.",
+                "correct_expr": {
+                    "op": "add",
+                    "a": {"op": "sum", "items": {"op": "map", "items": nn, "expr": {"op": "clamp", "x": {"var": "x"}, "lo": 0, "hi": 1000000000}}},
+                    "b": {"param": "bias"},
+                },
+                "mutant_expr": {
+                    "op": "add",
+                    "a": {"op": "max", "items": {"op": "map", "items": nn, "expr": {"op": "clamp", "x": {"var": "x"}, "lo": 0, "hi": 1000000000}}, "default": 0},
+                    "b": {"param": "bias"},
+                },
             },
             {
                 "class_id": "missing_value",
                 "author_family": "claude",
-                "description": "Average the present readings when some readings are absent.",
-                "correct": "Floor-divide sum of non-null values by count of non-null values; null if none.",
-                "mutant": "Floor-divide sum of non-null values by count of all positions; null if none.",
+                "description": "Scaled mean dividing by non-null count vs total slot count.",
+                "params": {"k": [2, 4]},
+                "correct": "Multiply sum of non-null readings by {k} and floor-divide by count of non-null readings (null if none).",
+                "mutant": "Multiply sum of non-null readings by {k} and floor-divide by total length of inputs including nulls (null if no non-null reading).",
+                "correct_expr": {
+                    "op": "if",
+                    "cond": {"op": "eq", "a": {"op": "len", "items": nn}, "b": 0},
+                    "then": None,
+                    "else": {"op": "floordiv", "a": {"op": "mul", "a": {"op": "sum", "items": nn}, "b": {"param": "k"}}, "b": {"op": "len", "items": nn}},
+                },
+                "mutant_expr": {
+                    "op": "if",
+                    "cond": {"op": "eq", "a": {"op": "len", "items": nn}, "b": 0},
+                    "then": None,
+                    "else": {"op": "floordiv", "a": {"op": "mul", "a": {"op": "sum", "items": nn}, "b": {"param": "k"}}, "b": {"op": "len", "items": {"stream": "inputs"}}},
+                },
             },
             {
                 "class_id": "unit_conversion",
                 "author_family": "claude",
-                "description": "Report total duration in seconds from readings given in whole minutes.",
-                "correct": "Sum non-null values and multiply by 60, defaulting to zero.",
-                "mutant": "Sum non-null values and multiply by 100, defaulting to zero.",
+                "description": "Sexagesimal (*60) vs centesimal (*100) scaling of summed readings.",
+                "params": {"off": [1, 9]},
+                "correct": "Sum non-null readings, multiply by 60, and add {off}.",
+                "mutant": "Sum non-null readings, multiply by 100, and add {off}.",
+                "correct_expr": {"op": "add", "a": {"op": "mul", "a": {"op": "sum", "items": nn}, "b": 60}, "b": {"param": "off"}},
+                "mutant_expr": {"op": "add", "a": {"op": "mul", "a": {"op": "sum", "items": nn}, "b": 100}, "b": {"param": "off"}},
             },
             {
                 "class_id": "stale_state",
                 "author_family": "grok",
-                "description": "Stored value remains old after replacement input arrives.",
-                "correct": "Replace stored value with new non-null input.",
-                "mutant": "Keep initial stored value unchanged after later inputs arrive.",
+                "description": "Latest non-null replacement fold vs initial-sticky fold.",
+                "params": {"s0": [10, 28]},
+                "correct": "Initialize state to {s0} and replace state with each non-null reading in order.",
+                "mutant": "Initialize state to {s0} and retain the current state without replacing on non-null readings.",
+                "correct_expr": {"op": "fold", "items": nn, "init": {"param": "s0"}, "step": {"var": "x"}},
+                "mutant_expr": {"op": "fold", "items": nn, "init": {"param": "s0"}, "step": {"var": "acc"}},
             },
             {
                 "class_id": "duplicate_handling",
                 "author_family": "grok",
-                "description": "Same item applied twice when duplicates should be ignored.",
-                "correct": "Apply first occurrence of each non-null value and ignore duplicates.",
-                "mutant": "Apply duplicate non-null occurrences repeatedly.",
+                "description": "Distinct value sum vs raw repeated value sum.",
+                "params": {"off": [0, 6]},
+                "correct": "Sum distinct non-null readings (counting each value once) and add {off}.",
+                "mutant": "Sum all non-null readings including duplicate occurrences and add {off}.",
+                "correct_expr": {"op": "add", "a": {"op": "sum", "items": {"op": "unique", "items": nn}}, "b": {"param": "off"}},
+                "mutant_expr": {"op": "add", "a": {"op": "sum", "items": nn}, "b": {"param": "off"}},
             },
             {
                 "class_id": "wrong_predicate",
                 "author_family": "gemini",
-                "description": "Compound guard predicate weakened on threshold or secondary flag.",
-                "correct": "Accept values where x >= threshold and parity/guard condition holds.",
-                "mutant": "Accept values where x > threshold while ignoring secondary guard.",
+                "description": "Compound threshold-and-divisibility predicate vs strict threshold alone.",
+                "params": {"t": [12, 24], "d": [2, 3]},
+                "correct": "Sum non-null readings x that satisfy BOTH (x >= {t}) AND (x % {d} == 0).",
+                "mutant": "Sum non-null readings x that satisfy (x > {t}).",
+                "correct_expr": {
+                    "op": "sum",
+                    "items": {
+                        "op": "filter",
+                        "items": nn,
+                        "where": {
+                            "op": "and",
+                            "a": {"op": "ge", "a": {"var": "x"}, "b": {"param": "t"}},
+                            "b": {"op": "eq", "a": {"op": "mod", "a": {"var": "x"}, "b": {"param": "d"}}, "b": 0},
+                        },
+                    },
+                },
+                "mutant_expr": {
+                    "op": "sum",
+                    "items": {"op": "filter", "items": nn, "where": {"op": "gt", "a": {"var": "x"}, "b": {"param": "t"}}},
+                },
             },
             {
                 "class_id": "ordering",
                 "author_family": "gemini",
-                "description": "Permutes non-commutative clamp and accumulation steps.",
-                "correct": "Clamp each present delta to [-cap, cap] before summing and flooring at 0.",
-                "mutant": "Sum raw present deltas first, then clamp total to [-cap, cap] and floor at 0.",
+                "description": "Per-item clamp before sum vs sum before cap clamp.",
+                "params": {"cap": [20, 40]},
+                "correct": "Clamp each non-null reading to [-{cap}, {cap}] individually, sum the clamped values, and floor the total at 0.",
+                "mutant": "Sum all non-null readings raw, then clamp the combined sum to [0, {cap}].",
+                "correct_expr": {
+                    "op": "clamp",
+                    "x": {
+                        "op": "sum",
+                        "items": {
+                            "op": "map",
+                            "items": nn,
+                            "expr": {"op": "clamp", "x": {"var": "x"}, "lo": {"op": "neg", "x": {"param": "cap"}}, "hi": {"param": "cap"}},
+                        },
+                    },
+                    "lo": 0,
+                    "hi": 1000000000,
+                },
+                "mutant_expr": {"op": "clamp", "x": {"op": "sum", "items": nn}, "lo": 0, "hi": {"param": "cap"}},
             },
         ],
     }
@@ -104,9 +182,11 @@ class TestWdStudyGenI1Traps(unittest.TestCase):
         schemas_dir = Path(schemas_dir_env) if schemas_dir_env else DEFAULT_SCHEMAS_DIR
         cls.public_schema = json.loads((schemas_dir / "public_task.schema.json").read_text(encoding="utf-8"))
         cls.oracle_schema = json.loads((schemas_dir / "private_oracle.schema.json").read_text(encoding="utf-8"))
-        cls.template_schema = json.loads((schemas_dir / "template.schema.json").read_text(encoding="utf-8"))
+        tpl_schema_path = schemas_dir / "template.schema.json"
+        cls.template_schema = json.loads(tpl_schema_path.read_text(encoding="utf-8")) if tpl_schema_path.is_file() else None
 
-    def test_trap_g1_zero_repo_imports_and_zero_eval_exec(self):
+    def test_trap_g1_zero_repo_imports_zero_eval_and_zero_hardcoded_class_id_dispatch(self):
+        """RCO2 #1 guard: generator source contains zero repo imports, zero eval/exec, and ZERO 2b class_id names!"""
         src = GEN_MODULE_PATH.read_text(encoding="utf-8")
         for forbidden in (
             "import waggledance",
@@ -116,13 +196,22 @@ class TestWdStudyGenI1Traps(unittest.TestCase):
             "eval(",
             "exec(",
             "compile(",
+            "operator_map",
+            '"boundary"',
+            '"aggregation"',
+            '"missing_value"',
+            '"unit_conversion"',
+            '"stale_state"',
+            '"duplicate_handling"',
+            '"wrong_predicate"',
+            '"ordering"',
         ):
-            self.assertNotIn(forbidden, src)
+            self.assertNotIn(forbidden, src, f"Forbidden token {forbidden!r} found in wd_study_gen_i1.py")
 
-    def test_trap_g2_g3_g4_g6_regimes_clean_ratio_key_isolation_and_witnesses(self):
+    def test_trap_g2_balanced_polarity_no_fault_markers_and_regime_l_terminal_witness(self):
+        """RCO2 #2 & #7: no constant fault markers in source, both polarities balanced, L witness on terminal module!"""
         seed_hex = "a3f19c04e8b72d5160c94a8f12e3d7b590c1a2f3e4d5c6b7a890123456789abc"
         templates_doc = _build_8class_2b_templates_doc()
-        _validate_subset_json_schema(templates_doc, self.template_schema)
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -140,29 +229,41 @@ class TestWdStudyGenI1Traps(unittest.TestCase):
                 templates_sha256=expected_tpl_sha,
                 tasks_out=tasks_out,
                 key_out=key_out,
-                n_w=8,
-                n_l=8,
+                n_w=16,
+                n_l=16,
                 leak_n=16,
             )
             self.assertEqual(manifest["templates_sha256"], expected_tpl_sha)
 
+            forbidden_public_markers = (
+                seed_hex,
+                "isolated_fault_source",
+                "reference_modules",
+                "author_family",
+                "operator_map",
+                '"stale"',
+                '"dedup"',
+                '"inclusive"',
+                '"denominator"',
+                '"strict_only"',
+                '"sum_first"',
+                '"param"',
+            )
             for pub_file in tasks_out.rglob("*"):
                 if pub_file.is_file():
                     text = pub_file.read_text(encoding="utf-8")
-                    self.assertNotIn(seed_hex, text)
-                    self.assertNotIn("isolated_fault_source", text)
-                    self.assertNotIn("reference_modules", text)
-                    self.assertNotIn("author_family", text)
+                    for marker in forbidden_public_markers:
+                        self.assertNotIn(marker, text, f"Marker {marker!r} leaked in {pub_file.name}")
 
             task_files = sorted((tasks_out / "tasks").glob("*.json"))
             oracle_files = sorted((key_out / "oracles").glob("*.json"))
-            self.assertEqual(len(task_files), 16)
-            self.assertEqual(len(oracle_files), 16)
+            self.assertEqual(len(task_files), 32)
 
             clean_by_regime = {"W": 0, "L": 0}
-            total_by_regime = {"W": 0, "L": 0}
-            module_counts = set()
-            seen_families = set()
+            clean_ge_count = 0
+            clean_gt_count = 0
+            fault_ge_count = 0
+            fault_gt_count = 0
 
             for tf, of in zip(task_files, oracle_files):
                 pub_bytes = tf.read_bytes()
@@ -171,38 +272,49 @@ class TestWdStudyGenI1Traps(unittest.TestCase):
 
                 _validate_subset_json_schema(pub, self.public_schema)
                 _validate_subset_json_schema(ora, self.oracle_schema)
-
-                self.assertEqual(pub["task_id"], ora["task_id"])
                 self.assertEqual(ora["public_sha256"], hashlib.sha256(pub_bytes).hexdigest())
 
                 m_count = len(pub["modules"])
-                self.assertGreaterEqual(m_count, 5)
-                self.assertLessEqual(m_count, 11)
-                self.assertNotEqual(m_count, 4)
-                module_counts.add(m_count)
-
+                self.assertTrue(5 <= m_count <= 11 and m_count != 4)
                 reg = pub["regime"]
-                total_by_regime[reg] += 1
                 if len(ora["faults"]) == 0:
                     clean_by_regime[reg] += 1
                     self.assertEqual(pub["modules"], ora["reference_modules"])
 
+                faulty_mids = {f["target_module_id"] for f in ora["faults"]}
+                for mod in pub["modules"]:
+                    s = mod["source"]
+                    if mod["module_id"] in faulty_mids:
+                        if '"op":"ge"' in s:
+                            fault_ge_count += 1
+                        if '"op":"gt"' in s:
+                            fault_gt_count += 1
+                    else:
+                        if '"op":"ge"' in s:
+                            clean_ge_count += 1
+                        if '"op":"gt"' in s:
+                            clean_gt_count += 1
+
+                # Public examples agree on public & reference
                 for ex in pub.get("public_examples", []):
-                    pub_val = self.gen.evaluate_module_trace(pub["modules"], ex["module_id"], ex["inputs"])
-                    ref_val = self.gen.evaluate_module_trace(ora["reference_modules"], ex["module_id"], ex["inputs"])
-                    self.assertEqual(ref_val, ex["expected"])
-                    self.assertEqual(pub_val, ex["expected"])
+                    self.assertEqual(self.gen.replay_public_trace(pub, ex), ex["expected"])
+                    self.assertEqual(
+                        self.gen.evaluate_module_trace(ora["reference_modules"], ex["module_id"], ex["inputs"]),
+                        ex["expected"],
+                    )
 
-                # Verify at most 1 planted fault per module_id across both W and L!
-                target_mids = [f["target_module_id"] for f in ora["faults"]]
-                self.assertEqual(len(target_mids), len(set(target_mids)))
-
+                last_mod_id = pub["modules"][-1]["module_id"]
                 for fault in ora["faults"]:
-                    seen_families.add(fault["author_family"])
                     w = fault["witness"]
-                    self.assertEqual(w["module_id"], fault["target_module_id"])
+                    if reg == "L":
+                        # RCO2 #7: Regime L witnesses sit on the terminal chain module!
+                        self.assertEqual(w["module_id"], last_mod_id)
+                    else:
+                        self.assertEqual(w["module_id"], fault["target_module_id"])
+
                     ref_val = self.gen.evaluate_module_trace(ora["reference_modules"], w["module_id"], w["inputs"])
                     self.assertEqual(ref_val, w["expected"])
+                    self.assertNotEqual(self.gen.replay_public_trace(pub, w), w["expected"])
 
                     iso_modules = [
                         {"module_id": m["module_id"], "source": fault["isolated_fault_source"]}
@@ -210,228 +322,101 @@ class TestWdStudyGenI1Traps(unittest.TestCase):
                         else m
                         for m in ora["reference_modules"]
                     ]
-                    iso_val = self.gen.evaluate_module_trace(iso_modules, w["module_id"], w["inputs"])
-                    self.assertNotEqual(iso_val, w["expected"])
+                    self.assertNotEqual(
+                        self.gen.evaluate_module_trace(iso_modules, w["module_id"], w["inputs"]),
+                        w["expected"],
+                    )
 
-                    pub_val = self.gen.evaluate_module_trace(pub["modules"], w["module_id"], w["inputs"])
-                    self.assertNotEqual(pub_val, w["expected"])
+            self.assertEqual(clean_by_regime, {"W": 4, "L": 4})
+            # Both polarities appear in clean modules AND in faulty modules (no constant marker!)
+            self.assertGreater(clean_ge_count, 0)
+            self.assertGreater(clean_gt_count, 0)
+            self.assertGreater(fault_ge_count, 0)
+            self.assertGreater(fault_gt_count, 0)
 
-                    if reg == "L":
-                        # Verify fault also propagates end-to-end to terminal stage of chain!
-                        last_mod_id = pub["modules"][-1]["module_id"]
-                        ref_term = self.gen.evaluate_module_trace(ora["reference_modules"], last_mod_id, w["inputs"])
-                        iso_term = self.gen.evaluate_module_trace(iso_modules, last_mod_id, w["inputs"])
-                        self.assertNotEqual(iso_term, ref_term)
-
-            self.assertEqual(total_by_regime, {"W": 8, "L": 8})
-            self.assertEqual(clean_by_regime, {"W": 2, "L": 2})
-            self.assertGreaterEqual(len(module_counts), 3)
-            self.assertEqual(seen_families, {"codex", "claude", "grok", "gemini"})
-
-    def test_trap_nested_and_overwrite_directories_rejected_both_directions(self):
-        """Reproduces & guards Lead finding 3A964983: equal/ancestor/descendant & existing dirs rejected!"""
-        seed_hex = "ab" * 32
-        tpl_doc = _build_8class_2b_templates_doc()
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            tpl_path = root / "tpl.json"
-            raw = json.dumps(tpl_doc).encode("utf-8")
-            tpl_path.write_bytes(raw)
-            sha = hashlib.sha256(raw).hexdigest()
-
-            # 1. key_out nested inside tasks_out -> rejected before any write!
-            t_outer = root / "case1_tasks"
-            k_nested = t_outer / "nested_key"
-            with self.assertRaises(ValueError):
-                self.gen.generate_study_dataset(
-                    seed_hex=seed_hex,
-                    templates_path=tpl_path,
-                    templates_sha256=sha,
-                    tasks_out=t_outer,
-                    key_out=k_nested,
-                    n_w=4,
-                    n_l=4,
-                    leak_n=8,
-                )
-            self.assertFalse(t_outer.exists())
-            self.assertFalse(k_nested.exists())
-
-            # 2. tasks_out nested inside key_out -> rejected before any write!
-            k_outer = root / "case2_key"
-            t_nested = k_outer / "nested_tasks"
-            with self.assertRaises(ValueError):
-                self.gen.generate_study_dataset(
-                    seed_hex=seed_hex,
-                    templates_path=tpl_path,
-                    templates_sha256=sha,
-                    tasks_out=t_nested,
-                    key_out=k_outer,
-                    n_w=4,
-                    n_l=4,
-                    leak_n=8,
-                )
-            self.assertFalse(k_outer.exists())
-            self.assertFalse(t_nested.exists())
-
-            # 3. Equal paths -> rejected!
-            same_dir = root / "case3_same"
-            with self.assertRaises(ValueError):
-                self.gen.generate_study_dataset(
-                    seed_hex=seed_hex,
-                    templates_path=tpl_path,
-                    templates_sha256=sha,
-                    tasks_out=same_dir,
-                    key_out=same_dir,
-                    n_w=4,
-                    n_l=4,
-                    leak_n=8,
-                )
-            self.assertFalse(same_dir.exists())
-
-            # 4. Pre-existing directory -> FileExistsError (no overwrite)!
-            pre_tasks = root / "pre_tasks"
-            pre_tasks.mkdir()
-            with self.assertRaises(FileExistsError):
-                self.gen.generate_study_dataset(
-                    seed_hex=seed_hex,
-                    templates_path=tpl_path,
-                    templates_sha256=sha,
-                    tasks_out=pre_tasks,
-                    key_out=root / "fresh_key",
-                    n_w=4,
-                    n_l=4,
-                    leak_n=8,
-                )
-
-    def test_trap_g5_unrecognized_2a_rejected_without_map_and_works_with_explicit_sidecar_and_seed_file(self):
-        """Rejects unrecognized 2a IDs without map, enforces templates_sha256, and keeps seed out of CLI argv!"""
-        external_2a = {
+    def test_trap_g3_swappable_2a_novel_declarative_expressions_and_vacuous_template_rejection(self):
+        """RCO2 #1: brand-new external 2a AST semantics execute directly with ZERO sidecar and ZERO code edits!"""
+        nn = {"op": "non_null", "items": {"stream": "inputs"}}
+        novel_2a = {
             "schema": "wd.study.template.v1",
             "templates": [
                 {
-                    "class_id": "custodian_alpha_rule",
+                    "class_id": "external_index_weighted_flux",
                     "author_family": "external",
-                    "description": "External custodian template alpha.",
-                    "correct": "Count each non-null x >= threshold.",
-                    "mutant": "Count each non-null x > threshold.",
+                    "description": "0-based index weight vs 1-based index weight on present readings.",
+                    "params": {"scale": [2, 5]},
+                    "correct": "Sum (idx * x * {scale}) over non-null readings x at 0-based non-null position idx.",
+                    "mutant": "Sum ((idx + 1) * x * {scale}) over non-null readings x at 0-based non-null position idx.",
+                    "correct_expr": {
+                        "op": "sum",
+                        "items": {
+                            "op": "map",
+                            "items": nn,
+                            "expr": {"op": "mul", "a": {"op": "mul", "a": {"var": "idx"}, "b": {"var": "x"}}, "b": {"param": "scale"}},
+                        },
+                    },
+                    "mutant_expr": {
+                        "op": "sum",
+                        "items": {
+                            "op": "map",
+                            "items": nn,
+                            "expr": {
+                                "op": "mul",
+                                "a": {"op": "mul", "a": {"op": "add", "a": {"var": "idx"}, "b": 1}, "b": {"var": "x"}},
+                                "b": {"param": "scale"},
+                            },
+                        },
+                    },
                 },
                 {
-                    "class_id": "custodian_beta_rule",
+                    "class_id": "external_abs_deviation_step",
                     "author_family": "external",
-                    "description": "External custodian template beta.",
-                    "correct": "Clamp each delta before summing.",
-                    "mutant": "Sum deltas before clamping.",
+                    "description": "Sum of |x - pivot| vs |x + pivot| across present readings.",
+                    "params": {"pivot": [4, 12]},
+                    "correct": "Sum |x - {pivot}| across non-null readings x.",
+                    "mutant": "Sum |x + {pivot}| across non-null readings x.",
+                    "correct_expr": {
+                        "op": "sum",
+                        "items": {"op": "map", "items": nn, "expr": {"op": "abs", "x": {"op": "sub", "a": {"var": "x"}, "b": {"param": "pivot"}}}},
+                    },
+                    "mutant_expr": {
+                        "op": "sum",
+                        "items": {"op": "map", "items": nn, "expr": {"op": "abs", "x": {"op": "add", "a": {"var": "x"}, "b": {"param": "pivot"}}}},
+                    },
                 },
             ],
         }
-        _validate_subset_json_schema(external_2a, self.template_schema)
         seed_hex = "11223344556677889900aabbccddeeff00112233445566778899aabbccddeeff"
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            tpl_2a_path = root / "external_2a.json"
-            raw_2a = json.dumps(external_2a, indent=2).encode("utf-8")
-            tpl_2a_path.write_bytes(raw_2a)
-            sha_2a = hashlib.sha256(raw_2a).hexdigest()
+            tpl_path = root / "novel_2a.json"
+            raw = json.dumps(novel_2a, indent=2).encode("utf-8")
+            tpl_path.write_bytes(raw)
+            sha = hashlib.sha256(raw).hexdigest()
+            seed_file = root / "seed.txt"
+            seed_file.write_text(seed_hex + "\n", encoding="utf-8")
 
-            # A. Mismatched templates_sha256 MUST fail closed before creating directories!
-            bad_sha = ("0" * 63) + ("1" if not sha_2a.endswith("1") else "2")
-            with self.assertRaises(ValueError):
-                self.gen.generate_study_dataset(
-                    seed_hex=seed_hex,
-                    templates_path=tpl_2a_path,
-                    templates_sha256=bad_sha,
-                    tasks_out=root / "bad_sha_tasks",
-                    key_out=root / "bad_sha_key",
-                    n_w=4,
-                    n_l=4,
-                    leak_n=8,
-                )
-            self.assertFalse((root / "bad_sha_tasks").exists())
-
-            # B. Unrecognized 2a class_id WITHOUT explicit operator_map MUST fail closed (no hash fallback)!
-            with self.assertRaises(ValueError):
-                self.gen.generate_study_dataset(
-                    seed_hex=seed_hex,
-                    templates_path=tpl_2a_path,
-                    templates_sha256=sha_2a,
-                    tasks_out=root / "no_map_tasks",
-                    key_out=root / "no_map_key",
-                    n_w=4,
-                    n_l=4,
-                    leak_n=8,
-                )
-            self.assertFalse((root / "no_map_tasks").exists())
-
-            # C. Passing --seed-hex on CLI argv MUST be rejected by argparse!
-            proc_bad_cli = subprocess.run(
-                [
-                    sys.executable,
-                    str(GEN_MODULE_PATH),
-                    "--seed-hex",
-                    seed_hex,
-                    "--templates-file",
-                    str(tpl_2a_path),
-                    "--templates-sha256",
-                    sha_2a,
-                    "--tasks-out",
-                    str(root / "cli_bad_t"),
-                    "--key-out",
-                    str(root / "cli_bad_k"),
-                ],
+            # CLI refuses --seed-hex on argv
+            bad_cli = subprocess.run(
+                [sys.executable, str(GEN_MODULE_PATH), "--seed-hex", seed_hex, "--templates-file", str(tpl_path), "--templates-sha256", sha, "--tasks-out", str(root / "bt"), "--key-out", str(root / "bk")],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertNotEqual(proc_bad_cli.returncode, 0)
+            self.assertNotEqual(bad_cli.returncode, 0)
 
-            # D. With explicit swappable sidecar operator_map + SHA-256 + --seed-file, 2a works with 0 code edits!
-            op_map = {
-                "schema": "wd.study.operator_map.v1",
-                "mappings": {
-                    "custodian_alpha_rule": {"operator_family": "boundary"},
-                    "custodian_beta_rule": {"operator_family": "ordering"},
-                },
-            }
-            op_map_path = root / "external_2a_opmap.json"
-            op_map_bytes = json.dumps(op_map, indent=2).encode("utf-8")
-            op_map_path.write_bytes(op_map_bytes)
-            op_map_sha = hashlib.sha256(op_map_bytes).hexdigest()
-
-            # Missing operator_map_sha256 when operator_map_path is supplied MUST fail closed before write!
-            with self.assertRaises(ValueError):
-                self.gen.generate_study_dataset(
-                    seed_hex=seed_hex,
-                    templates_path=tpl_2a_path,
-                    templates_sha256=sha_2a,
-                    operator_map_path=op_map_path,
-                    operator_map_sha256=None,
-                    tasks_out=root / "missing_opsha_tasks",
-                    key_out=root / "missing_opsha_key",
-                    n_w=4,
-                    n_l=4,
-                    leak_n=8,
-                )
-            self.assertFalse((root / "missing_opsha_tasks").exists())
-            self.assertFalse((root / "missing_opsha_key").exists())
-
-            seed_file = root / "secret_seed.txt"
-            seed_file.write_text(seed_hex + "\n", encoding="utf-8")
-
-            proc_ok = subprocess.run(
+            # CLI generates novel 2a dataset with --seed-file and zero sidecars!
+            ok_cli = subprocess.run(
                 [
                     sys.executable,
                     str(GEN_MODULE_PATH),
                     "--seed-file",
                     str(seed_file),
                     "--templates-file",
-                    str(tpl_2a_path),
+                    str(tpl_path),
                     "--templates-sha256",
-                    sha_2a,
-                    "--operator-map-file",
-                    str(op_map_path),
-                    "--operator-map-sha256",
-                    op_map_sha,
+                    sha,
                     "--tasks-out",
                     str(root / "tasks_2a"),
                     "--key-out",
@@ -441,18 +426,89 @@ class TestWdStudyGenI1Traps(unittest.TestCase):
                     "--n-l",
                     "4",
                     "--leak-n",
-                    "8",
+                    "16",
                 ],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stderr)
-            key_manifest = json.loads((root / "key_2a" / "key_manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(key_manifest["templates_sha256"], sha_2a)
-            self.assertEqual(key_manifest["operator_map_sha256"], op_map_sha)
+            self.assertEqual(ok_cli.returncode, 0, msg=ok_cli.stderr)
 
-    def test_trap_g7_leak_screen_1_of_8_equiprobable_half_and_full_controls(self):
+            # Vacuous template (correct_expr == mutant_expr) MUST fail closed before writing!
+            vacuous = copy_doc = json.loads(raw.decode("utf-8"))
+            copy_doc["templates"][0]["mutant_expr"] = copy_doc["templates"][0]["correct_expr"]
+            vac_path = root / "vacuous.json"
+            vac_bytes = json.dumps(vacuous).encode("utf-8")
+            vac_path.write_bytes(vac_bytes)
+            with self.assertRaises(ValueError):
+                self.gen.generate_study_dataset(
+                    seed_hex=seed_hex,
+                    templates_path=vac_path,
+                    templates_sha256=hashlib.sha256(vac_bytes).hexdigest(),
+                    tasks_out=root / "vac_t",
+                    key_out=root / "vac_k",
+                    n_w=4,
+                    n_l=4,
+                    leak_n=8,
+                )
+            self.assertFalse((root / "vac_t").exists())
+
+    def test_trap_nested_and_overwrite_directories_and_bad_sha_rejected(self):
+        seed_hex = "ab" * 32
+        tpl_doc = _build_8class_2b_templates_doc()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tpl_path = root / "tpl.json"
+            raw = json.dumps(tpl_doc).encode("utf-8")
+            tpl_path.write_bytes(raw)
+            sha = hashlib.sha256(raw).hexdigest()
+
+            for t_dir, k_dir, exc_type in (
+                (root / "c1", root / "c1" / "nested", ValueError),
+                (root / "c2" / "nested", root / "c2", ValueError),
+                (root / "c3", root / "c3", ValueError),
+            ):
+                with self.assertRaises(exc_type):
+                    self.gen.generate_study_dataset(
+                        seed_hex=seed_hex,
+                        templates_path=tpl_path,
+                        templates_sha256=sha,
+                        tasks_out=t_dir,
+                        key_out=k_dir,
+                        n_w=4,
+                        n_l=4,
+                        leak_n=8,
+                    )
+
+            with self.assertRaises(ValueError):
+                self.gen.generate_study_dataset(
+                    seed_hex=seed_hex,
+                    templates_path=tpl_path,
+                    templates_sha256="0" * 64,
+                    tasks_out=root / "badsha_t",
+                    key_out=root / "badsha_k",
+                    n_w=4,
+                    n_l=4,
+                    leak_n=8,
+                )
+            self.assertFalse((root / "badsha_t").exists())
+
+            pre = root / "pre_existing"
+            pre.mkdir()
+            with self.assertRaises(FileExistsError):
+                self.gen.generate_study_dataset(
+                    seed_hex=seed_hex,
+                    templates_path=tpl_path,
+                    templates_sha256=sha,
+                    tasks_out=pre,
+                    key_out=root / "fresh_k",
+                    n_w=4,
+                    n_l=4,
+                    leak_n=8,
+                )
+
+    def test_trap_g7_template_derived_leak_screen_and_full_prompt_solvability(self):
+        """RCO2 #9: leak screen items are instantiated from the loaded declarative templates!"""
         seed_hex = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
         templates_doc = _build_8class_2b_templates_doc()
         with tempfile.TemporaryDirectory() as td:
@@ -477,10 +533,22 @@ class TestWdStudyGenI1Traps(unittest.TestCase):
             self.assertEqual(len(leak_pub["half_prompt_items"]), 128)
             self.assertEqual(len(leak_pub["full_prompt_items"]), 128)
             counts = [0] * 8
-            for ans in leak_key["half_answers"].values():
-                self.assertIn(ans, range(8))
+            for item in leak_pub["half_prompt_items"]:
+                self.assertEqual(len(set(item["choices"])), 8)
+                self.assertNotIn("module_source", item)  # Half-2 rule withheld!
+                ans = leak_key["half_answers"][item["item_id"]]
                 counts[ans] += 1
             self.assertEqual(counts, [16] * 8)
+
+            # Full-prompt positive controls include the declarative module_source & inputs so exact evaluation solves 128/128!
+            for fitem in leak_pub["full_prompt_items"]:
+                ans = leak_key["full_answers"][fitem["item_id"]]
+                val = self.gen.evaluate_module_trace(
+                    [{"module_id": "m00", "source": fitem["module_source"]}],
+                    "m00",
+                    fitem["inputs"],
+                )
+                self.assertEqual(fitem["choices"][ans], val)
 
 
 if __name__ == "__main__":

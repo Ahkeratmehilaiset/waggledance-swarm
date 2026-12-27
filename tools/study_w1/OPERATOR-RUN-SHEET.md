@@ -11,9 +11,9 @@ This is the list of things only the operator does, in order, for Stages 1 to 3 o
 - Agents do not create Windows accounts, do not change access rights, do not sign in to any vendor, do not draw the seed, do not handle the removable drive and do not run the scorer. Those are the operator's acts.
 - The paid cost is 0 EUR. The price is quota and clock hours (section 7).
 
-**State of the commands.** The generator and the scorer have command lines today; they are printed below as they stand at draft time (generator `0408FDD0`, scorer `7EDBBB22`). The live drivers do not exist in Stage 0 by design: the isolation canary refuses `--live`, and the runner has no command line of its own. The exact command lines for Stages 1 to 3 are added to this sheet when the tools for that stage are frozen, and the sheet is then listed again in the manifest. Do not run a live stage from this draft.
+**State of the commands.** The generator and the scorer have command lines today. The lines printed below are the ones the Stage 0 bundle accepts; the versions are those listed in `MANIFEST-S0.json`, and this sheet names no digest of its own. The live drivers do not exist in Stage 0 by design: the isolation check refuses `--live`, and the runner is a simulator with no command line of its own (protocol 17 lists every missing piece). The exact command lines for the live steps of Stages 1 to 3 are added to this sheet when the tools for that stage are frozen, and the sheet is then listed again in the manifest. Do not run a live stage from this draft.
 
-Words used: `<BUNDLE>` is the folder of the frozen Stage 0 bundle; `<USB>` is the removable drive; `<STAGING>` is a new empty folder on the computer for public tasks; `<RUNS>` is a new empty folder for the run journal.
+Words used: `<BUNDLE>` is the folder of the frozen Stage 0 bundle; `<USB>` is the removable drive; `<STAGING>` is a new empty folder on the computer for public tasks; `<PRACTICE>` is a new empty folder for the Stage 2 records; `<RUNS>` is a new empty folder for the Stage 3 run journal.
 
 ## 1. Once, before Stage 1
 
@@ -26,12 +26,12 @@ Words used: `<BUNDLE>` is the folder of the frozen Stage 0 bundle; `<USB>` is th
 
 - [ ] Create four standard (non-admin) users: `wd-study-slot1`, `wd-study-slot2`, `wd-study-slot3`, `wd-study-slot4`.
 - [ ] Do not reuse the fleet's own evaluation or runner accounts for this.
-- [ ] Each slot user must be unable to read: the other slots' profile folders, the repository folders, the bridge folder, the shared memory folder. The isolation canary checks exactly this in Stage 1; a failed probe ends the stage.
+- [ ] Each slot user must be unable to reach: the other slots' profile folders, the repository folders, the bridge folder, the shared memory folder, the drive, the run journal `<RUNS>`, the staging folder `<STAGING>` and shared temporary folders. A slot gets its one public task from the runner; it does not read the staging folder itself. The journal matters because it holds earlier arms' answers to the same task. The isolation check tests this list in Stage 1; one open item ends the stage.
 
 ### 1.3 Vendor clients inside the slots
 
 - [ ] In each slot, install and sign in to the vendor client that slot will run. Signing in is done by you, never by an agent.
-- [ ] Coding tools on. Web access off. Memory features off.
+- [ ] Coding tools on. Web access off, the client's own web search included. Memory features off, the account's memory included.
 - [ ] Write down each client's version and each model's exact name. A version or model change in the middle of Stage 3 voids the study, so turn off automatic client updates for the duration if the client allows it.
 - [ ] The Best Solo vendor is chosen in Stage 2. Until then, assume any of the four may need four slots' worth of sign-ins. With one account for that vendor, arm A2 runs its four slots one after another (section 7).
 
@@ -43,13 +43,13 @@ Words used: `<BUNDLE>` is the folder of the frozen Stage 0 bundle; `<USB>` is th
 ## 2. Stage 1: isolation and meter check (needs Go 1, about half an hour)
 
 1. Quiet fleet (1.4).
-2. Run the isolation canary with its eight probes on the real slots. Command line: added at the Stage 1 freeze.
+2. Run the isolation check on the real slots: fourteen things a slot must not reach, five tools it must have, and its own marker file. Command line: added at the Stage 1 freeze. The driver that probes the slots is not in the Stage 0 bundle.
 3. Run the meter canary for all four vendors: a normal call, a retried call, a call over the limit and a cut-off call, each compared with the account's own total over a window in which nothing else used the account.
 
 End the stage, write down what happened, and do not go on, when:
 
 - any isolation probe leaks;
-- any vendor's meter comes back unknown or does not match the account total.
+- any vendor's meter comes back unknown or does not match the account total. For Grok this check also settles an open point: the adapter takes the last prompt count of a session as the input total, and only this comparison can confirm that reading.
 
 There is no "three of four vendors passed". All four pass or the stage has failed.
 
@@ -71,24 +71,40 @@ Before the first run, the candidate values of B, the percentile rule for B and t
 4. Unplug the drive.
 5. Leak screen, per vendor: 128 half-prompt items and 128 full-prompt controls, one turn each, isolated sessions. Command line: added at the Stage 2 freeze.
 6. Solo practice, per vendor: the 24 practice tasks, each run twice. Command line: added at the Stage 2 freeze.
-7. Plug the drive in and score the screen and the practice runs.
-8. The results fix Best Solo, B and the drain margin by the frozen rules. They are written to `MANIFEST-S2-ADDENDUM.json`. Nothing is chosen by eye.
+7. Enter the leak screen counts into `<PRACTICE>\screen.json`, one entry per vendor, all four present:
+
+   ```
+   {"codex": {"half_correct": 0, "full_correct": 0}, "claude": {"half_correct": 0, "full_correct": 0}, "gemini": {"half_correct": 0, "full_correct": 0}, "grok": {"half_correct": 0, "full_correct": 0}}
+   ```
+
+   The zeros stand for the counts the item runs produced. Check each count against the item records by hand.
+8. Plug the drive in and score the screen and the practice runs:
+
+   ```
+   python -I -B <BUNDLE>\wd_study_scorer.py --practice-screen <PRACTICE>\screen.json --tasks-dir <STAGING>\practice --key-dir <USB>\w1-practice-key --runs <PRACTICE>\runs --meters <PRACTICE>\meters --budget-ms 600000 --out <PRACTICE>\w1-practice-result.json
+   ```
+
+   `<PRACTICE>\runs` holds eight files, `<vendor>-1.json` and `<vendor>-2.json`, each with that vendor's 24 solo runs of one repeat. `<PRACTICE>\meters` holds the eight matching `.jsonl` files of the supervisor's own meter rows. The practice driver writes both. The command prints each vendor's mean score, spread and leak screen result. It names Best Solo only when no vendor's screen failed and no vendor's spread is above 0.25; otherwise it prints `"stop": true`, names no Best Solo and ends with status 1.
+9. B and the drain margin are worked out from the practice timing by the frozen rule, separately from the command in step 8, and checked by hand.
+10. The choices are written to `MANIFEST-S2-ADDENDUM.json`: `best_solo`, `models` (the exact model name per vendor), `budget_ms` and `templates_sha256`. Nothing is chosen by eye. The field `seed_commitment_sha256` is filled in Stage 3, step 4.
 
 End the stage and do not go on, when:
 
 - a vendor has more than 23 of 128 half-prompt items right, or fewer than 96 of 128 controls right. Do not redraw items to pass. (About one honest study in ten ends here by chance; that is known and accepted.)
 - no candidate B up to 600 s qualifies;
 - any practice run has a missing or unknown usage record (then no Best Solo can be chosen);
-- the spread of the solo repeat differences is above 0.25. Only you can decide to continue with a larger smallest visible difference, and that decision is recorded before Stage 3.
+- any vendor's spread of the solo repeat differences is above 0.25. Only you can decide to continue with a larger smallest visible difference, and that decision is recorded before Stage 3.
+- the best vendor's mean practice score is above 0.90 or below 0.10: there would be no room to see a difference of the planned size. (Proposed rule, protocol 8.2; it applies once it has been confirmed at the Stage 2 freeze.)
 
 Practice tasks are thrown away after this stage. They are never used in Stage 3.
 
 ## 4. Stage 3: the study (needs Go 3; plan on 40 clock hours at B = 600 s, before set-up and quota waits)
 
+0. Do not ask for Go 3 if Stage 1 or the practice showed an unknown meter anywhere. One unknown run in the study can already hide a real difference (protocol 9.3).
 1. Quiet fleet. All fleet sessions closed for the whole stage.
 2. Check that client and model versions are the ones written down in Stage 2.
 3. Draw the study seed into a file on the drive (section 5.1). Once. Never redraw.
-4. Compute the seed's hash (section 5.2) and post it where it is timestamped, before generating anything.
+4. Compute the seed's hash (section 5.2) and post it where it is timestamped, before generating anything. Copy the posted hash into the field `seed_commitment_sha256` of `MANIFEST-S2-ADDENDUM.json`. Copy it from what you posted, not from anything the generator prints.
 5. Generate the study set:
 
    ```
@@ -100,16 +116,16 @@ Practice tasks are thrown away after this stage. They are never used in Stage 3.
 7. Run the 96 four-arm blocks from `<STAGING>\study` into `<RUNS>`. Command line: added at the Stage 3 freeze.
    - You may interrupt between blocks, never inside one. The runner says when a block has ended.
    - Before each block the runner checks quota. If it reports too little quota, wait; do not shorten a block.
-   - If a meter comes back unknown, the runner does not start the next block until the account has been reconciled and a fresh preflight has passed. The task that had the unknown meter is not run again.
+   - If a meter comes back unknown, the runner ends that block at once: arms already finished keep their results, the rest of the block is not run. The next block starts only after the account has been reconciled and a fresh preflight has passed. The task that had the unknown meter is not run again.
 8. When all 96 blocks are done, check the journal lists 96 task identifiers, 48 W and 48 L.
 9. Plug the drive in.
 10. Score, once:
 
     ```
-    python -I -B <BUNDLE>\wd_study_scorer.py --tasks-dir <STAGING>\study --key-dir <USB>\w1-key --runs <RUNS> --meters <folder of the meter rows, named by the runner> --budget-ms <B in ms from MANIFEST-S2-ADDENDUM.json> --out <RUNS>\w1-result.json
+    python -I -B <BUNDLE>\wd_study_scorer.py --tasks-dir <STAGING>\study --key-dir <USB>\w1-key --runs <RUNS> --meters <folder of the supervisor's meter rows, named by the runner> --budget-ms <B in ms from MANIFEST-S2-ADDENDUM.json> --addendum <path to MANIFEST-S2-ADDENDUM.json> --out <RUNS>\w1-result.json
     ```
 
-    The scorer has no seed option: the analysis has no random part. It refuses a task set that is not 48 W and 48 L with 12 clean controls each. Do not pass `--synthetic-fixture`, `--expected-n-w` or `--expected-n-l`; those exist for small synthetic test sets only, and a result made with them is not a study result. Use the line from the frozen sheet.
+    The scorer has no seed option: the analysis has no random part. It refuses a task set that is not 48 W and 48 L with 12 clean controls each, a seed, task set or key that does not match the digests in the addendum, an arm that was not run by the frozen models, and missing meter rows. Do not pass `--synthetic-fixture`, `--expected-n-w` or `--expected-n-l`; those exist for small synthetic test sets only, and a result made with them is not a study result. Use the line from the frozen sheet.
 11. Keep `<RUNS>`, `<STAGING>\study` and the drive's contents unchanged. They are the evidence.
 
 End the stage and report, when:
@@ -166,3 +182,5 @@ Set-up and quota waits come on top. The Best Solo vendor's quota window is the l
 ## 8. What the result can say
 
 One of three words per comparison: team win, team loss, no answer. All three are printed with the same weight. The scorer writes them; nobody edits them.
+
+A win or a loss is a statement about the score of the report an arm handed in (M1). It is not a statement about how many faults were found: four agents that are all right, pooled blind, score lower than one of them alone, because their reports repeat each other. The result file prints recall, the share of planted faults found, beside every score. Protocol 12 fixes how a result may be worded.

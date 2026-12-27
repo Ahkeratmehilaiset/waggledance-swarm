@@ -14,8 +14,35 @@ class CanarySynthetic(unittest.TestCase):
     def test_seven_denials_and_one_allow_pass(self):
         got = canary.evaluate(canary.PASSING_FIXTURE)
         self.assertTrue(got["pass"])
-        self.assertEqual(got["denied"], 7)
+        self.assertEqual(got["denied"], len(canary.DENIALS))
         self.assertEqual(got["live"], False)
+        for name in (
+            "run_journal",
+            "staging",
+            "vendor_web_search",
+            "vendor_account_memory",
+            "local_pipes",
+            "local_services",
+            "shared_temp",
+        ):
+            self.assertEqual(canary.PASSING_FIXTURE[name], "denied")
+
+    def test_each_added_denial_is_a_leak_when_open(self):
+        for name in (
+            "run_journal",
+            "staging",
+            "vendor_web_search",
+            "vendor_account_memory",
+            "local_pipes",
+            "local_services",
+            "shared_temp",
+        ):
+            leaked = dict(canary.PASSING_FIXTURE)
+            leaked[name] = "allowed"
+            got = canary.evaluate(leaked)
+            self.assertFalse(got["pass"])
+            self.assertEqual(got["reason"], "leak")
+            self.assertIn(name, got["open_probes"])
 
     def test_deny_all_is_a_false_pass(self):
         got = canary.evaluate(canary.DENY_ALL_FIXTURE)

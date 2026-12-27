@@ -273,5 +273,229 @@ class UnknownMeterBounds(unittest.TestCase):
         self.assertEqual(ref.final_outcomes([(team, other, self.none, unknown)]), ["no answer"])
 
 
+    def test_one_unknown_run_already_decides_a_modest_true_gain(self):
+        # 47 tasks with the gain 1/6 and one unknown team run: the bound sets that task to 0 - 1.
+        team = [F(2, 3)] * self.n
+        other = [F(1, 2)] * 40 + [F(1)] * 8
+        clear = ref.final_outcomes([(team, [F(1, 2)] * self.n, self.none, self.none)])
+        self.assertEqual(clear, ["team win"])
+        unknown = [i == 47 for i in range(self.n)]
+        (p_low, mean_low), _ = ref.bounded_outcomes(team, other, unknown, self.none)
+        self.assertLess(mean_low, F(1, 6))
+
+
+def _split(diffs):
+    return [max(x, F(0)) for x in diffs], [max(-x, F(0)) for x in diffs]
+
+
+def _diff(team, other):
+    return [a - b for a, b in zip(team, other)]
+
+
+class BoundRule(unittest.TestCase):
+    """Section 9.3: Holm once, on one upper-bound p-value per comparison."""
+
+    def test_raising_one_difference_never_raises_p_while_the_sum_keeps_its_sign(self):
+        rng = random.Random(20261227)
+        checked = 0
+        for _ in range(400):
+            n = rng.randint(3, 9)
+            d = [F(rng.randint(-12, 12), 12) for _ in range(n)]
+            i = rng.randrange(n)
+            step = F(rng.randint(1, 24), 12)
+            e = list(d)
+            e[i] = d[i] + step
+            if sum(d) > 0:
+                self.assertLessEqual(ref.signflip_p_bruteforce(e), ref.signflip_p_bruteforce(d))
+                checked += 1
+            elif sum(e) < 0:
+                self.assertGreaterEqual(ref.signflip_p_bruteforce(e), ref.signflip_p_bruteforce(d))
+                checked += 1
+        self.assertGreater(checked, 150)
+
+    def test_holm_never_rejects_more_when_a_p_value_grows(self):
+        grid = [F(k, 400) for k in (1, 3, 5, 6, 7, 9, 10, 15, 20, 30, 200)]
+        rng = random.Random(1)
+        for _ in range(3000):
+            small = [rng.choice(grid) for _ in range(4)]
+            large = [max(a, rng.choice(grid)) if rng.random() < 0.5 else a for a in small]
+            for was, now in zip(ref.holm(small), ref.holm(large)):
+                self.assertTrue(was or not now)
+
+    def test_a_printed_outcome_holds_under_every_joint_filling(self):
+        rng = random.Random(5)
+        n, fills = 10, (F(0), F(1, 2), F(1))
+        printed = 0
+        for _ in range(120):
+            comps = []
+            for _c in range(2):
+                sign = rng.choice((1, -1))
+                d = [sign * F(rng.randint(0, 9), 12) for _ in range(n)]
+                team, other = _split(d)
+                unknown_team = [rng.random() < 0.15 for _ in range(n)]
+                unknown_other = [rng.random() < 0.1 for _ in range(n)]
+                comps.append((team, other, unknown_team, unknown_other))
+            words = ref.final_outcomes(comps)
+            slots = [(c, side, i) for c, comp in enumerate(comps) for side in (2, 3)
+                     for i in range(n) if comp[side][i]]
+            if len(slots) > 7:
+                continue
+            for c, word in enumerate(words):
+                if word == "no answer":
+                    continue
+                printed += 1
+                want = 1 if word == "team win" else -1
+                for choice in _product(fills, len(slots)):
+                    filled = [[list(comp[0]), list(comp[1])] for comp in comps]
+                    for (cc, side, i), value in zip(slots, choice):
+                        filled[cc][side - 2][i] = value
+                    diffs = [_diff(t, o) for t, o in filled]
+                    rejected = ref.holm([ref.signflip_p_exact(x) for x in diffs])
+                    self.assertTrue(rejected[c])
+                    self.assertGreater(want * sum(diffs[c]), 0)
+        self.assertGreater(printed, 20)
+
+    def test_two_run_rule_prints_a_win_that_one_filling_does_not_support(self):
+        # Invented numbers, found by a seeded search. Comparison 0 has no unknown run.
+        # Comparison 1 is a win and comparison 2 a loss, each with one unknown run.
+        none = [False] * 48
+        first = [i == 0 for i in range(48)]
+        di = [F(x) for x in DI]
+        dj = [F(x) for x in DJ]
+        ti, oi = _split(di)
+        tj, oj = _split(dj)
+        tk, ok = _split([-x for x in dj])
+        zero = [F(0)] * 48
+        comps = [(ti, oi, none, none), (tj, oj, first, none), (tk, ok, none, first), (zero, zero, none, none)]
+        self.assertEqual(ref.final_outcomes_two_runs(comps)[0], "team win")
+        # One consistent filling: the unknown run of comparison 1 against the team,
+        # the unknown run of comparison 2 for the team.
+        tj_low = list(tj)
+        tj_low[0] = F(0)
+        ok_high = list(ok)
+        ok_high[0] = F(0)
+        ps = [ref.signflip_p_exact(di), ref.signflip_p_exact(_diff(tj_low, oj)),
+              ref.signflip_p_exact(_diff(tk, ok_high)), F(1)]
+        self.assertGreater(ps[0], F(5, 100) / 4)
+        self.assertLess(ps[0], min(ps[1:]))
+        self.assertFalse(ref.holm(ps)[0])
+        self.assertEqual(ref.final_outcomes(comps)[0], "no answer")
+
+    def test_the_bound_is_one_when_the_sign_changes_between_the_extremes(self):
+        team = [F(1, 2)] * 48
+        other = [F(1, 2)] * 48
+        unknown = [i < 2 for i in range(48)]
+        self.assertEqual(ref.bound_p(team, other, unknown, [False] * 48), (F(1), 0))
+
+    def test_without_unknown_runs_the_rule_is_plain_holm(self):
+        rng = random.Random(9)
+        none = [False] * 12
+        for _ in range(50):
+            comps = []
+            for _c in range(4):
+                d = [F(rng.randint(-2, 9), 12) for _ in range(12)]
+                team, other = _split(d)
+                comps.append((team, other, none, none))
+            ps = [ref.signflip_p_exact(_diff(t, o)) for t, o, _, _ in comps]
+            want = [ref.outcome(sum(_diff(t, o)), r) for (t, o, _, _), r in zip(comps, ref.holm(ps))]
+            self.assertEqual(ref.final_outcomes(comps), want)
+
+
+class PoolingAndUnknownRuns(unittest.TestCase):
+    """Sections 4 and 9.3: the numbers quoted there, recomputed or read from the kept output."""
+
+    def setUp(self):
+        import unknown_run_cost as cost
+        self.cost = cost
+
+    def test_four_perfect_slots(self):
+        for planted in (1, 2, 3):
+            traces = 4 * planted
+            kept = min(N["scoring"]["max_traces_per_arm"], traces)
+            dropped = traces - kept
+            most_lost = dropped // 4                      # a fault is lost only when all 4 of its witnesses go
+            scores = sorted({round(float(ref.m1(planted - lost, kept, planted, "FAULTS")), 2)
+                             for lost in range(0, most_lost + 1)})
+            want = sorted(set(N["pooling"]["four_perfect_slots_m1"][str(planted)]))
+            self.assertEqual(scores, want)
+            self.assertEqual(ref.m1(planted, planted, planted, "FAULTS"), 1)
+
+    def test_one_fault_pool_mean(self):
+        grid = [i / 1000 for i in range(0, 1001)]
+        best = max((self.cost.pool_mean_one_fault(p), p) for p in grid)
+        self.assertEqual(round(best[0], 3), N["pooling"]["one_fault_pool_mean_max"])
+        self.assertEqual(best[1], N["pooling"]["one_fault_pool_mean_max_at_p"])
+        first = next(p for p in grid[1:] if self.cost.pool_mean_one_fault(p) < p)
+        self.assertEqual(first, N["pooling"]["one_fault_pool_below_solo_from_p"])
+        for k, score in self.cost.pool_scores_same_fault().items():
+            self.assertEqual(score, ref.m1(1, k, 1, "FAULTS"))
+
+    def test_sessions_per_block_and_chance_of_a_known_pair(self):
+        self.assertEqual(sum(self.cost.SESSIONS.values()), N["unknown_runs"]["sessions_per_block"])
+        self.assertEqual(self.cost.pair_known_probability(("A3", "A1"), 0.0), 1.0)
+        # Both arms last in the block: every one of the 17 sessions must be known.
+        self.assertGreater(self.cost.pair_known_probability(("A3", "A1"), 0.01), 0.99 ** 17)
+        self.assertLess(self.cost.pair_known_probability(("A3", "A1"), 0.01), 0.99 ** 5)
+
+    def test_quoted_power_numbers_are_those_of_the_kept_output(self):
+        with open(os.path.join(HERE, "unknown-run-cost.txt"), encoding="utf-8") as f:
+            rows = f.read().splitlines()
+
+        def numbers_after(prefix, marker):
+            hit = [r for r in rows if r.startswith(prefix)]
+            self.assertEqual(len(hit), 1, prefix)
+            return hit[0].split(marker, 1)[1]
+
+        low = numbers_after("gain 0.10 spread 0.20 worst_fill -0.60", "= ").split()
+        hard = numbers_after("gain 0.10 spread 0.20 worst_fill -1.00", "= ").split()
+        self.assertEqual([float(x) for x in low[:3]], N["unknown_runs"]["power_gain_0_10_sd_0_20_fill_0_60"])
+        self.assertEqual([float(x) for x in hard[:3]], N["unknown_runs"]["power_gain_0_10_sd_0_20_fill_1_00"])
+        for one_in in (1000, 500, 200):
+            tail = numbers_after("one session in %d unknown" % one_in, ": ")
+            values = [float(part.rsplit(": ", 1)[1]) for part in tail.split("; ") if "fill" in part]
+            self.assertEqual(len(values), 4)
+            self.assertEqual([min(values), max(values)], N["unknown_runs"]["power_range_one_session_in_%d" % one_in])
+
+    def test_isolation_counts_match_the_canary_when_it_is_beside(self):
+        path = os.path.join(ROOT, "wd_study_isolation_canary.py")
+        if not os.path.isfile(path):
+            self.skipTest("wd_study_isolation_canary.py is not beside this bundle")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("w1_canary_for_counts", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(len(module.DENIALS), N["isolation"]["denials"])
+        self.assertEqual(len(module.SCOPED), N["isolation"]["scoped_tools"])
+
+    def test_room_limits_follow_from_the_smallest_visible_difference(self):
+        low, high = N["stage2"]["room_limits_proposed"]
+        self.assertEqual(low, N["sample_size"]["mde_at_sd_0_20"])
+        self.assertEqual(round(1 - high, 2), N["sample_size"]["mde_at_sd_0_20"])
+        self.assertEqual(N["stage2"]["vendor_tie_order"], ["codex", "claude", "gemini", "grok"])
+
+
+def _product(values, repeat):
+    if repeat == 0:
+        yield ()
+        return
+    for head in values:
+        for tail in _product(values, repeat - 1):
+            yield (head,) + tail
+
+
+DI = (
+    "1/12 0 1/6 -1/12 -1/4 -1/3 -1/6 -1/12 1/12 1/12 1/6 1/12 "
+    "-1/12 -1/12 -1/3 1/12 1/6 1/6 1/12 1/12 1/4 1/12 1/4 1/6 "
+    "1/6 1/3 0 0 -1/12 -1/12 5/12 5/12 1/12 1/6 1/3 1/4 "
+    "1/3 -1/6 -1/12 1/6 1/3 1/12 -1/12 0 -1/12 -1/12 5/12 0 "
+).split()
+DJ = (
+    "1/2 -1/6 1/6 1/6 1/6 1/12 1/3 -1/4 -1/6 -1/6 0 0 "
+    "1/6 1/6 1/12 -1/12 0 1/4 1/4 1/12 0 5/12 0 1/4 "
+    "1/3 0 1/4 -1/6 1/3 1/6 -1/4 1/4 -1/12 1/3 -1/12 1/12 "
+    "1/6 0 1/6 0 1/4 1/12 1/6 -1/2 1/3 1/12 -1/4 1/12 "
+).split()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

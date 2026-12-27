@@ -32,6 +32,18 @@ class OfflinePipeline(unittest.TestCase):
                         tasks_out=public, key_out=private, leak_n=8)
             args["templates_sha256"] = hashlib.sha256(templates.read_bytes()).hexdigest()
             gen.generate_study_dataset(**args)
+            frozen = dict(seed_commitment_sha256=hashlib.sha256(bytes.fromhex("ab"*32)).hexdigest(),
+                          templates_sha256=args["templates_sha256"], budget_ms=600000,
+                          best_solo="codex", models={v:"stub" for v in runner.VENDORS})
+            scorer.verify_commitments(public, private, frozen, 600000)
+            with self.assertRaisesRegex(ValueError, "commitment"):
+                scorer.verify_commitments(public, private, dict(frozen, seed_commitment_sha256="0"*64), 600000)
+            file = next((private / "oracles").glob("*.json"))
+            pristine = file.read_bytes()
+            file.write_bytes(pristine + b" ")
+            with self.assertRaisesRegex(ValueError, "Committed file"):
+                scorer.verify_commitments(public, private, frozen, 600000)
+            file.write_bytes(pristine)
             ticks = [0]
             usage = dict(input_tokens=2, output_tokens=1, total_tokens=3, cached_input_tokens=0, reasoning_output_tokens=0)
             sup = meter.Supervisor(1000, {v: ("stub", "1") for v in runner.VENDORS},
@@ -47,6 +59,7 @@ class OfflinePipeline(unittest.TestCase):
                           model="stub", version="1", account=vendor, exclusive=True,
                           worst_case=4, **{k: job[k] for k in ("arm","slot","pass_index","attempt")})
                 ticks[0] += 1
+                sup.stop(sid)
                 rows.append(sup.finish(sid, [dict(type="event_msg", payload=dict(
                     type="token_count", info=dict(total_token_usage=usage, last_token_usage=usage)))], 3))
                 return dict(elapsed_ms=1, status="ok", meter=rows[-1]["status"],
@@ -75,7 +88,15 @@ class OfflinePipeline(unittest.TestCase):
             self.assertEqual(len(report), 8)
             for arm in runner.ARMS:
                 self.assertEqual(sorted(r[arm]["m1_f1"] for r in report.values()), [0]*6 + [1]*2)
+            self.assertEqual(report[tid]["A1"]["tokens_by_vendor"], {"codex": 3})
+            self.assertEqual(report[tid]["A4"]["crash_count"], 0)
             original = json.dumps(runs)
+            last = runs[next(reversed(runs))]
+            for row in last["A2"]["meter_rows"]:
+                row["model"] = "drift"
+            with self.assertRaisesRegex(ValueError, "Model drift"):
+                score()
+            runs = json.loads(original)
             tid = next(iter(runs))
             runs[tid]["A1"]["meter_rows"] = []
             runs[tid]["A2"]["meter_rows"].pop()
@@ -95,3 +116,114 @@ class OfflinePipeline(unittest.TestCase):
             for arm in runner.ARMS:
                 with self.subTest(arm=arm):
                     self.assertIsNone(damaged[arm]["m1_f1"])
+
+class EvidenceRegression(unittest.TestCase):
+    def test_partial_journal_keeps_only_published_arm(self):
+        scorer = load("wd_study_scorer")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            task = root / "task"
+            task.mkdir()
+            (task / "block.json").write_text('{"task_id":"task"}', encoding="utf-8")
+            result = {"submission": {"arm": "A1", "task_id": "task"}}
+            (task / "A1-result.json").write_text(json.dumps(result), encoding="utf-8")
+            (task / "A2-result.partial").write_bytes(b"{")
+            runs, _, _ = scorer._load_runs_and_independent_meters(root, None)
+            self.assertEqual(runs, {"task": {"A1": result}})
+            (task / "complete.json").write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Conflicting"):
+                scorer._load_runs_and_independent_meters(root, None)
+            (task / "block.json").write_text('{"task_id":"other"}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "identity"):
+                scorer._load_runs_and_independent_meters(root, None)
+
+    def test_strict_requires_separate_meter_rows(self):
+        scorer = load("wd_study_scorer")
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaisesRegex(ValueError, "independent meter"):
+                scorer.score_study_directory(tasks_dir=td, key_dir=td, runs_path=td,
+                                             strict_committed=True)
+
+    def test_single_vendor_cannot_stand_in_for_mixed_slots(self):
+        scorer = load("wd_study_scorer")
+        for arm in ("A3", "A4"):
+            rows = [
+                dict(schema="wd.study.meter_row.v1", task_id="T", arm=arm, slot=i,
+                     pass_index=j, attempt=0, session_id=f"{j}-{i}", vendor=v,
+                     model="stub", elapsed_ms=1, reserved_tokens=5, status="ok",
+                     reason="end", usage=dict(input_tokens=2, output_tokens=1, total_tokens=3))
+                for j in range(2 if arm == "A4" else 1)
+                for i, v in enumerate(scorer.VENDORS)
+            ]
+
+            def check():
+                return scorer.validate_arm_meter_evidence(
+                    {"meter_rows": rows}, expected_task_id="T",
+                    expected_arm=arm, duplicate_session_ids=set())[0]
+
+            self.assertTrue(check())
+            for row in rows:
+                row["vendor"] = "codex"
+            self.assertFalse(check())
+
+
+    def test_solo_calibration_requires_all_192_rows(self):
+        scorer = load("wd_study_scorer")
+        gen = load("wd_study_gen_i1")
+        templates = ROOT / "templates/combined-2b.json"
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            public, private = out / "public", out / "private"
+            gen.generate_study_dataset(templates_path=templates, seed_hex="ac"*32, n_w=12, n_l=12,
+                tasks_out=public, key_out=private, leak_n=8,
+                templates_sha256=hashlib.sha256(templates.read_bytes()).hexdigest())
+            screen = out / "screen.json"
+            counts = {v: dict(half_correct=23, full_correct=96) for v in scorer.VENDORS}
+            for v in scorer.VENDORS:
+                for repeat in (1, 2):
+                    name = f"{v}-{repeat}"
+                    rows, runs = [], {}
+                    for path in (public / "tasks").glob("*.json"):
+                        tid = path.stem
+                        sub = dict(schema="wd.study.submission.v1", task_id=tid,
+                                   arm="A1", verdict="CLEAN", traces=[])
+                        runs[tid] = {"A1": dict(charged_ms=2, submission=sub)}
+                        rows.append(dict(schema="wd.study.meter_row.v1", task_id=tid,
+                            arm="A1", slot=0, pass_index=0, attempt=0, vendor=v, model="stub",
+                            session_id=f"{name}-{tid}", elapsed_ms=1, reserved_tokens=5,
+                            status="ok", reason="end", usage=dict(input_tokens=2,
+                            output_tokens=1, total_tokens=3)))
+                    (out / (name+".json")).write_bytes(json.dumps(runs).encode())
+                    meters = out / (name+".jsonl")
+                    meters.write_bytes(b"\n".join(json.dumps(r).encode() for r in rows))
+
+            def check():
+                screen.write_bytes(json.dumps(counts).encode())
+                return scorer.score_practice(public, private, out, out, screen, 600000)
+
+            self.assertEqual(check()["best_solo"], "codex")
+            counts["grok"]["half_correct"] = 24
+            self.assertIsNone(check()["best_solo"])
+            meters.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "Incomplete practice"):
+                check()
+
+
+    def test_holm_cannot_borrow_rejections_from_unknown_contrasts(self):
+        scorer = load("wd_study_scorer")
+        records = []
+        for i in range(8):
+            records.extend([
+                dict(task_id=f"W{i}", regime="W",
+                     scores=dict(A1=int(i == 7), A2=1, A3=1, A4=0)),
+                dict(task_id=f"L{i}", regime="L",
+                     scores=dict(A1=0.5, A2=0.5, A3=None, A4=0)),
+            ])
+        result = scorer.analyze_paired_study(records, expected_n_w=8, expected_n_l=8)
+        row = result["primary_contrasts"]["W:A3-A1"]
+        # Either uniform endpoint makes both L differences significant.
+        # Filling every missing L score with 0.5 eliminates that advantage.
+        self.assertTrue(row["holm_manski_low"]["reject"])
+        self.assertTrue(row["holm_manski_high"]["reject"])
+        self.assertFalse(row["holm_conservative"]["reject"])
+        self.assertEqual(row["verdict"], "no answer")

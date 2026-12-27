@@ -1,10 +1,11 @@
 """Stage 0 offline supervisor. No dispatch, account access or participant log reads.
 
-One trusted owner per study. Supply metadata-only events for one fresh attempt,
+One supervisor per task block. Supply metadata-only events for one fresh attempt,
 a pinned model/CLI pair per vendor and an independent exclusive token delta.
 Use begin BEFORE startup, include hidden tokens in worst_case. A trusted broker
 must enforce the returned absolute monotonic ms deadline on its job tree, call
-expire at cutoff and finish after reconciliation. No proof of remote termination.
+expire at cutoff or stop(session_id) at worker exit, then finish after
+reconciliation. Omit stop only for synchronous finish at worker exit. No proof of remote termination.
 """
 import threading
 import time
@@ -97,6 +98,7 @@ class Supervisor:
         self.sessions, self.accounts, self.slots = set(), set(), set()
         self.deadlines, self.live, self.attempts = {}, {}, {}
         self.finishing = set()
+        self.stop_times = {}
         self.spent = 0
         self.unknown = self.stopped = False
 
@@ -133,12 +135,20 @@ class Supervisor:
             self.live[session_id] = [row, key, account, now, False]
             return deadline
 
+    def stop(self, session_id):
+        """Latch worker exit before collecting independent account evidence."""
+        with self.lock:
+            if session_id not in self.live or session_id in self.finishing or session_id in self.stop_times:
+                raise ValueError("inactive or already stopped")
+            self.stop_times[session_id] = self.clock()
+
     def expire(self, terminate_tree):
         """Callback must terminate the entire leased job. Failure blocks new calls."""
         with self.lock:
             due = []
             for sid, item in self.live.items():
-                if sid not in self.finishing and not item[4] and self.clock() >= self.deadlines[item[1]]:
+                if (sid not in self.finishing and sid not in self.stop_times
+                        and not item[4] and self.clock() >= self.deadlines[item[1]]):
                     item[4] = True
                     due.append(sid)
         errors = []
@@ -155,10 +165,14 @@ class Supervisor:
     def finish(self, session_id, events, account_delta):
         with self.lock:
             row, key, account, start, killed = self.live[session_id]
-            end = self.clock()
-            reason = "cutoff" if killed or end >= self.deadlines[key] else "complete"
             if session_id in self.finishing:
                 raise ValueError("duplicate finish")
+            end = self.stop_times.pop(session_id, None)
+            if end is None:
+                end = self.clock()
+            deadline = self.deadlines[key]
+            reason = "cutoff" if killed or end >= deadline else "complete"
+            end = min(end, deadline)
             self.finishing.add(session_id)
         # Broker has stopped this job. Keep its leases during reconciliation,
         # but never hold the deadline lock while consuming an adapter stream.

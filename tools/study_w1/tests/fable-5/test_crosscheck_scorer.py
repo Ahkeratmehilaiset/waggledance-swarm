@@ -312,5 +312,54 @@ class Analysis(unittest.TestCase):
         self.assertEqual((got["W:A3-A1"], got["L:A3-A1"]), ("team win", "team loss"))
 
 
+    def test_decided_a_win_must_stand_under_every_filling_of_the_unknown_runs(self):
+        # Lead, 13:20:57Z: Holm on one upper bound per comparison. Invented scores from a
+        # seeded search: W:A3-A1 has no unknown run and a p-value between 0.05/4 and 0.05/3.
+        # Two Holm runs (all unknown runs against the team, then all for it) both reject it,
+        # because each time another comparison is rejected first. With the unknown run of
+        # L:A3-A1 against the team and that of W:A3-A2 for it, nothing is rejected first.
+        half = F(1, 2)
+        di, dj, dk = ([F(x) for x in v] for v in (BOUND_DI, BOUND_DJ, BOUND_DK))
+        n = 48
+        records = []
+        for i in range(n):
+            records.append({"task_id": "W-%d" % i, "regime": "W",
+                            "scores": {"A1": half - di[i], "A2": None if i == 0 else half - dk[i],
+                                       "A3": half, "A4": half}})
+            records.append({"task_id": "L-%d" % i, "regime": "L",
+                            "scores": {"A1": half - dj[i], "A2": half,
+                                       "A3": None if i == 0 else half, "A4": half}})
+        none, first, flat = [False] * n, [i == 0 for i in range(n)], [half] * n
+        comps = [(flat, [half - x for x in di], none, none),      # W:A3-A1
+                 (flat, [half - x for x in dk], none, first),     # W:A3-A2
+                 (flat, [half - x for x in dj], first, none),     # L:A3-A1
+                 (flat, flat, first, none)]                       # L:A3-A2
+        self.assertEqual(ref.final_outcomes_two_runs(comps)[0], "team win")
+        want = ref.final_outcomes(comps)
+        self.assertEqual(want[0], "no answer")
+        got = self.verdicts(records)
+        self.assertEqual([got["W:A3-A1"], got["W:A3-A2"], got["L:A3-A1"], got["L:A3-A2"]], want)
+
+
+BOUND_DI = (
+    "1/12 1/12 1/6 5/12 -1/6 1/12 0 1/12 1/4 1/12 1/4 1/6 "
+    "-1/12 -1/12 -1/6 1/6 0 1/4 1/4 -1/12 -1/6 1/4 -1/12 1/6 "
+    "1/4 0 5/12 -1/12 1/6 0 -1/2 1/12 1/12 1/6 1/12 -1/12 "
+    "0 0 1/4 0 1/3 1/4 -1/12 1/3 -1/3 1/12 -1/12 1/12 "
+).split()
+BOUND_DJ = (
+    "1/12 -1/12 1/12 -1/6 0 -1/12 0 1/6 -5/12 1/6 1/6 1/12 "
+    "1/4 1/6 0 -1/12 1/4 1/4 -1/6 -1/12 -1/6 1/4 0 -1/6 "
+    "5/12 1/6 1/6 1/6 1/12 1/12 1/4 1/6 0 1/12 1/2 0 "
+    "-1/6 1/12 -1/6 1/2 1/4 1/6 1/6 1/2 -1/12 1/12 -1/4 1/3 "
+).split()
+BOUND_DK = (
+    "-1/12 1/4 -1/6 -1/3 -1/4 1/12 -1/4 0 -1/4 -1/4 -1/6 1/4 "
+    "-1/3 0 1/12 -1/4 -5/12 1/4 1/4 -1/6 -1/3 1/12 -1/12 -1/4 "
+    "-1/6 -1/2 -1/4 -1/3 -1/3 0 0 1/4 -1/2 -1/4 -1/4 1/6 "
+    "1/12 -1/12 -1/12 -1/4 -1/6 -1/6 -1/2 1/4 1/12 1/3 1/6 0 "
+).split()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

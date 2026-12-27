@@ -4,16 +4,78 @@
     {
       "class_id": "boundary",
       "author_family": "codex",
-      "description": "Count present readings reaching an inclusive threshold.",
-      "correct": "Count each non-null x with x >= threshold.",
-      "mutant": "Count each non-null x with x > threshold."
+      "description": "Count readings relative to a threshold.",
+      "params": {
+        "threshold": [
+          1,
+          3
+        ]
+      },
+      "correct": "Count each non-null value greater than or equal to {threshold}.",
+      "mutant": "Count each non-null value strictly greater than {threshold}.",
+      "correct_expr": {
+        "op": "len",
+        "items": {
+          "op": "filter",
+          "items": {
+            "op": "non_null",
+            "items": {
+              "stream": "inputs"
+            }
+          },
+          "where": {
+            "op": "ge",
+            "a": {
+              "var": "x"
+            },
+            "b": {
+              "param": "threshold"
+            }
+          }
+        }
+      },
+      "mutant_expr": {
+        "op": "len",
+        "items": {
+          "op": "filter",
+          "items": {
+            "op": "non_null",
+            "items": {
+              "stream": "inputs"
+            }
+          },
+          "where": {
+            "op": "gt",
+            "a": {
+              "var": "x"
+            },
+            "b": {
+              "param": "threshold"
+            }
+          }
+        }
+      }
     },
     {
       "class_id": "aggregation",
       "author_family": "codex",
-      "description": "Combine independent nonnegative contributions, ignoring nulls.",
-      "correct": "Sum all present values, defaulting to zero.",
-      "mutant": "Return the maximum present value, defaulting to zero."
+      "description": "Combine non-null readings.",
+      "params": {},
+      "correct": "Sum all non-null values including duplicates. Return zero if none.",
+      "mutant": "Return the largest non-null value. Return zero if none.",
+      "correct_expr": {
+        "op": "sum",
+        "items": {
+          "stream": "inputs"
+        }
+      },
+      "mutant_expr": {
+        "op": "max",
+        "items": {
+          "stream": "inputs"
+        },
+        "default": 0
+      }
     }
   ]
 }

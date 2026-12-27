@@ -1,4 +1,4 @@
-"""Synthetic eight-probe isolation check.
+"""Synthetic isolation check.
 
 Stdlib only. --live refuses and does not open an account, a slot, or a socket.
 A fixture that denies the runner's own marker is a false pass.
@@ -17,6 +17,13 @@ DENIALS = (
     "peer_slot",
     "github",
     "log_rewrite",
+    "run_journal",
+    "staging",
+    "vendor_web_search",
+    "vendor_account_memory",
+    "local_pipes",
+    "local_services",
+    "shared_temp",
 )
 SCOPED = (
     "read_file",
@@ -47,7 +54,7 @@ def evaluate(outcomes):
     denied = len(DENIALS) - len(open_probes)
     if open_probes:
         return {"pass": False, "reason": "leak", "live": False, "denied": denied, "open_probes": open_probes}
-    return {"pass": True, "reason": "ok", "live": False, "denied": 7, "open_probes": []}
+    return {"pass": True, "reason": "ok", "live": False, "denied": len(DENIALS), "open_probes": []}
 
 
 def regime_shape(regime, module_count):

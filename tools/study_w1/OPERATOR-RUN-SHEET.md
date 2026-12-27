@@ -27,7 +27,7 @@ Words used: `<BUNDLE>` is the folder of the frozen Stage 0 bundle; `<USB>` is th
 - [ ] Create four standard (non-admin) users: `wd-study-slot1`, `wd-study-slot2`, `wd-study-slot3`, `wd-study-slot4`.
 - [ ] Do not reuse the fleet's own evaluation or runner accounts for this.
 - [ ] Each slot user must be unable to reach: the other slots' profile folders, the repository folders, the bridge folder, the shared memory folder, the drive, the run journal `<RUNS>`, the staging folder `<STAGING>` and shared temporary folders. A slot gets its one public task from the runner; it does not read the staging folder itself. The journal matters because it holds earlier arms' answers to the same task. The isolation check tests this list in Stage 1; one open item ends the stage.
-- [ ] Every session starts from a new, empty profile. Nothing an earlier session of the same slot wrote may be reachable in the next one: the client's session history, files left in the profile, client logs. The same account meets the same task in up to three arms, so a leftover would carry an earlier answer. How the profile is emptied between sessions is not in the Stage 0 bundle; it is set up, tested and written into this sheet before Go 1.
+- [ ] Every session starts from a new, empty profile. Nothing an earlier session of the same slot wrote may be reachable in the next one: the client's session history, files left in the profile, client logs. The Best Solo vendor sees the task in all four arms and each other vendor in two, so a leftover would carry an earlier answer. How the profile is emptied between sessions is not in the Stage 0 bundle; it is set up, tested and written into this sheet before Go 1.
 
 ### 1.3 Vendor clients inside the slots
 
@@ -87,7 +87,7 @@ Before the first run, the candidate values of B, the percentile rule for B and t
 
    `<PRACTICE>\commitments.json` holds two fields: `templates_sha256` (the digest from `MANIFEST-S0.json`) and `seed_commitment_sha256` (the hash of the practice seed, computed as in section 5.2 before the practice set was generated). The command refuses a practice set made from another templates file or another seed. `<PRACTICE>\runs` holds eight files, `<vendor>-1.json` and `<vendor>-2.json`, each with that vendor's 24 solo runs of one repeat. `<PRACTICE>\meters` holds the eight matching `.jsonl` files of the supervisor's own meter rows. The practice driver writes both. The command prints each vendor's mean score, spread and leak screen result. It names Best Solo only when no vendor's screen failed and no vendor's spread is above 0.25; otherwise it prints `"stop": true`, names no Best Solo and ends with status 1.
 9. B and the drain margin are worked out from the practice timing by the frozen rule, separately from the command in step 8, and checked by hand.
-10. Look at the best vendor's mean practice score beside the ceiling of blind pooling (protocol 8.2): four equally able independent slots, each providing a distinct witness and no false alarms, cannot average above 0.76 on this task mix, so with a solo mean above about 0.66 a team win of the planned size on A3 minus A1 is out of reach before the first task. This ends nothing by itself. It is yours to weigh before Go 3, and the two numbers are written into the Stage 2 record.
+10. Use b_form M1_fault for practice and decisions. Freeze the smallest qualifying B from [300, 400, 500, 600] seconds. Apply the inclusive [0.10, 0.90] rule. W1-P2 and W1-P3 in protocol 8.2 describe legacy simulations only.
 11. The choices are written to `MANIFEST-S2-ADDENDUM.json`: `best_solo`, `models` (the exact model name per vendor), `budget_ms` and `templates_sha256`. Nothing is chosen by eye. The field `seed_commitment_sha256` is filled in Stage 3, step 4.
 
 End the stage and do not go on, when:
@@ -96,7 +96,7 @@ End the stage and do not go on, when:
 - no candidate B up to 600 s qualifies;
 - any practice run has a missing or unknown usage record (then no Best Solo can be chosen);
 - any vendor's spread of the solo repeat differences is above 0.25. Only you can decide to continue with a larger smallest visible difference, and that decision is recorded before Stage 3.
-- the best vendor's mean practice score is above 0.90 or below 0.10: there would be no room to see a difference of the planned size. (Proposed rule, protocol 8.2; it applies once it has been confirmed at the Stage 2 freeze.)
+- the best vendor's mean practice score is above 0.90 or below 0.10: there would be no room to see a difference of the planned size.
 
 Practice tasks are thrown away after this stage. They are never used in Stage 3.
 
@@ -185,4 +185,4 @@ Set-up and quota waits come on top. The Best Solo vendor's quota window is the l
 
 One of three words per comparison: team win, team loss, no answer. All three are printed with the same weight. The scorer writes them; nobody edits them.
 
-A win or a loss is a statement about the score of the report an arm handed in (M1). It is not a statement about how many faults were found: four agents that are all right, pooled blind, score lower than one of them alone, because their reports repeat each other. The result file prints recall, the share of planted faults found, beside every score. Protocol 12 fixes how a result may be worded.
+Report M1_fault beside legacy M1, M2, M3, clean_false_positive_rate, invalid traces and pool.raw, distinct, redundant and truncated. W1-P1 applies to wins, losses and ties. Do not equate score differences with recall differences.

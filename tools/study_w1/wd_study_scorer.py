@@ -137,6 +137,7 @@ def score_single_submission(
 
     def _zero_score(reason: str, submitted: int = 0) -> dict[str, Any]:
         return {
+            "m1_fault": 0.0, "f_invalid": submitted,
             "m1_f1": 0.0,
             "m2_recall": None if planted == 0 else 0.0,
             "m3_exact": 0.0,
@@ -176,6 +177,7 @@ def score_single_submission(
             return _zero_score("clean_with_nonempty_traces")
         if planted == 0:
             return {
+                "m1_fault": 1.0, "f_invalid": 0,
                 "m1_f1": 1.0,
                 "m2_recall": None,
                 "m3_exact": 1.0,
@@ -208,23 +210,28 @@ def score_single_submission(
         iso_module_sets.append(iso_mods)
 
     # Fold identical duplicate traces before matching so repeating 1 multi-fault trace cannot earn 2 hits!
-    seen_traces: set[tuple[str, tuple[int | None, ...], int | None]] = set()
+    # Only the first copy can earn a hit. Count each invalid copy,
+    # including a repeated trace whose evaluation failed.
+    validity = {}
+    invalid = 0
     adj: list[list[int]] = []
     for tr in traces:
         mid = tr["module_id"]
         inp = tr["inputs"]
         exp = tr["expected"]
         trace_sig = (mid, tuple(inp), exp)
-        if trace_sig in seen_traces:
+        if trace_sig in validity:
+            invalid += not validity[trace_sig]
             adj.append([])
             continue
-        seen_traces.add(trace_sig)
+        validity[trace_sig] = False
 
         edges: list[int] = []
         try:
             ref_val = evaluate_trace(ref_modules, mid, inp)
             pub_val = evaluate_trace(pub_modules, mid, inp)
         except (KeyError, ValueError):
+            invalid += 1
             adj.append(edges)
             continue
 
@@ -236,6 +243,8 @@ def score_single_submission(
                     continue
                 if iso_val != ref_val:
                     edges.append(j)
+        validity[trace_sig] = bool(edges)
+        invalid += not edges
         adj.append(edges)
 
     matching = _max_bipartite_matching(adj, planted)
@@ -247,6 +256,8 @@ def score_single_submission(
     matched_fault_ids = [faults[j]["fault_id"] for j in sorted(matching.keys())]
 
     return {
+        "m1_fault": 2 * hits / (hits + invalid + planted),
+        "f_invalid": invalid,
         "m1_f1": m1_f1,
         "m2_recall": m2_recall,
         "m3_exact": m3_exact,
@@ -818,6 +829,8 @@ def _summarize_co_reported_arms(
         n_reg = len(tids)
         reg_summary: dict[str, Any] = {}
         for arm in ARMS:
+            primary = []
+            invalid_sum = 0
             m1_obs: list[float] = []
             m1_low: list[float] = []
             m1_high: list[float] = []
@@ -837,6 +850,8 @@ def _summarize_co_reported_arms(
                     m1_high.append(1.0)
                 else:
                     v = float(d["m1_f1"])
+                    primary.append(d["m1_fault"])
+                    invalid_sum += d["f_invalid"]
                     m1_obs.append(v)
                     m1_low.append(v)
                     m1_high.append(v)
@@ -866,6 +881,11 @@ def _summarize_co_reported_arms(
                 "n_observed": len(m1_obs),
                 "n_observed_faulted": len(m2_obs),
                 "unknown_meter_count": unknown_count,
+                "m1_fault_observed_mean": sum(primary) / len(primary) if primary else None,
+                "m1_fault_manski_bounds": [
+                    sum(primary) / n_reg, (sum(primary) + unknown_count) / n_reg
+                ] if n_reg else [0.0, 0.0],
+                "observed_f_invalid_total": invalid_sum,
                 "m1_f1_observed_mean": (sum(m1_obs) / len(m1_obs)) if m1_obs else None,
                 "m1_f1_manski_bounds": [
                     (sum(m1_low) / n_reg) if n_reg else 0.0,
@@ -910,7 +930,7 @@ def verify_commitments(public, private, addendum, budget_ms):
     """Check the operator-provided freeze before reading submissions."""
     verify_dataset(public, private, addendum)
     if (type(budget_ms) is not int
-            or addendum["budget_ms"] != budget_ms or not 0 < budget_ms <= 600000
+            or addendum["budget_ms"] != budget_ms or budget_ms not in (300000, 400000, 500000, 600000)
             or addendum["best_solo"] not in VENDORS or set(addendum["models"]) != set(VENDORS)
             or not all(isinstance(v, str) and v.strip() for v in addendum["models"].values())):
         raise ValueError("Invalid study commitment or model freeze")
@@ -1077,7 +1097,7 @@ def score_study_directory(
                 scores_m1[arm] = None
                 task_arm_detail[arm] = {
                     "meter_valid": False, **counters,
-                    "m1_f1": None,
+                    "m1_fault": None, "f_invalid": None, "m1_f1": None, "pool": None,
                     "reason": f"unknown_meter:{meter_reason}",
                 }
                 continue
@@ -1101,7 +1121,7 @@ def score_study_directory(
                 entry.get("submission") if isinstance(entry, dict) else None,
                 expected_arm=arm,
             )
-            scores_m1[arm] = scored["m1_f1"]
+            scores_m1[arm] = scored["m1_fault"]
             tokens = {}
             for row in rows:
                 vendor = row["vendor"]
@@ -1164,7 +1184,7 @@ def score_study_directory(
             raise ValueError("Solo and mixed model disagree for the selected vendor")
     is_synthetic_run = (not strict_committed) or (expected_n_w != 48) or (expected_n_l != 48)
     return {
-        **analysis,
+        **analysis, "primary_metric": "m1_fault",
         "strict_committed": bool(strict_committed),
         "synthetic_only": bool(is_synthetic_run),
         "evaluation_mode": "synthetic_fixture_non_study" if is_synthetic_run else "confirmatory_48x2",
@@ -1178,13 +1198,17 @@ def score_study_directory(
     }
 
 
+def practice_eligible(mean: Fraction) -> bool:
+    return 1 <= 10 * mean <= 9
+
+
 def score_practice(tasks_dir, key_dir, runs_path, meters_path, screen_path, budget_ms, commitments):
     """Grade only solo practice. Each vendor/replicate directory holds A1 evidence."""
     root = Path(tasks_dir)
     key = Path(key_dir)
     verify_dataset(root, key, commitments)
     screens = json.loads(Path(screen_path).read_bytes())
-    if set(screens) != set(VENDORS) or not 0 < budget_ms <= 600000:
+    if set(screens) != set(VENDORS) or type(budget_ms) is not int or budget_ms not in (300000, 400000, 500000, 600000):
         raise ValueError("Invalid screen vendors or practice budget")
     manifest = json.loads((root / "public_manifest.json").read_bytes())
     tasks = {}
@@ -1210,6 +1234,9 @@ def score_practice(tasks_dir, key_dir, runs_path, meters_path, screen_path, budg
     for vendor in VENDORS:
         screen = evaluate_leak_screen(**screens[vendor])
         scores = [[], []]
+        legacy = []
+        recall = []
+        alarms = []
         exact = elapsed = 0
         models = set()
         strata = {}
@@ -1235,7 +1262,12 @@ def score_practice(tasks_dir, key_dir, runs_path, meters_path, screen_path, budg
                     sessions.add(row["session_id"])
                     models.add(row["model"])
                 scored = score_single_submission(task, oracle, entry.get("submission"), expected_arm="A1")
-                scores[repeat-1].append(_to_exact_fraction(scored["m1_f1"]))
+                scores[repeat-1].append(_to_exact_fraction(scored["m1_fault"]))
+                legacy.append(scored["m1_f1"])
+                if scored["planted"]:
+                    recall.append(scored["m2_recall"])
+                else:
+                    alarms.append(scored["f_invalid"] > 0)
                 exact += scored["m3_exact"]
                 elapsed += entry["charged_ms"]
                 for fault in oracle["faults"]:
@@ -1247,10 +1279,15 @@ def score_practice(tasks_dir, key_dir, runs_path, meters_path, screen_path, budg
         spread = evaluate_paired_repeat_sd(*scores)
         mean = sum(scores[0] + scores[1]) / 48
         ranks[vendor] = (mean, exact, -elapsed)
-        reports[vendor] = dict(model=models.pop(), mean_m1=float(mean), mean_m3=exact/48,
+        reports[vendor] = dict(model=models.pop(), mean_m1_fault=float(mean), mean_m3=exact/48,
+                               mean_m1=sum(legacy)/48, mean_m2=sum(recall)/len(recall),
+                               clean_false_positive_rate=sum(alarms)/len(alarms),
                                mean_ms=elapsed/48, strata=strata, screen=screen, spread=spread)
     stop = any(not r["screen"]["pass"] or r["spread"]["stop_triggered"] for r in reports.values())
-    return dict(vendors=reports, stop=stop, best_solo=None if stop else max(VENDORS, key=ranks.get))
+    best = max(VENDORS, key=ranks.get)
+    eligible = practice_eligible(ranks[best][0])
+    stop = stop or not eligible
+    return dict(vendors=reports, stop=stop, room_eligible=eligible, best_solo=None if stop else best)
 
 
 def _main(argv: list[str] | None = None) -> int:

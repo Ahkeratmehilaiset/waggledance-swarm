@@ -185,6 +185,21 @@ class OneSubmission(unittest.TestCase):
         self.assertEqual(twice["hits"], 1)          # folded before matching
         self.assertLess(twice["m1_f1"], 1.0)
 
+    def test_b_form_retained_witnesses(self):
+        bad = tr("m1", [2, 3], 99)
+        for traces, invalid in (([W1, W1B], 0), ([W1, W1], 0),
+                                ([W1, bad], 1), ([W1, bad, bad], 2),
+                                ([W1, W1B, bad], 1)):
+            got = scorer.score_single_submission(*task(["m1"]), sub("FAULTS", traces))
+            self.assertEqual(got["f_invalid"], invalid)
+            self.assertEqual(got["m1_fault"], 2 / (2 + invalid))
+            self.assertEqual(got["m1_f1"], 2 / (1 + len(traces)))
+            self.assertEqual(got["m2_recall"], 1)
+        for submission, score, invalid in ((sub("CLEAN", []), 1, 0), (None, 0, 0),
+                                           (sub("NONE", []), 0, 0), (sub("FAULTS", [bad, bad]), 0, 2)):
+            got = scorer.score_single_submission(*task([]), submission)
+            self.assertEqual((got["m1_fault"], got["f_invalid"]), (score, invalid))
+
     def test_decided_recall_on_a_clean_control_is_undefined(self):
         public, oracle = task([])
         self.assertIsNone(scorer.score_single_submission(public, oracle, sub("CLEAN", []))["m2_recall"])

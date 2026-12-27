@@ -205,7 +205,12 @@ class EvidenceRegression(unittest.TestCase):
                 screen.write_bytes(json.dumps(counts).encode())
                 return scorer.score_practice(public, private, out, out, screen, 600000, commitments)
 
-            self.assertEqual(check()["best_solo"], "codex")
+            result = check()
+            self.assertEqual(result["best_solo"], "codex")
+            self.assertTrue(result["room_eligible"])
+            self.assertEqual(result["vendors"]["codex"]["mean_m1_fault"], 0.25)
+            for i in (0, 9, 10, 90, 91, 100):
+                self.assertEqual(scorer.practice_eligible(scorer.Fraction(i, 100)), 10 <= i <= 90)
             leak = private / "leak_screen_oracle.json"
             pristine = leak.read_bytes()
             leak.write_bytes(pristine+b" ")

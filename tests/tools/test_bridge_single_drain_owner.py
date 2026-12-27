@@ -207,7 +207,7 @@ def test_non_opted_split_guard_while_publication_is_free(history: bool) -> None:
     end = text.index("    if (-not (Test-Path -LiteralPath $replayScript", start)
     assert text.index("$splitGuardHeld = $splitGuard.WaitOne(0)") < text.index(
         "$publicationMutex.ReleaseMutex()"
-    ) < text.index("& $replayScript -BridgeRoot") < text.index("$splitGuard.ReleaseMutex()")
+    ) < text.index("& $replayCommand -BridgeRoot") < text.index("$splitGuard.ReleaseMutex()")
     local = f"Local\\WdSingleDrainSplit_{uuid.uuid4().hex}"
     guard = text[start:end].replace(r"Global\WaggleDanceBridgeSpoolReplayV1", local)
     assert local in guard and "Global\\" not in guard

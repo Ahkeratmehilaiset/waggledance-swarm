@@ -11,7 +11,7 @@ This is the list of things only the operator does, in order, for Stages 1 to 3 o
 - Agents do not create Windows accounts, do not change access rights, do not sign in to any vendor, do not draw the seed, do not handle the removable drive and do not run the scorer. Those are the operator's acts.
 - The paid cost is 0 EUR. The price is quota and clock hours (section 7).
 
-**State of the commands.** The generator and the scorer have command lines today; they are printed below as they stand at draft time (generator `0408FDD0`, scorer `1CB93A70`). The live drivers do not exist in Stage 0 by design: the isolation canary refuses `--live`, and the runner has no command line of its own. The exact command lines for Stages 1 to 3 are added to this sheet when the tools for that stage are frozen, and the sheet is then listed again in the manifest. Do not run a live stage from this draft.
+**State of the commands.** The generator and the scorer have command lines today; they are printed below as they stand at draft time (generator `0408FDD0`, scorer `7EDBBB22`). The live drivers do not exist in Stage 0 by design: the isolation canary refuses `--live`, and the runner has no command line of its own. The exact command lines for Stages 1 to 3 are added to this sheet when the tools for that stage are frozen, and the sheet is then listed again in the manifest. Do not run a live stage from this draft.
 
 Words used: `<BUNDLE>` is the folder of the frozen Stage 0 bundle; `<USB>` is the removable drive; `<STAGING>` is a new empty folder on the computer for public tasks; `<RUNS>` is a new empty folder for the run journal.
 
@@ -109,7 +109,7 @@ Practice tasks are thrown away after this stage. They are never used in Stage 3.
     python -I -B <BUNDLE>\wd_study_scorer.py --tasks-dir <STAGING>\study --key-dir <USB>\w1-key --runs <RUNS> --meters <folder of the meter rows, named by the runner> --budget-ms <B in ms from MANIFEST-S2-ADDENDUM.json> --out <RUNS>\w1-result.json
     ```
 
-    The scorer has no seed option: the analysis has no random part. It refuses a task set that is not 48 W and 48 L. Do not pass `--expected-n-w` or `--expected-n-l`; those exist for small synthetic test sets only, and a result made with them is not a study result. Use the line from the frozen sheet.
+    The scorer has no seed option: the analysis has no random part. It refuses a task set that is not 48 W and 48 L with 12 clean controls each. Do not pass `--synthetic-fixture`, `--expected-n-w` or `--expected-n-l`; those exist for small synthetic test sets only, and a result made with them is not a study result. Use the line from the frozen sheet.
 11. Keep `<RUNS>`, `<STAGING>\study` and the drive's contents unchanged. They are the evidence.
 
 End the stage and report, when:

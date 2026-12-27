@@ -1,0 +1,10 @@
+{
+  "live_authorized": false,
+  "sha256": {
+    "tests/tools/test_w1_c2.py": "c51c9e5847ce9b0181402cf9041695c03101a3bed3fa076ab6b620057fa75535",
+    "tools/study_w1_c2/wd_c2_driver.py": "d585750fd3503ece5f87063b864415153cb2aee562dc5f3509910d47d12abf01"
+  },
+  "study": "Study-W1",
+  "synthetic_only": true,
+  "unit": "c2"
+}

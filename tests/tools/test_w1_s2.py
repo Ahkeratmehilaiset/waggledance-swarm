@@ -373,7 +373,7 @@ class PracticeCase(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def gate(self, report=None, screen=None, timing=None, commitments=None, budget=300000, raw_report=None):
+    def gate(self, report=None, screen=None, timing=None, commitments=None, budget=300000, raw_report=None, drift=False):
         if report is None:
             report, default_screen = practice_docs()
             screen = screen or default_screen
@@ -381,6 +381,18 @@ class PracticeCase(unittest.TestCase):
         folder = self.root / f"case{self.count}"
         folder.mkdir()
         report_path = folder / "practice.json"
+        put(folder / "screen.json", screen)
+        digest = sha(folder / "screen.json")
+        report = dict(report)
+        report.setdefault("practice_budget_ms", budget)
+        report.setdefault("synthetic_only", True)
+        report.setdefault("screen_sha256", digest)
+        report.setdefault("commitments", commitments or COMMITMENTS)
+        models = {k: {"model": v.get("model")} for k, v in report.get("vendors", {}).items()}
+        if drift:
+            models["codex"]["model"] = "other"
+        put(folder / "leak.json", dict(synthetic_only=True, schema="wd.study.leak_report.v1",
+                                       screen_sha256=digest, vendors=models))
         if raw_report is not None:
             report_path.write_text(raw_report, encoding="utf-8")
         else:
@@ -388,7 +400,7 @@ class PracticeCase(unittest.TestCase):
         put(folder / "screen.json", screen)
         put(folder / "timing.json", timing or timing_doc())
         put(folder / "commitments.json", commitments or COMMITMENTS)
-        code, out, err = run(["practice-gate", "--practice-report", str(report_path), "--screen", str(folder / "screen.json"),
+        code, out, err = run(["practice-gate", "--leak-report", str(folder / "leak.json"), "--practice-report", str(report_path), "--screen", str(folder / "screen.json"),
                               "--timing", str(folder / "timing.json"), "--commitments", str(folder / "commitments.json"),
                               "--practice-budget-ms", str(budget), "--out-report", str(folder / "gate.json"),
                               "--out-draft", str(folder / "draft.json")])
@@ -571,6 +583,12 @@ class PracticeCase(unittest.TestCase):
         self.assertFalse((folder / "draft.json").exists())
         self.assert_refused("grid values", budget=350000)
 
+    def test_rejects_mismatched_budget_and_model(self):
+        report, screen = practice_docs()
+        report["practice_budget_ms"] = 600000
+        self.assert_refused("differ from scorer", report=report, screen=screen)
+        self.assert_refused("model drift", drift=True)
+
     def test_refuses_bad_timing(self):
         timing = timing_doc()
         timing["vendors"]["codex"]["call_ms"] = [8000] * 47
@@ -601,7 +619,7 @@ class PracticeCase(unittest.TestCase):
     def test_refuses_to_overwrite(self):
         code, _gate, _err, folder = self.gate()
         self.assertEqual(code, 0)
-        code, _out, err = run(["practice-gate", "--practice-report", str(folder / "practice.json"),
+        code, _out, err = run(["practice-gate", "--leak-report", str(folder / "leak.json"), "--practice-report", str(folder / "practice.json"),
                                "--screen", str(folder / "screen.json"), "--timing", str(folder / "timing.json"),
                                "--commitments", str(folder / "commitments.json"), "--practice-budget-ms", "300000",
                                "--out-report", str(folder / "gate.json"), "--out-draft", str(folder / "draft2.json")])
@@ -664,6 +682,20 @@ class StandaloneCase(unittest.TestCase):
                               capture_output=True, text=True, timeout=120)
         self.assertEqual(done.returncode, 2)
         self.assertIn("REFUSED", done.stderr)
+
+
+class FrozenInventory(unittest.TestCase):
+    def test_driver_bytes(self):
+        import hashlib
+        root = Path(__file__).resolve().parents[2]
+        folder = root / "tools/study_w1_s2"
+        doc = json.loads((folder / "MANIFEST-S2.json").read_bytes())
+        expected = [folder / ".gitattributes", folder / "wd_study_stage2.py", Path(__file__).resolve()]
+        self.assertIs(doc["synthetic_only"], True)
+        self.assertIs(doc["live_authorized"], False)
+        self.assertEqual(doc["sha256"], {
+            p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in expected
+        })
 
 
 if __name__ == "__main__":

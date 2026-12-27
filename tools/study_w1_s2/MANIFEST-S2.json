@@ -1,8 +1,9 @@
 {
   "live_authorized": false,
   "sha256": {
-    "tests/tools/test_w1_s2.py": "6454425543b1cbf31451554b65116a192df083c9a86d3430c676c70a6ca57e81",
-    "tools/study_w1_s2/wd_study_stage2.py": "9ca0e7fd992a3ed595894b00548ed637cb5493a1a309f1e24416f307c92d478b"
+    "tests/tools/test_w1_s2.py": "6474e48ac9c73d9d5061efd33fe101eedc2726a26fe5001ee12dfc5d2abbd5ed",
+    "tools/study_w1_s2/.gitattributes": "a79691a93b46e49ce460c26ef22afcc03d6eca1e63bf2edbc20e96159510f6c9",
+    "tools/study_w1_s2/wd_study_stage2.py": "85ba822a261bee6e822cc4b7ef0d20410dc1cc0f0982b83fb79fb1d738a73388"
   },
   "study": "Study-W1",
   "synthetic_only": true,

@@ -323,7 +323,7 @@ def cmd_leak_grade(args: argparse.Namespace) -> int:
                            "full_counted": full_counted, "half_pass": half_pass, "full_pass": full_pass,
                            "pass": half_pass and full_pass}
     passed = all(v["pass"] for v in vendors.values())
-    report = {"schema": "wd.study.leak_report.v1", "pass": passed, "vendors": vendors, "gate": gate_numbers(),
+    report = {"synthetic_only": True, "schema": "wd.study.leak_report.v1", "pass": passed, "vendors": vendors, "gate": gate_numbers(),
               "public_leak_sha256": digest, "screen_sha256": sha256_hex(dump(screen).encode("utf-8")),
               "counting": "half: correct plus unanswered; full: correct only",
               "isolated_sessions": len(sessions)}
@@ -535,6 +535,18 @@ def cmd_practice_gate(args: argparse.Namespace) -> int:
         raise Refused("practice commitments need the two SHA-256 digests")
     if args.practice_budget_ms not in GRID_MS:
         raise Refused("the practice budget must be one of the grid values")
+    leak_bytes = read_bytes(args.leak_report, "leak report")
+    leak = parse_json(leak_bytes, "leak report")
+    if (report.get("synthetic_only") is not True or report.get("commitments") != commitments
+            or not is_int(report.get("practice_budget_ms")) or report["practice_budget_ms"] != args.practice_budget_ms
+            or report.get("screen_sha256") != sha256_hex(screen_bytes)):
+        raise Refused("practice budget, screen or commitments differ from scorer")
+    if (not isinstance(leak, dict) or leak.get("schema") != "wd.study.leak_report.v1"
+            or leak.get("synthetic_only") is not True or leak.get("screen_sha256") != sha256_hex(screen_bytes)
+            or not isinstance(leak.get("vendors"), dict) or set(leak["vendors"]) != set(VENDORS)
+            or any(not isinstance(leak["vendors"][v], dict)
+                   or leak["vendors"][v].get("model") != practice[v]["model"] for v in VENDORS)):
+        raise Refused("leak screen or model drift")
     out_report = need_fresh(args.out_report, "gate report")
     out_draft = need_fresh(args.out_draft, "addendum draft")
     if out_report.resolve() == out_draft.resolve():
@@ -584,10 +596,10 @@ def cmd_practice_gate(args: argparse.Namespace) -> int:
             "timing": timing["vendors"][vendor],
         }
     evidence = {"practice_report_sha256": sha256_hex(report_bytes), "screen_sha256": sha256_hex(screen_bytes),
-                "timing_sha256": sha256_hex(timing_bytes), "practice_commitments_sha256": sha256_hex(commit_bytes)}
+                "leak_report_sha256": sha256_hex(leak_bytes), "timing_sha256": sha256_hex(timing_bytes), "practice_commitments_sha256": sha256_hex(commit_bytes)}
     passed = not reasons
     gate = {
-        "schema": "wd.study.s2_gate_report.v1",
+        "synthetic_only": True, "schema": "wd.study.s2_gate_report.v1",
         "pass": passed,
         "stage_ends_because": reasons,
         "primary_score": "m1_fault = 2H / (H + F_invalid + planted)",
@@ -608,7 +620,7 @@ def cmd_practice_gate(args: argparse.Namespace) -> int:
     write_new(out_report, dump(gate))
     if passed:
         draft = {
-            "schema": "wd.study.s2_addendum_draft.v1",
+            "synthetic_only": True, "schema": "wd.study.s2_addendum_draft.v1",
             "status": "DRAFT. Not a manifest. The operator checks it, adds the study seed commitment in Stage 3 and freezes it.",
             "best_solo": best,
             "models": {vendor: practice[vendor]["model"] for vendor in VENDORS},
@@ -652,6 +664,7 @@ def build_parser() -> argparse.ArgumentParser:
     timing.add_argument("--out-timing", required=True)
     timing.set_defaults(run=cmd_timing)
     gate = sub.add_parser("practice-gate")
+    gate.add_argument("--leak-report", required=True)
     gate.add_argument("--practice-report", required=True)
     gate.add_argument("--screen", required=True)
     gate.add_argument("--timing", required=True)

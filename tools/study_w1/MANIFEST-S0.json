@@ -3,8 +3,8 @@
   "plan_sha256": "BBC963A9CF78729A751841728D5736F65B6764E39E3FCD10EE4ACBA156537344",
   "sha256": {
     ".gitattributes": "705fd4d6451a31d36b3df7de96f83f30ac976c9b4a6d1e51671d8e2f33e2d0da",
-    "OPERATOR-RUN-SHEET.md": "18c934061e97d4085f42fe2347341a70b5ab57e996d8743098d5dc99f8c59e69",
-    "STUDY-PROTOCOL-v1.md": "d9934476a85fc30f96288d3815cfe47971204abe22f83c20a9709b8d863b0fcf",
+    "OPERATOR-RUN-SHEET.md": "eadadc9708a2dfa73ce83a0fc8df06f31b5490ebfe5ef1c70d5c381a3340d7a2",
+    "STUDY-PROTOCOL-v1.md": "7a1ff1d1584cd17fc7afde93686e6a6c9682007c0c1ff5b54c1d2f31e114c1d3",
     "schemas/meter_row.schema.json": "b73d521a385f5da41e87b0fadcdb032cc879a82fc487935be290ae5b3b89dc9e",
     "schemas/private_oracle.schema.json": "a6262817a1f2c1dfaf4ac23871c9ef35898107e67ae3805cced7e716cb1fe5dd",
     "schemas/public_task.schema.json": "0a7ec500780d7b17d516b094b65db3feca6a67ed7b2473f5a581ded3cc1be42d",
@@ -84,7 +84,7 @@
     "tests/grok-build-1/test_peer_meters.py": "2a15f5489bfcab1ad9208265ccd14296c99640421db41f841a54af4cf89268e7",
     "tests/grok-build-1/test_template_semantics.py": "333a664ff9660797253c2d7cf5d5f10bdcbd089fbb46f2a3b52ced33736a1519",
     "tests/lead/test_inventory.py": "9b2848f0537890b1b8ecc11ac05eb0f0a1a2f0f66e4678713bad0c07f386d423",
-    "tests/lead/test_pipeline.py": "b681025a485a047e326308a5218fffdfa259fc60ee5655a33a04b0f1164b8f14",
+    "tests/lead/test_pipeline.py": "6543a151075febee754f0324893e59f052276620924be8b6dbc24c14209ffcf5",
     "wd_meter_claude.py": "b7d3b39cbd73ff79dee5b23a3ebdbb064bb26720dbd01535277267f936e6f98c",
     "wd_meter_gemini.py": "f2c89f180a5a1b172b5a56097ad90727e11e3ad8574bb96a9655450e673cefbd",
     "wd_meter_grok.py": "ab28aeaee0a0b6f664d9c5704fb31ca5efa4ebbd7e7ccb0dec46a8d4397ef0cc",
@@ -92,7 +92,7 @@
     "wd_study_isolation_canary.py": "a475519ed3ef0adc13d9fe8c5ce8285aa9ee24de50de0d6334afe06ea0dbfed2",
     "wd_study_meter.py": "3c5e15ed4d5f556e42db63ac9533f89126b96f097eabb4b6ba5fa99452cf2d8b",
     "wd_study_runner.py": "933d6c621e1ef9142bf82fd194faba3c18d1ed9ae6d62f9682448b16249d03b4",
-    "wd_study_scorer.py": "9df07790f45c42598e884030231e19357a5da2a0b7945361325f3f0979fcd382"
+    "wd_study_scorer.py": "983561d2fce7438369d40b59815768ad4e51d4e1c4af16f1978f9782b920517d"
   },
   "stage": 0,
   "study": "Study-W1",

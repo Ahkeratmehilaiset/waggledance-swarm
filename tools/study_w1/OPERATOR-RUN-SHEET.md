@@ -85,7 +85,7 @@ Before the first run, the candidate values of B, the percentile rule for B and t
    python -I -B <BUNDLE>\wd_study_scorer.py --practice-screen <PRACTICE>\screen.json --practice-commitments <PRACTICE>\commitments.json --tasks-dir <STAGING>\practice --key-dir <USB>\w1-practice-key --runs <PRACTICE>\runs --meters <PRACTICE>\meters --budget-ms 600000 --out <PRACTICE>\w1-practice-result.json
    ```
 
-   `<PRACTICE>\commitments.json` holds two fields: `templates_sha256` (the digest from `MANIFEST-S0.json`) and `seed_commitment_sha256` (the hash of the practice seed, computed as in section 5.2 before the practice set was generated). The command refuses a practice set made from another templates file or another seed. `<PRACTICE>\runs` holds eight files, `<vendor>-1.json` and `<vendor>-2.json`, each with that vendor's 24 solo runs of one repeat. `<PRACTICE>\meters` holds the eight matching `.jsonl` files of the supervisor's own meter rows. The practice driver writes both. The command prints each vendor's mean score, spread and leak screen result. It names Best Solo only when no vendor's screen failed and no vendor's spread is above 0.25; otherwise it prints `"stop": true`, names no Best Solo and ends with status 1.
+   `<PRACTICE>\commitments.json` holds two fields: `templates_sha256` (the digest from `MANIFEST-S0.json`) and `seed_commitment_sha256` (the hash of the practice seed, computed as in section 5.2 before the practice set was generated). The command refuses a practice set made from another templates file or another seed. `<PRACTICE>\runs` holds eight files, `<vendor>-1.json` and `<vendor>-2.json`, each with that vendor's 24 solo runs of one repeat. `<PRACTICE>\meters` holds the eight matching `.jsonl` files of the supervisor's own meter rows. The practice driver writes both. The command prints each vendor's mean score, spread and leak screen result. It names Best Solo only when no vendor's screen failed and no vendor's spread is above 0.25 and the winning mean is eligible; otherwise it prints `"stop": true`, names no Best Solo and ends with status 1.
 9. B and the drain margin are worked out from the practice timing by the frozen rule, separately from the command in step 8, and checked by hand.
 10. Use b_form M1_fault for practice and decisions. Freeze the smallest qualifying B from [300, 400, 500, 600] seconds. Apply the inclusive [0.10, 0.90] rule. W1-P2 and W1-P3 in protocol 8.2 describe legacy simulations only.
 11. The choices are written to `MANIFEST-S2-ADDENDUM.json`: `best_solo`, `models` (the exact model name per vendor), `budget_ms` and `templates_sha256`. Nothing is chosen by eye. The field `seed_commitment_sha256` is filled in Stage 3, step 4.
@@ -186,3 +186,12 @@ Set-up and quota waits come on top. The Best Solo vendor's quota window is the l
 One of three words per comparison: team win, team loss, no answer. All three are printed with the same weight. The scorer writes them; nobody edits them.
 
 Report M1_fault beside legacy M1, M2, M3, clean_false_positive_rate, invalid traces and pool.raw, distinct, redundant and truncated. W1-P1 applies to wins, losses and ties. Do not equate score differences with recall differences.
+
+
+## Offline rehearsal only
+
+Use synthetic files. Never start a client or draw a seed here. Verify each separate driver manifest against its PR first. The three drivers do not authorize a live stage.
+
+1. For C2 pass a JSON list of all four slot records to wd_c2_driver.py --evidence. Each slot needs its own successful marker check, five allowed operations, fifteen denied probes and two different sessions with an unreadable prior marker. Refuse reused identities.
+2. Pipe synthetic four-vendor evidence to wd_study_c4.py with --adapter-root pointing at this bundle. Check each round including retries and cutoff cases. The evidence cannot prove actual account exclusivity.
+3. For Stage 2 use wd_study_stage2.py leak-plan then leak-grade. Count unusable half answers against the leak gate and unusable full answers as misses. Check model and session continuity, independently verified meter records and the screen digest before practice. Run step 8 on solo fixtures only. Feed the resulting report to practice-gate. A draft with a null commitment never authorizes Stage 3.

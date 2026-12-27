@@ -178,7 +178,7 @@ The screen asks whether a vendor's model can guess hidden content it should not 
 - The 24 practice tasks are 12 W and 12 L, with 3 clean controls in each.
 - From the practice runs all four vendors' solo scores are printed, and Best Solo, B and the drain margin are fixed, as follows.
 - **Best Solo** is the vendor with the highest mean M1 over its 48 practice runs. Ties are broken by the higher mean M3, then by the lower mean worker time, then by the fixed order codex, claude, gemini, grok (Lead, 13:16:52Z). The choice needs complete, valid practice evidence: if any practice run of any vendor has a missing or unknown usage record, no Best Solo is chosen and the stage ends.
-- **B and the drain margin** are estimated from solo practice timing only. No team arm is run to tune them. Before Stage 2 begins, a grid of candidate values of B up to 600 s and the rule below are frozen. The drain margin is the 95th percentile of the duration of one model call in practice. B is the smallest candidate at which an A4 slot pass, floor((B - T_handoff - T_reducer) / 8), is at least the 95th percentile of the start-up time plus two median model calls plus the drain margin. If no candidate qualifies, the stage ends; B is never raised above 600 s to make the study fit. The only candidates are 300, 400, 500 and 600 seconds.
+- **B and the drain margin** are estimated from solo practice timing only. No team arm is run to tune them. Before Stage 2 begins, a grid of candidate values of B up to 600 s and the rule below are frozen. The drain margin is the 95th percentile of the duration of one model call in practice. B is the smallest candidate at which an A4 slot pass, floor((B - T_handoff - T_reducer) / 8), is at least the 95th percentile of the start-up time plus two median model calls plus the drain margin. If no candidate qualifies, the stage ends; B is never raised above 600 s to make the study fit. The only candidates are 300, 400, 500 and 600 seconds. Use nearest-rank p95, upper median, largest vendor p95 drain and the worst vendor need. If the selected grid point differs from the scored practice budget, withhold the draft.
 - Noise check, per vendor: the standard deviation of that vendor's 24 paired differences (run 1 minus run 2). If any vendor is above 0.25 the stage ends and no Best Solo is chosen, unless the operator consents again to a larger smallest visible difference.
 - Best Solo qualifies only within [0.10, 0.90] inclusive on mean M1_fault. Outside this interval stop. No selection on team outcomes.
 - **W1-P2 and W1-P3, historical sensitivity only.** Under legacy M1, the largest simulated mixed versus single-family team win share in the Fable scenarios was 10.2%. With equally able independent slots and distinct witnesses, team win shares versus solo were 88.2%, 53.7%, 6.3% and 0% at solo means 0.44, 0.60, 0.68 and 0.75. These assumed no false alarms. Neither these scenarios nor the legacy 0.76 ceiling predict B. Report difficulty, recall, false alarms and truncation even for null results.
@@ -287,8 +287,8 @@ Worker time for Stage 3 is four arms times B per task. Clock time depends on how
 A result of this study is a statement about these generated tasks, these four models at these versions, this time limit and these tools. It supports a row "same worker-time limit, native tokens reconciled" in the report's comparison table. It does not support a statement about equal compute, about real codebases, or about the fleet's review workflow.
 
 - "Team win" and "team loss" are statements about M1, the score of the handed-in report. Neither may be worded as "the team found more faults" or "found fewer faults". A sentence about how many faults were found cites recall (M2) with its own numbers. Recall has no test in this study; it is descriptive.
-- Always report both arms’ recall and pooling counts. Truncation can still reduce recall.
-- A3 minus A2 compares pooled reports from mixed and single vendors. Always report both armsâ€™ recall, raw, distinct, redundant and truncated trace counts alongside this contrast, including ties and losses. A difference in M1 alone cannot identify a difference in fault detection due to vendor mix. A3 minus A1 speaks to blind pooling as a whole against one agent, the cost of pooling included.
+- Always report both armsâ€™ recall and pooling counts. Truncation can still reduce recall.
+- A3 minus A2 compares pooled reports from mixed and single vendors. Always report both armsÃ¢â‚¬â„¢ recall, raw, distinct, redundant and truncated trace counts alongside this contrast, including ties and losses. A difference in M1 alone cannot identify a difference in fault detection due to vendor mix. A3 minus A1 speaks to blind pooling as a whole against one agent, the cost of pooling included.
 - "No answer" is never worded as "no difference".
 
 ## 13. Departures from the locked plan and from the report
@@ -306,7 +306,8 @@ A result of this study is a statement about these generated tasks, these four mo
 11. **Isolation check.** The first text said the canary checks the real slots with eight probes. Stage 0 holds the grading rule only, now with fifteen denials; the live probe driver comes before Go 1 (sections 7 and 17). The fifteenth, added after RCO2's reading of head 9a0e3404, is what an earlier session of the same slot left behind.
 12. **Interrupted block and the meter clock.** Finished arms of an interrupted block keep their results, and a slot's time ends when its worker ends, before reconciliation (section 6).
 13. **Leak screen items.** At head 9a0e3404 the answer of a half-prompt item was the first rule drawn, so an output that many rules share was the answer more often than the other seven. On five screens of 128 items made by that generator with throwaway seeds, a guesser that only picked the candidate equal to the sum of the inputs was right 24 to 33 times, and one that picked the output most public rules give was right 24 to 35 times; the pass limit is 23. An honest vendor would probably have failed a screen with no leak in it. (RCO2's reading, measured by fable-5 on the generator.) The answer is now drawn evenly among the eight candidates (section 8.1), and the pass numbers of 8.1 hold only for such items.
-14. **A ceiling for blind pooling.** Section 8.2 now states that a pool of four equal agents cannot average above 0.76 in M1 on this task mix under kind assumptions, and what that means for A3 minus A1. The plan did not have this number.
+14. **Legacy pooling.** The former 0.76 example applies only to original submission F1.
+15. **Pre-draw operator amendment.** b_form supersedes original F1 for every primary comparison. Keep legacy M3 for the exact-report tie-break. W1-P1 through W1-P3 describe sensitivity, with no post-outcome selection.
 
 ## 14. Points settled during Stage 0
 
@@ -388,6 +389,7 @@ Operator revision B supersedes the earlier decisions above on M1, the Stage 2 gr
     "a4_slot_pass_ms_at_b_max_no_overhead": 75000
   },
   "scoring": {
+    "primary": "m1_fault", "legacy": "m1_f1", "grid_s": [300, 400, 500, 600],
     "max_traces_per_arm": 6
   },
   "pooling": {
@@ -444,4 +446,4 @@ Conditions that later stages add to the plan's own gates:
 
 - Go 3 is asked for only when Stage 1 and the Stage 2 practice showed no unknown meter at all (section 9.3 gives the reason in numbers).
 - Go 2 is asked for only when the Grok input reading of section 6 has been confirmed in Stage 1.
-- Before Go 3 the operator is shown the solo practice means beside the pooling ceiling of section 8.2, and decides with that in view.
+- Before Go 3 the operator is shown the solo practice means beside the historical legacy pooling example of section 8.2, and decides with that in view.

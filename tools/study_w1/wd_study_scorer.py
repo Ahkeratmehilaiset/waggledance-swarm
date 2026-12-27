@@ -830,7 +830,9 @@ def _summarize_co_reported_arms(
         reg_summary: dict[str, Any] = {}
         for arm in ARMS:
             primary = []
-            invalid_sum = 0
+            invalid_sum = redundant_valid = 0
+            pooled = {k: 0 for k in ("raw", "distinct", "redundant", "truncated")}
+            pool_n = 0
             m1_obs: list[float] = []
             m1_low: list[float] = []
             m1_high: list[float] = []
@@ -852,6 +854,18 @@ def _summarize_co_reported_arms(
                     v = float(d["m1_f1"])
                     primary.append(d["m1_fault"])
                     invalid_sum += d["f_invalid"]
+                    redundant_valid += d["submitted"] - d["hits"] - d["f_invalid"]
+                    pool = d.get("pool")
+                    if pool is not None:
+                        if (not isinstance(pool, dict)
+                                or not all(_is_nonneg_int(pool.get(k)) for k in pooled)
+                                or pool["raw"] != pool["distinct"] + pool["redundant"]
+                                or pool["truncated"] != max(0, pool["distinct"] - K_MAX_TRACES)
+                                or pool["distinct"] - pool["truncated"] != d["submitted"]):
+                            raise ValueError("Inconsistent witness pool")
+                        pool_n += 1
+                        for key in pooled:
+                            pooled[key] += pool[key]
                     m1_obs.append(v)
                     m1_low.append(v)
                     m1_high.append(v)
@@ -886,6 +900,9 @@ def _summarize_co_reported_arms(
                     sum(primary) / n_reg, (sum(primary) + unknown_count) / n_reg
                 ] if n_reg else [0.0, 0.0],
                 "observed_f_invalid_total": invalid_sum,
+                "observed_redundant_valid_total": redundant_valid,
+                "pool": pooled if pool_n else None,
+                "pool_observed_tasks": pool_n,
                 "m1_f1_observed_mean": (sum(m1_obs) / len(m1_obs)) if m1_obs else None,
                 "m1_f1_manski_bounds": [
                     (sum(m1_low) / n_reg) if n_reg else 0.0,
@@ -1234,6 +1251,7 @@ def score_practice(tasks_dir, key_dir, runs_path, meters_path, screen_path, budg
     for vendor in VENDORS:
         screen = evaluate_leak_screen(**screens[vendor])
         scores = [[], []]
+        invalid_faulted = 0
         legacy = []
         recall = []
         alarms = []
@@ -1265,6 +1283,7 @@ def score_practice(tasks_dir, key_dir, runs_path, meters_path, screen_path, budg
                 scores[repeat-1].append(_to_exact_fraction(scored["m1_fault"]))
                 legacy.append(scored["m1_f1"])
                 if scored["planted"]:
+                    invalid_faulted += scored["f_invalid"]
                     recall.append(scored["m2_recall"])
                 else:
                     alarms.append(scored["f_invalid"] > 0)
@@ -1280,6 +1299,7 @@ def score_practice(tasks_dir, key_dir, runs_path, meters_path, screen_path, budg
         mean = sum(scores[0] + scores[1]) / 48
         ranks[vendor] = (mean, exact, -elapsed)
         reports[vendor] = dict(model=models.pop(), mean_m1_fault=float(mean), mean_m3=exact/48,
+                               faulted_f_invalid=invalid_faulted,
                                mean_m1=sum(legacy)/48, mean_m2=sum(recall)/len(recall),
                                clean_false_positive_rate=sum(alarms)/len(alarms),
                                mean_ms=elapsed/48, strata=strata, screen=screen, spread=spread)

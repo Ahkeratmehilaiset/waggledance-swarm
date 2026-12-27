@@ -177,5 +177,19 @@ class C4(unittest.TestCase):
             self.run_cli(raw)
 
 
+class FrozenInventory(unittest.TestCase):
+    def test_driver_bytes(self):
+        import hashlib
+        root = Path(__file__).resolve().parents[2]
+        folder = root / "tools/study_w1_c4"
+        doc = json.loads((folder / "MANIFEST-C4.json").read_bytes())
+        expected = [folder / ".gitattributes", folder / "wd_study_c4.py", Path(__file__).resolve()]
+        self.assertIs(doc["synthetic_only"], True)
+        self.assertIs(doc["live_authorized"], False)
+        self.assertEqual(doc["sha256"], {
+            p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in expected
+        })
+
+
 if __name__ == "__main__":
     unittest.main()

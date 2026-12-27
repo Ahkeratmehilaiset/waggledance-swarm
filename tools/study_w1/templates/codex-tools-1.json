@@ -1,0 +1,19 @@
+{
+  "schema": "wd.study.template.v1",
+  "templates": [
+    {
+      "class_id": "boundary",
+      "author_family": "codex",
+      "description": "Count present readings reaching an inclusive threshold.",
+      "correct": "Count each non-null x with x >= threshold.",
+      "mutant": "Count each non-null x with x > threshold."
+    },
+    {
+      "class_id": "aggregation",
+      "author_family": "codex",
+      "description": "Combine independent nonnegative contributions, ignoring nulls.",
+      "correct": "Sum all present values, defaulting to zero.",
+      "mutant": "Return the maximum present value, defaulting to zero."
+    }
+  ]
+}

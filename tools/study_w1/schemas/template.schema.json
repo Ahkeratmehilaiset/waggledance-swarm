@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "wd.study.template.v1"
+    },
+    "templates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "class_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "author_family": {
+            "enum": [
+              "codex",
+              "claude",
+              "gemini",
+              "grok",
+              "external"
+            ]
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1
+          },
+          "correct": {
+            "type": "string",
+            "minLength": 1
+          },
+          "mutant": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "class_id",
+          "author_family",
+          "description",
+          "correct",
+          "mutant"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 2,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema",
+    "templates"
+  ],
+  "additionalProperties": false
+}

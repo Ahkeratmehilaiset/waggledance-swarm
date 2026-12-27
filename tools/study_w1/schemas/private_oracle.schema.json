@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "wd.study.private_oracle.v1"
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "public_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "faults": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "fault_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "class_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "author_family": {
+            "enum": [
+              "codex",
+              "claude",
+              "gemini",
+              "grok",
+              "external"
+            ]
+          },
+          "witness": {
+            "type": "object",
+            "properties": {
+              "module_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "inputs": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "minItems": 1,
+                "maxItems": 64
+              },
+              "expected": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "module_id",
+              "inputs",
+              "expected"
+            ],
+            "additionalProperties": false
+          },
+          "target_module_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "isolated_fault_source": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "fault_id",
+          "class_id",
+          "author_family",
+          "witness",
+          "target_module_id",
+          "isolated_fault_source"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 0,
+      "maxItems": 6
+    },
+    "reference_modules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "module_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "module_id",
+          "source"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 5,
+      "maxItems": 11
+    }
+  },
+  "required": [
+    "schema",
+    "task_id",
+    "public_sha256",
+    "faults",
+    "reference_modules"
+  ],
+  "additionalProperties": false
+}

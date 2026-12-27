@@ -73,6 +73,47 @@ class C4(unittest.TestCase):
             self.assertIsNone(result["total_tokens"])
         return result
 
+    def test_supervisor_cutoff_and_token_overrun_are_separate(self):
+        import runpy
+        supervisor = runpy.run_path(str(ROOT / "wd_study_meter.py"))["Supervisor"]
+        for vendor in fixture()["pins"]:
+            for mode in ("normal", "over_cap", "unknown_at_cutoff"):
+                with self.subTest(vendor=vendor, mode=mode):
+                    clock = [0]
+                    pins = {vendor: ("fixture", "1")}
+                    sid = vendor + "-synthetic"
+                    meter = supervisor(100, pins, budget_ms=20, clock=lambda: clock[0])
+                    attempt = dict(task_id="fixture", arm="A1", slot=0, pass_index=0,
+                                   attempt=0, session_id=sid, vendor=vendor, model="fixture",
+                                   version="1", account=vendor, exclusive=True,
+                                   worst_case=12 if mode == "over_cap" else 20)
+                    import functools
+                    parse = runpy.run_path(str(ROOT / {
+                        "codex": "wd_study_meter.py", "grok": "wd_meter_grok.py",
+                        "claude": "wd_meter_claude.py", "gemini": "wd_meter_gemini.py"
+                    }[vendor]))["parse_" + vendor]
+                    if vendor == "claude":
+                        parse = functools.partial(parse, expect_cli_version="1",
+                                                  expect_model="fixture", expect_session_id=sid)
+                    if vendor == "gemini":
+                        parse = functools.partial(parse, expected_model="fixture")
+                    meter.parsers[vendor] = parse
+                    deadline = meter.begin(**attempt)
+                    expired = []
+                    cutoff = mode == "unknown_at_cutoff"
+                    clock[0] = deadline if cutoff else 5
+                    meter.expire(expired.append)
+                    self.assertEqual(expired, [sid] if cutoff else [])
+                    meter.stop(sid)
+                    row = meter.finish(sid, events(vendor, sid, 0), None if cutoff else 13)
+                    self.assertEqual(row["status"], "unknown" if cutoff else "ok", row)
+                    self.assertEqual(meter.stopped, mode != "normal")
+                    if mode == "over_cap":
+                        self.assertIn(":overrun+1", row["reason"])
+                    if mode != "normal":
+                        with self.assertRaises(ValueError):
+                            meter.begin(**dict(attempt, session_id=sid+"-next", task_id="other"))
+
     def test_exact(self):
         r = self.run_cli(fixture(), 0)
         self.assertEqual(r["status"], "synthetic_match")

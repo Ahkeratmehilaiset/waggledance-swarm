@@ -1,0 +1,19 @@
+{
+  "schema": "wd.study.template.v1",
+  "templates": [
+    {
+      "class_id": "stale_state",
+      "author_family": "grok",
+      "description": "A stored value is still the old one after the input that should replace it has been applied.",
+      "correct": "Replace the stored value with the new input.",
+      "mutant": "Leave the stored value unchanged after the new input arrives."
+    },
+    {
+      "class_id": "duplicate_handling",
+      "author_family": "grok",
+      "description": "The same item is applied twice, so a count or a list grows when a second copy should have been ignored.",
+      "correct": "Apply the first copy and ignore a second copy of the same item.",
+      "mutant": "Apply the same item again, so the count or the list grows."
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "schema": "wd.study.template.v1",
+  "templates": [
+    {
+      "class_id": "missing_value",
+      "author_family": "claude",
+      "description": "Average the present readings when some readings are absent.",
+      "correct": "Floor-divide the sum of the non-null values by the count of non-null values, and return null when no value is present.",
+      "mutant": "Floor-divide the sum of the non-null values by the count of all positions, nulls included, and return null when no value is present."
+    },
+    {
+      "class_id": "unit_conversion",
+      "author_family": "claude",
+      "description": "Report a total duration in seconds from readings given in whole minutes.",
+      "correct": "Sum the non-null values and multiply the sum by 60, defaulting to zero.",
+      "mutant": "Sum the non-null values and multiply the sum by 100, defaulting to zero."
+    }
+  ]
+}

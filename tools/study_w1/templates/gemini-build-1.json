@@ -1,0 +1,19 @@
+{
+  "schema": "wd.study.template.v1",
+  "templates": [
+    {
+      "class_id": "wrong_predicate",
+      "author_family": "gemini",
+      "description": "Replaces a strict/inclusive comparison or compound boolean guard predicate with a weakened or inverted predicate that agrees on interior nominal inputs but diverges on tie, threshold, or secondary-guard inputs.",
+      "correct": "Guard checks full compound predicate (e.g., `(score >= threshold) and (cooldown == 0)`) or exact relational operator (`x >= limit`) before committing state transition.",
+      "mutant": "Predicate drops secondary conjunctive clause, swaps `and`/`or`, or shifts relational operator (`x > limit` instead of `x >= limit`), passing interior public examples while failing threshold/guard witnesses."
+    },
+    {
+      "class_id": "ordering",
+      "author_family": "gemini",
+      "description": "Permutes the execution sequence of two non-commutative state updates, normalization steps, or sort tie-breaker keys so commutative/distinct nominal inputs agree while order-sensitive inputs diverge.",
+      "correct": "Applies state steps in canonical dependency order (e.g., clamp/normalize input before accumulating delta, or update fee from pre-transfer balance before mutating balance).",
+      "mutant": "Swaps two non-commutative operations (e.g., accumulates raw delta before clamping, or computes fee from post-transfer balance), agreeing when bounds/deltas commute and diverging when ordering affects clamping or dependent state."
+    }
+  ]
+}

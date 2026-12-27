@@ -192,7 +192,7 @@ The screen asks whether a vendor's model can guess hidden content it should not 
 - The seed is handed to the generator from a file on the removable drive, never on a command line. The generator writes public tasks to a staging folder and the key to the removable drive, which is then unplugged. The generator refuses a key folder that lies inside the public folder or the other way round.
 - 96 blocks are run. A pre-task quota check precedes each block. The journal is append-only.
 - Afterwards the drive is plugged in and the scorer is run once. There are no interim looks and no second scoring.
-- The Stage 3 scoring needs `--addendum`, the frozen Stage 2 choices: Best Solo, the model of each vendor, B in milliseconds, the SHA-256 of the templates file and the seed commitment. The seed commitment is copied from the digest the operator published before generating, before the key drive is opened. The scorer refuses to analyse when the seed, the public tasks or the key do not match these digests, or when a model differs from the frozen one. An arm whose slots were not the right vendors, whose model changed inside the arm, or whose own meter rows from the supervisor are missing is not refused: it is unknown, has no score and is bounded as in section 9.3. The Stage 3 journal must hold the arm order of every block.
+- The Stage 3 scoring needs `--addendum`, the frozen Stage 2 choices: Best Solo, the model of each vendor, B in milliseconds, the SHA-256 of the templates file and the seed commitment. The seed commitment is copied from the digest the operator published before generating, before the key drive is opened. The scorer refuses to analyse when the seed, the public tasks or the key do not match these digests, when the independent meter input is absent, or when an observed vendor or model differs from the frozen assignment for its slot, even on a row marked unknown. If the input is supplied but an arm lacks its own meter rows, that arm alone is unknown and receives the bounds in section 9.3. The Stage 3 journal must hold the arm order of every block.
 
 ## 9. Statistics
 
@@ -329,7 +329,7 @@ These were open when this file was first drafted. Lead settled them on 2026-12-2
 | Fifteenth denial; fresh profile per session; check across sessions before Go 1 | As in 2 and 7 | 13:35:58Z | 2, 7, 17 |
 | Leak screen answer | Drawn evenly among eight distinct outputs, independently per item | 13:35:56Z, 13:35:58Z | 8.1 |
 | Pooling ceiling; client versions | A caution shown to the operator; versions from the operator's own record | 13:35:58Z | 8.2, 9.5 |
-| Practice commitments; unknown, not refused, for a missing meter or a wrongly built arm | As in 8.2 and 8.3 | 13:35:58Z | 8.2, 8.3 |
+| Practice commitments and Stage 3 validation | Missing arm rows are unknown. Vendor or model mismatch stops analysis. | 13:35:58Z, clarified after 13:48:49Z | 8.2, 8.3 |
 
 Confirmed by Lead at 13:05:07Z in one row: one supervisor per task block; A2's slots one after another on the one shared account, used by nothing else meanwhile (40.0 clock hours); a call still unresolved at the cut-off is an unknown meter (sections 2, 6, 10, and items 2 to 4 of section 13). The same row requires that a final report and a synthetic report can never be mistaken for each other: an output made from a synthetic test set must say so in the output itself (section 11).
 

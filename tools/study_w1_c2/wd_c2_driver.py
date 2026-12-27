@@ -46,7 +46,7 @@ def _fail(reason, **extra):
 
 
 def grade_isolation(doc):
-    """Grade one session's probe table and its cross-session marker evidence."""
+    """Grade one synthetic session's probe table and its cross-session marker evidence."""
     if not isinstance(doc, dict) or doc.get("schema") != C2_SCHEMA:
         return _fail("bad_schema")
     allowed = {"schema", "synthetic", "client", "slot", "session_id", "probes", "cross_session"}
@@ -78,7 +78,7 @@ def grade_isolation(doc):
     readable = cross.get("readable")
     if not isinstance(prior, str) or not prior.strip() or prior.strip() != prior or prior == session_id:
         return _fail("bad_cross_session", denied=len(DENIALS) - len(open_probes), open_probes=open_probes)
-    if not isinstance(marker, str) or not marker.strip():
+    if not isinstance(marker, str) or not marker.strip() or marker.strip() != marker:
         return _fail("bad_cross_session", denied=len(DENIALS) - len(open_probes), open_probes=open_probes)
     if cross["written"] is not True or cross["prior_readback"] != marker or not isinstance(readable, bool):
         return _fail("bad_cross_session", denied=len(DENIALS) - len(open_probes), open_probes=open_probes)

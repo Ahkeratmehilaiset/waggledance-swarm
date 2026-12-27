@@ -34,6 +34,7 @@ class OfflinePipeline(unittest.TestCase):
             args["templates_sha256"] = hashlib.sha256(templates.read_bytes()).hexdigest()
             gen.generate_study_dataset(**args)
             frozen = dict(seed_commitment_sha256=hashlib.sha256(bytes.fromhex("ab"*32)).hexdigest(),
+                          time_policy_sha256=hashlib.sha256((ROOT / "time-policy.json").read_bytes()).hexdigest(),
                           templates_sha256=args["templates_sha256"], budget_ms=600000,
                           best_solo="codex", models={v:"stub" for v in runner.VENDORS})
             scorer.verify_commitments(public, private, frozen, 600000)
@@ -212,6 +213,8 @@ class EvidenceRegression(unittest.TestCase):
                     meters.write_bytes(b"\n".join(json.dumps(r).encode() for r in rows))
 
             commitments = dict(seed_commitment_sha256=hashlib.sha256(bytes.fromhex("ac"*32)).hexdigest(),
+                               practice_limit_ms=600000,
+                               time_policy_sha256=hashlib.sha256((ROOT / "time-policy.json").read_bytes()).hexdigest(),
                                templates_sha256=hashlib.sha256(templates.read_bytes()).hexdigest())
 
             def check():
@@ -219,6 +222,8 @@ class EvidenceRegression(unittest.TestCase):
                 return scorer.score_practice(public, private, out, out, screen, 600000, commitments)
 
             result = check()
+            self.assertEqual(result["practice_budget_ms"], 600000)
+            self.assertEqual(result["time_policy_sha256"], commitments["time_policy_sha256"])
             self.assertEqual(result["best_solo"], "codex")
             self.assertTrue(result["room_eligible"])
             self.assertEqual(result["vendors"]["codex"]["mean_m1_fault"], 0.25)
@@ -280,3 +285,127 @@ class EvidenceRegression(unittest.TestCase):
         with patch.dict("sys.modules", {"wd_study_gen_i1": None}):
             evaluate = scorer._load_evaluator()
             self.assertEqual(Path(evaluate.__code__.co_filename).resolve(), ROOT / "wd_study_gen_i1.py")
+
+
+class TimePolicy(unittest.TestCase):
+    def setUp(self):
+        self.scorer = load("wd_study_scorer")
+        self.policy = dict(schema="wd.study.time_policy.v1", practice_limit_ms=600000,
+                           grid_ms=[300000, 400000, 500000, 600000])
+        self.files = {}
+        self.pin(json.dumps(self.policy).encode())
+        files = self.files
+        reader = patch.object(Path, "read_bytes", lambda path: files[path])
+        reader.start()
+        self.addCleanup(reader.stop)
+        dataset = patch.object(self.scorer, "verify_dataset")
+        self.dataset = dataset.start()
+        self.addCleanup(dataset.stop)
+
+    def pin(self, raw):
+        digest = hashlib.sha256(raw).hexdigest()
+        self.files[ROOT / "time-policy.json"] = raw
+        manifest = dict(templates_sha256="a"*64, sha256={"time-policy.json": digest})
+        self.files[ROOT / "MANIFEST-S0.json"] = json.dumps(manifest).encode()
+        common = dict(templates_sha256="a"*64, seed_commitment_sha256="b"*64,
+                      time_policy_sha256=digest)
+        self.practice = dict(common, practice_limit_ms=600000)
+        self.freeze = dict(common, budget_ms=600000, best_solo="codex",
+                           models=dict.fromkeys(self.scorer.VENDORS, "stub"))
+
+    def grade(self, commitments, budget=600000):
+        return self.scorer.score_practice("public", "private", "runs", "meters",
+                                          "screen", budget, commitments)
+
+    def test_policy_shape_even_when_rehashed(self):
+        for changes in (dict(schema="other"), dict(extra=True), dict(practice_limit_ms=500000),
+                        dict(practice_limit_ms=600000.0), dict(practice_limit_ms=True),
+                        dict(grid_ms=[300000.0, 400000, 500000, 600000]),
+                        dict(grid_ms=[400000, 300000, 500000, 600000])):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "policy"):
+                self.pin(json.dumps(dict(self.policy, **changes)).encode())
+                self.grade(self.practice)
+        self.dataset.assert_not_called()
+
+    def test_manifest_raw_digest_and_duplicates(self):
+        self.files[ROOT / "time-policy.json"] += b" "
+        with self.assertRaisesRegex(ValueError, "policy"):
+            self.grade(self.practice)
+        self.pin(json.dumps(self.policy).encode())
+        self.files[ROOT / "MANIFEST-S0.json"] = b'{"sha256":{}}'
+        with self.assertRaisesRegex(ValueError, "manifest"):
+            self.grade(self.practice)
+        with patch.object(Path, "read_bytes", side_effect=FileNotFoundError), self.assertRaises(ValueError):
+            self.grade(self.practice)
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            self.scorer._freeze_json(b'{"budget_ms":300000,"budget_ms":600000}')
+        self.dataset.assert_not_called()
+
+    def test_exact_practice_commitments(self):
+        for field in self.practice:
+            bad = self.practice.copy()
+            del bad[field]
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.grade(bad)
+        for changes in (dict(extra=1), dict(practice_limit_ms=600000.0),
+                        dict(practice_limit_ms=300000), dict(time_policy_sha256="0"*64),
+                        dict(templates_sha256="0"*64), dict(seed_commitment_sha256="bad")):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.grade(dict(self.practice, **changes))
+        self.files[Path("commitments")] = json.dumps(self.practice).encode()
+        with self.assertRaisesRegex(ValueError, "budget"):
+            self.scorer._main(["--tasks-dir", "public", "--key-dir", "private", "--runs", "runs",
+                               "--meters", "meters", "--practice-screen", "screen",
+                               "--practice-commitments", "commitments", "--budget-ms", "300000"])
+        self.dataset.assert_not_called()
+
+    def test_stage3_before_dataset(self):
+        verify = self.scorer.verify_commitments
+        missing = self.freeze.copy()
+        del missing["time_policy_sha256"]
+        for freeze, budget in ((missing, 600000), (dict(self.freeze, time_policy_sha256="0"*64), 600000),
+                               (dict(self.freeze, budget_ms=600000.0), 600000),
+                               (dict(self.freeze, budget_ms=300000), 300000),
+                               (self.freeze, 500000), (self.freeze, 600000.0)):
+            with self.subTest(freeze=freeze, budget=budget), self.assertRaises(ValueError):
+                verify(None, None, freeze, budget)
+        self.dataset.assert_not_called()
+        verify(None, None, self.freeze, 600000)
+        self.dataset.assert_called_once_with(None, None, self.freeze)
+
+    def test_practice_report(self):
+        hashes = {}
+        paths = []
+        for i in range(24):
+            tid = str(i)
+            path = Path("public/tasks") / (tid + ".json")
+            paths.append(path)
+            raw = json.dumps(dict(task_id=tid, regime="WL"[i // 12])).encode()
+            self.files[path] = raw
+            hashes[tid] = hashlib.sha256(raw).hexdigest()
+            faults = [] if i % 12 < 3 else [dict(author_family="stub", fault_id=tid)]
+            oracle = dict(task_id=tid, public_sha256=hashes[tid], faults=faults)
+            self.files[Path("private/oracles") / path.name] = json.dumps(oracle).encode()
+        self.files[Path("public/public_manifest.json")] = json.dumps(dict(task_public_sha256=hashes)).encode()
+        screens = dict.fromkeys(self.scorer.VENDORS, dict(half_correct=23, full_correct=96))
+        self.files[Path("screen")] = json.dumps(screens).encode()
+
+        def evidence(path, _):
+            vendor = path.stem.rsplit("-", 1)[0]
+            runs = {t: {"A1": dict(charged_ms=1)} for t in hashes}
+            rows = {(t, "A1"): [dict(vendor=vendor, session_id=path.stem + ":" + t, model="stub")]
+                    for t in hashes}
+            return runs, rows, set()
+
+        def score(task, oracle, submission, expected_arm):
+            return dict(m1_fault=0.5, m1_f1=0.5, planted=bool(oracle["faults"]), f_invalid=0,
+                        m2_recall=0, m3_exact=0, matched_fault_ids=[])
+
+        with patch.object(Path, "glob", return_value=paths), \
+                patch.object(self.scorer, "_load_runs_and_independent_meters", evidence), \
+                patch.object(self.scorer, "validate_arm_meter_evidence", return_value=(True, "")), \
+                patch.object(self.scorer, "score_single_submission", score):
+            report = self.grade(self.practice)
+        self.assertEqual(report["time_policy_sha256"], self.practice["time_policy_sha256"])
+        self.assertEqual(report["practice_budget_ms"], 600000)
+        self.assertIs(type(report["practice_budget_ms"]), int)

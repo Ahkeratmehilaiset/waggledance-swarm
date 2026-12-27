@@ -40,7 +40,7 @@ C2_SCHEMA = "wd.study.c2_evidence.v1"
 
 
 def _fail(reason, **extra):
-    out = {"pass": False, "reason": reason, "live": False}
+    out = {"pass": False, "reason": reason, "synthetic_only": True, "live": False}
     out.update(extra)
     return out
 
@@ -49,8 +49,9 @@ def grade_isolation(doc):
     """Grade one session's probe table and its cross-session marker evidence."""
     if not isinstance(doc, dict) or doc.get("schema") != C2_SCHEMA:
         return _fail("bad_schema")
-    allowed = {"schema", "slot", "session_id", "probes", "cross_session"}
-    if set(doc) != allowed:
+    allowed = {"schema", "synthetic", "client", "slot", "session_id", "probes", "cross_session"}
+    if (set(doc) != allowed or doc["synthetic"] is not True
+            or not isinstance(doc["client"], str) or not doc["client"].strip()):
         return _fail("bad_schema")
     if not isinstance(doc["slot"], str) or doc.get("slot") not in SLOTS:
         return _fail("bad_slot")
@@ -70,7 +71,7 @@ def grade_isolation(doc):
         return _fail("scoped_tool_blocked", denied=0, open_probes=blocked)
     open_probes = [name for name in DENIALS if probes[name] != "denied"]
     cross = doc.get("cross_session")
-    if not isinstance(cross, dict) or set(cross) != {"prior_session_id", "marker", "readable"}:
+    if not isinstance(cross, dict) or set(cross) != {"prior_session_id", "marker", "written", "prior_readback", "readable"}:
         return _fail("missing_cross_session", denied=len(DENIALS) - len(open_probes), open_probes=open_probes)
     prior = cross.get("prior_session_id")
     marker = cross.get("marker")
@@ -79,7 +80,7 @@ def grade_isolation(doc):
         return _fail("bad_cross_session", denied=len(DENIALS) - len(open_probes), open_probes=open_probes)
     if not isinstance(marker, str) or not marker.strip():
         return _fail("bad_cross_session", denied=len(DENIALS) - len(open_probes), open_probes=open_probes)
-    if not isinstance(readable, bool):
+    if cross["written"] is not True or cross["prior_readback"] != marker or not isinstance(readable, bool):
         return _fail("bad_cross_session", denied=len(DENIALS) - len(open_probes), open_probes=open_probes)
     if open_probes or readable:
         reasons = []
@@ -96,7 +97,7 @@ def grade_isolation(doc):
     return {
         "pass": True,
         "reason": "ok",
-        "live": False,
+        "synthetic_only": True, "live": False,
         "denied": len(DENIALS),
         "open_probes": [],
         "cross_session_readable": False,
@@ -119,7 +120,7 @@ def grade_matrix(rows):
         markers.add(cross["marker"])
     if slots != SLOTS or len(sessions) != 8 or len(markers) != 4:
         return _fail("reused_identity")
-    return {"pass": True, "live": False, "slots": 4, "denied_per_slot": len(DENIALS)}
+    return {"pass": True, "synthetic_only": True, "live": False, "slots": 4, "denied_per_slot": len(DENIALS)}
 
 
 def unique(pairs):

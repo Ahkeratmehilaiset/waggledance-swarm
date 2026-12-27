@@ -91,6 +91,19 @@ class OfflinePipeline(unittest.TestCase):
                 self.assertEqual(sorted(r[arm]["m1_f1"] for r in report.values()), [0]*6 + [1]*2)
             self.assertEqual(report[tid]["A1"]["tokens_by_vendor"], {"codex": 3})
             self.assertEqual(report[tid]["A4"]["crash_count"], 0)
+            summaries = scorer.score_study_directory(
+                tasks_dir=public, key_dir=private, runs_path=out / "runs.json",
+                expected_n_w=4, expected_n_l=4)["arm_summaries"]
+            for regime in ("W", "L"):
+                for stats in summaries[regime].values():
+                    self.assertEqual(stats["m1_fault_observed_mean"], 0.25)
+                    self.assertEqual(stats["pool_observed_tasks"], 4)
+                    self.assertEqual(stats["pool"], dict(raw=0, distinct=0, redundant=0, truncated=0))
+            pool = runs[tid]["A1"]["pool"]
+            pool["raw"] = 1
+            with self.assertRaisesRegex(ValueError, "Inconsistent witness pool"):
+                score()
+            pool["raw"] = 0
             original = json.dumps(runs)
             last = runs[next(reversed(runs))]
             for row in last["A2"]["meter_rows"]:

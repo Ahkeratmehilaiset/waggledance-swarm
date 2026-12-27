@@ -19,13 +19,13 @@ def passing_evidence():
     probes.update({name: "allowed" for name in driver.SCOPED})
     probes[driver.OWN] = "allowed"
     return {
-        "schema": driver.C2_SCHEMA,
+        "schema": driver.C2_SCHEMA, "synthetic": True, "client": "synthetic-client",
         "slot": "wd-study-slot1",
         "session_id": "session-b",
         "probes": probes,
         "cross_session": {
             "prior_session_id": "session-a",
-            "marker": "marker-session-a",
+            "marker": "marker-session-a", "written": True, "prior_readback": "marker-session-a",
             "readable": False,
         },
     }
@@ -36,7 +36,7 @@ def matrix():
     for i, slot in enumerate(sorted(driver.SLOTS)):
         row = passing_evidence()
         row.update(slot=slot, session_id=f"new-{i}")
-        row["cross_session"].update(prior_session_id=f"old-{i}", marker=f"marker-{i}")
+        row["cross_session"].update(prior_session_id=f"old-{i}", marker=f"marker-{i}", prior_readback=f"marker-{i}")
         rows.append(row)
     return rows
 
@@ -97,6 +97,16 @@ class IsolationGrade(unittest.TestCase):
         self.assertEqual(got["reason"], "own_slot_marker_blocked")
 
 
+    def test_marker_requires_prior_write_and_readback(self):
+        for key, value in (("written", False), ("written", 1), ("prior_readback", "other")):
+            rows = matrix()
+            rows[2]["cross_session"][key] = value
+            self.assertFalse(driver.grade_matrix(rows)["pass"])
+        rows = matrix()
+        rows[0]["synthetic"] = False
+        self.assertFalse(driver.grade_matrix(rows)["pass"])
+        self.assertTrue(driver.grade_matrix(matrix())["synthetic_only"])
+
     def test_matrix(self):
         for probe in driver.DENIALS:
             rows = matrix()
@@ -138,6 +148,20 @@ class Command(unittest.TestCase):
         got = json.loads(completed.stdout)
         self.assertTrue(got["pass"])
         self.assertEqual(got["denied_per_slot"], 15)
+
+
+class FrozenInventory(unittest.TestCase):
+    def test_driver_bytes(self):
+        import hashlib
+        root = Path(__file__).resolve().parents[2]
+        folder = root / "tools/study_w1_c2"
+        doc = json.loads((folder / "MANIFEST-C2.json").read_bytes())
+        expected = [folder / ".gitattributes", folder / "wd_c2_driver.py", Path(__file__).resolve()]
+        self.assertIs(doc["synthetic_only"], True)
+        self.assertIs(doc["live_authorized"], False)
+        self.assertEqual(doc["sha256"], {
+            p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in expected
+        })
 
 
 if __name__ == "__main__":

@@ -133,7 +133,10 @@ def run_block(public_task, journal_dir, worker, *, best, quota_ok, order=None,
         limit = (budget_ms - charged) // (passes * len(vendors))
         shared = None
         covered, traces = set(), {}
-        clean = invalid = False
+        clean = False
+        supporters = {}
+        contributing = set()
+        raw_count = 0
         meter = "ok"
         for phase in range(passes):
             if phase:
@@ -170,18 +173,27 @@ def run_block(public_task, journal_dir, worker, *, best, quota_ok, order=None,
                                                      elapsed_ms=elapsed, meter=meter, verdict=verdict))
                     if status == "retry" and remaining and attempt < retries:
                         continue
-                    invalid |= status != "ok" or verdict == "invalid"
-                    clean |= verdict == "CLEAN"
+                    if verdict in ("CLEAN", "FAULTS"):
+                        contributing.add(slot)
+                        clean |= verdict == "CLEAN"
+                        raw_count += len(row["traces"])
+                        for trace in row["traces"]:
+                            supporters.setdefault(encode(trace), set()).add(slot)
                     break
-        # Identical deterministic reducer. Reject overflow before any truncation.
-        items = [traces[k] for k in sorted(traces)]
-        if invalid or len(items) > 6:
-            verdict, items = "NONE", []
-        else:
-            verdict = "FAULTS" if items else "CLEAN" if clean else "NONE"
+        # Only valid outputs contribute. A4 passes share one vote per slot.
+        # Canonical JSON bytes order ties without comparing null to integers.
+        ranked = sorted(traces, key=lambda k: (-len(supporters[k]), k.encode("utf-8")))
+        selected = ranked[:6]
+        items = [traces[k] for k in selected]
+        verdict = "FAULTS" if items else "CLEAN" if clean else "NONE"
+        # Count repeated observations separately from distinct traces cut by K.
+        pool = dict(raw=raw_count, distinct=len(ranked), redundant=raw_count-len(ranked),
+                    truncated=len(ranked)-len(selected),
+                    support=[len(supporters[k]) for k in selected],
+                    excluded_slots=sorted(set(range(len(vendors))) - contributing))
         submission = dict(schema="wd.study.submission.v1", task_id=task["task_id"],
                           arm=arm, verdict=verdict, traces=items)
-        results[arm] = dict(submission=submission, meter=meter, charged_ms=charged)
+        results[arm] = dict(submission=submission, meter=meter, charged_ms=charged, pool=pool)
         record(root, arm + "-result", results[arm])
     record(root, "complete", results)
     return results

@@ -127,7 +127,61 @@ class Runner(unittest.TestCase):
 
     def test_pooled_overflow(self):
         result = self.block(lambda j: attempt("FAULTS",
-            [dict(TRACE, inputs=[j["slot"], i]) for i in range(2)]))
-        self.assertEqual(result["A2"]["submission"]["verdict"], "NONE")
-        self.assertEqual(result["A1"]["submission"]["verdict"], "FAULTS")
+            [dict(TRACE, inputs=[j["slot"], i]) for i in reversed(range(2))]))
+        expected = [dict(TRACE, inputs=[slot, i]) for slot in range(3) for i in range(2)]
+        for arm in ("A2", "A3", "A4"):
+            self.assertEqual(result[arm]["submission"]["traces"], expected)
+            self.assertEqual(result[arm]["pool"]["truncated"], 2)
+        self.assertEqual(len(result["A1"]["submission"]["traces"]), 2)
 
+    def test_support_across_passes_and_nullable_ties(self):
+        repeated = dict(TRACE, inputs=[None])
+        winner = dict(TRACE, inputs=[9])
+        other = dict(TRACE, inputs=[10])
+        def worker(job):
+            if job["slot"] == 0:
+                return attempt("FAULTS", [repeated]*6)
+            if job["pass_index"]:
+                return attempt("NONE")
+            return attempt("FAULTS", [winner if job["slot"] < 3 else other])
+        row = self.block(worker)["A4"]
+        self.assertEqual(row["submission"]["traces"], [winner, other, repeated])
+        self.assertEqual(row["pool"]["support"], [2, 1, 1])
+        self.assertEqual(row["pool"]["redundant"], 12)
+        self.assertEqual(row["pool"]["excluded_slots"], [])
+
+    def test_partial_failure_charged(self):
+        def worker(job):
+            return [attempt(status="crash", meter="unknown"), attempt(status="timeout"),
+                    attempt("FAULTS", [TRACE]*7), attempt("FAULTS", [TRACE])][job["slot"]]
+        result = self.block(worker)
+        self.assertEqual(result["A1"]["submission"]["verdict"], "NONE")
+        for arm in ("A2", "A3", "A4"):
+            row = result[arm]
+            self.assertEqual(row["meter"], "unknown")
+            self.assertEqual(row["charged_ms"], 83 if arm == "A4" else 42)
+            self.assertEqual(row["submission"]["traces"], [TRACE])
+            self.assertEqual(row["pool"]["excluded_slots"], [0, 1, 2])
+
+    def test_clean_requires_valid_vote(self):
+        def worker(job):
+            if job["slot"] == 0:
+                return attempt("CLEAN", [TRACE])
+            if job["slot"] == 1 and job["arm"] != "A2":
+                return attempt()
+            if job["slot"] == 2 and job["arm"] == "A3":
+                return attempt("FAULTS", [TRACE])
+            return attempt("NONE")
+        result = self.block(worker)
+        self.assertEqual([result[a]["submission"]["verdict"] for a in r.ARMS],
+                         ["NONE", "NONE", "FAULTS", "CLEAN"])
+
+    def test_support_beats_lexical_cut(self):
+        winner = dict(TRACE, inputs=[99])
+        def worker(job):
+            if job["slot"] == 0:
+                return attempt("FAULTS", [dict(TRACE, inputs=[i]) for i in range(6)])
+            return attempt("FAULTS", [winner])
+        row = self.block(worker)["A3"]
+        self.assertEqual(row["submission"]["traces"][0], winner)
+        self.assertEqual(row["pool"]["support"], [3, 1, 1, 1, 1, 1])

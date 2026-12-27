@@ -361,7 +361,8 @@ def timing_doc(startup=5000, fast=8000, slow=15000, handoff=1000, reducer=1000, 
             "vendors": {v: {"startup_ms": list(row["startup_ms"]), "call_ms": list(row["call_ms"])} for v in VENDORS}}
 
 
-COMMITMENTS = {"seed_commitment_sha256": "a" * 64, "templates_sha256": "b" * 64}
+POLICY = {"schema": "wd.study.time_policy.v1", "grid_ms": [300000, 400000, 500000, 600000], "practice_limit_ms": 600000}
+POLICY_PATH = Path(__file__).resolve().parents[2] / "tools/study_w1/time-policy.json"
 
 
 class PracticeCase(unittest.TestCase):
@@ -373,7 +374,8 @@ class PracticeCase(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def gate(self, report=None, screen=None, timing=None, commitments=None, budget=300000, raw_report=None, drift=False):
+    def gate(self, report=None, screen=None, timing=None, commitments=None, budget=600000, raw_report=None,
+             drift=False, policy=None, manifest_digest=None, manifest_templates="b" * 64):
         if report is None:
             report, default_screen = practice_docs()
             screen = screen or default_screen
@@ -383,11 +385,23 @@ class PracticeCase(unittest.TestCase):
         report_path = folder / "practice.json"
         put(folder / "screen.json", screen)
         digest = sha(folder / "screen.json")
+        put(folder / "time-policy.json", POLICY if policy is None else policy)
+        policy_digest = sha(folder / "time-policy.json")
+        full = {
+            "templates_sha256": "b" * 64,
+            "seed_commitment_sha256": "a" * 64,
+            "time_policy_sha256": policy_digest,
+            "practice_limit_ms": 600000,
+        }
+        if commitments is not None:
+            full = commitments
+        put(folder / "manifest-s0.json", {"templates_sha256": manifest_templates, "sha256": {"time-policy.json": policy_digest if manifest_digest is None else manifest_digest}})
         report = dict(report)
         report.setdefault("practice_budget_ms", budget)
+        report.setdefault("time_policy_sha256", policy_digest)
         report.setdefault("synthetic_only", True)
         report.setdefault("screen_sha256", digest)
-        report.setdefault("commitments", commitments or COMMITMENTS)
+        report.setdefault("commitments", full)
         models = {k: {"model": v.get("model")} for k, v in report.get("vendors", {}).items()}
         if drift:
             models["codex"]["model"] = "other"
@@ -399,11 +413,11 @@ class PracticeCase(unittest.TestCase):
             put(report_path, report)
         put(folder / "screen.json", screen)
         put(folder / "timing.json", timing or timing_doc())
-        put(folder / "commitments.json", commitments or COMMITMENTS)
+        put(folder / "commitments.json", full)
         code, out, err = run(["practice-gate", "--leak-report", str(folder / "leak.json"), "--practice-report", str(report_path), "--screen", str(folder / "screen.json"),
                               "--timing", str(folder / "timing.json"), "--commitments", str(folder / "commitments.json"),
-                              "--practice-budget-ms", str(budget), "--out-report", str(folder / "gate.json"),
-                              "--out-draft", str(folder / "draft.json")])
+                              "--manifest-s0", str(folder / "manifest-s0.json"), "--time-policy", str(folder / "time-policy.json"),
+                              "--out-report", str(folder / "gate.json"), "--out-draft", str(folder / "draft.json")])
         return code, (json.loads(out) if out else None), err, folder
 
     def assert_refused(self, needle, **kw):
@@ -417,6 +431,8 @@ class PracticeCase(unittest.TestCase):
         code, gate, err, folder = self.gate()
         self.assertEqual(code, 0, err)
         self.assertEqual(gate["best_solo"], "claude")
+        self.assertEqual(gate["practice_budget_ms"], 600000)
+        self.assertEqual(gate["time_policy_sha256"], sha(folder / "time-policy.json"))
         self.assertEqual(gate["budget"]["budget_ms"], 300000)
         self.assertEqual(gate["budget"]["drain_margin_ms"], 15000)
         self.assertEqual(gate["budget"]["need_per_slot_pass_ms"], 5000 + 2 * 8000 + 15000)
@@ -425,7 +441,8 @@ class PracticeCase(unittest.TestCase):
         self.assertAlmostEqual(gate["vendors"]["claude"]["mean_m1_legacy"], 0.54)
         draft = json.loads((folder / "draft.json").read_text())
         self.assertEqual(draft["best_solo"], "claude")
-        self.assertEqual(draft["budget_ms"], 300000)
+        self.assertEqual(draft["budget_ms"], 600000)
+        self.assertEqual(draft["time_policy_sha256"], gate["time_policy_sha256"])
         self.assertEqual(draft["models"], {v: f"{v}-model-x" for v in VENDORS})
         self.assertEqual(draft["templates_sha256"], "b" * 64)
         self.assertIsNone(draft["seed_commitment_sha256"], "the study seed does not exist in Stage 2")
@@ -547,11 +564,12 @@ class PracticeCase(unittest.TestCase):
         self.assertEqual(mod.upper_median([3, 1, 2]), 2)
 
     def test_b_is_the_smallest_grid_value_that_fits(self):
-        code, gate, _err, _folder = self.gate(timing=timing_doc(handoff=10000, reducer=10000), budget=400000)
+        code, gate, _err, folder = self.gate(timing=timing_doc(handoff=10000, reducer=10000))
         self.assertEqual(code, 0)
         self.assertEqual([g["fits"] for g in gate["budget"]["grid"]], [False, True, True, True])
         self.assertEqual(gate["budget"]["budget_ms"], 400000)
-        code, gate, _err, _folder = self.gate(timing=timing_doc(startup=20000, fast=14000, slow=26000), budget=600000)
+        self.assertEqual(json.loads((folder / "draft.json").read_text())["budget_ms"], 600000)
+        code, gate, _err, _folder = self.gate(timing=timing_doc(startup=20000, fast=14000, slow=26000))
         self.assertEqual(code, 0)
         self.assertEqual(gate["budget"]["need_per_slot_pass_ms"], 74000)
         self.assertEqual(gate["budget"]["budget_ms"], 600000)
@@ -561,7 +579,7 @@ class PracticeCase(unittest.TestCase):
         timing = timing_doc()
         timing["vendors"]["grok"]["call_ms"] = [8000] * 40 + [30000] * 8
         timing["vendors"]["gemini"]["startup_ms"] = [5000] * 40 + [9000] * 8
-        code, gate, _err, _folder = self.gate(timing=timing, budget=500000)
+        code, gate, _err, _folder = self.gate(timing=timing)
         self.assertEqual(code, 0)
         self.assertEqual(gate["budget"]["drain_margin_ms"], 30000)
         self.assertEqual(gate["budget"]["need_by_vendor_ms"]["gemini"], 9000 + 16000 + 30000)
@@ -569,24 +587,58 @@ class PracticeCase(unittest.TestCase):
         self.assertEqual(gate["budget"]["budget_ms"], 500000)
 
     def test_no_grid_value_fits_ends_the_stage(self):
-        code, gate, _err, folder = self.gate(timing=timing_doc(startup=20000, fast=20000, slow=40000), budget=600000)
+        code, gate, _err, folder = self.gate(timing=timing_doc(startup=20000, fast=20000, slow=40000))
         self.assertEqual(code, 1)
         self.assertIsNone(gate["budget"]["budget_ms"])
         self.assertTrue(any("never raised above 600 s" in r for r in gate["stage_ends_because"]))
         self.assertFalse((folder / "draft.json").exists())
 
-    def test_practice_at_another_limit_than_b_ends_the_stage(self):
-        code, gate, _err, folder = self.gate(budget=600000)
-        self.assertEqual(code, 1)
+    def test_smallest_b_stays_diagnostic_and_the_draft_stays_at_the_limit(self):
+        code, gate, err, folder = self.gate()
+        self.assertEqual(code, 0, err)
         self.assertEqual(gate["budget"]["budget_ms"], 300000)
-        self.assertTrue(any("another time limit" in r for r in gate["stage_ends_because"]))
-        self.assertFalse((folder / "draft.json").exists())
-        self.assert_refused("grid values", budget=350000)
+        self.assertEqual(gate["practice_budget_ms"], 600000)
+        draft = json.loads((folder / "draft.json").read_text())
+        self.assertEqual(draft["budget_ms"], 600000)
+        self.assertEqual(draft["time_policy_sha256"], sha(folder / "time-policy.json"))
+        self.assertFalse(mod.fits_limit(400000, 50001, 0))
+        self.assertTrue(mod.fits_limit(500000, 50001, 0))
+        with self.assertRaises(SystemExit):
+            run(["practice-gate", "--practice-budget-ms", "400000"])
+
+    def test_acceptance_grid_and_policy_rejections(self):
+        for overhead in (0, 1, 7, 8, 8001):
+            for point in (300000, 400000, 500000, 600000):
+                edge = (point - overhead) // 8
+                for need in (edge, edge + 1):
+                    with self.subTest(overhead=overhead, need=need):
+                        self.assertEqual(mod.fits_limit(600000, need, overhead),
+                                         8 * need + overhead <= 600000)
+        self.assert_refused("wrong grid or order", policy={**POLICY, "grid_ms": [300000.0, 400000, 500000, 600000]})
+        self.assert_refused("limit other than 600000", policy={**POLICY, "practice_limit_ms": 400000})
+        self.assert_refused("limit other than 600000", policy={**POLICY, "practice_limit_ms": 600000.0})
+        self.assert_refused("wrong grid or order", policy={**POLICY, "grid_ms": [600000, 500000, 400000, 300000]})
+        self.assert_refused("digest mismatch", manifest_digest="0" * 64)
+        self.assert_refused("template commitment differs", manifest_templates="d" * 64)
+        real = POLICY_PATH.read_bytes()
+        self.assertEqual(hashlib.sha256(real).hexdigest(), "a378a1e155ac65adc4b4c6844b969537967201aa090211be6e6bcd7b4f82585d")
+        manifest = POLICY_PATH.with_name("MANIFEST-S0.json").read_bytes()
+        self.assertEqual(mod.load_time_policy(real, manifest, json.loads(manifest)["templates_sha256"]), hashlib.sha256(real).hexdigest())
+
+    def test_report_requires_integer_limits(self):
+        report, screen = practice_docs()
+        report["practice_budget_ms"] = 600000.0
+        self.assert_refused("wrong digest or budget", report=report, screen=screen)
+        report["practice_budget_ms"] = 600000
+        _, _, _, folder = self.gate()
+        report["commitments"] = json.loads((folder / "practice.json").read_bytes())["commitments"]
+        report["commitments"]["practice_limit_ms"] = 600000.0
+        self.assert_refused("wrong digest or budget", report=report, screen=screen)
 
     def test_rejects_mismatched_budget_and_model(self):
         report, screen = practice_docs()
-        report["practice_budget_ms"] = 600000
-        self.assert_refused("differ from scorer", report=report, screen=screen)
+        report["practice_budget_ms"] = 400000
+        self.assert_refused("wrong digest or budget", report=report, screen=screen)
         self.assert_refused("model drift", drift=True)
 
     def test_refuses_bad_timing(self):
@@ -613,15 +665,17 @@ class PracticeCase(unittest.TestCase):
         self.assert_refused("fixed form", timing=timing)
 
     def test_refuses_bad_commitments(self):
-        self.assert_refused("two SHA-256 digests", commitments={"seed_commitment_sha256": "a" * 63, "templates_sha256": "b" * 64})
-        self.assert_refused("two SHA-256 digests", commitments={"seed_commitment_sha256": "A" * 64, "templates_sha256": "b" * 64})
+        self.assert_refused("missing digest or limit", commitments={"seed_commitment_sha256": "a" * 63, "templates_sha256": "b" * 64})
+        self.assert_refused("missing digest or limit", commitments={"seed_commitment_sha256": "A" * 64, "templates_sha256": "b" * 64,
+                                                                    "time_policy_sha256": "c" * 64, "practice_limit_ms": 600000})
 
     def test_refuses_to_overwrite(self):
         code, _gate, _err, folder = self.gate()
         self.assertEqual(code, 0)
         code, _out, err = run(["practice-gate", "--leak-report", str(folder / "leak.json"), "--practice-report", str(folder / "practice.json"),
                                "--screen", str(folder / "screen.json"), "--timing", str(folder / "timing.json"),
-                               "--commitments", str(folder / "commitments.json"), "--practice-budget-ms", "300000",
+                               "--commitments", str(folder / "commitments.json"),
+                               "--manifest-s0", str(folder / "manifest-s0.json"), "--time-policy", str(folder / "time-policy.json"),
                                "--out-report", str(folder / "gate.json"), "--out-draft", str(folder / "draft2.json")])
         self.assertEqual(code, 2)
         self.assertIn("never overwritten", err)

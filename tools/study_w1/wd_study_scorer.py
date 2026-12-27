@@ -943,12 +943,58 @@ def verify_dataset(public, private, addendum):
             raise ValueError("Committed file mismatch")
 
 
+def _freeze_json(raw):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Duplicate commitment key")
+        return obj
+
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def _verify_time_policy(commitments, budget_ms, *, practice):
+    root = Path(__file__).resolve().parent
+    try:
+        raw = (root / "time-policy.json").read_bytes()
+        manifest = _freeze_json((root / "MANIFEST-S0.json").read_bytes())
+        policy = _freeze_json(raw)
+        pinned = manifest["sha256"]["time-policy.json"]
+        templates = manifest["templates_sha256"]
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Missing or invalid time policy or S0 manifest") from exc
+
+    digest = hashlib.sha256(raw).hexdigest()
+    if (digest != pinned or not isinstance(policy, dict)
+            or set(policy) != {"schema", "grid_ms", "practice_limit_ms"}
+            or policy["schema"] != "wd.study.time_policy.v1"
+            or policy["grid_ms"] != [300000, 400000, 500000, 600000]
+            or any(type(ms) is not int for ms in policy["grid_ms"])
+            or type(policy["practice_limit_ms"]) is not int
+            or policy["practice_limit_ms"] != 600000):
+        raise ValueError("Invalid frozen time policy")
+
+    field = "practice_limit_ms" if practice else "budget_ms"
+    required = {"templates_sha256", "seed_commitment_sha256", "time_policy_sha256", field}
+    if (not isinstance(commitments, dict) or not required.issubset(commitments)
+            or (practice and set(commitments) != required)
+            or commitments["time_policy_sha256"] != digest
+            or commitments["templates_sha256"] != templates
+            or type(commitments[field]) is not int or type(budget_ms) is not int
+            or commitments[field] != budget_ms or budget_ms != policy["practice_limit_ms"]):
+        raise ValueError("Invalid time commitment or budget")
+    for value in (templates, commitments["seed_commitment_sha256"]):
+        if (not isinstance(value, str) or len(value) != 64
+                or any(c not in "0123456789abcdef" for c in value)):
+            raise ValueError("Invalid commitment digest")
+    return digest
+
+
 def verify_commitments(public, private, addendum, budget_ms):
     """Check the operator-provided freeze before reading submissions."""
+    _verify_time_policy(addendum, budget_ms, practice=False)
     verify_dataset(public, private, addendum)
-    if (type(budget_ms) is not int
-            or addendum["budget_ms"] != budget_ms or budget_ms not in (300000, 400000, 500000, 600000)
-            or addendum["best_solo"] not in VENDORS or set(addendum["models"]) != set(VENDORS)
+    if (addendum["best_solo"] not in VENDORS or set(addendum["models"]) != set(VENDORS)
             or not all(isinstance(v, str) and v.strip() for v in addendum["models"].values())):
         raise ValueError("Invalid study commitment or model freeze")
 
@@ -958,6 +1004,7 @@ def verify_block(block, freeze):
     if block.get("study") is not True or block.get("replay_supplied") is not True:
         raise ValueError("Committed journal requires public replay")
     if (not isinstance(order, list) or sorted(order) != sorted(ARMS)
+            or type(block.get("budget_ms")) is not int
             or block.get("budget_ms") != freeze["budget_ms"]
             or block.get("best") != freeze["best_solo"]):
         raise ValueError("Block allocation differs from freeze")
@@ -1226,10 +1273,11 @@ def score_practice(tasks_dir, key_dir, runs_path, meters_path, screen_path, budg
     """Grade only solo practice. Each vendor/replicate directory holds A1 evidence."""
     root = Path(tasks_dir)
     key = Path(key_dir)
+    digest_policy = _verify_time_policy(commitments, budget_ms, practice=True)
     verify_dataset(root, key, commitments)
     screens = json.loads(Path(screen_path).read_bytes())
-    if set(screens) != set(VENDORS) or type(budget_ms) is not int or budget_ms not in (300000, 400000, 500000, 600000):
-        raise ValueError("Invalid screen vendors or practice budget")
+    if set(screens) != set(VENDORS):
+        raise ValueError("Invalid screen vendors")
     manifest = json.loads((root / "public_manifest.json").read_bytes())
     tasks = {}
     counts = {"W": [0, 0], "L": [0, 0]}
@@ -1312,7 +1360,7 @@ def score_practice(tasks_dir, key_dir, runs_path, meters_path, screen_path, budg
     eligible = practice_eligible(ranks[best][0])
     stop = stop or not eligible
     return dict(vendors=reports, stop=stop, room_eligible=eligible, best_solo=None if stop else best,
-                practice_budget_ms=budget_ms, synthetic_only=True,
+                practice_budget_ms=budget_ms, time_policy_sha256=digest_policy, synthetic_only=True,
                 screen_sha256=hashlib.sha256(Path(screen_path).read_bytes()).hexdigest(),
                 commitments=commitments)
 
@@ -1329,15 +1377,19 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--synthetic-fixture", action="store_true", help="Allow synthetic non-48 fixture size")
     parser.add_argument("--out", default=None)
     parser.add_argument("--addendum", help="Frozen Stage 3 commitments JSON")
-    parser.add_argument("--practice-commitments", help="Practice seed and template SHA-256 commitments")
+    parser.add_argument("--practice-commitments", help="Practice seed, template and time commitments")
     parser.add_argument("--practice-screen", help="Stage 2 vendor leak counts JSON, A1 only")
     args = parser.parse_args(argv)
+    if args.addendum and (args.synthetic_fixture or args.practice_screen):
+        parser.error("Stage 3 addendum requires committed study mode")
+    if args.practice_commitments and not args.practice_screen:
+        parser.error("Practice commitments require a practice screen")
     if args.practice_screen:
         if not args.meters or not args.practice_commitments or args.synthetic_fixture:
             parser.error("Practice requires commitments, independent meters and no fixture overrides")
         result = score_practice(args.tasks_dir, args.key_dir, args.runs, args.meters,
                                 args.practice_screen, args.budget_ms,
-                                json.loads(Path(args.practice_commitments).read_bytes()))
+                                _freeze_json(Path(args.practice_commitments).read_bytes()))
         output = json.dumps(result, indent=2) + "\n"
         if args.out:
             Path(args.out).write_text(output, encoding="utf-8")
@@ -1353,7 +1405,7 @@ def _main(argv: list[str] | None = None) -> int:
         expected_n_w=args.expected_n_w,
         expected_n_l=args.expected_n_l,
         strict_committed=not args.synthetic_fixture,
-        addendum=json.loads(Path(args.addendum).read_bytes()) if args.addendum else None,
+        addendum=_freeze_json(Path(args.addendum).read_bytes()) if args.addendum else None,
     )
     rendered = json.dumps(report, indent=2) + "\n"
     if args.out:

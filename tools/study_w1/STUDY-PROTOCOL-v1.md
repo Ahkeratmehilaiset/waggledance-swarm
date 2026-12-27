@@ -181,7 +181,8 @@ The screen asks whether a vendor's model can guess hidden content it should not 
 - The 24 practice tasks are 12 W and 12 L, with 3 clean controls in each.
 - From the practice runs all four vendors' solo scores are printed, and Best Solo, B and the drain margin are fixed, as follows.
 - **Best Solo** is the vendor with the highest mean M1 over its 48 practice runs. Ties are broken by the higher mean M3, then by the lower mean worker time, then by the fixed order codex, claude, gemini, grok (Lead, 13:16:52Z). The choice needs complete, valid practice evidence: if any practice run of any vendor has a missing or unknown usage record, no Best Solo is chosen and the stage ends.
-- **B and the drain margin** are estimated from solo practice timing only. No team arm is run to tune them. Before Stage 2 begins, a grid of candidate values of B up to 600 s and the rule below are frozen. The drain margin is the 95th percentile of the duration of one model call in practice. B is the smallest candidate at which an A4 slot pass, floor((B - T_handoff - T_reducer) / 8), is at least the 95th percentile of the start-up time plus two median model calls plus the drain margin. If no candidate qualifies, the stage ends; B is never raised above 600 s to make the study fit. The only candidates are 300, 400, 500 and 600 seconds. Use nearest-rank p95, upper median, largest vendor p95 drain and the worst vendor need. If the selected grid point differs from the scored practice budget, end Stage 2 without a draft or automatic rerun. No selection or substitution after viewing scores.
+- **B and the drain margin.** Before any seed, freeze the SHA-256 of time-policy.json in MANIFEST-S0.json. The only practice limit is 600000 ms. Solo practice confirms B only if floor((600000 - T_handoff - T_reducer) / 8) covers every vendor's nearest-rank p95 startup plus twice its upper median call duration plus the largest vendor p95 call duration as drain. All durations use milliseconds. Report the smallest fitting grid point (300, 400, 500, 600 seconds) for diagnosis only. A faster vendor never reduces B. If 600 s fails or any other stop applies, end Stage 2 without a draft or automatic rerun. No team tuning or post-score substitution.
+- Practice commitments contain exactly templates_sha256, seed_commitment_sha256, time_policy_sha256 and practice_limit_ms. The scorer and gate verify the policy digest against the frozen manifest and require the exact grid and integer limit. The report binds practice_budget_ms and time_policy_sha256. The draft carries time_policy_sha256 and budget_ms. Stage 3 verifies both against the same frozen policy before reading submissions.
 - Noise check, per vendor: the standard deviation of that vendor's 24 paired differences (run 1 minus run 2). If any vendor is above 0.25 the stage ends and no Best Solo is chosen, unless the operator consents again to a larger smallest visible difference.
 - Best Solo qualifies only within [0.10, 0.90] inclusive on mean M1_fault. Outside this interval stop. No selection on team outcomes.
 - **W1-P2 and W1-P3, historical sensitivity only.** Under legacy M1, the largest simulated mixed versus single-family team win share in the Fable scenarios was 10.2%. With equally able independent slots and distinct witnesses, team win shares versus solo were 88.2%, 53.7%, 6.3% and 0% at solo means 0.44, 0.60, 0.68 and 0.75. These assumed no false alarms. Neither these scenarios nor the legacy 0.76 ceiling predict B. Report difficulty, recall, false alarms and truncation even for null results.
@@ -323,7 +324,7 @@ These were open when this file was first drafted. Lead settled them on 2026-12-2
 | Scorer strictness | Fixed task counts only; identical traces folded before matching; three outcome words; recall undefined on clean controls; per-arm means with denominators; submission bound to task, arm and complete meter rows | 12:54:56Z | 5, 9.4, 11 |
 | Best Solo and ties | As in 8.2; missing usage ends the selection | 12:57:45Z | 8.2 |
 | Practice split | 12 W and 12 L | 12:57:45Z | 8.2 |
-| B and the drain margin | Solo practice timing only; grid and percentile rule frozen before Stage 2; no qualifying B ends the stage | 12:57:45Z | 8.2 |
+| B and the drain margin | Solo practice confirms the pre-seed 600 s limit or ends the stage | 12:57:45Z | 8.2 |
 | Seed hand-over | From a file on the removable drive | 12:57:45Z | 8.3 |
 | What M1 measures; pooling penalty disclosed; recall and pool counts co-reported | Keep the locked M1; reword the question | 13:10:16Z, 13:20:56Z | 1, 4, 12 |
 | Unknown-meter rule | Holm on upper bounds; in the scorer | 13:20:57Z | 9.3 |
@@ -392,7 +393,7 @@ Operator revision B supersedes the earlier decisions above on M1, the Stage 2 gr
     "a4_slot_pass_ms_at_b_max_no_overhead": 75000
   },
   "scoring": {
-    "primary": "m1_fault", "legacy": "m1_f1", "grid_s": [300, 400, 500, 600],
+    "primary": "m1_fault", "legacy": "m1_f1", "grid_s": [300, 400, 500, 600], "practice_limit_s": 600,
     "max_traces_per_arm": 6
   },
   "pooling": {

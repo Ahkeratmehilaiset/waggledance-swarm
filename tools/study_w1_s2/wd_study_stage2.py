@@ -36,6 +36,9 @@ from typing import Any
 
 VENDORS = ("codex", "claude", "gemini", "grok")
 GRID_MS = (300000, 400000, 500000, 600000)
+PRACTICE_LIMIT_MS = 600000
+TIME_POLICY_SCHEMA = "wd.study.time_policy.v1"
+POLICY_DIGEST_KEY = "time-policy.json"
 LEAK_N = 128
 HALF_MAX_CORRECT = 23
 FULL_MIN_CORRECT = 96
@@ -521,6 +524,39 @@ def choose_budget(timing: dict[str, Any]) -> dict[str, Any]:
             "grid": table, "budget_ms": chosen}
 
 
+def fits_limit(limit_ms: int, need_ms: int, overhead_ms: int) -> bool:
+    return (limit_ms - overhead_ms) // A4_SESSIONS >= need_ms
+
+
+def load_time_policy(policy_bytes: bytes, manifest_bytes: bytes, templates_digest: str) -> str:
+    """Return the policy digest after checking the S0 manifest and the fixed limit."""
+    digest = sha256_hex(policy_bytes)
+    try:
+        manifest = parse_json(manifest_bytes, "S0 manifest")
+    except Refused as exc:
+        raise Refused("policy missing or digest mismatch with frozen S0 manifest") from exc
+    recorded = None
+    if isinstance(manifest, dict):
+        table = manifest.get("sha256")
+        if isinstance(table, dict):
+            recorded = table.get(POLICY_DIGEST_KEY)
+    if recorded != digest:
+        raise Refused("policy missing or digest mismatch with frozen S0 manifest")
+    if not is_hex64(templates_digest) or manifest.get("templates_sha256") != templates_digest:
+        raise Refused("template commitment differs from S0 manifest")
+    try:
+        policy = parse_json(policy_bytes, "time policy")
+    except Refused as exc:
+        raise Refused("wrong grid or order") from exc
+    if (not isinstance(policy, dict) or set(policy) != {"schema", "grid_ms", "practice_limit_ms"}
+            or policy.get("schema") != TIME_POLICY_SCHEMA or policy.get("grid_ms") != list(GRID_MS)
+            or any(not is_int(ms) for ms in policy["grid_ms"])):
+        raise Refused("wrong grid or order")
+    if not is_int(policy.get("practice_limit_ms")) or policy["practice_limit_ms"] != PRACTICE_LIMIT_MS:
+        raise Refused("non-integer limit or limit other than 600000")
+    return digest
+
+
 def cmd_practice_gate(args: argparse.Namespace) -> int:
     report_bytes = read_bytes(args.practice_report, "practice report")
     screen_bytes = read_bytes(args.screen, "screen file")
@@ -530,17 +566,27 @@ def cmd_practice_gate(args: argparse.Namespace) -> int:
     practice = read_practice(report, parse_json(screen_bytes, "screen file"))
     timing = read_timing(parse_json(timing_bytes, "timing file"))
     commitments = parse_json(commit_bytes, "practice commitments")
-    if (not isinstance(commitments, dict) or not is_hex64(commitments.get("seed_commitment_sha256"))
-            or not is_hex64(commitments.get("templates_sha256"))):
-        raise Refused("practice commitments need the two SHA-256 digests")
-    if args.practice_budget_ms not in GRID_MS:
-        raise Refused("the practice budget must be one of the grid values")
+    policy_bytes = read_bytes(args.time_policy, "time policy")
+    manifest_bytes = read_bytes(args.manifest_s0, "S0 manifest")
+    if not isinstance(commitments, dict):
+        raise Refused("commitments missing digest or limit or mismatch")
+    policy_digest = load_time_policy(policy_bytes, manifest_bytes, commitments.get("templates_sha256"))
+    if (set(commitments) != {"templates_sha256", "seed_commitment_sha256", "time_policy_sha256", "practice_limit_ms"}
+            or not is_hex64(commitments.get("templates_sha256"))
+            or not is_hex64(commitments.get("seed_commitment_sha256"))
+            or commitments.get("time_policy_sha256") != policy_digest
+            or not is_int(commitments.get("practice_limit_ms"))
+            or commitments["practice_limit_ms"] != PRACTICE_LIMIT_MS):
+        raise Refused("commitments missing digest or limit or mismatch")
     leak_bytes = read_bytes(args.leak_report, "leak report")
     leak = parse_json(leak_bytes, "leak report")
     if (report.get("synthetic_only") is not True or report.get("commitments") != commitments
-            or not is_int(report.get("practice_budget_ms")) or report["practice_budget_ms"] != args.practice_budget_ms
+            or not is_int(report["commitments"]["practice_limit_ms"])
+            or not is_int(report.get("practice_budget_ms"))
+            or report.get("practice_budget_ms") != PRACTICE_LIMIT_MS
+            or report.get("time_policy_sha256") != policy_digest
             or report.get("screen_sha256") != sha256_hex(screen_bytes)):
-        raise Refused("practice budget, screen or commitments differ from scorer")
+        raise Refused("practice report wrong digest or budget")
     if (not isinstance(leak, dict) or leak.get("schema") != "wd.study.leak_report.v1"
             or leak.get("synthetic_only") is not True or leak.get("screen_sha256") != sha256_hex(screen_bytes)
             or not isinstance(leak.get("vendors"), dict) or set(leak["vendors"]) != set(VENDORS)
@@ -570,11 +616,9 @@ def cmd_practice_gate(args: argparse.Namespace) -> int:
         raise Refused("this program and the scorer's practice report disagree on stop, room or Best Solo")
 
     budget = choose_budget(timing)
-    if budget["budget_ms"] is None:
+    if not fits_limit(PRACTICE_LIMIT_MS, budget["need_per_slot_pass_ms"],
+                      timing["t_handoff_ms"] + timing["t_reducer_ms"]):
         reasons.append("no grid value of B gives an A4 slot pass long enough; B is never raised above 600 s")
-    elif budget["budget_ms"] != args.practice_budget_ms:
-        reasons.append(f"practice ran at {args.practice_budget_ms} ms but the timing rule gives B = {budget['budget_ms']} ms: "
-                       "Best Solo and the room rule were measured at another time limit")
 
     vendors_out = {}
     for vendor in VENDORS:
@@ -606,7 +650,8 @@ def cmd_practice_gate(args: argparse.Namespace) -> int:
         "best_solo": best if passed else None,
         "highest_solo_mean_vendor": best,
         "room_low": "0.10", "room_high": "0.90", "room_inclusive": True, "room_ok": room,
-        "practice_budget_ms": args.practice_budget_ms,
+        "practice_budget_ms": PRACTICE_LIMIT_MS,
+        "time_policy_sha256": policy_digest,
         "budget": budget,
         "t_handoff_ms": timing["t_handoff_ms"], "t_reducer_ms": timing["t_reducer_ms"],
         "vendors": vendors_out,
@@ -624,7 +669,8 @@ def cmd_practice_gate(args: argparse.Namespace) -> int:
             "status": "DRAFT. Not a manifest. The operator checks it, adds the study seed commitment in Stage 3 and freezes it.",
             "best_solo": best,
             "models": {vendor: practice[vendor]["model"] for vendor in VENDORS},
-            "budget_ms": budget["budget_ms"],
+            "budget_ms": PRACTICE_LIMIT_MS,
+            "time_policy_sha256": policy_digest,
             "drain_margin_ms": budget["drain_margin_ms"],
             "templates_sha256": commitments["templates_sha256"],
             "seed_commitment_sha256": None,
@@ -669,7 +715,8 @@ def build_parser() -> argparse.ArgumentParser:
     gate.add_argument("--screen", required=True)
     gate.add_argument("--timing", required=True)
     gate.add_argument("--commitments", required=True)
-    gate.add_argument("--practice-budget-ms", required=True, type=int)
+    gate.add_argument("--manifest-s0", required=True)
+    gate.add_argument("--time-policy", required=True)
     gate.add_argument("--out-report", required=True)
     gate.add_argument("--out-draft", required=True)
     gate.set_defaults(run=cmd_practice_gate)

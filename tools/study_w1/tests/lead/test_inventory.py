@@ -22,6 +22,7 @@ TOOLS = {
 SCHEMAS = ("public_task", "private_oracle", "meter_row", "submission", "template")
 TEMPLATES = "templates/combined-2b.json"
 REQUIRED = {
+    "time-policy.json",
     "STUDY-PROTOCOL-v1.md", "OPERATOR-RUN-SHEET.md", ".gitattributes", TEMPLATES, "tests/fable-5/unknown-run-cost.txt",
     *(f"{name}.py" for name in TOOLS),
     *(f"schemas/{name}.schema.json" for name in SCHEMAS),
@@ -64,6 +65,17 @@ def combine(root):
     return {"schema": "wd.study.template.v1", "templates": rows}
 
 
+def validate_time_policy(doc):
+    if (not isinstance(doc, dict)
+            or set(doc) != {"schema", "grid_ms", "practice_limit_ms"}
+            or doc["schema"] != "wd.study.time_policy.v1"
+            or type(doc["practice_limit_ms"]) is not int
+            or doc["practice_limit_ms"] != 600000
+            or doc["grid_ms"] != [300000, 400000, 500000, 600000]
+            or any(type(x) is not int for x in doc["grid_ms"])):
+        raise ValueError("invalid time-policy.json")
+
+
 def inventory(root):
     hashes = {}
     for path in sorted(root.rglob("*")):
@@ -79,7 +91,10 @@ def inventory(root):
             raise ValueError(name)
         data = path.read_bytes()
         if path.suffix == ".json":
-            read(path)
+            parsed = json.loads(data.decode("utf-8"), object_pairs_hook=unique,
+                                parse_constant=invalid)
+            if name == "time-policy.json":
+                validate_time_policy(parsed)
         if path.suffix == ".py":
             allowed = set(sys.stdlib_module_names)
             if name.startswith("tests/"):
@@ -108,6 +123,15 @@ def inventory(root):
 
 
 class FrozenPackage(unittest.TestCase):
+    def test_policy_rejects_drift(self):
+        doc = read(ROOT / "time-policy.json")
+        for change in ({"schema": "v0"}, {"extra": 0}, {"practice_limit_ms": 400000},
+                       {"practice_limit_ms": 600000.0}, {"grid_ms": [600000]},
+                       {"grid_ms": [300000.0, 400000, 500000, 600000]},
+                       {"grid_ms": [400000, 300000, 500000, 600000]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_time_policy({**doc, **change})
+
     def test_strata(self):
         self.assertEqual((ROOT / TEMPLATES).read_bytes(), encode(combine(ROOT)))
 

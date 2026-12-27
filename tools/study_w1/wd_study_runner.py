@@ -76,17 +76,23 @@ def handoff(task, ids, traces, replay):
 
     Coverage means directly replayed targets, never self-reported activity.
     """
+    failures = 0
     covered = set()
     discrepancies = []
     if replay is not None:
         for t in traces:
-            actual = replay(copy_json(task), copy_json(t))
+            try:
+                actual = replay(copy_json(task), copy_json(t))
+            except (ValueError, KeyError):
+                # Same domain misses as the scorer. Preserve the submission.
+                failures += 1
+                continue
             if not scalar(actual):
                 raise ValueError("invalid replay")
             covered.add(t["module_id"])
             if actual != t["expected"]:
                 discrepancies.append(t)
-    return dict(coverage=[int(i in covered) for i in ids], traces=discrepancies)
+    return dict(coverage=[int(i in covered) for i in ids], traces=discrepancies), failures
 
 
 def collect(row, ids, traces):
@@ -99,15 +105,20 @@ def collect(row, ids, traces):
             or verdict not in ("CLEAN", "NONE", "FAULTS")
             or bool(items) != (verdict == "FAULTS")):
         return "invalid"
-    for t in items:
-        traces[encode(t)] = copy_json(t)
+    # Commit only a fully serializable slot, never half a vote.
+    try:
+        staged = {encode(t): copy_json(t) for t in items}
+    except ValueError:
+        return "invalid"
+    traces.update(staged)
     return verdict
 
 
 def run_block(public_task, journal_dir, worker, *, best, quota_ok, order=None,
               budget_ms=600000, overhead_ms=1, reducer_ms=1, handoff_ms=1,
-              replay=None, retries=1):
-    """Return all four arm results. On interruption preserve the partial block
+              replay=None, retries=1, study=False):
+    """Synthetic by default. Study callers must set study=True and supply replay.
+    Return all four arm results. On interruption preserve the partial block
     and refuse automatic redispatch. On unknown usage return only the
     journaled prefix, ending with an unknown arm and no complete.json. Supply order to replay an allocation.
     """
@@ -116,6 +127,8 @@ def run_block(public_task, journal_dir, worker, *, best, quota_ok, order=None,
     if order is None:
         order = random.SystemRandom().sample(ARMS, 4)
     order = list(order)
+    if type(study) is not bool or ((study or replay is not None) and not callable(replay)):
+        raise ValueError("study requires callable public replay")
     if (quota_ok is not True or best not in VENDORS or not callable(worker)
             or len(order) != 4 or any(a not in order for a in ARMS)
             or any(type(x) is not int or x < 0 for x in
@@ -125,6 +138,7 @@ def run_block(public_task, journal_dir, worker, *, best, quota_ok, order=None,
     root = Path(journal_dir)
     root.mkdir()
     record(root, "block", dict(task_id=task["task_id"], order=order, best=best,
+                               study=study, replay_supplied=replay is not None,
                                budget_ms=budget_ms, overhead_ms=overhead_ms,
                                reducer_ms=reducer_ms, handoff_ms=handoff_ms, retries=retries))
     results = {}
@@ -134,6 +148,7 @@ def run_block(public_task, journal_dir, worker, *, best, quota_ok, order=None,
         charged = overhead_ms + reducer_ms + (handoff_ms if passes == 2 else 0)
         limit = (budget_ms - charged) // (passes * len(vendors))
         shared = None
+        replay_errors = 0
         traces = {}
         clean = False
         supporters = {}
@@ -143,7 +158,7 @@ def run_block(public_task, journal_dir, worker, *, best, quota_ok, order=None,
         meter = "ok"
         for phase in range(passes):
             if phase:
-                shared = handoff(task, ids, [traces[k] for k in sorted(traces)], replay)
+                shared, replay_errors = handoff(task, ids, [traces[k] for k in sorted(traces)], replay)
                 record(root, arm + "-handoff", shared)
             for slot, vendor in enumerate(vendors):
                 remaining = limit
@@ -207,6 +222,11 @@ def run_block(public_task, journal_dir, worker, *, best, quota_ok, order=None,
                           arm=arm, verdict=verdict, traces=items)
         results[arm] = dict(submission=submission, meter=meter, charged_ms=charged, pool=pool,
                             crash_count=crashes, timeout_count=timeouts, over_limit_count=over_limit)
+        if arm == "A4":
+            results[arm]["replay_status"] = (
+                "missing" if replay is None else "not_run" if shared is None
+                else "partial" if replay_errors else "complete")
+            results[arm]["replay_error_count"] = replay_errors
         record(root, arm + "-result", results[arm])
         if meter == "unknown":
             return results

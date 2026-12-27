@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -197,11 +198,25 @@ class EvidenceRegression(unittest.TestCase):
                     meters = out / (name+".jsonl")
                     meters.write_bytes(b"\n".join(json.dumps(r).encode() for r in rows))
 
+            commitments = dict(seed_commitment_sha256=hashlib.sha256(bytes.fromhex("ac"*32)).hexdigest(),
+                               templates_sha256=hashlib.sha256(templates.read_bytes()).hexdigest())
+
             def check():
                 screen.write_bytes(json.dumps(counts).encode())
-                return scorer.score_practice(public, private, out, out, screen, 600000)
+                return scorer.score_practice(public, private, out, out, screen, 600000, commitments)
 
             self.assertEqual(check()["best_solo"], "codex")
+            leak = private / "leak_screen_oracle.json"
+            pristine = leak.read_bytes()
+            leak.write_bytes(pristine+b" ")
+            with self.assertRaisesRegex(ValueError, "screen digest"):
+                check()
+            leak.write_bytes(pristine)
+            original = commitments["templates_sha256"]
+            commitments["templates_sha256"] = "0"*64
+            with self.assertRaisesRegex(ValueError, "commitment"):
+                check()
+            commitments["templates_sha256"] = original
             counts["grok"]["half_correct"] = 24
             self.assertIsNone(check()["best_solo"])
             meters.write_bytes(b"")
@@ -227,3 +242,23 @@ class EvidenceRegression(unittest.TestCase):
         self.assertTrue(row["holm_manski_high"]["reject"])
         self.assertFalse(row["holm_conservative"]["reject"])
         self.assertEqual(row["verdict"], "no answer")
+
+    def test_strict_assignment_and_block_order(self):
+        scorer = load("wd_study_scorer")
+        freeze = dict(best_solo="codex", models={v:"stub" for v in scorer.VENDORS}, budget_ms=600000)
+        block = dict(best="codex", study=True, replay_supplied=True, budget_ms=600000, order=["A2","A4","A1","A3"])
+        self.assertEqual(scorer.verify_block(block, freeze), block["order"])
+        with self.assertRaises(ValueError):
+            scorer.verify_block(dict(block, order=["A1"]*4), freeze)
+        with self.assertRaisesRegex(ValueError, "public replay"):
+            scorer.verify_block(dict(block, replay_supplied=False), freeze)
+        for arm in scorer.ARMS:
+            row = dict(slot=0, model="wrong", vendor="codex", status="unknown")
+            with self.assertRaisesRegex(ValueError, "Model or vendor"):
+                scorer.verify_assignment([row], arm, freeze)
+
+    def test_scorer_uses_its_own_generator(self):
+        scorer = load("wd_study_scorer")
+        with patch.dict("sys.modules", {"wd_study_gen_i1": None}):
+            evaluate = scorer._load_evaluator()
+            self.assertEqual(Path(evaluate.__code__.co_filename).resolve(), ROOT / "wd_study_gen_i1.py")

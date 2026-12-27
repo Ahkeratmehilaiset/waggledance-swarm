@@ -228,3 +228,25 @@ class Runner(unittest.TestCase):
     def test_no_self_reported_coverage(self):
         self.block(lambda j: attempt(covered=["0","1"]))
         self.assertEqual(self.calls[-1]["handoff"]["coverage"], [0]*5)
+
+    def test_missing_replay_is_explicit_and_never_study_ready(self):
+        with self.assertRaises(ValueError):
+            self.block(study=True)
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.calls)
+        result = self.block()
+        self.assertEqual(result["A4"]["replay_status"], "missing")
+        meta = json.loads((self.path / "block.json").read_bytes())
+        self.assertFalse(meta["study"])
+        self.assertFalse(meta["replay_supplied"])
+
+    def test_unencodable_worker_integer_cannot_abort_block(self):
+        if not sys.get_int_max_str_digits():
+            self.skipTest("interpreter digit limit disabled")
+        huge = 10 ** sys.get_int_max_str_digits()
+        def worker(job):
+            return attempt("FAULTS", [TRACE, dict(TRACE, expected=huge)] if job["slot"] == 0 else [TRACE])
+        result = self.block(worker, replay=lambda task, trace: 2)
+        self.assertEqual(result["A1"]["submission"]["verdict"], "NONE")
+        self.assertEqual(result["A4"]["submission"]["traces"], [TRACE])
+        self.assertEqual(len(self.calls), 17)

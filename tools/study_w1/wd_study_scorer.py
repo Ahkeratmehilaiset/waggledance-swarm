@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 from fractions import Fraction
 import hashlib
+from functools import cache
 import importlib.util
 import json
 import math
@@ -70,15 +71,14 @@ def _to_exact_fraction(val: float | int | Fraction) -> Fraction:
     return Fraction(float(val)).limit_denominator(MAX_SCORE_DENOM)
 
 
+@cache
 def _load_evaluator():
-    if "wd_study_gen_i1" in sys.modules:
-        return sys.modules["wd_study_gen_i1"].evaluate_module_trace
+    """Always use the adjacent generator, independent of other loaded modules."""
     gen_path = Path(__file__).resolve().parent / "wd_study_gen_i1.py"
     spec = importlib.util.spec_from_file_location("wd_study_gen_i1", gen_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Unable to load {gen_path}")
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["wd_study_gen_i1"] = mod
     spec.loader.exec_module(mod)
     return mod.evaluate_module_trace
 
@@ -882,8 +882,7 @@ def _summarize_co_reported_arms(
     return out
 
 
-def verify_commitments(public, private, addendum, budget_ms):
-    """Check the operator-provided freeze before reading submissions."""
+def verify_dataset(public, private, addendum):
     manifest = json.loads((public / "public_manifest.json").read_bytes())
     key = json.loads((private / "key_manifest.json").read_bytes())
     seed = bytes.fromhex((private / "seed.txt").read_text(encoding="ascii").strip())
@@ -891,18 +890,55 @@ def verify_commitments(public, private, addendum, budget_ms):
     if (len(seed) != 32 or addendum["seed_commitment_sha256"] != commitment
             or manifest["seed_commitment_sha256"] != commitment
             or manifest["templates_sha256"] != addendum["templates_sha256"]
-            or addendum["budget_ms"] != budget_ms or not 0 < budget_ms <= 600000
-            or addendum["best_solo"] not in VENDORS or set(addendum["models"]) != set(VENDORS)
-            or not all(isinstance(v, str) and v.strip() for v in addendum["models"].values())):
-        raise ValueError("Invalid study commitment or model freeze")
+            or len(addendum["templates_sha256"]) != 64):
+        raise ValueError("Invalid study commitment")
     for field in ("seed_commitment_sha256", "templates_sha256", "n_w", "n_l", "task_public_sha256"):
         if key[field] != manifest[field]:
             raise ValueError(f"Key manifest mismatch for {field}")
+    for directory, suffix, doc in ((private, "oracle", key), (public, "public", manifest)):
+        name = f"leak_screen_{suffix}"
+        if hashlib.sha256((directory / (name + ".json")).read_bytes()).hexdigest() != doc[name + "_sha256"]:
+            raise ValueError("Leak screen digest mismatch")
     for directory, expected in ((private / "oracles", key["task_oracle_sha256"]),
                                 (public / "tasks", manifest["task_public_sha256"])):
         actual = {p.stem: hashlib.sha256(p.read_bytes()).hexdigest() for p in directory.glob("*.json")}
         if actual != expected or set(actual) != set(manifest["task_public_sha256"]):
             raise ValueError("Committed file mismatch")
+
+
+def verify_commitments(public, private, addendum, budget_ms):
+    """Check the operator-provided freeze before reading submissions."""
+    verify_dataset(public, private, addendum)
+    if (type(budget_ms) is not int
+            or addendum["budget_ms"] != budget_ms or not 0 < budget_ms <= 600000
+            or addendum["best_solo"] not in VENDORS or set(addendum["models"]) != set(VENDORS)
+            or not all(isinstance(v, str) and v.strip() for v in addendum["models"].values())):
+        raise ValueError("Invalid study commitment or model freeze")
+
+
+def verify_block(block, freeze):
+    order = block.get("order")
+    if block.get("study") is not True or block.get("replay_supplied") is not True:
+        raise ValueError("Committed journal requires public replay")
+    if (not isinstance(order, list) or sorted(order) != sorted(ARMS)
+            or block.get("budget_ms") != freeze["budget_ms"]
+            or block.get("best") != freeze["best_solo"]):
+        raise ValueError("Block allocation differs from freeze")
+    return order
+
+
+def verify_assignment(rows, arm, freeze):
+    """Reject observed model drift even when usage reconciliation failed."""
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        slot = row.get("slot")
+        if not _is_nonneg_int(slot) or slot >= len(VENDORS):
+            continue
+        vendor = freeze["best_solo"] if arm in ("A1", "A2") else VENDORS[slot]
+        if (row.get("vendor") not in (None, vendor)
+                or row.get("model") not in (None, freeze["models"][vendor])):
+            raise ValueError("Model or vendor differs from addendum")
 
 
 def score_study_directory(
@@ -956,6 +992,7 @@ def score_study_directory(
 
     if ext_meters is not None and any(t not in runs_by_task or a not in ARMS for t, a in ext_meters):
         raise ValueError("Unattributed external meter rows")
+    block_orders = {}
     paired_records: list[dict[str, Any]] = []
     per_task_details: dict[str, dict[str, Any]] = {}
     regimes_by_task: dict[str, str] = {}
@@ -995,6 +1032,14 @@ def score_study_directory(
             clean_counts_by_regime[pub_doc["regime"]] += 1
 
         arm_entries = runs_by_task.get(tid, {})
+        if strict_committed:
+            if not r_path.is_dir():
+                raise ValueError("Committed scoring requires block journals")
+            block = json.loads((r_path / tid / "block.json").read_bytes())
+            order = verify_block(block, addendum)
+            if set(arm_entries) != set(order[:len(arm_entries)]):
+                raise ValueError("Non-prefix journal")
+            block_orders[tid] = order
         scores_m1: dict[str, float | None] = {}
         task_arm_detail: dict[str, Any] = {}
         fault_family_by_id = {f["fault_id"]: f["author_family"] for f in ora_doc["faults"]}
@@ -1002,6 +1047,8 @@ def score_study_directory(
         for arm in ARMS:
             entry = arm_entries.get(arm) if isinstance(arm_entries, dict) else None
             ext_rows = ext_meters.get((tid, arm), []) if ext_meters is not None else None
+            if strict_committed:
+                verify_assignment(ext_rows, arm, addendum)
             if entry is None and r_path.is_dir() and (r_path / tid / "block.json").is_file():
                 ext_rows = []  # interrupted before an atomic arm result
             counters = {}
@@ -1010,6 +1057,14 @@ def score_study_directory(
                 if value is not None and not _is_nonneg_int(value):
                     raise ValueError(f"Invalid {field}")
                 counters[field] = value
+            if strict_committed and arm == "A4" and entry is not None:
+                status = entry.get("replay_status")
+                errors = entry.get("replay_error_count")
+                if (not _is_nonneg_int(errors) or (status, errors > 0) not in
+                        {("complete", False), ("partial", True), ("not_run", False)}
+                        or (status == "not_run" and entry.get("meter") != "unknown")):
+                    raise ValueError("Invalid A4 replay evidence")
+                counters.update(replay_status=status, replay_error_count=errors)
             meter_ok, meter_reason = validate_arm_meter_evidence(
                 entry if isinstance(entry, dict) else {},
                 expected_task_id=tid,
@@ -1114,6 +1169,7 @@ def score_study_directory(
         "synthetic_only": bool(is_synthetic_run),
         "evaluation_mode": "synthetic_fixture_non_study" if is_synthetic_run else "confirmatory_48x2",
         "tasks_scored": len(paired_records),
+        "block_orders": block_orders,
         "arm_summaries": arm_summaries,
         "class_stratification": class_hits,
         "observed_models": frozen_models,
@@ -1122,10 +1178,11 @@ def score_study_directory(
     }
 
 
-def score_practice(tasks_dir, key_dir, runs_path, meters_path, screen_path, budget_ms):
+def score_practice(tasks_dir, key_dir, runs_path, meters_path, screen_path, budget_ms, commitments):
     """Grade only solo practice. Each vendor/replicate directory holds A1 evidence."""
     root = Path(tasks_dir)
     key = Path(key_dir)
+    verify_dataset(root, key, commitments)
     screens = json.loads(Path(screen_path).read_bytes())
     if set(screens) != set(VENDORS) or not 0 < budget_ms <= 600000:
         raise ValueError("Invalid screen vendors or practice budget")
@@ -1208,13 +1265,15 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--synthetic-fixture", action="store_true", help="Allow synthetic non-48 fixture size")
     parser.add_argument("--out", default=None)
     parser.add_argument("--addendum", help="Frozen Stage 3 commitments JSON")
+    parser.add_argument("--practice-commitments", help="Practice seed and template SHA-256 commitments")
     parser.add_argument("--practice-screen", help="Stage 2 vendor leak counts JSON, A1 only")
     args = parser.parse_args(argv)
     if args.practice_screen:
-        if not args.meters or args.synthetic_fixture:
-            parser.error("Practice requires independent meters and no fixture overrides")
+        if not args.meters or not args.practice_commitments or args.synthetic_fixture:
+            parser.error("Practice requires commitments, independent meters and no fixture overrides")
         result = score_practice(args.tasks_dir, args.key_dir, args.runs, args.meters,
-                                args.practice_screen, args.budget_ms)
+                                args.practice_screen, args.budget_ms,
+                                json.loads(Path(args.practice_commitments).read_bytes()))
         output = json.dumps(result, indent=2) + "\n"
         if args.out:
             Path(args.out).write_text(output, encoding="utf-8")

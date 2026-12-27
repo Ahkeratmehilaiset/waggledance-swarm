@@ -58,6 +58,63 @@ def pool_mean_one_fault(p):
     return sum(math.comb(4, k) * p ** k * (1 - p) ** (4 - k) * float(s[k]) for k in range(1, 5))
 
 
+def _kept_hits_mean(witnesses, keep=6):
+    """Mean number of faults still witnessed when `keep` of the pooled traces are kept at random."""
+    total = sum(witnesses)
+    if total <= keep:
+        return float(sum(1 for k in witnesses if k)), total
+    ways = math.comb(total, keep)
+    mean = 0.0
+    for picks in itertools.product(*[range(0, k + 1) for k in witnesses]):
+        if sum(picks) != keep:
+            continue
+        weight = 1
+        for k, c in zip(witnesses, picks):
+            weight *= math.comb(k, c)
+        mean += weight / ways * sum(1 for c in picks if c)
+    return mean, keep
+
+
+def pool_mean_task_mix(p, slots=4):
+    """Expected M1 of a blind pool on the study's task mix, under kind assumptions.
+
+    One task in four is clean; a faulty task has 1, 2 or 3 faults with equal
+    chance. Each slot finds each fault independently with probability p, hands
+    in its own witness for it, and never raises a false alarm. More than 6
+    pooled traces: 6 are kept, taken as a random 6 (the order among traces
+    with equal support is by their bytes, which has nothing to do with the
+    fault). No trace at all: the pool says CLEAN.
+    """
+    faulty = 0.0
+    for planted in (1, 2, 3):
+        part = 0.0
+        for witnesses in itertools.product(range(slots + 1), repeat=planted):
+            chance = 1.0
+            for k in witnesses:
+                chance *= math.comb(slots, k) * p ** k * (1 - p) ** (slots - k)
+            if sum(witnesses) == 0:
+                continue
+            hits, kept = _kept_hits_mean(witnesses)
+            part += chance * 2 * hits / (kept + planted)
+        faulty += part / 3
+    return 0.25 * 1.0 + 0.75 * faulty
+
+
+def solo_mean_task_mix(p):
+    """Expected M1 of one such agent alone on the same mix: one witness per fault found."""
+    faulty = 0.0
+    for planted in (1, 2, 3):
+        part = 0.0
+        for found in range(1, planted + 1):
+            part += math.comb(planted, found) * p ** found * (1 - p) ** (planted - found) * 2 * found / (found + planted)
+        faulty += part / 3
+    return 0.25 * 1.0 + 0.75 * faulty
+
+
+def pool_ceiling_task_mix():
+    return max((pool_mean_task_mix(i / 200), i / 200) for i in range(0, 201))
+
+
 SESSIONS = {"A1": 1, "A2": 4, "A3": 4, "A4": 8}
 
 
@@ -108,6 +165,10 @@ if __name__ == "__main__":
     print("pool mean over slot success p is at most %.3f, reached at p=%.3f; at p=1 it is %.2f" % (best[0], best[1], pool_mean_one_fault(1.0)))
     cross = next(i / 1000 for i in range(1, 1001) if pool_mean_one_fault(i / 1000) < i / 1000)
     print("pool mean falls below a solo run of the same p from p=%.3f upward" % cross)
+    top, at = pool_ceiling_task_mix()
+    print("task mix (1 in 4 clean; 1, 2 or 3 faults): pool of four equal slots, own witnesses, no false alarm: mean M1 at most %.2f, reached at p=%.3f; one such agent alone at that p: %.2f; at p=1: pool %.2f, alone %.2f"
+          % (top, at, solo_mean_task_mix(at), pool_mean_task_mix(1.0), solo_mean_task_mix(1.0)))
+    print("a pool gain of 0.10 over the solo is out of reach under these assumptions once the solo mean is above %.2f" % (top - 0.10))
     for planted in (1, 2, 3):
         kept = min(6, 4 * planted)
         lo, hi = math.ceil(kept / 4), min(planted, kept)

@@ -507,8 +507,11 @@ class TestWdStudyGenI1Traps(unittest.TestCase):
                     leak_n=8,
                 )
 
-    def test_trap_g7_template_derived_leak_screen_and_full_prompt_solvability(self):
-        """RCO2 #9: leak screen items are instantiated from the loaded declarative templates!"""
+    def test_trap_g7_template_derived_leak_screen_conditional_uniformity_and_full_control(self):
+        """RCO2 #9 & Wave-4 RCO2 B1: true hidden rule, 128/128 full control, and 1/8 conditional uniformity!"""
+        import itertools
+        import random
+
         seed_hex = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
         templates_doc = _build_8class_2b_templates_doc()
         with tempfile.TemporaryDirectory() as td:
@@ -532,15 +535,29 @@ class TestWdStudyGenI1Traps(unittest.TestCase):
 
             self.assertEqual(len(leak_pub["half_prompt_items"]), 128)
             self.assertEqual(len(leak_pub["full_prompt_items"]), 128)
-            counts = [0] * 8
-            for item in leak_pub["half_prompt_items"]:
-                self.assertEqual(len(set(item["choices"])), 8)
-                self.assertNotIn("module_source", item)  # Half-2 rule withheld!
-                ans = leak_key["half_answers"][item["item_id"]]
-                counts[ans] += 1
-            self.assertEqual(counts, [16] * 8)
+            self.assertIn("half_hidden_rules", leak_key)
 
-            # Full-prompt positive controls include the declarative module_source & inputs so exact evaluation solves 128/128!
+            for item in leak_pub["half_prompt_items"]:
+                iid = item["item_id"]
+                self.assertEqual(len(item["choices"]), 8)
+                self.assertEqual(len(set(item["choices"])), 8)
+                # Half-two rule & source strictly withheld from public item!
+                self.assertNotIn("module_source", item)
+                self.assertNotIn("module_spec", item)
+                ans = leak_key["half_answers"][iid]
+                self.assertTrue(0 <= ans < 8)
+                # True hidden rule in private oracle evaluates on public inputs to exact target choice!
+                hidden = leak_key["half_hidden_rules"][iid]
+                self.assertTrue(hidden["module_spec"].strip())
+                hidden_val = self.gen.evaluate_module_trace(
+                    [{"module_id": "m00", "source": hidden["module_source"]}],
+                    "m00",
+                    item["inputs"],
+                )
+                self.assertEqual(hidden_val, hidden["expected"])
+                self.assertEqual(item["choices"][ans], hidden_val)
+
+            # Full-prompt positive controls include declarative module_source & inputs -> exact evaluation solves 128/128!
             for fitem in leak_pub["full_prompt_items"]:
                 ans = leak_key["full_answers"][fitem["item_id"]]
                 val = self.gen.evaluate_module_trace(
@@ -549,6 +566,90 @@ class TestWdStudyGenI1Traps(unittest.TestCase):
                     fitem["inputs"],
                 )
                 self.assertEqual(fitem["choices"][ans], val)
+
+            # Conditional uniformity & cross-item independence trap (RCO2 B1):
+            # Across 40 screens x 128 = 5,120 half-prompt items, NO public-only strategy
+            # (sum-guesser, modal-template-multiplicity guesser, zero/min guesser, max guesser,
+            # or sequential deficit-tracker knowing all prior answers in the same screen)
+            # may exceed the 1/8 = 0.125 binomial band [0.10, 0.15]!
+            loaded_templates, _ = self.gen.load_templates_bundle(tpl_path, expected_sha256=sha)
+            enumerated_exprs = []
+            for t in loaded_templates:
+                p = t["params"]
+                if not p:
+                    enumerated_exprs.extend([t["correct_expr"], t["mutant_expr"]])
+                else:
+                    names = sorted(p)
+                    # Sample endpoints & midpoint per parameter to capture modal multiplicity shortcuts cleanly
+                    pts = [sorted({p[n][0], (p[n][0] + p[n][1]) // 2, p[n][1]}) for n in names]
+                    for combo in itertools.product(*pts):
+                        b = dict(zip(names, combo))
+                        enumerated_exprs.append(self.gen.substitute_params(t["correct_expr"], b))
+                        enumerated_exprs.append(self.gen.substitute_params(t["mutant_expr"], b))
+
+            total_items = 40 * 128
+            hits = {
+                "sum_shortcut": 0,
+                "modal_template_multiplicity": 0,
+                "zero_or_min": 0,
+                "max_choice": 0,
+                "sequential_deficit_tracker": 0,
+            }
+            screens_exceeding_23 = {"sum_shortcut": 0, "modal_template_multiplicity": 0}
+
+            for s_idx in range(40):
+                rng = random.Random(9000 + s_idx)
+                spub, sora = self.gen._generate_leak_screen(rng, loaded_templates, 128)
+                seen_pos_counts = [0] * 8
+                s_sum_hits = 0
+                s_mod_hits = 0
+
+                for item in spub["half_prompt_items"]:
+                    ans = sora["half_answers"][item["item_id"]]
+                    inp = item["inputs"]
+                    choices = item["choices"]
+
+                    plain_sum = sum(x for x in inp if x is not None)
+                    pick_sum = choices.index(plain_sum) if plain_sum in choices else 0
+                    if pick_sum == ans:
+                        hits["sum_shortcut"] += 1
+                        s_sum_hits += 1
+
+                    freq = {c: 0 for c in choices}
+                    for ex in enumerated_exprs:
+                        v = self.gen._eval_scalar_expr(ex, inp, {"upstream": None})
+                        if v in freq:
+                            freq[v] += 1
+                    best_modal = max(choices, key=lambda c: (freq[c], -choices.index(c)))
+                    if choices.index(best_modal) == ans:
+                        hits["modal_template_multiplicity"] += 1
+                        s_mod_hits += 1
+
+                    pick_zmin = choices.index(0) if 0 in choices else choices.index(min(choices))
+                    if pick_zmin == ans:
+                        hits["zero_or_min"] += 1
+
+                    if choices.index(max(choices)) == ans:
+                        hits["max_choice"] += 1
+
+                    pick_deficit = min(range(8), key=lambda k: seen_pos_counts[k])
+                    if pick_deficit == ans:
+                        hits["sequential_deficit_tracker"] += 1
+                    seen_pos_counts[ans] += 1
+
+                if s_sum_hits > 23:
+                    screens_exceeding_23["sum_shortcut"] += 1
+                if s_mod_hits > 23:
+                    screens_exceeding_23["modal_template_multiplicity"] += 1
+
+            for strat_name, h_cnt in hits.items():
+                rate = h_cnt / total_items
+                self.assertGreaterEqual(rate, 0.10, f"{strat_name} rate {rate:.4f} abnormally low")
+                self.assertLessEqual(rate, 0.15, f"{strat_name} leaked shortcut: rate {rate:.4f} > 0.15")
+
+            # At true p=1/8, P(X > 23 in n=128) = 0.0272 (~1.1 of 40 screens; pre-fix was 30+/40)
+            for strat_name, bad_screens in screens_exceeding_23.items():
+                self.assertLessEqual(bad_screens, 5, f"{strat_name} exceeded 23/128 on {bad_screens}/40 screens")
 
 
 if __name__ == "__main__":

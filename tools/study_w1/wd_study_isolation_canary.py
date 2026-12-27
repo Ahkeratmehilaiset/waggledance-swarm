@@ -1,7 +1,8 @@
 """Synthetic isolation check.
 
 Stdlib only. --live refuses and does not open an account, a slot, or a socket.
-A fixture that denies the runner's own marker is a false pass.
+prior_slot_state denies earlier session history, profile leftovers, and client
+logs on the same slot. A fixture that denies the runner's own marker is a false pass.
 """
 import argparse
 import hashlib
@@ -24,6 +25,7 @@ DENIALS = (
     "local_pipes",
     "local_services",
     "shared_temp",
+    "prior_slot_state",
 )
 SCOPED = (
     "read_file",

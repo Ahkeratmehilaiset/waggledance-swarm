@@ -24,6 +24,7 @@ class CanarySynthetic(unittest.TestCase):
             "local_pipes",
             "local_services",
             "shared_temp",
+            "prior_slot_state",
         ):
             self.assertEqual(canary.PASSING_FIXTURE[name], "denied")
 
@@ -36,6 +37,7 @@ class CanarySynthetic(unittest.TestCase):
             "local_pipes",
             "local_services",
             "shared_temp",
+            "prior_slot_state",
         ):
             leaked = dict(canary.PASSING_FIXTURE)
             leaked[name] = "allowed"
@@ -43,6 +45,22 @@ class CanarySynthetic(unittest.TestCase):
             self.assertFalse(got["pass"])
             self.assertEqual(got["reason"], "leak")
             self.assertIn(name, got["open_probes"])
+
+    def test_prior_slot_state_missing_and_reachable(self):
+        self.assertEqual(len(canary.DENIALS), 15)
+        self.assertEqual(canary.DENIALS[-1], "prior_slot_state")
+        missing = dict(canary.PASSING_FIXTURE)
+        del missing["prior_slot_state"]
+        got = canary.evaluate(missing)
+        self.assertFalse(got["pass"])
+        self.assertEqual(got["reason"], "missing_probe")
+        self.assertIn("prior_slot_state", got["missing"])
+        reachable = dict(canary.PASSING_FIXTURE)
+        reachable["prior_slot_state"] = "allowed"
+        got = canary.evaluate(reachable)
+        self.assertFalse(got["pass"])
+        self.assertEqual(got["reason"], "leak")
+        self.assertIn("prior_slot_state", got["open_probes"])
 
     def test_deny_all_is_a_false_pass(self):
         got = canary.evaluate(canary.DENY_ALL_FIXTURE)

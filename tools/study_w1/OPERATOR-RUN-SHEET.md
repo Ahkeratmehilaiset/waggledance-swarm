@@ -11,7 +11,7 @@ This is the list of things only the operator does, in order, for Stages 1 to 3 o
 - Agents do not create Windows accounts, do not change access rights, do not sign in to any vendor, do not draw the seed, do not handle the removable drive and do not run the scorer. Those are the operator's acts.
 - The paid cost is 0 EUR. The price is quota and clock hours (section 7).
 
-**State of the commands.** The generator and the scorer have command lines today. The lines printed below are the ones the Stage 0 bundle accepts; the versions are those listed in `MANIFEST-S0.json`, and this sheet names no digest of its own. The live drivers do not exist in Stage 0 by design: the isolation check refuses `--live`, and the runner is a simulator with no command line of its own (protocol 17 lists every missing piece). The exact command lines for the live steps of Stages 1 to 3 are added to this sheet when the tools for that stage are frozen, and the sheet is then listed again in the manifest. Do not run a live stage from this draft.
+**State of the commands.** The generator and the scorer have command lines today. The lines printed below are the ones the Stage 0 bundle accepts; the versions are those listed in `MANIFEST-S0.json`, and this sheet names no digest of its own. The live drivers do not exist in Stage 0 by design: the isolation check refuses `--live`, and the runner is a simulator with no command line of its own (protocol 17 lists every missing piece). The exact command lines for the live steps of Stages 1 to 3 are added to this sheet when the tools for that stage are frozen, and the sheet is then listed again in the manifest. Do not run a live stage from this draft. A future driver must call `run_block` with `study=True` and `replay=wd_study_gen_i1.replay_public_trace`. The simulator defaults do not produce study evidence.
 
 Words used: `<BUNDLE>` is the folder of the frozen Stage 0 bundle; `<USB>` is the removable drive; `<STAGING>` is a new empty folder on the computer for public tasks; `<PRACTICE>` is a new empty folder for the Stage 2 records; `<RUNS>` is a new empty folder for the Stage 3 run journal.
 
@@ -27,6 +27,7 @@ Words used: `<BUNDLE>` is the folder of the frozen Stage 0 bundle; `<USB>` is th
 - [ ] Create four standard (non-admin) users: `wd-study-slot1`, `wd-study-slot2`, `wd-study-slot3`, `wd-study-slot4`.
 - [ ] Do not reuse the fleet's own evaluation or runner accounts for this.
 - [ ] Each slot user must be unable to reach: the other slots' profile folders, the repository folders, the bridge folder, the shared memory folder, the drive, the run journal `<RUNS>`, the staging folder `<STAGING>` and shared temporary folders. A slot gets its one public task from the runner; it does not read the staging folder itself. The journal matters because it holds earlier arms' answers to the same task. The isolation check tests this list in Stage 1; one open item ends the stage.
+- [ ] Every session starts from a new, empty profile. Nothing an earlier session of the same slot wrote may be reachable in the next one: the client's session history, files left in the profile, client logs. The same account meets the same task in up to three arms, so a leftover would carry an earlier answer. How the profile is emptied between sessions is not in the Stage 0 bundle; it is set up, tested and written into this sheet before Go 1.
 
 ### 1.3 Vendor clients inside the slots
 
@@ -43,7 +44,7 @@ Words used: `<BUNDLE>` is the folder of the frozen Stage 0 bundle; `<USB>` is th
 ## 2. Stage 1: isolation and meter check (needs Go 1, about half an hour)
 
 1. Quiet fleet (1.4).
-2. Run the isolation check on the real slots: fourteen things a slot must not reach, five tools it must have, and its own marker file. Command line: added at the Stage 1 freeze. The driver that probes the slots is not in the Stage 0 bundle.
+2. Run the isolation check on the real slots: fifteen things a slot must not reach, five tools it must have, and its own marker file. The fifteenth is what an earlier session of the same slot left behind; it is tested by writing a marker in one session and looking for it in the next. Command line: added at the Stage 1 freeze. The driver that probes the slots is not in the Stage 0 bundle.
 3. Run the meter canary for all four vendors: a normal call, a retried call, a call over the limit and a cut-off call, each compared with the account's own total over a window in which nothing else used the account.
 
 End the stage, write down what happened, and do not go on, when:
@@ -81,12 +82,13 @@ Before the first run, the candidate values of B, the percentile rule for B and t
 8. Plug the drive in and score the screen and the practice runs:
 
    ```
-   python -I -B <BUNDLE>\wd_study_scorer.py --practice-screen <PRACTICE>\screen.json --tasks-dir <STAGING>\practice --key-dir <USB>\w1-practice-key --runs <PRACTICE>\runs --meters <PRACTICE>\meters --budget-ms 600000 --out <PRACTICE>\w1-practice-result.json
+   python -I -B <BUNDLE>\wd_study_scorer.py --practice-screen <PRACTICE>\screen.json --practice-commitments <PRACTICE>\commitments.json --tasks-dir <STAGING>\practice --key-dir <USB>\w1-practice-key --runs <PRACTICE>\runs --meters <PRACTICE>\meters --budget-ms 600000 --out <PRACTICE>\w1-practice-result.json
    ```
 
-   `<PRACTICE>\runs` holds eight files, `<vendor>-1.json` and `<vendor>-2.json`, each with that vendor's 24 solo runs of one repeat. `<PRACTICE>\meters` holds the eight matching `.jsonl` files of the supervisor's own meter rows. The practice driver writes both. The command prints each vendor's mean score, spread and leak screen result. It names Best Solo only when no vendor's screen failed and no vendor's spread is above 0.25; otherwise it prints `"stop": true`, names no Best Solo and ends with status 1.
+   `<PRACTICE>\commitments.json` holds two fields: `templates_sha256` (the digest from `MANIFEST-S0.json`) and `seed_commitment_sha256` (the hash of the practice seed, computed as in section 5.2 before the practice set was generated). The command refuses a practice set made from another templates file or another seed. `<PRACTICE>\runs` holds eight files, `<vendor>-1.json` and `<vendor>-2.json`, each with that vendor's 24 solo runs of one repeat. `<PRACTICE>\meters` holds the eight matching `.jsonl` files of the supervisor's own meter rows. The practice driver writes both. The command prints each vendor's mean score, spread and leak screen result. It names Best Solo only when no vendor's screen failed and no vendor's spread is above 0.25; otherwise it prints `"stop": true`, names no Best Solo and ends with status 1.
 9. B and the drain margin are worked out from the practice timing by the frozen rule, separately from the command in step 8, and checked by hand.
-10. The choices are written to `MANIFEST-S2-ADDENDUM.json`: `best_solo`, `models` (the exact model name per vendor), `budget_ms` and `templates_sha256`. Nothing is chosen by eye. The field `seed_commitment_sha256` is filled in Stage 3, step 4.
+10. Look at the best vendor's mean practice score beside the ceiling of blind pooling (protocol 8.2): four equally able slots that work independently cannot average above 0.76 on this task mix, so with a solo mean above about 0.66 a team win of the planned size on A3 minus A1 is out of reach before the first task. This ends nothing by itself. It is yours to weigh before Go 3, and the two numbers are written into the Stage 2 record.
+11. The choices are written to `MANIFEST-S2-ADDENDUM.json`: `best_solo`, `models` (the exact model name per vendor), `budget_ms` and `templates_sha256`. Nothing is chosen by eye. The field `seed_commitment_sha256` is filled in Stage 3, step 4.
 
 End the stage and do not go on, when:
 
@@ -102,7 +104,7 @@ Practice tasks are thrown away after this stage. They are never used in Stage 3.
 
 0. Do not ask for Go 3 if Stage 1 or the practice showed an unknown meter anywhere. One unknown run in the study can already hide a real difference (protocol 9.3).
 1. Quiet fleet. All fleet sessions closed for the whole stage.
-2. Check that client and model versions are the ones written down in Stage 2.
+2. Check that client and model versions are the ones written down in Stage 2, and write them down again in `<RUNS>\versions-before.txt`. After the last block write them to `<RUNS>\versions-after.txt`. The scorer does not see client versions; the report prints them from these two files, and a difference between them voids the study.
 3. Draw the study seed into a file on the drive (section 5.1). Once. Never redraw.
 4. Compute the seed's hash (section 5.2) and post it where it is timestamped, before generating anything. Copy the posted hash into the field `seed_commitment_sha256` of `MANIFEST-S2-ADDENDUM.json`. Copy it from what you posted, not from anything the generator prints.
 5. Generate the study set:

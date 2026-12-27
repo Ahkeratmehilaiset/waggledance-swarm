@@ -430,6 +430,35 @@ class PoolingAndUnknownRuns(unittest.TestCase):
         for k, score in self.cost.pool_scores_same_fault().items():
             self.assertEqual(score, ref.m1(1, k, 1, "FAULTS"))
 
+    def test_pool_ceiling_on_the_task_mix(self):
+        top, at = self.cost.pool_ceiling_task_mix()
+        self.assertEqual(round(top, 2), N["pooling"]["task_mix_pool_ceiling"])
+        self.assertEqual(round(at, 2), N["pooling"]["task_mix_pool_ceiling_at_p"])
+        self.assertEqual(round(self.cost.pool_mean_task_mix(1.0), 2), N["pooling"]["task_mix_pool_at_p_1"])
+        self.assertEqual(round(top - N["sample_size"]["mde_at_sd_0_20"], 2),
+                         N["pooling"]["solo_mean_above_which_a_gain_of_0_10_is_out_of_reach"])
+        self.assertEqual(self.cost.solo_mean_task_mix(1.0), 1.0)
+
+    def test_pool_ceiling_formula_against_a_plain_simulation(self):
+        # The same model drawn task by task with the reference M1, seeded; no formula shared with the code under test.
+        import random
+        rng = random.Random(20261227)
+        p = N["pooling"]["task_mix_pool_ceiling_at_p"]
+        keep = N["scoring"]["max_traces_per_arm"]
+        draws = 40000
+        total = 0.0
+        for _ in range(draws):
+            if rng.random() < 0.25:
+                total += 1.0
+                continue
+            planted = rng.choice((1, 2, 3))
+            traces = [fault for fault in range(planted) for _slot in range(4) if rng.random() < p]
+            if not traces:
+                continue
+            kept = rng.sample(traces, keep) if len(traces) > keep else traces
+            total += float(ref.m1(len(set(kept)), len(kept), planted, "FAULTS"))
+        self.assertAlmostEqual(total / draws, self.cost.pool_mean_task_mix(p), delta=0.01)
+
     def test_sessions_per_block_and_chance_of_a_known_pair(self):
         self.assertEqual(sum(self.cost.SESSIONS.values()), N["unknown_runs"]["sessions_per_block"])
         self.assertEqual(self.cost.pair_known_probability(("A3", "A1"), 0.0), 1.0)
@@ -446,6 +475,8 @@ class PoolingAndUnknownRuns(unittest.TestCase):
             self.assertEqual(len(hit), 1, prefix)
             return hit[0].split(marker, 1)[1]
 
+        mix = numbers_after("task mix", "mean M1 at most ")
+        self.assertEqual(float(mix.split(",", 1)[0]), N["pooling"]["task_mix_pool_ceiling"])
         low = numbers_after("gain 0.10 spread 0.20 worst_fill -0.60", "= ").split()
         hard = numbers_after("gain 0.10 spread 0.20 worst_fill -1.00", "= ").split()
         self.assertEqual([float(x) for x in low[:3]], N["unknown_runs"]["power_gain_0_10_sd_0_20_fill_0_60"])

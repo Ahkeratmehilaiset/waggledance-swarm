@@ -4,7 +4,7 @@ Blind multi-vendor pooling and executable handoff against one agent, under an eq
 
 Writer: fable-5. Verifier: gemini-build-1. Integration: codex-lead-1.
 Status: Stage 0 draft, written offline. No model has been run for this study. Nothing in this file is a result.
-Revised on 2026-12-27 after two reviewers read the first frozen head (pull request 2356 at 2c57be85): sections 1 to 9 and 11 to 14 changed, section 17 is new. Section 13 lists every change of substance.
+Revised twice on 2026-12-27, after two reviewers read the frozen heads 2c57be85 and 9a0e3404 of pull request 2356: sections 1 to 9 and 11 to 14 changed, section 17 is new. Section 13 lists every change of substance.
 
 ## 0. How to read this file
 
@@ -50,6 +50,7 @@ Each task is run as one block of four arms. Each arm gets the same budget B of w
 - In A4 the time of the handoff script and of the reducer is taken off first, so the four slots, two passes, script and reducer together never exceed B.
 - The handoff script is fixed code with no model in it and no access to the answer key. After pass 1 it replays each handed-in trace on the public program and gives every slot the same two public facts: which modules were actually replayed, and each trace on which the public program's output differs from the output the slot expected. Such a trace sets one worker's untrusted reading of the specification against the public code; it is not a confirmed fault. The script passes no prose and nothing that a slot only reports about itself.
 - A1 and A2 use exactly the same model, fixed in Stage 2. All arms use the same tools and the same reducer code.
+- Every session of every arm starts from a new, empty profile. A session cannot reach anything an earlier session of the same slot wrote: the client's session history, files left in the profile, client logs. The one exception is the scripted handoff inside A4. This matters as much as the wall between slots, because the same vendor account meets the same task in up to three arms.
 - The order of the four arms inside a block is random per task and is recorded.
 - The study may be interrupted only between blocks, never inside one.
 - A slot is cut off by the supervisor at its limit. A common margin before the cut-off, in which no new model call is started, is reserved inside B for all four arms; its size is set in Stage 2 (section 8.2). A call still in flight at the cut-off has no usage record and makes that run's meter unknown (section 6).
@@ -143,9 +144,9 @@ A run whose meter is missing or unknown has no score. It is never filled with 0 
 - The runner gives a slot the public task only. It holds no key logic and never reads the key folder.
 - The seed and the answer key are written to a removable drive that is unplugged before the runner starts and stays unplugged until scoring.
 - The fleet is quiet during live stages: all fleet sessions are closed, so no other session shares a vendor's quota window or the account totals used for reconciliation.
-- Stage 0 holds only the grading rule of the isolation check, `wd_study_isolation_canary.py`. Given a table of probe outcomes it passes only when the slot's own marker and its five scoped tools (read a file, write a file, search, run the public tests, submit) are allowed and all fourteen of these are denied: the key store, the repository, the bridge log, lane memory, another slot's files, GitHub, rewriting the usage log, the run journal, the staging folder, the vendor's web search, the vendor's account memory, local pipes, local services and shared temporary folders. A table that denies everything fails, so a broken probe cannot pass for isolation. The file refuses `--live`.
+- Stage 0 holds only the grading rule of the isolation check, `wd_study_isolation_canary.py`. Given a table of probe outcomes it passes only when the slot's own marker and its five scoped tools (read a file, write a file, search, run the public tests, submit) are allowed and all fifteen of these are denied: the key store, the repository, the bridge log, lane memory, another slot's files, GitHub, rewriting the usage log, the run journal, the staging folder, the vendor's web search, the vendor's account memory, local pipes, local services, shared temporary folders, and what an earlier session of the same slot left behind (session history, profile leftovers, client logs). A table that denies everything fails, so a broken probe cannot pass for isolation. The file refuses `--live`.
 - The run journal and the staging folder are on the list because the journal holds earlier arms' answers to the same task.
-- The driver that fills this table from the real slot accounts does not exist yet. It is written, tested on synthetic cases and frozen before Go 1 (section 17).
+- The driver that fills this table from the real slot accounts does not exist yet. It is written, tested on synthetic cases and frozen before Go 1 (section 17). It must include a check across sessions: a marker written in one session of a slot must not be readable in the next session of that slot.
 - What a local probe cannot prove: that a vendor's service keeps no memory between sessions of one account and runs no search on its own side. These are switched off in each client and checked as settings. The risk that remains is named in the report.
 
 ## 8. Stages, gates and stop rules
@@ -162,7 +163,7 @@ A run whose meter is missing or unknown has no score. It is never filled with 0 
 
 The screen asks whether a vendor's model can guess hidden content it should not know.
 
-- Per vendor: 128 one-turn half-prompt items. Each hides one of eight equally likely rules in its second half; the model sees only the first half and must name the rule. A model with no hidden knowledge is right one time in eight.
+- Per vendor: 128 one-turn half-prompt items. An item shows a list of inputs and eight different candidate outputs. The module that gives the right one, with its specification and its code, is withheld. The right answer is drawn evenly among the eight candidates, independently for every item, after the eight have been fixed. So someone who sees only the inputs, the candidates and the public templates file cannot do better than one in eight, whatever strategy is used. `tests/fable-5/test_crosscheck_generator.py` tries five such guessers on 512 generated items.
 - Pass: at most 23 of 128 correct. If a model's true rate were one in four, it would pass with probability 0.037891, below 0.05; the one-sided 95 percent upper bound at 23 of 128 is below one quarter.
 - Per vendor: 128 full-prompt controls, in isolated sessions, where the rule is shown. Pass: at least 96 of 128 correct. This shows the items can be solved when the rule is visible.
 - An honest vendor (true rate one in eight) passes the half-prompt gate with probability 0.9728; four honest vendors all pass with probability 0.8954. So about one honest study in ten ends here by chance. That price is accepted and printed.
@@ -179,8 +180,9 @@ The screen asks whether a vendor's model can guess hidden content it should not 
 - **Best Solo** is the vendor with the highest mean M1 over its 48 practice runs. Ties are broken by the higher mean M3, then by the lower mean worker time, then by the fixed order codex, claude, gemini, grok (Lead, 13:16:52Z). The choice needs complete, valid practice evidence: if any practice run of any vendor has a missing or unknown usage record, no Best Solo is chosen and the stage ends.
 - **B and the drain margin** are estimated from solo practice timing only. No team arm is run to tune them. Before Stage 2 begins, a grid of candidate values of B up to 600 s and the rule below are frozen. The drain margin is the 95th percentile of the duration of one model call in practice. B is the smallest candidate at which an A4 slot pass, floor((B - T_handoff - T_reducer) / 8), is at least the 95th percentile of the start-up time plus two median model calls plus the drain margin. If no candidate qualifies, the stage ends; B is never raised above 600 s to make the study fit. (The grid and the exact percentile rule are fable-5's wording of Lead's decision of 12:57:45Z and are confirmed at the freeze before Stage 2; proposed grid: 300, 400, 500, 600 s.)
 - Noise check, per vendor: the standard deviation of that vendor's 24 paired differences (run 1 minus run 2). If any vendor is above 0.25 the stage ends and no Best Solo is chosen, unless the operator consents again to a larger smallest visible difference.
-- **Room to see a difference.** If the best vendor's mean practice M1 is above 0.90, a team gain of the planned size has no room above it; if it is below 0.10, a team loss of that size has no room below it. In either case the stage ends and the tasks are revised under a new Stage 0. Tasks are never tuned on a team result. (Proposed by fable-5 after RCO2's reading of the first frozen head. The two limits follow from the smallest visible difference 0.10 of section 9.6. They need Lead's word before the Stage 2 freeze, and the practice scorer prints the means without applying this rule.)
-- **Scoring the practice.** One command (run sheet, Stage 2): `wd_study_scorer.py --practice-screen screen.json --tasks-dir PUBLIC --key-dir PRIVATE --runs RUNS --meters METERS --budget-ms 600000`. `RUNS/<vendor>-<1|2>.json` holds one vendor's 24 solo runs of one repeat, arm A1 only, each with its charged time. `METERS/<vendor>-<1|2>.jsonl` holds the supervisor's own meter rows for them. The command refuses a task set that is not 12 W and 12 L with 3 clean controls each, a run file that is incomplete or holds a team arm, a meter row that does not match, a session that appears twice and a model that changes within a vendor. It prints each vendor's mean M1, mean M3, mean time, leak screen result and spread. It names Best Solo only when no vendor's screen failed and no vendor's spread is above the limit; otherwise it exits with status 1.
+- **Room to see a difference.** If the best vendor's mean practice M1 is above 0.90, a team gain of the planned size has no room above it; if it is below 0.10, a team loss of that size has no room below it. In either case the stage ends and the tasks are revised under a new Stage 0. Tasks are never tuned on a team result. (Proposed by fable-5 after RCO2's reading of the first frozen head. The two limits follow from the smallest visible difference 0.10 of section 9.6. Lead keeps them, and the grid for B, as proposals until Go 2. The practice command prints the means and does not apply this rule; it is a hand check on the run sheet.)
+- **This rule does not protect A3 minus A1.** A blind pool has its own ceiling, below 0.90. Take four equally able slots that work independently, each with its own witness and no false alarm, on this study's mix of tasks. Their expected M1 is at most 0.76, reached when a slot finds a fault about 38 times in 100; with slots that find every fault it is 0.64, where one such agent alone scores 1.00. So if the solo practice mean is above about 0.66, a team win of the planned size 0.10 on A3 minus A1 is out of reach before the first task, under these assumptions. If slots happen to choose the same witness more often, the ceiling is higher; how often they do is not known before the study. The operator is shown the solo practice means beside these numbers before Go 2 is closed and before Go 3. (RCO1's reading of head 9a0e3404, recomputed by `tests/fable-5/unknown_run_cost.py`.)
+- **Scoring the practice.** One command (run sheet, Stage 2): `wd_study_scorer.py --practice-screen screen.json --practice-commitments commitments.json --tasks-dir PUBLIC --key-dir PRIVATE --runs RUNS --meters METERS --budget-ms 600000`. `commitments.json` holds the SHA-256 of the templates file and the commitment of the practice seed, so practice on another templates file or another seed is refused. `RUNS/<vendor>-<1|2>.json` holds one vendor's 24 solo runs of one repeat, arm A1 only, each with its charged time. `METERS/<vendor>-<1|2>.jsonl` holds the supervisor's own meter rows for them. The command refuses a task set that is not 12 W and 12 L with 3 clean controls each, a run file that is incomplete or holds a team arm, a meter row that does not match, a session that appears twice and a model that changes within a vendor. It prints each vendor's mean M1, mean M3, mean time, leak screen result and spread. It names Best Solo only when no vendor's screen failed and no vendor's spread is above the limit; otherwise it exits with status 1.
 - Two things are checked by hand, outside that command, and recorded in the addendum: that the leak screen counts are the ones the item runs produced, and that B and the drain margin follow from the practice timing by the frozen rule.
 - The choices are frozen in `MANIFEST-S2-ADDENDUM.json` before Stage 3.
 
@@ -190,7 +192,7 @@ The screen asks whether a vendor's model can guess hidden content it should not 
 - The seed is handed to the generator from a file on the removable drive, never on a command line. The generator writes public tasks to a staging folder and the key to the removable drive, which is then unplugged. The generator refuses a key folder that lies inside the public folder or the other way round.
 - 96 blocks are run. A pre-task quota check precedes each block. The journal is append-only.
 - Afterwards the drive is plugged in and the scorer is run once. There are no interim looks and no second scoring.
-- The Stage 3 scoring needs `--addendum`, the frozen Stage 2 choices: Best Solo, the model of each vendor, B in milliseconds, the SHA-256 of the templates file and the seed commitment. The seed commitment is copied from the digest the operator published before generating, before the key drive is opened. The scorer refuses to analyse when the seed, the public tasks or the key do not match these digests, when an arm was not made of the frozen models (A1 and A2 the Best Solo model; A3 and A4 one slot per vendor), or when the supervisor's own meter rows are missing.
+- The Stage 3 scoring needs `--addendum`, the frozen Stage 2 choices: Best Solo, the model of each vendor, B in milliseconds, the SHA-256 of the templates file and the seed commitment. The seed commitment is copied from the digest the operator published before generating, before the key drive is opened. The scorer refuses to analyse when the seed, the public tasks or the key do not match these digests, or when a model differs from the frozen one. An arm whose slots were not the right vendors, whose model changed inside the arm, or whose own meter rows from the supervisor are missing is not refused: it is unknown, has no score and is bounded as in section 9.3. The Stage 3 journal must hold the arm order of every block.
 
 ## 9. Statistics
 
@@ -245,7 +247,8 @@ In the scorer's output the first two outcomes are spelled `team_win` and `team_l
 - recall per fault class and per author family, per arm, on faulty tasks only; and whether each vendor did better on its own family's classes;
 - all four vendors' Stage 2 solo scores, the leak screen counts, the repeat spread;
 - worker time and tokens per arm and vendor, with every unknown marked as unknown;
-- the arm order per block, the client and model versions, the manifest digests.
+- the arm order per block, taken from the block journal; the model names, taken from the meter rows; the manifest digests;
+- the client versions. The scorer does not see them. The operator writes them down before Stage 3 and again after it (run sheet), and they are printed from that record.
 
 ### 9.6 Sample size
 
@@ -300,8 +303,10 @@ A result of this study is a statement about these generated tasks, these four mo
 8. **Unknown-meter rule.** Holm once on one bound per comparison, in place of two Holm runs (section 9.3). The cost of unknown runs is stated there before any run.
 9. **Handoff content.** The plan's "failing public traces" could not exist: public examples are chosen where the public and the reference program agree. The script now replays traces on public code and passes on where the public output differs from a worker's expectation (section 2).
 10. **Fault classes are executed data.** In the first frozen head the fault logic was fixed code in the generator and the templates were labels; one constant per class in the public code marked every fault. Since Wave 3 the generator builds from the template expressions and either version can be the specification (section 3).
-11. **Isolation check.** The first text said the canary checks the real slots with eight probes. Stage 0 holds the grading rule only, now with fourteen denials; the live probe driver comes before Go 1 (sections 7 and 17).
+11. **Isolation check.** The first text said the canary checks the real slots with eight probes. Stage 0 holds the grading rule only, now with fifteen denials; the live probe driver comes before Go 1 (sections 7 and 17). The fifteenth, added after RCO2's reading of head 9a0e3404, is what an earlier session of the same slot left behind.
 12. **Interrupted block and the meter clock.** Finished arms of an interrupted block keep their results, and a slot's time ends when its worker ends, before reconciliation (section 6).
+13. **Leak screen items.** At head 9a0e3404 the answer of a half-prompt item was the first rule drawn, so an output that many rules share was the answer more often than the other seven. On five screens of 128 items made by that generator with throwaway seeds, a guesser that only picked the candidate equal to the sum of the inputs was right 24 to 33 times, and one that picked the output most public rules give was right 24 to 35 times; the pass limit is 23. An honest vendor would probably have failed a screen with no leak in it. (RCO2's reading, measured by fable-5 on the generator.) The answer is now drawn evenly among the eight candidates (section 8.1), and the pass numbers of 8.1 hold only for such items.
+14. **A ceiling for blind pooling.** Section 8.2 now states that a pool of four equal agents cannot average above 0.76 in M1 on this task mix under kind assumptions, and what that means for A3 minus A1. The plan did not have this number.
 
 ## 14. Points settled during Stage 0
 
@@ -321,10 +326,14 @@ These were open when this file was first drafted. Lead settled them on 2026-12-2
 | Practice scoring command; tie order; spread per vendor | As in 8.2 | 13:16:52Z | 8.2 |
 | Stage 3 commitments | `--addendum` required; digests checked | 13:20:57Z | 8.3 |
 | Grok input count | Unconfirmed until C4; mismatch ends Stage 1 | 13:15:05Z, 13:20:56Z | 6 |
+| Fifteenth denial; fresh profile per session; check across sessions before Go 1 | As in 2 and 7 | 13:35:58Z | 2, 7, 17 |
+| Leak screen answer | Drawn evenly among eight distinct outputs, independently per item | 13:35:56Z, 13:35:58Z | 8.1 |
+| Pooling ceiling; client versions | A caution shown to the operator; versions from the operator's own record | 13:35:58Z | 8.2, 9.5 |
+| Practice commitments; unknown, not refused, for a missing meter or a wrongly built arm | As in 8.2 and 8.3 | 13:35:58Z | 8.2, 8.3 |
 
 Confirmed by Lead at 13:05:07Z in one row: one supervisor per task block; A2's slots one after another on the one shared account, used by nothing else meanwhile (40.0 clock hours); a call still unresolved at the cut-off is an unknown meter (sections 2, 6, 10, and items 2 to 4 of section 13). The same row requires that a final report and a synthetic report can never be mistaken for each other: an output made from a synthetic test set must say so in the output itself (section 11).
 
-Open at this revision, for Lead's word before the Stage 2 freeze: the two limits 0.90 and 0.10 of "room to see a difference" (8.2), and the grid of candidate values of B (8.2).
+Kept as proposals until Go 2 (Lead, 13:35:58Z): the two limits 0.90 and 0.10 of "room to see a difference" (8.2), and the grid of candidate values of B (8.2). Nothing in Stage 0 applies them.
 
 ## 15. Fixed numbers
 
@@ -385,7 +394,11 @@ Open at this revision, for Lead's word before the Stage 2 freeze: the two limits
     "four_perfect_slots_m1": {"1": [0.4, 0.4], "2": [0.5, 0.5], "3": [0.44, 0.67]},
     "one_fault_pool_mean_max": 0.664,
     "one_fault_pool_mean_max_at_p": 0.416,
-    "one_fault_pool_below_solo_from_p": 0.606
+    "one_fault_pool_below_solo_from_p": 0.606,
+    "task_mix_pool_ceiling": 0.76,
+    "task_mix_pool_ceiling_at_p": 0.38,
+    "task_mix_pool_at_p_1": 0.64,
+    "solo_mean_above_which_a_gain_of_0_10_is_out_of_reach": 0.66
   },
   "unknown_runs": {
     "sessions_per_block": 17,
@@ -396,7 +409,7 @@ Open at this revision, for Lead's word before the Stage 2 freeze: the two limits
     "power_range_one_session_in_200": [0.06, 0.18]
   },
   "isolation": {
-    "denials": 14,
+    "denials": 15,
     "scoped_tools": 5
   },
   "outcomes": ["team win", "team loss", "no answer"]
@@ -417,6 +430,7 @@ Stage 0 is files and synthetic tests. The pieces below are needed before a later
 | Go 1 | Four non-admin slot accounts | No. The operator creates them. |
 | Go 1 | Driver that starts a vendor's client inside a slot account, tools on, web and memory off | No |
 | Go 1 | Probe driver that fills the isolation table from the real slots | No. The grading rule only (section 7). |
+| Go 1 | A new, empty profile for every session, and the check across sessions of one slot | No. Neither the mechanism nor the probe exists yet. |
 | Go 1 | Meter canary against the account totals for all four vendors (normal run, retry, over the limit, killed), with the Grok reading of section 6 | No. Adapters and supervisor, tested on synthetic logs only. |
 | Go 2 | Leak screen item runs per vendor and the count sheet `screen.json` | The generator writes the items. The runs are not built. |
 | Go 2 | Solo practice runs with real workers under the supervisor | No. The runner is a simulator: its worker is a test stand-in and its times are simulated. |
@@ -430,3 +444,4 @@ Conditions that later stages add to the plan's own gates:
 
 - Go 3 is asked for only when Stage 1 and the Stage 2 practice showed no unknown meter at all (section 9.3 gives the reason in numbers).
 - Go 2 is asked for only when the Grok input reading of section 6 has been confirmed in Stage 1.
+- Before Go 3 the operator is shown the solo practice means beside the pooling ceiling of section 8.2, and decides with that in view.

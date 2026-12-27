@@ -122,3 +122,41 @@ class GeneratedPublic(unittest.TestCase):
                     self.assertEqual(row["charged_ms"], 300 + 7*slots + (300 if arm=="A4" else 0))
                     self.assertEqual(row["submission"], dict(schema="wd.study.submission.v1",
                         arm=arm, task_id=task["task_id"], verdict="FAULTS", traces=[candidate]))
+
+    def test_large_sum_does_not_interrupt_replay_or_later_arms(self):
+        replay = runpy.run_path(str(PEER / "wd_study_gen_i1.py"))["replay_public_trace"]
+        run = runpy.run_path(str(RUNNER / "wd_study_runner.py"))["run_block"]
+        modules = []
+        for i in range(5):
+            mid = f"m{i:02}"
+            source = dict(schema="wd.study.declarative_module.v1", module_id=mid,
+                          depends_on=None, expr=dict(op="sum", items=dict(stream="inputs")))
+            modules.append(dict(module_id=mid, source=json.dumps(source)))
+        task = dict(schema="wd.study.public_task.v1", regime="W", task_id="sum",
+                    spec="Sum present values.", modules=modules)
+        bad = dict(module_id="m00", inputs=[10**30, 1], expected=0)
+        good = dict(module_id="m01", inputs=[1, 2], expected=4)
+        with self.assertRaisesRegex(ValueError, "magnitude"):
+            replay(task, bad)
+        calls = []
+
+        def worker(public, job):
+            calls.append(job)
+            return dict(status="ok", meter="ok", elapsed_ms=1,
+                        verdict="FAULTS", traces=[bad, good])
+
+        order = ["A4", "A2", "A1", "A3"]
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            journal = Path(tmp) / "block"
+            result = run(task, journal, worker, best="codex", quota_ok=True,
+                         study=True, replay=replay, order=order)
+            self.assertEqual(json.loads((journal / "block.json").read_bytes())["order"], order)
+            self.assertEqual(json.loads((journal / "complete.json").read_bytes()), result)
+            self.assertEqual(list(result), order)
+            self.assertEqual(len(calls), 17)
+            for job in calls[4:8]:
+                self.assertEqual(job["handoff"], dict(coverage=[0,1,0,0,0], traces=[good]))
+            self.assertEqual(result["A4"]["replay_error_count"], 1)
+            self.assertEqual(result["A4"]["replay_status"], "partial")
+            for row in result.values():
+                self.assertCountEqual(row["submission"]["traces"], [bad, good])

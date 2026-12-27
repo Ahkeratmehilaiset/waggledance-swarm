@@ -13,6 +13,8 @@ one session in 50 unknown -> power at gain 0.10 spread 0.20: A3-A1 fill -0.6: 0.
 one planted fault, k of 4 slots witness it with own inputs: k=1:1.00 k=2:0.67 k=3:0.50 k=4:0.40
 pool mean over slot success p is at most 0.664, reached at p=0.416; at p=1 it is 0.40
 pool mean falls below a solo run of the same p from p=0.606 upward
+task mix (1 in 4 clean; 1, 2 or 3 faults): pool of four equal slots, own witnesses, no false alarm: mean M1 at most 0.76, reached at p=0.380; one such agent alone at that p: 0.58; at p=1: pool 0.64, alone 1.00
+a pool gain of 0.10 over the solo is out of reach under these assumptions once the solo mean is above 0.66
 four perfect slots, 1 fault(s), own inputs: 4 traces, 4 kept, hits 1..1, M1 0.40..0.40, solo 1.00
 four perfect slots, 2 fault(s), own inputs: 8 traces, 6 kept, hits 2..2, M1 0.50..0.50, solo 1.00
 four perfect slots, 3 fault(s), own inputs: 12 traces, 6 kept, hits 2..3, M1 0.44..0.67, solo 1.00

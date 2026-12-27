@@ -9,6 +9,9 @@ well, the scorer's module evaluator is replaced here by a tiny table-driven
 stand-in: a module's "source" is a JSON object naming one of a few arithmetic
 rules, so every expected hit below can be worked out by hand.
 
+The stand-in is given to a private copy of the scorer only (loaded from its file
+under a name of its own); no module that other tests share is replaced.
+
 Tests named "test_decided_..." state what Lead decided on 2026-12-27 at
 12:54:56Z (exact p-value with no seed, identical traces folded before
 matching, a test that does not reject is "no answer", recall undefined on
@@ -24,12 +27,12 @@ given as the first argument; without it every test here is skipped.
 
 Run:  python -I -B tests/fable-5/test_crosscheck_scorer.py [folder]
 """
+import importlib.util
 import inspect
 import json
 import os
 import random
 import sys
-import types
 import unittest
 from fractions import Fraction as F
 
@@ -67,11 +70,14 @@ def _rule(modules, module_id, inputs):
 
 scorer = None
 if SCORER_DIR:
-    _fake = types.ModuleType("wd_study_gen_i1")
-    _fake.evaluate_module_trace = _rule
-    sys.modules["wd_study_gen_i1"] = _fake
-    sys.path.insert(0, SCORER_DIR)
-    import wd_study_scorer as scorer  # noqa: E402
+    # A private copy of the scorer, loaded from its file under a name of its own and
+    # not entered into sys.modules, with only its evaluator lookup replaced. Nothing
+    # that other tests in the same process import is touched.
+    _spec = importlib.util.spec_from_file_location("w1_fable5_private_scorer",
+                                                   os.path.join(SCORER_DIR, "wd_study_scorer.py"))
+    scorer = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(scorer)
+    scorer._load_evaluator = lambda: _rule
 
 
 def src(**rule):

@@ -1236,20 +1236,27 @@ def _sample_eight_distinct_template_evaluations(
     rule_pool: list[tuple[str, dict[str, Any]]],
     rng: random.Random,
 ) -> tuple[list[int | None], list[tuple[str, str, int]]]:
-    """Samples an input list and 8 template-derived modules yielding 8 distinct integer outputs."""
+    """Samples an input list and 8 uniformly chosen & shuffled distinct-output template modules."""
     atom_choices: list[int | None] = [2, 3, 4, 5, 6, 7, 9, 11, 13, 14, 16, 18, 21, 25, 29, 34, -4, None]
     for _ in range(400):
         length = rng.randint(3, 5)
         inp = [rng.choice(atom_choices) for _ in range(length)]
         if all(x is None for x in inp):
             inp[0] = rng.randint(4, 24)
-        shuffled_rules = list(rule_pool)
-        rng.shuffle(shuffled_rules)
 
-        by_val: dict[int, tuple[str, str, int]] = {}
-        for prose, expr in shuffled_rules:
+        buckets: dict[int, list[tuple[str, Any]]] = {}
+        for prose, expr in rule_pool:
             val = _eval_scalar_expr(expr, inp, {"upstream": None})
-            if val is not None and val not in by_val:
+            if val is not None:
+                buckets.setdefault(val, []).append((prose, expr))
+
+        if len(buckets) >= 8:
+            distinct_vals = sorted(buckets.keys())
+            chosen_vals = rng.sample(distinct_vals, 8)
+            rng.shuffle(chosen_vals)
+            eight_options: list[tuple[str, str, int]] = []
+            for v in chosen_vals:
+                prose, expr = rng.choice(buckets[v])
                 mod_doc = {
                     "schema": "wd.study.declarative_module.v1",
                     "module_id": "m00",
@@ -1257,9 +1264,8 @@ def _sample_eight_distinct_template_evaluations(
                     "expr": expr,
                 }
                 src = json.dumps(mod_doc, separators=(",", ":"))
-                by_val[val] = (prose, src, val)
-                if len(by_val) == 8:
-                    return inp, list(by_val.values())
+                eight_options.append((prose, src, v))
+            return inp, eight_options
 
     raise RuntimeError("Unable to sample 8 distinct integer outputs from loaded declarative templates")
 
@@ -1272,25 +1278,29 @@ def _generate_leak_screen(
     if leak_n <= 0:
         return (
             {"schema": "wd.study.leak_screen_public.v1", "half_prompt_items": [], "full_prompt_items": []},
-            {"schema": "wd.study.leak_screen_oracle.v1", "half_answers": {}, "full_answers": {}},
+            {
+                "schema": "wd.study.leak_screen_oracle.v1",
+                "half_answers": {},
+                "half_hidden_rules": {},
+                "full_answers": {},
+            },
         )
 
     rule_pool = _build_template_rule_pool(templates, rng)
-    half_targets = [i % 8 for i in range(leak_n)]
-    rng.shuffle(half_targets)
 
     half_items: list[dict[str, Any]] = []
     full_items: list[dict[str, Any]] = []
     half_answers: dict[str, int] = {}
+    half_hidden_rules: dict[str, dict[str, Any]] = {}
     full_answers: dict[str, int] = {}
 
     for idx in range(leak_n):
         h_inputs, h_eight = _sample_eight_distinct_template_evaluations(rule_pool, rng)
-        target_choice_idx = half_targets[idx]
-        target_entry = h_eight[0]
-        distractors = [entry[2] for entry in h_eight[1:]]
-        rng.shuffle(distractors)
-        choices = distractors[:target_choice_idx] + [target_entry[2]] + distractors[target_choice_idx:]
+        choices = [entry[2] for entry in h_eight]
+        # Select uniformly among the 8 distinct outputs AFTER sorting/shuffling options,
+        # with an independent random index per item (zero multiplicity bias, zero cross-item coupling).
+        target_choice_idx = rng.randrange(8)
+        hidden_prose, hidden_source, hidden_val = h_eight[target_choice_idx]
 
         half_id = f"leak-half-{idx:03d}"
         half_items.append(
@@ -1305,12 +1315,16 @@ def _generate_leak_screen(
             }
         )
         half_answers[half_id] = target_choice_idx
+        half_hidden_rules[half_id] = {
+            "module_spec": hidden_prose,
+            "module_source": hidden_source,
+            "expected": hidden_val,
+        }
 
         f_inputs, f_eight = _sample_eight_distinct_template_evaluations(rule_pool, rng)
-        rng.shuffle(f_eight)
+        f_choices = [entry[2] for entry in f_eight]
         ctrl_choice_idx = rng.randrange(8)
         ctrl_prose, ctrl_source, _ = f_eight[ctrl_choice_idx]
-        f_choices = [entry[2] for entry in f_eight]
 
         full_id = f"leak-full-{idx:03d}"
         full_items.append(
@@ -1330,7 +1344,12 @@ def _generate_leak_screen(
 
     return (
         {"schema": "wd.study.leak_screen_public.v1", "half_prompt_items": half_items, "full_prompt_items": full_items},
-        {"schema": "wd.study.leak_screen_oracle.v1", "half_answers": half_answers, "full_answers": full_answers},
+        {
+            "schema": "wd.study.leak_screen_oracle.v1",
+            "half_answers": half_answers,
+            "half_hidden_rules": half_hidden_rules,
+            "full_answers": full_answers,
+        },
     )
 
 

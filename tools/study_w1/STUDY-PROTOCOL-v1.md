@@ -46,7 +46,7 @@ Each task is run as one block of four arms. Each arm gets the same budget B of w
 | A3 | One slot per vendor (four vendors), no messages | 4 x floor(B / 4) |
 | A4 | One slot per vendor, two passes with a script between | 4 x 2 x floor((B - T_handoff - T_reducer) / 8) |
 
-- B is at most 600 s (operator's Go 0 choice). At B = 600 s with no overhead, a pooled slot has 150 000 ms and an A4 slot pass has 75 000 ms.
+- B is fixed at 600 s before any seed. At B = 600 s with no overhead, a pooled slot has 150 000 ms and an A4 slot pass has 75 000 ms.
 - In A4 the time of the handoff script and of the reducer is taken off first, so the four slots, two passes, script and reducer together never exceed B.
 - The handoff script is fixed code with no model in it and no access to the answer key. After pass 1 it replays each handed-in trace on the public program and gives every slot the same two public facts: which modules were actually replayed, and each trace on which the public program's output differs from the output the slot expected. Such a trace sets one worker's untrusted reading of the specification against the public code; it is not a confirmed fault. The script passes no prose and nothing that a slot only reports about itself.
 - A1 and A2 use exactly the same model, fixed in Stage 2. All arms use the same tools and the same reducer code.
@@ -179,7 +179,7 @@ The screen asks whether a vendor's model can guess hidden content it should not 
 - 24 practice tasks from a practice seed, each run twice by each vendor alone: 48 solo runs per vendor. No team arm is run in Stage 2, so nobody can look at a team-against-solo gap before the study.
 - Practice tasks are discarded afterwards. No study task is ever dropped because a solo run solved it.
 - The 24 practice tasks are 12 W and 12 L, with 3 clean controls in each.
-- From the practice runs all four vendors' solo scores are printed, and Best Solo, B and the drain margin are fixed, as follows.
+- From the practice runs all four vendors' solo scores are printed, Best Solo and the drain margin are determined, and the fixed B is checked.
 - **Best Solo** is the vendor with the highest mean M1 over its 48 practice runs. Ties are broken by the higher mean M3, then by the lower mean worker time, then by the fixed order codex, claude, gemini, grok (Lead, 13:16:52Z). The choice needs complete, valid practice evidence: if any practice run of any vendor has a missing or unknown usage record, no Best Solo is chosen and the stage ends.
 - **B and the drain margin.** Before any seed, freeze the SHA-256 of time-policy.json in MANIFEST-S0.json. The only practice limit is 600000 ms. Solo practice confirms B only if floor((600000 - T_handoff - T_reducer) / 8) covers every vendor's nearest-rank p95 startup plus twice its upper median call duration plus the largest vendor p95 call duration as drain. All durations use milliseconds. Report the smallest fitting grid point (300, 400, 500, 600 seconds) for diagnosis only. A faster vendor never reduces B. If 600 s fails or any other stop applies, end Stage 2 without a draft or automatic rerun. No team tuning or post-score substitution.
 - Practice commitments contain exactly templates_sha256, seed_commitment_sha256, time_policy_sha256 and practice_limit_ms. The scorer and gate verify the policy digest against the frozen manifest and require the exact grid and integer limit. The report binds practice_budget_ms and time_policy_sha256. The draft carries time_policy_sha256 and budget_ms. Stage 3 verifies both against the same frozen policy before reading submissions.
@@ -187,7 +187,7 @@ The screen asks whether a vendor's model can guess hidden content it should not 
 - Best Solo qualifies only within [0.10, 0.90] inclusive on mean M1_fault. Outside this interval stop. No selection on team outcomes.
 - **W1-P2 and W1-P3, historical sensitivity only.** Under legacy M1, the largest simulated mixed versus single-family team win share in the Fable scenarios was 10.2%. With equally able independent slots and distinct witnesses, team win shares versus solo were 88.2%, 53.7%, 6.3% and 0% at solo means 0.44, 0.60, 0.68 and 0.75. These assumed no false alarms. Neither these scenarios nor the legacy 0.76 ceiling predict B. Report difficulty, recall, false alarms and truncation even for null results.
 - **Scoring the practice.** One command (run sheet, Stage 2): `wd_study_scorer.py --practice-screen screen.json --practice-commitments commitments.json --tasks-dir PUBLIC --key-dir PRIVATE --runs RUNS --meters METERS --budget-ms 600000`. `commitments.json` holds the templates digest, practice seed commitment, time policy digest and integer practice limit of 600000 ms, so practice on another templates file or another seed is refused. `RUNS/<vendor>-<1|2>.json` holds one vendor's 24 solo runs of one repeat, arm A1 only, each with its charged time. `METERS/<vendor>-<1|2>.jsonl` holds the supervisor's own meter rows for them. The command refuses a task set that is not 12 W and 12 L with 3 clean controls each, a run file that is incomplete or holds a team arm, a meter row that does not match, a session that appears twice and a model that changes within a vendor. It prints each vendor's mean M1_fault, legacy M1, recall, control false-positive rate, mean M3, mean time, leak screen result and spread. It names Best Solo only when no vendor's screen failed and no vendor's spread is above the limit and the best mean qualifies; otherwise it exits with status 1.
-- Two things are checked by hand, outside that command, and recorded in the addendum: that the leak screen counts are the ones the item runs produced, and that B and the drain margin follow from the practice timing by the frozen rule.
+- Two things are checked by hand, outside that command, and recorded in the addendum: that the leak screen counts are the ones the item runs produced, and that the measured drain margin and timing allow the precommitted 600 s limit.
 - The choices are frozen in `MANIFEST-S2-ADDENDUM.json` before Stage 3.
 
 ### 8.3 Stage 3
@@ -315,6 +315,8 @@ A result of this study is a statement about these generated tasks, these four mo
 
 ## 14. Points settled during Stage 0
 
+**Time policy revision, 2026-12-27 22:39:28 UTC.** The earlier 12:57:45 UTC rule selected the smallest fitting budget. It could reject fast vendors solely because practice was scored at 600 s. The offline revision fixes 600 s before the first seed and uses practice to check feasibility. Only synthetic examples informed this correction. No study seed, observed practice timings or study outcomes were used.
+
 These were open when this file was first drafted. Lead settled them on 2026-12-27; each is now written into the section named.
 
 | Point | Decision | Row | Section |
@@ -324,7 +326,7 @@ These were open when this file was first drafted. Lead settled them on 2026-12-2
 | Scorer strictness | Fixed task counts only; identical traces folded before matching; three outcome words; recall undefined on clean controls; per-arm means with denominators; submission bound to task, arm and complete meter rows | 12:54:56Z | 5, 9.4, 11 |
 | Best Solo and ties | As in 8.2; missing usage ends the selection | 12:57:45Z | 8.2 |
 | Practice split | 12 W and 12 L | 12:57:45Z | 8.2 |
-| B and the drain margin | Solo practice confirms the pre-seed 600 s limit or ends the stage | 12:57:45Z | 8.2 |
+| B and the drain margin | Solo practice confirms the pre-seed 600 s limit or ends the stage | 22:39:28Z | 8.2 |
 | Seed hand-over | From a file on the removable drive | 12:57:45Z | 8.3 |
 | What M1 measures; pooling penalty disclosed; recall and pool counts co-reported | Keep the locked M1; reword the question | 13:10:16Z, 13:20:56Z | 1, 4, 12 |
 | Unknown-meter rule | Holm on upper bounds; in the scorer | 13:20:57Z | 9.3 |
@@ -441,7 +443,7 @@ Stage 0 is files and synthetic tests. The pieces below are needed before a later
 | Go 2 | Leak screen item runs per vendor and the count sheet `screen.json` | The generator writes the items. The runs are not built. |
 | Go 2 | Solo practice runs with real workers under the supervisor | No. The runner is a simulator: its worker is a test stand-in and its times are simulated. |
 | Go 2 | Practice scoring | Yes (section 8.2) |
-| Go 2 | B and the drain margin from the practice timing | The rule (section 8.2). The calculation is done by hand or by a small tool frozen before Stage 2. |
+| Go 2 | Confirm B and calculate the drain margin from practice timing | The rule (section 8.2). The calculation is done by hand or by a small tool frozen before Stage 2. |
 | Go 2 | `MANIFEST-S2-ADDENDUM.json` | The scorer fixes its fields. The file is written at the Stage 2 freeze. |
 | Go 3 | Four-arm blocks with real workers | No. Same driver as for the practice. |
 | Go 3 | Scoring of the 96 blocks | Yes (sections 5 and 9) |

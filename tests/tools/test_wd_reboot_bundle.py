@@ -2992,7 +2992,9 @@ def test_supervisor_only_replaces_hash_bound_stale_bundle_watcher(
     )
     source_script = source_repo / ".agent-bridge" / "bin" / "Watch-Bridge.ps1"
     source_script.parent.mkdir(parents=True)
-    source_script.write_text("Write-Output 'watcher'\n", encoding="utf-8")
+    (source_repo / ".git/info/attributes").write_text("Watch-Bridge.ps1 -text\n", encoding="ascii")
+    # Keep Git's blob LF and the deployed copy CRLF regardless of core.autocrlf.
+    source_script.write_bytes(b"Write-Output 'watcher'\n")
     subprocess.run(
         ["git", "-C", str(source_repo), "add", ".agent-bridge/bin/Watch-Bridge.ps1"],
         check=True,
@@ -3008,8 +3010,8 @@ def test_supervisor_only_replaces_hash_bound_stale_bundle_watcher(
         text=True,
     ).stdout.strip()
     assert re.fullmatch(r"[0-9a-f]{40}", generation)
-    source_bytes = source_script.read_bytes()
-    source_script.write_text("Write-Output 'replacement'\n", encoding="utf-8")
+    source_bytes = source_script.read_bytes().replace(b"\n", b"\r\n")
+    source_script.write_bytes(b"Write-Output 'replacement'\n")
     subprocess.run(
         ["git", "-C", str(source_repo), "add", ".agent-bridge/bin/Watch-Bridge.ps1"],
         check=True,

@@ -1,0 +1,61 @@
+{
+  "schema": "wd.study.template.v1",
+  "templates": [
+    {
+      "author_family": "codex",
+      "class_id": "boundary",
+      "correct": "Count each non-null x with x >= threshold.",
+      "description": "Count present readings reaching an inclusive threshold.",
+      "mutant": "Count each non-null x with x > threshold."
+    },
+    {
+      "author_family": "codex",
+      "class_id": "aggregation",
+      "correct": "Sum all present values, defaulting to zero.",
+      "description": "Combine independent nonnegative contributions, ignoring nulls.",
+      "mutant": "Return the maximum present value, defaulting to zero."
+    },
+    {
+      "author_family": "claude",
+      "class_id": "missing_value",
+      "correct": "Floor-divide the sum of the non-null values by the count of non-null values, and return null when no value is present.",
+      "description": "Average the present readings when some readings are absent.",
+      "mutant": "Floor-divide the sum of the non-null values by the count of all positions, nulls included, and return null when no value is present."
+    },
+    {
+      "author_family": "claude",
+      "class_id": "unit_conversion",
+      "correct": "Sum the non-null values and multiply the sum by 60, defaulting to zero.",
+      "description": "Report a total duration in seconds from readings given in whole minutes.",
+      "mutant": "Sum the non-null values and multiply the sum by 100, defaulting to zero."
+    },
+    {
+      "author_family": "grok",
+      "class_id": "stale_state",
+      "correct": "Replace the stored value with the new input.",
+      "description": "A stored value is still the old one after the input that should replace it has been applied.",
+      "mutant": "Leave the stored value unchanged after the new input arrives."
+    },
+    {
+      "author_family": "grok",
+      "class_id": "duplicate_handling",
+      "correct": "Apply the first copy and ignore a second copy of the same item.",
+      "description": "The same item is applied twice, so a count or a list grows when a second copy should have been ignored.",
+      "mutant": "Apply the same item again, so the count or the list grows."
+    },
+    {
+      "author_family": "gemini",
+      "class_id": "wrong_predicate",
+      "correct": "Guard checks full compound predicate (e.g., `(score >= threshold) and (cooldown == 0)`) or exact relational operator (`x >= limit`) before committing state transition.",
+      "description": "Replaces a strict/inclusive comparison or compound boolean guard predicate with a weakened or inverted predicate that agrees on interior nominal inputs but diverges on tie, threshold, or secondary-guard inputs.",
+      "mutant": "Predicate drops secondary conjunctive clause, swaps `and`/`or`, or shifts relational operator (`x > limit` instead of `x >= limit`), passing interior public examples while failing threshold/guard witnesses."
+    },
+    {
+      "author_family": "gemini",
+      "class_id": "ordering",
+      "correct": "Applies state steps in canonical dependency order (e.g., clamp/normalize input before accumulating delta, or update fee from pre-transfer balance before mutating balance).",
+      "description": "Permutes the execution sequence of two non-commutative state updates, normalization steps, or sort tie-breaker keys so commutative/distinct nominal inputs agree while order-sensitive inputs diverge.",
+      "mutant": "Swaps two non-commutative operations (e.g., accumulates raw delta before clamping, or computes fee from post-transfer balance), agreeing when bounds/deltas commute and diverging when ordering affects clamping or dependent state."
+    }
+  ]
+}

@@ -161,6 +161,9 @@ A run whose meter is missing or unknown has no score. It is never filled with 0 
 
 ### 8.1 Stage 2 leak screen
 
+Count an unusable half reply as correct against the leak limit and an unusable full reply as incorrect. The binomial calibration assumes complete usable answers. No replacements.
+
+
 The screen asks whether a vendor's model can guess hidden content it should not know.
 
 - Per vendor: 128 one-turn half-prompt items. An item shows a list of inputs and eight different candidate outputs. The module that gives the right one, with its specification and its code, is withheld. The right answer is drawn evenly among the eight candidates, independently for every item, after the eight have been fixed. So someone who sees only the inputs, the candidates and the public templates file cannot do better than one in eight, whatever strategy is used. `tests/fable-5/test_crosscheck_generator.py` tries five such guessers on 512 generated items.
@@ -178,7 +181,7 @@ The screen asks whether a vendor's model can guess hidden content it should not 
 - The 24 practice tasks are 12 W and 12 L, with 3 clean controls in each.
 - From the practice runs all four vendors' solo scores are printed, and Best Solo, B and the drain margin are fixed, as follows.
 - **Best Solo** is the vendor with the highest mean M1 over its 48 practice runs. Ties are broken by the higher mean M3, then by the lower mean worker time, then by the fixed order codex, claude, gemini, grok (Lead, 13:16:52Z). The choice needs complete, valid practice evidence: if any practice run of any vendor has a missing or unknown usage record, no Best Solo is chosen and the stage ends.
-- **B and the drain margin** are estimated from solo practice timing only. No team arm is run to tune them. Before Stage 2 begins, a grid of candidate values of B up to 600 s and the rule below are frozen. The drain margin is the 95th percentile of the duration of one model call in practice. B is the smallest candidate at which an A4 slot pass, floor((B - T_handoff - T_reducer) / 8), is at least the 95th percentile of the start-up time plus two median model calls plus the drain margin. If no candidate qualifies, the stage ends; B is never raised above 600 s to make the study fit. The only candidates are 300, 400, 500 and 600 seconds. Use nearest-rank p95, upper median, largest vendor p95 drain and the worst vendor need. If the selected grid point differs from the scored practice budget, withhold the draft.
+- **B and the drain margin** are estimated from solo practice timing only. No team arm is run to tune them. Before Stage 2 begins, a grid of candidate values of B up to 600 s and the rule below are frozen. The drain margin is the 95th percentile of the duration of one model call in practice. B is the smallest candidate at which an A4 slot pass, floor((B - T_handoff - T_reducer) / 8), is at least the 95th percentile of the start-up time plus two median model calls plus the drain margin. If no candidate qualifies, the stage ends; B is never raised above 600 s to make the study fit. The only candidates are 300, 400, 500 and 600 seconds. Use nearest-rank p95, upper median, largest vendor p95 drain and the worst vendor need. If the selected grid point differs from the scored practice budget, end Stage 2 without a draft or automatic rerun. No selection or substitution after viewing scores.
 - Noise check, per vendor: the standard deviation of that vendor's 24 paired differences (run 1 minus run 2). If any vendor is above 0.25 the stage ends and no Best Solo is chosen, unless the operator consents again to a larger smallest visible difference.
 - Best Solo qualifies only within [0.10, 0.90] inclusive on mean M1_fault. Outside this interval stop. No selection on team outcomes.
 - **W1-P2 and W1-P3, historical sensitivity only.** Under legacy M1, the largest simulated mixed versus single-family team win share in the Fable scenarios was 10.2%. With equally able independent slots and distinct witnesses, team win shares versus solo were 88.2%, 53.7%, 6.3% and 0% at solo means 0.44, 0.60, 0.68 and 0.75. These assumed no false alarms. Neither these scenarios nor the legacy 0.76 ceiling predict B. Report difficulty, recall, false alarms and truncation even for null results.
@@ -287,8 +290,8 @@ Worker time for Stage 3 is four arms times B per task. Clock time depends on how
 A result of this study is a statement about these generated tasks, these four models at these versions, this time limit and these tools. It supports a row "same worker-time limit, native tokens reconciled" in the report's comparison table. It does not support a statement about equal compute, about real codebases, or about the fleet's review workflow.
 
 - "Team win" and "team loss" are statements about M1, the score of the handed-in report. Neither may be worded as "the team found more faults" or "found fewer faults". A sentence about how many faults were found cites recall (M2) with its own numbers. Recall has no test in this study; it is descriptive.
-- Always report both armsâ€™ recall and pooling counts. Truncation can still reduce recall.
-- A3 minus A2 compares pooled reports from mixed and single vendors. Always report both armsÃ¢â‚¬â„¢ recall, raw, distinct, redundant and truncated trace counts alongside this contrast, including ties and losses. A difference in M1 alone cannot identify a difference in fault detection due to vendor mix. A3 minus A1 speaks to blind pooling as a whole against one agent, the cost of pooling included.
+- Always report both arms' recall and pooling counts. Truncation can still reduce recall.
+- A3 minus A2 compares pooled reports from mixed and single vendors. Always report both arms' recall, raw, distinct, redundant and truncated trace counts alongside this contrast, including ties and losses. A difference in M1 alone cannot identify a difference in fault detection due to vendor mix. A3 minus A1 speaks to blind pooling as a whole against one agent, the cost of pooling included.
 - "No answer" is never worded as "no difference".
 
 ## 13. Departures from the locked plan and from the report
@@ -366,7 +369,7 @@ Operator revision B supersedes the earlier decisions above on M1, the Stage 2 gr
     "practice_tasks": 24,
     "practice_runs_per_vendor": 48,
     "vendor_tie_order": ["codex", "claude", "gemini", "grok"],
-    "room_limits_proposed": [0.1, 0.9]
+    "room_limits_inclusive": [0.1, 0.9]
   },
   "hours": {
     "at_600_s": {

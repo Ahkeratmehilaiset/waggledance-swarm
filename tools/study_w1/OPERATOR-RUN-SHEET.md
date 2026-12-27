@@ -93,7 +93,7 @@ Before the first run, the candidate values of B, the percentile rule for B and t
 End the stage and do not go on, when:
 
 - a vendor has more than 23 of 128 half-prompt items right, or fewer than 96 of 128 controls right. Do not redraw items to pass. (About one honest study in ten ends here by chance; that is known and accepted.)
-- no candidate B up to 600 s qualifies;
+- no candidate B up to 600 s qualifies, or the selected B differs from the scored practice limit. End Stage 2 without a draft or automatic rerun;
 - any practice run has a missing or unknown usage record (then no Best Solo can be chosen);
 - any vendor's spread of the solo repeat differences is above 0.25. Only you can decide to continue with a larger smallest visible difference, and that decision is recorded before Stage 3.
 - the best vendor's mean practice score is above 0.90 or below 0.10: there would be no room to see a difference of the planned size.

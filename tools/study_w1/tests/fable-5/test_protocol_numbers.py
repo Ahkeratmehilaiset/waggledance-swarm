@@ -499,7 +499,7 @@ class PoolingAndUnknownRuns(unittest.TestCase):
         self.assertEqual(len(module.SCOPED), N["isolation"]["scoped_tools"])
 
     def test_room_limits_follow_from_the_smallest_visible_difference(self):
-        low, high = N["stage2"]["room_limits_proposed"]
+        low, high = N["stage2"]["room_limits_inclusive"]
         self.assertEqual(low, N["sample_size"]["mde_at_sd_0_20"])
         self.assertEqual(round(1 - high, 2), N["sample_size"]["mde_at_sd_0_20"])
         self.assertEqual(N["stage2"]["vendor_tie_order"], ["codex", "claude", "gemini", "grok"])

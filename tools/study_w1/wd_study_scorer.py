@@ -880,7 +880,7 @@ def _summarize_co_reported_arms(
             clean = [per_task_details[t][arm] for t in tids
                      if per_task_details[t][arm]["meter_valid"]
                      and per_task_details[t][arm]["planted"] == 0]
-            false_positive = sum(d["false_alarms"] > 0 for d in clean)
+            false_positive = sum(d["control_alarm"] for d in clean)
             observed_counts = {}
             for field in ("crash_count", "timeout_count", "over_limit_count"):
                 values = [per_task_details[t][arm][field] for t in tids]
@@ -1138,6 +1138,9 @@ def score_study_directory(
                 entry.get("submission") if isinstance(entry, dict) else None,
                 expected_arm=arm,
             )
+            submission = entry.get("submission")
+            scored["control_alarm"] = (not scored["planted"] and isinstance(submission, dict)
+                                       and submission.get("verdict") == "FAULTS")
             scores_m1[arm] = scored["m1_fault"]
             tokens = {}
             for row in rows:
@@ -1286,7 +1289,8 @@ def score_practice(tasks_dir, key_dir, runs_path, meters_path, screen_path, budg
                     invalid_faulted += scored["f_invalid"]
                     recall.append(scored["m2_recall"])
                 else:
-                    alarms.append(scored["f_invalid"] > 0)
+                    submission = entry.get("submission")
+                    alarms.append(isinstance(submission, dict) and submission.get("verdict") == "FAULTS")
                 exact += scored["m3_exact"]
                 elapsed += entry["charged_ms"]
                 for fault in oracle["faults"]:
@@ -1307,7 +1311,10 @@ def score_practice(tasks_dir, key_dir, runs_path, meters_path, screen_path, budg
     best = max(VENDORS, key=ranks.get)
     eligible = practice_eligible(ranks[best][0])
     stop = stop or not eligible
-    return dict(vendors=reports, stop=stop, room_eligible=eligible, best_solo=None if stop else best)
+    return dict(vendors=reports, stop=stop, room_eligible=eligible, best_solo=None if stop else best,
+                practice_budget_ms=budget_ms, synthetic_only=True,
+                screen_sha256=hashlib.sha256(Path(screen_path).read_bytes()).hexdigest(),
+                commitments=commitments)
 
 
 def _main(argv: list[str] | None = None) -> int:

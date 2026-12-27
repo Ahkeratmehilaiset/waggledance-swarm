@@ -91,6 +91,7 @@ def _isolated_bin(
             text = mutated
         (isolated / name).write_text(text, encoding="utf-8")
     shutil.copy2(BIN / "BridgeNamedMutex.ps1", isolated)
+    shutil.copy2(BIN / "BridgeLogReader.ps1", isolated)
     return isolated
 
 
@@ -144,7 +145,7 @@ def _memo(root: Path) -> dict[str, object]:
 
 def _code_sha256(bin_dir: Path) -> str:
     parts = [hashlib.sha256((bin_dir / name).read_bytes()).hexdigest()
-             for name in ("Drain-AcceptedBridgeQueue.ps1", "Restore-BridgeSpool.ps1")]
+             for name in ("Drain-AcceptedBridgeQueue.ps1", "Restore-BridgeSpool.ps1", "BridgeLogReader.ps1")]
     return hashlib.sha256("\n".join(parts).encode("ascii")).hexdigest()
 
 
@@ -507,3 +508,50 @@ def test_split_scan_allows_writer_while_serializing_replay(tmp_path, engine):
     assert proc.returncode == 0 and not wal.exists(), (out, err)
     assert archive.read_bytes() == prefix
     assert events.read_bytes() == tail + data
+
+@NATIVE_DRAIN
+@pytest.mark.parametrize("engine", SHELLS)
+@pytest.mark.parametrize("case", ["safe", "overflow", "inner_cr", "escaped_cr"])
+def test_wal_reader_boundary(tmp_path: Path, engine: str, case: str) -> None:
+    root = tmp_path / "bridge"
+    events, wal, data = _seed(root)
+    before = events.read_bytes().splitlines(keepends=True)[0]
+    events.write_bytes(before)
+    number = 2**53 if case == "overflow" else 2**53 - 1
+    data = _line({**json.loads(data), "payload": {"n": number}})
+    if case == "inner_cr":
+        data = data.replace(b",", b",\r", 1)
+    elif case == "escaped_cr":
+        data = data.replace(b"historical row", b"historical\\rrow")
+    wal.write_bytes(data)
+    marker = wal.with_name(f".{LEAF}.pending-recovery-blocked")
+    evidence = _line({**json.loads(marker.read_bytes()), "expected_sha256": hashlib.sha256(data).hexdigest()})
+    marker.write_bytes(evidence)
+    receipt = _drain(engine, _isolated_bin(tmp_path), root)
+    if case in ("overflow", "inner_cr"):
+        assert receipt["failed"] == 1 and receipt["drained"] == 0
+        assert events.read_bytes() == before and wal.read_bytes() == data
+        assert marker.read_bytes() == evidence
+    else:
+        assert receipt["drained"] == 1 and receipt["failed"] == 0
+        assert events.read_bytes() == before + data
+
+@NATIVE_DRAIN
+@pytest.mark.parametrize("engine", SHELLS)
+def test_reader_change(engine, tmp_path):
+    root = tmp_path / "bridge"
+    _seed(root)
+    code = _isolated_bin(tmp_path, stub=STUB_REPLAY)
+    _drain(engine, code, root, "-HonorReplayBackoff")
+    assert _calls(root) == 1
+    previous = _memo(root)
+    assert previous["code_sha256"] == _code_sha256(code)
+    unchanged = _drain(engine, code, root, "-HonorReplayBackoff")
+    assert _status(unchanged) == "replay_backoff"
+    assert _calls(root) == 1 and _memo(root) == previous
+    with (code / "BridgeLogReader.ps1").open("ab") as f:
+        f.write(b"\n# changed reader\n")
+    result = _drain(engine, code, root, "-HonorReplayBackoff")
+    assert _calls(root) == 2, _status(result)
+    assert _memo(root)["failures"] == 1
+    assert _memo(root)["code_sha256"] == _code_sha256(code) != previous["code_sha256"]

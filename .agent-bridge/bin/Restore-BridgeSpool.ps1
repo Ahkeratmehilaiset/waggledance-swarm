@@ -1525,6 +1525,11 @@ function Read-BridgeWalFile {
         if ([string]::IsNullOrWhiteSpace($jsonLine)) {
             throw "WAL contains a blank row at line $($index + 1): $($File.Name)"
         }
+        # A bare CR inside a new row would block the next canonical scan.
+        if ($jsonLine.IndexOf([char]13) -ge 0 -or
+            -not [WaggleDance.BridgeSnapshotDeltaV1.JsonContractValidator]::IsValid($jsonLine)) {
+            throw "WAL violates reader JSON contract at line $($index + 1): $($File.Name)"
+        }
         try { $eventObject = $jsonLine | ConvertFrom-Json -ErrorAction Stop }
         catch {
             throw "WAL has malformed JSON at line $($index + 1): $($File.Name) ($($_.Exception.Message))"
@@ -2201,6 +2206,8 @@ function Clear-BridgeHiddenAttribute {
     }
 }
 
+# Load the raw JSON validator before acquiring the publication fence.
+& { . (Join-Path $PSScriptRoot 'BridgeLogReader.ps1') }
 if ($targetedReplay -and $env:WD_BRIDGE_EXPECTED_HISTORY -clike 'wd-history-chain-v1-*') {
     . (Join-Path $PSScriptRoot 'BridgeLogReader.ps1')
     . (Join-Path $PSScriptRoot 'BridgeVerifiedChain.ps1')
@@ -2211,10 +2218,6 @@ if ($targetedReplay -and $env:WD_BRIDGE_EXPECTED_HISTORY -clike 'wd-history-chai
 if ($targetedReplay -and -not $DryRun) {
     Initialize-BridgeTargetedReplayNative
     Initialize-BridgeAppendV1Native
-    if ($null -ne [Environment]::GetEnvironmentVariable('WD_BRIDGE_EXPECTED_HISTORY')) {
-        # Warm reader types in a child scope. Keep marker reads under lease.
-        & { . (Join-Path $PSScriptRoot 'BridgeLogReader.ps1') }
-    }
 }
 
 $publicationMutex = $null

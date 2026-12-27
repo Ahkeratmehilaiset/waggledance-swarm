@@ -58,7 +58,20 @@ There is no "three of four vendors passed". All four pass or the stage has faile
 
 No team arm is run in this stage.
 
-Before drawing any seed, verify time-policy.json against the frozen MANIFEST-S0.json. The 600 s limit, diagnostic grid, the percentile rule for B and the drain margin, and the vendor order for ties are frozen in a manifest (protocol 8.2).
+**Stop before live Go 2.** The offline scorer always emits synthetic_only. Neither this flag nor charged time proves which limit was enforced. Require an independently verified supervisor record of the enforced limit for each practice session and a validated practice driver before live use.
+
+Before drawing any seed, verify time-policy.json against the independently checked MANIFEST-S0.json. From the verified bundle folder run this PowerShell check and stop on error.
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $manifest = Get-Content -LiteralPath '.\MANIFEST-S0.json' -Raw | ConvertFrom-Json
+    $digest = (Get-FileHash -LiteralPath '.\time-policy.json' -Algorithm SHA256).Hash
+    if ($digest -ne $manifest.sha256.'time-policy.json' -or $digest -ne 'A378A1E155AC65ADC4B4C6844B969537967201AA090211BE6E6BCD7B4F82585D') { throw 'Time policy mismatch' }
+}
+```
+
+The 600 s limit, diagnostic grid, the percentile rule for B and the drain margin, and the vendor order for ties are frozen in a manifest (protocol 8.2).
 
 1. Quiet fleet.
 2. Draw a practice seed (section 5.1) into a file on the drive. It is a different seed from the study seed.
@@ -85,8 +98,8 @@ Before drawing any seed, verify time-policy.json against the frozen MANIFEST-S0.
    python -I -B <BUNDLE>\wd_study_scorer.py --practice-screen <PRACTICE>\screen.json --practice-commitments <PRACTICE>\commitments.json --tasks-dir <STAGING>\practice --key-dir <USB>\w1-practice-key --runs <PRACTICE>\runs --meters <PRACTICE>\meters --budget-ms 600000 --out <PRACTICE>\w1-practice-result.json
    ```
 
-   `<PRACTICE>\commitments.json` holds exactly four fields including `time_policy_sha256` (the pinned file digest) and `practice_limit_ms` (integer 600000). The remaining fields are `templates_sha256` (the digest from `MANIFEST-S0.json`) and `seed_commitment_sha256` (the hash of the practice seed, computed as in section 5.2 before the practice set was generated). The command refuses a practice set made from another templates file or another seed. `<PRACTICE>\runs` holds eight files, `<vendor>-1.json` and `<vendor>-2.json`, each with that vendor's 24 solo runs of one repeat. `<PRACTICE>\meters` holds the eight matching `.jsonl` files of the supervisor's own meter rows. The practice driver writes both. The command prints each vendor's mean score, spread and leak screen result. It names Best Solo only when no vendor's screen failed and no vendor's spread is above 0.25 and the winning mean is eligible; otherwise it prints `"stop": true`, names no Best Solo and ends with status 1.
-9. B and the drain margin are worked out from the practice timing by the frozen rule, separately from the command in step 8, and checked by hand.
+   `<PRACTICE>\commitments.json` holds exactly four fields including `time_policy_sha256` (the pinned file digest) and `practice_limit_ms` (integer 600000). The remaining fields are `templates_sha256` (the digest from `MANIFEST-S0.json`) and `seed_commitment_sha256` (the hash of the practice seed, computed as in section 5.2 before the practice set was generated). The command refuses a practice set made from another templates file or another seed. `<PRACTICE>\runs` holds eight files, `<vendor>-1.json` and `<vendor>-2.json`, each with that vendor's 24 solo runs of one repeat. `<PRACTICE>\meters` holds the eight matching `.jsonl` files of the supervisor's own meter rows. A future supervised practice driver must write both. The command prints each vendor's mean score, spread and leak screen result. It names Best Solo only when no vendor's screen failed and no vendor's spread is above 0.25 and the winning mean is eligible; otherwise it prints `"stop": true`, names no Best Solo and ends with status 1.
+9. Calculate the drain margin from practice timing and verify by hand that the precommitted 600 s limit fits. In the gate report, `budget.budget_ms` is diagnostic only. The draft must have `budget_ms` equal to 600000.
 10. Use b_form M1_fault for practice and decisions. Confirm the 600 s limit with solo timings. Keep the smallest fit from [300, 400, 500, 600] seconds diagnostic only. Apply the inclusive [0.10, 0.90] rule. W1-P2 and W1-P3 in protocol 8.2 describe legacy simulations only.
 11. The choices are written to `MANIFEST-S2-ADDENDUM.json`: `best_solo`, `models` (the exact model name per vendor), `budget_ms` (600000), `time_policy_sha256` and `templates_sha256`. Nothing is chosen by eye. The field `seed_commitment_sha256` is filled in Stage 3, step 4.
 
@@ -162,7 +175,7 @@ Post this hash, not the seed. Then close the window.
 - Never plug the drive in while blocks are running.
 - Never run the scorer a second time on the study, and never look at scores before all 96 blocks are done.
 - Never drop, repeat or replace a study task. A crashed run scores 0 and stays in; an unknown meter is bounded and stays in.
-- Never raise B above 600 s or change B after Stage 2.
+- Never change B after the pre-seed freeze.
 - Never update a client or change a model during Stage 3.
 - Never let a fleet session run during a live stage.
 

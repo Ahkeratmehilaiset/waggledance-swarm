@@ -1,0 +1,10 @@
+{
+  "live_authorized": false,
+  "sha256": {
+    "tests/tools/test_w1_c4.py": "efdcf51e59296e157bf3beee86db8f4dd88536b94ae5047d386dcc2bceb2d6ab",
+    "tools/study_w1_c4/wd_study_c4.py": "5b8cc0cfb84101f0bd7f3acef93f10c03f411daf4750e6bf910c52a9b50437dc"
+  },
+  "study": "Study-W1",
+  "synthetic_only": true,
+  "unit": "c4"
+}

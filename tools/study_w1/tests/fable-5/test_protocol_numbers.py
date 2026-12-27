@@ -104,6 +104,15 @@ class SampleSize(unittest.TestCase):
 
 
 class Budget(unittest.TestCase):
+    def test_preseed_time_policy(self):
+        with open(os.path.join(ROOT, "time-policy.json"), encoding="utf-8") as f:
+            policy = json.load(f)
+        self.assertEqual(policy, {"schema": "wd.study.time_policy.v1",
+                                  "practice_limit_ms": 600000,
+                                  "grid_ms": [300000, 400000, 500000, 600000]})
+        self.assertEqual(N["scoring"]["practice_limit_s"] * 1000, policy["practice_limit_ms"])
+        self.assertEqual([x * 1000 for x in N["scoring"]["grid_s"]], policy["grid_ms"])
+
     def test_hours_for_both_caps(self):
         for key, b in (("at_600_s", 600), ("at_1200_s", 1200)):
             h = ref.hours(b, N["sample_size"]["tasks_total"])

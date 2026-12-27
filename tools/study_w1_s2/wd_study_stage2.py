@@ -659,7 +659,7 @@ def cmd_practice_gate(args: argparse.Namespace) -> int:
         "note_on_false_alarms": f"A vendor with no false alarm in {CLEAN_RUNS} clean runs can still have a true rate up to "
                                 f"{upper_bound_rate(0, CLEAN_RUNS):.3f}; a pool of four passes on every slot's false alarm.",
         "rules": "percentiles by nearest rank, median is the upper one; drain margin is the largest vendor p95 of one call; "
-                 "B is the smallest grid value whose A4 slot pass floor((B - T_handoff - T_reducer) / 8) covers, for every "
+                 "B stays at 600000 ms. The smallest fit is diagnostic only. The A4 slot pass floor((B - T_handoff - T_reducer) / 8) must cover, for every "
                  "vendor, start-up p95 plus two median calls plus the drain margin",
     }
     write_new(out_report, dump(gate))

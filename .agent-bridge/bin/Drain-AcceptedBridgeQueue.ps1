@@ -210,7 +210,7 @@ function Get-BridgeQueueSha256Hex {
 }
 
 function Get-BridgeQueueReplayCodeSha256 {
-    $parts = foreach ($path in @($drainScriptPath, $replayScript)) {
+    $parts = foreach ($path in @($drainScriptPath, $replayScript, (Join-Path $PSScriptRoot 'BridgeLogReader.ps1'))) {
         Get-BridgeQueueSha256Hex -Bytes ([System.IO.File]::ReadAllBytes($path))
     }
     return Get-BridgeQueueSha256Hex -Bytes (

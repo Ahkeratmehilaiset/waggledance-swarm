@@ -391,6 +391,7 @@ $knownEventTypes = @('message')
 $file = [IO.FileInfo](Join-Path $PSScriptRoot 'absent.jsonl')
 $line = '{"type":"message","agent":"fixture","task_id":"a","status":"complete"}'
 $bytes = [Text.Encoding]::UTF8.GetBytes($line + [char]10)
+& { . (Join-Path (Split-Path -Parent $Source) 'BridgeLogReader.ps1') }
 $wal = Read-BridgeWalFile -File $file -AuditedBytes $bytes
 if (![object]::ReferenceEquals($bytes, $wal.Bytes)) { throw 'audited WAL buffer copied' }
 if ((Get-BridgeSha256Hex -Bytes ([byte[]]::new(0))) -cne

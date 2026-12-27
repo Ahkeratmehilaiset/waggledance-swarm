@@ -426,6 +426,55 @@ def read_practice(report: Any, screen: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
+def cmd_timing(args: argparse.Namespace) -> int:
+    """Join synthetic call durations to every A1 attempt before pooling timing samples."""
+    target = need_fresh(args.out_timing, "timing")
+    data = parse_json(read_bytes(args.samples, "samples"), "samples")
+    if (type(data) is not dict or set(data) != {"synthetic", "t_handoff_ms", "t_reducer_ms", "sessions"}
+            or data["synthetic"] is not True or type(data["sessions"]) is not dict):
+        raise Refused("expected synthetic per-session timing")
+    pending = data["sessions"].copy()
+    doc = dict(schema=TIMING_SCHEMA, t_handoff_ms=data["t_handoff_ms"],
+               t_reducer_ms=data["t_reducer_ms"], vendors={})
+    expected_tasks = None
+    for vendor in VENDORS:
+        result = doc["vendors"][vendor] = dict(startup_ms=[], call_ms=[])
+        models = set()
+        for repeat in (1, 2):
+            path = Path(args.meters) / f"{vendor}-{repeat}.jsonl"
+            attempts = {}
+            for line in read_bytes(path, "meters").splitlines():
+                row = parse_json(line, "meter")
+                if (type(row) is not dict or row.get("schema") != "wd.study.meter_row.v1"
+                        or row.get("vendor") != vendor or row.get("arm") != "A1" or row.get("status") != "ok"
+                        or not is_text(row.get("session_id")) or not is_text(row.get("task_id"))
+                        or not is_text(row.get("model")) or not is_int(row.get("elapsed_ms"))
+                        or not is_int(row.get("attempt")) or row["attempt"] < 0
+                        or any(not is_int(row.get(k)) or row[k] != 0 for k in ("slot", "pass_index"))):
+                    raise Refused("invalid solo meter")
+                models.add(row["model"])
+                attempts.setdefault(row["task_id"], []).append(row["attempt"])
+                sample = pending.pop(row["session_id"], None)
+                if (type(sample) is not dict or set(sample) != {"startup_ms", "call_ms"}
+                        or not is_int(sample["startup_ms"]) or sample["startup_ms"] < 0
+                        or type(sample["call_ms"]) is not list or not sample["call_ms"]
+                        or not all(is_int(t) and t > 0 for t in sample["call_ms"])
+                        or sample["startup_ms"] + sum(sample["call_ms"]) > row["elapsed_ms"]):
+                    raise Refused("unbound or impossible session timing")
+                result["startup_ms"].append(sample["startup_ms"])
+                result["call_ms"].extend(sample["call_ms"])
+            if expected_tasks is None:
+                expected_tasks = set(attempts)
+            if (len(attempts) != PRACTICE_PAIRS or set(attempts) != expected_tasks or len(models) != 1
+                    or any(sorted(seq) != list(range(len(seq))) for seq in attempts.values())):
+                raise Refused("incomplete or inconsistent practice matrix")
+    if pending:
+        raise Refused("unmatched session timing")
+    read_timing(doc)
+    write_new(target, dump(doc))
+    return 0
+
+
 def read_timing(doc: Any) -> dict[str, Any]:
     if (not isinstance(doc, dict) or set(doc) != {"schema", "t_handoff_ms", "t_reducer_ms", "vendors"}
             or doc["schema"] != TIMING_SCHEMA):
@@ -568,6 +617,8 @@ def cmd_practice_gate(args: argparse.Namespace) -> int:
             "templates_sha256": commitments["templates_sha256"],
             "seed_commitment_sha256": None,
             "practice_seed_commitment_sha256": commitments["seed_commitment_sha256"],
+            "t_handoff_ms": timing["t_handoff_ms"],
+            "t_reducer_ms": timing["t_reducer_ms"],
             "grid_ms": list(GRID_MS),
             "evidence": evidence,
         }
@@ -595,6 +646,11 @@ def build_parser() -> argparse.ArgumentParser:
     grade.add_argument("--out-screen", required=True)
     grade.add_argument("--out-report", required=True)
     grade.set_defaults(run=cmd_leak_grade)
+    timing = sub.add_parser("practice-timing", help="join synthetic session times to solo meter rows")
+    timing.add_argument("--samples", required=True)
+    timing.add_argument("--meters", required=True)
+    timing.add_argument("--out-timing", required=True)
+    timing.set_defaults(run=cmd_timing)
     gate = sub.add_parser("practice-gate")
     gate.add_argument("--practice-report", required=True)
     gate.add_argument("--screen", required=True)

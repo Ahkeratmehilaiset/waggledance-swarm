@@ -610,6 +610,36 @@ class PracticeCase(unittest.TestCase):
         self.assertFalse((folder / "draft2.json").exists())
 
 
+class TimingCase(unittest.TestCase):
+    def test_synthetic_session_join(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sessions = {}
+            for vendor in VENDORS:
+                for repeat in (1, 2):
+                    rows = []
+                    for i in range(24):
+                        sid = f"{vendor}-{repeat}-{i}"
+                        sessions[sid] = dict(startup_ms=2, call_ms=[3, 5])
+                        rows.append(dict(schema="wd.study.meter_row.v1", vendor=vendor, model="stub",
+                                         arm="A1", task_id=str(i), session_id=sid, elapsed_ms=10,
+                                         slot=0, pass_index=0, attempt=0, status="ok"))
+                    (root / f"{vendor}-{repeat}.jsonl").write_text("\n".join(map(json.dumps, rows)))
+            def check(samples, target):
+                path = put(root / "samples.json", dict(synthetic=True, sessions=samples,
+                                                       t_handoff_ms=5, t_reducer_ms=10))
+                return run(["practice-timing", "--samples", str(path), "--meters", td,
+                            "--out-timing", str(target)])[0]
+            target = root / "timing.json"
+            bad = sessions.copy()
+            bad.pop(sid)
+            for invalid in (bad, dict(sessions, extra={}), {**sessions, sid: dict(startup_ms=5, call_ms=[6])}):
+                self.assertEqual(check(invalid, target), 2)
+                self.assertFalse(target.exists())
+            self.assertEqual(check(sessions, target), 0)
+            self.assertEqual(len(json.loads(target.read_bytes())["vendors"]["grok"]["call_ms"]), 96)
+
+
 class StandaloneCase(unittest.TestCase):
     def test_standard_library_only_and_no_way_out(self):
         tree = ast.parse(TOOL.read_text(encoding="utf-8"))

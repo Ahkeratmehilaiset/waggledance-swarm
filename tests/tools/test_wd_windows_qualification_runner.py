@@ -1454,6 +1454,8 @@ def test_real_pytest_loads_reviewed_lifecycle_plugin_despite_repo_root_shadow_an
     (repo / "tests").mkdir(parents=True)
     nested_dir = tmp_path / "nested-pytest"
     nested_dir.mkdir(parents=True)
+    # Keep nested collection out of the parent checkout and sibling pytest temp trees.
+    _write(nested_dir / "pytest.ini", "[pytest]\n")
     _write(nested_dir / "test_nested_ok.py", "def test_inner():\n    assert 1 + 1 == 2\n")
 
     # Benign repo-root module proving normal cwd (sys.path[0]) imports remain intact for SUT tests.
@@ -1478,7 +1480,7 @@ def test_real_pytest_loads_reviewed_lifecycle_plugin_despite_repo_root_shadow_an
         "    assert repo_local_helper.EXPECTED_ANSWER == 42",
         "    assert 'WD_QUAL_LIFECYCLE_LOG' not in os.environ",
         f"    assert os.path.normcase(os.path.abspath(loaded_plugin.__file__)) != os.path.normcase({str(repo / 'wd_qualification_progress.py')!r})",
-        f"    inner = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', {str(nested_dir / 'test_nested_ok.py')!r}, '--basetemp', str(tmp_path / 'inner_bt')], capture_output=True, text=True, timeout=30)",
+        f"    inner = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '--confcutdir', {str(nested_dir)!r}, {str(nested_dir / 'test_nested_ok.py')!r}, '--basetemp', str(tmp_path / 'inner_bt')], capture_output=True, text=True, timeout=30)",
         "    assert inner.returncode == 0, inner.stdout + inner.stderr",
         "",
     ]))

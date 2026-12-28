@@ -1036,11 +1036,17 @@ $end = $source.LastIndexOf('} else {', $source.IndexOf('# collected / between_it
 $clock = $source.Substring($start, $end - $start)
 $check = [scriptblock]::Create(@'
 param([int]$StartupTimeoutSeconds, [int]$CollectionTimeoutSeconds, [int]$PerTestTimeoutSeconds)
-'@ + [Environment]::NewLine + $selection + 'if ($lifecycleState -eq "collecting") {' + $clock + '}' + [Environment]::NewLine + '$candidateTimeoutReason')
+$phaseTimedOut = $false
+$candidateTimeoutReason = ''
+'@ + [Environment]::NewLine + $selection + 'if ($lifecycleState -eq "collecting") {' + $clock + '}' + [Environment]::NewLine + @'
+if ($phaseTimedOut -isnot [bool] -or $phaseTimedOut -ne [bool]$candidateTimeoutReason) {
+    throw 'phase flag and timeout reason disagree'
+}
+$candidateTimeoutReason
+'@)
 $tickFreq = 1000
 $child = @{StartTicks=0}
 $collectionStartTicks = 4102
-$candidateTimeoutReason = ''
 $lifecycleState = 'startup'
 $nowTicks = 4101
 if ((& $check -PerTestTimeoutSeconds 3) -ne 'per_test_timeout') {throw 'legacy item'}

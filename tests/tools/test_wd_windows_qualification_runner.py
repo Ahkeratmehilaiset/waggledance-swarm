@@ -1017,6 +1017,49 @@ def _run_real_pytest(
 
 
 @pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_startup_clock_is_separate_from_collection(tmp_path: Path, shell: str) -> None:
+    # Evaluate only the actual runner's parameter selection and two clock branches.
+    # No child jobs, process termination or wall-clock sleeps.
+    probe = tmp_path / "clock.ps1"
+    _write(probe, r"""
+param([string]$Runner)
+$ErrorActionPreference = 'Stop'
+$tokens = $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw $errors[0] }
+$source = $ast.Extent.Text
+$start = $source.IndexOf('$hasExplicitCollectionTimeout =')
+$end = $source.IndexOf('function Get-WdSha256Hex', $start)
+$selection = $source.Substring($start, $end - $start)
+$start = $source.IndexOf('$collectElapsed = [Math]')
+$end = $source.LastIndexOf('} else {', $source.IndexOf('# collected / between_items', $start))
+$clock = $source.Substring($start, $end - $start)
+$check = [scriptblock]::Create(@'
+param([int]$StartupTimeoutSeconds, [int]$CollectionTimeoutSeconds, [int]$PerTestTimeoutSeconds)
+'@ + [Environment]::NewLine + $selection + 'if ($lifecycleState -eq "collecting") {' + $clock + '}' + [Environment]::NewLine + '$candidateTimeoutReason')
+$tickFreq = 1000
+$child = @{StartTicks=0}
+$collectionStartTicks = 4102
+$candidateTimeoutReason = ''
+$lifecycleState = 'startup'
+$nowTicks = 4101
+if ((& $check -PerTestTimeoutSeconds 3) -ne 'per_test_timeout') {throw 'legacy item'}
+if ((& $check -CollectionTimeoutSeconds 2 -PerTestTimeoutSeconds 15) -ne 'startup_timeout') {throw 'legacy startup'}
+$limits = @{StartupTimeoutSeconds=30; CollectionTimeoutSeconds=2; PerTestTimeoutSeconds=3}
+if (& $check @limits) {throw 'premature startup'}
+$nowTicks = 30000
+if ((& $check @limits) -ne 'startup_timeout') {throw 'unbounded startup'}
+$lifecycleState = 'collecting'
+$nowTicks = 6101
+if (& $check @limits) {throw 'premature collection'}
+$nowTicks = 6102
+if ((& $check @limits) -ne 'collection_timeout') {throw 'collection'}
+""")
+    result = _ps(shell, ["-File", str(probe), str(RUNNER)], _env())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
 def test_real_pytest_lifecycle_bounds_stuck_chatty_item_passes_two_items_and_distinguishes_collection(
     tmp_path: Path, shell: str
 ) -> None:
@@ -1029,6 +1072,7 @@ def test_real_pytest_lifecycle_bounds_stuck_chatty_item_passes_two_items_and_dis
     repo = tmp_path / "pytest-repo"
     (repo / "tests").mkdir(parents=True)
 
+    # Budget Python startup separately so the short collection limit tests collection.
     # 1. Single chatty/stuck real pytest item printing "." continuously to raw stdout + spawning grandchild ->
     #    MUST hit per_test_timeout with exact nodeid and clean up owned grandchild!
     gc_pid_file = tmp_path / "real-stuck-gc.pid"
@@ -1048,7 +1092,7 @@ def test_real_pytest_lifecycle_bounds_stuck_chatty_item_passes_two_items_and_dis
     stuck = _run_real_pytest(
         shell, tmp_path / "real-stuck", repo, root, py_exe,
         ["tests/test_stuck.py"],
-        ["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2", "-CollectionTimeoutSeconds", "15"],
+        ["-StartupTimeoutSeconds", "30", "-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2", "-CollectionTimeoutSeconds", "15"],
     )
     assert stuck.returncode != 0
     assert "timed out (per_test_timeout)" in stuck.stderr
@@ -1075,11 +1119,13 @@ def test_real_pytest_lifecycle_bounds_stuck_chatty_item_passes_two_items_and_dis
     two_items = _run_real_pytest(
         shell, tmp_path / "real-two", repo, root, py_exe,
         ["tests/test_two_items.py"],
-        ["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "3", "-CollectionTimeoutSeconds", "15"],
+        ["-StartupTimeoutSeconds", "30", "-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "3", "-CollectionTimeoutSeconds", "15"],
     )
     assert two_items.returncode == 0, two_items.stdout + two_items.stderr
     two_meta = _load(tmp_path / "real-two" / "SHORT.json")
     assert two_meta["timed_out"] is False
+    assert two_meta["startup_timeout_seconds"] == 30
+    assert two_meta["per_test_timeout_seconds"] == 3
     assert two_meta["exit_code"] == 0
     assert two_meta["lifecycle_seen"] is True
     assert two_meta["collected_items"] == 2
@@ -1097,7 +1143,7 @@ def test_real_pytest_lifecycle_bounds_stuck_chatty_item_passes_two_items_and_dis
     slow_col = _run_real_pytest(
         shell, tmp_path / "real-slow-collect", repo, root, py_exe,
         ["tests/test_slow_collect.py"],
-        ["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2", "-CollectionTimeoutSeconds", "15"],
+        ["-StartupTimeoutSeconds", "30", "-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2", "-CollectionTimeoutSeconds", "15"],
     )
     assert slow_col.returncode == 0, slow_col.stdout + slow_col.stderr
     slow_col_meta = _load(tmp_path / "real-slow-collect" / "SHORT.json")
@@ -1122,12 +1168,14 @@ def test_real_pytest_lifecycle_bounds_stuck_chatty_item_passes_two_items_and_dis
     hung_col = _run_real_pytest(
         shell, tmp_path / "real-hung-collect", repo, root, py_exe,
         ["tests/test_hung_collect.py"],
-        ["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "15", "-CollectionTimeoutSeconds", "2"],
+        ["-StartupTimeoutSeconds", "30", "-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "15", "-CollectionTimeoutSeconds", "2"],
         extra_addopts="-s",
     )
     assert hung_col.returncode != 0
     assert "timed out (collection_timeout)" in hung_col.stderr
     hung_col_meta = _load(tmp_path / "real-hung-collect" / "SHORT.json")
+    assert hung_col_meta["startup_timeout_seconds"] == 30
+    assert hung_col_meta["collection_timeout_seconds"] == 2
     assert hung_col_meta["timed_out"] is True
     assert hung_col_meta["timeout_reason"] == "collection_timeout"
     assert hung_col_meta["lifecycle_state"] == "collecting"

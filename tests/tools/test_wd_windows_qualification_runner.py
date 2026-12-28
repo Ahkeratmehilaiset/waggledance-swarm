@@ -1060,6 +1060,18 @@ $nowTicks = 6101
 if (& $check @limits) {throw 'premature collection'}
 $nowTicks = 6102
 if ((& $check @limits) -ne 'collection_timeout') {throw 'collection'}
+$limits = @{StartupTimeoutSeconds=2; CollectionTimeoutSeconds=30; PerTestTimeoutSeconds=15}
+$lifecycleState = 'startup'
+$nowTicks = 1999
+if (& $check @limits) {throw 'short startup fired early'}
+$nowTicks = 2000
+if ((& $check @limits) -ne 'startup_timeout') {throw 'short startup ignored'}
+$lifecycleState = 'collecting'
+$collectionStartTicks = 1500
+$nowTicks = $collectionStartTicks + 29999
+if (& $check @limits) {throw 'long collection fired early'}
+$nowTicks++
+if ((& $check @limits) -ne 'collection_timeout') {throw 'long collection ignored'}
 """)
     result = _ps(shell, ["-File", str(probe), str(RUNNER)], _env())
     assert result.returncode == 0, result.stdout + result.stderr

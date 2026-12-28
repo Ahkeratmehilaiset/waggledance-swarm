@@ -1090,6 +1090,9 @@ def test_real_pytest_lifecycle_bounds_stuck_chatty_item_passes_two_items_and_dis
     repo = tmp_path / "pytest-repo"
     (repo / "tests").mkdir(parents=True)
 
+    # Bound discovery to the fixture even when pytest temp files live in a checkout.
+    _write(repo / "pytest.ini", "[pytest]\n")
+
     # Budget Python startup separately so the short collection limit tests collection.
     # 1. Single chatty/stuck real pytest item printing "." continuously to raw stdout + spawning grandchild ->
     #    MUST hit per_test_timeout with exact nodeid and clean up owned grandchild!

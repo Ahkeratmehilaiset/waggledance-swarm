@@ -81,6 +81,7 @@ def usage(parse, attempt, events, index):
             require(number(row["prompt_tokens"]) > 0, "missing_prompt")
             require(row["sid"] == sid and row["loop_index"] == index, "loop_binding")
         elif vendor == "gemini":
+            require(row.keys().isdisjoint({"content", "thinking", "tool_calls"}), "non_metadata")
             require(row["type"] in ("PLANNER_RESPONSE", "CHECKPOINT") and row["step_index"] == index)
         else:
             fields(row, "type payload")

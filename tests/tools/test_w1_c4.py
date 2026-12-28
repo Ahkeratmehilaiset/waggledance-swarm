@@ -160,6 +160,19 @@ class C4(unittest.TestCase):
         self.assertEqual(result["failed_at"], dict(row=15, vendor="grok", scenario="normal", attempt=0, round=0))
         self.assertEqual(len(result["checks"]), 30)
 
+    def test_gemini_metadata_excludes_transcript_fields(self):
+        for kind, key in (("PLANNER_RESPONSE", "content"), ("PLANNER_RESPONSE", "thinking"),
+                          ("PLANNER_RESPONSE", "tool_calls"), ("CHECKPOINT", "content")):
+            with self.subTest(kind=kind, key=key):
+                doc = fixture()
+                event = doc["attempts"][10]["rounds"][1]["events"][0]
+                event["type"] = kind
+                self.run_cli(doc, 0)
+                event[key] = "SYNTHETIC-TRANSCRIPT-CANARY"
+                result = self.run_cli(doc)
+                self.assertEqual(result["reason"], "non_metadata")
+                self.assertNotIn("SYNTHETIC-TRANSCRIPT-CANARY", json.dumps(result))
+
     def test_unknown_stops_each_vendor(self):
         for i in (0, 5, 10, 15):
             doc = fixture()

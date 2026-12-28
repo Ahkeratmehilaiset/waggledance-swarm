@@ -1017,6 +1017,135 @@ def _run_real_pytest(
 
 
 @pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "collection-fallback"])
+def test_startup_deadline_without_lifecycle(
+    tmp_path: Path, shell: str, fake_exe: Path, explicit: bool
+) -> None:
+    root = tmp_path / "bridge"
+    claim = _claim(root, lease=30)
+    args = ["-IdleTimeoutSeconds", "60", "-PerTestTimeoutSeconds", "45",
+            "-CollectionTimeoutSeconds", "30"]
+    if explicit:
+        args.extend(["-StartupTimeoutSeconds", "2"])
+    run_dir = tmp_path / "startup"
+    # Both children skip configure. Only the explicit case stays active after
+    # startup. Its output must not refresh the startup clock.
+    env = {"WD_FAKE_LIFECYCLE_MODE": "skip", "WD_FAKE_EXIT": "0",
+           "WD_FAKE_WAIT_RUNNING": str(run_dir / "SHORT.running.json")}
+    if explicit:
+        env["WD_FAKE_CHATTY_MS"] = env["WD_FAKE_WAIT_BOUND_MS"] = "65000"
+        env["WD_FAKE_WAIT_SIGNAL"] = str(run_dir / "never.signal")
+    else:
+        env["WD_FAKE_WAIT_CLAIM"] = str(claim)
+        env["WD_FAKE_WAIT_NEEDLE"] = _load(claim)["last_heartbeat_utc"]
+    result = _run(
+        shell, run_dir, root, fake_exe, "FULL", extra_args=args,
+        extra_env=env,
+    )
+    assert result.returncode != 0
+    meta = _load(run_dir / "SHORT.json")
+    assert meta["startup_timeout_seconds"] == (2 if explicit else 30)
+    assert meta["collection_timeout_seconds"] == 30
+    assert meta["lifecycle_seen"] is False
+    assert meta["lifecycle_state"] == "startup"
+    assert meta["tree_cleanup_completed"] is True
+    assert meta["timed_out"] is explicit
+    assert meta["stdout_bytes"] > 0 if explicit else meta["renew_count"] >= 1
+    if explicit:
+        assert meta["timeout_reason"] == "startup_timeout"
+        assert meta["exit_code"] != 0
+    else:
+        assert not meta["timeout_reason"]
+        assert meta["exit_code"] == 0
+        assert meta["plugin_provenance_verified"] is False
+        assert meta["plugin_provenance_error"] == "missing_configure"
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
+def test_startup_clock_is_separate_from_collection(tmp_path: Path, shell: str) -> None:
+    # Evaluate only the actual runner's parameter selection and two clock branches.
+    # No child jobs, process termination or wall-clock sleeps.
+    probe = tmp_path / "clock.ps1"
+    _write(probe, r"""
+param([string]$Runner)
+$ErrorActionPreference = 'Stop'
+$tokens = $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw $errors[0] }
+$source = $ast.Extent.Text
+$start = $source.IndexOf('$hasExplicitCollectionTimeout =')
+$end = $source.IndexOf('function Get-WdSha256Hex', $start)
+$selection = $source.Substring($start, $end - $start)
+$start = $source.IndexOf('$collectElapsed = [Math]')
+$end = $source.LastIndexOf('} else {', $source.IndexOf('# collected / between_items', $start))
+$clock = $source.Substring($start, $end - $start)
+$check = [scriptblock]::Create(@'
+param([int]$StartupTimeoutSeconds, [int]$CollectionTimeoutSeconds, [int]$PerTestTimeoutSeconds)
+$phaseTimedOut = $false
+$candidateTimeoutReason = ''
+'@ + [Environment]::NewLine + $selection + 'if ($lifecycleState -eq "collecting") {' + $clock + '}' + [Environment]::NewLine + @'
+if ($phaseTimedOut -isnot [bool] -or $phaseTimedOut -ne [bool]$candidateTimeoutReason) {
+    throw 'phase flag and timeout reason disagree'
+}
+$candidateTimeoutReason
+'@)
+$tickFreq = 1000
+$child = @{StartTicks=0}
+$collectionStartTicks = 4102
+$lifecycleState = 'startup'
+$nowTicks = 4101
+if ((& $check -PerTestTimeoutSeconds 3) -ne 'per_test_timeout') {throw 'legacy item'}
+if ((& $check -CollectionTimeoutSeconds 2 -PerTestTimeoutSeconds 15) -ne 'startup_timeout') {throw 'legacy startup'}
+$limits = @{StartupTimeoutSeconds=30; CollectionTimeoutSeconds=2; PerTestTimeoutSeconds=3}
+if (& $check @limits) {throw 'premature startup'}
+$nowTicks = 30000
+if ((& $check @limits) -ne 'startup_timeout') {throw 'unbounded startup'}
+$lifecycleState = 'collecting'
+$nowTicks = 6101
+if (& $check @limits) {throw 'premature collection'}
+$nowTicks = 6102
+if ((& $check @limits) -ne 'collection_timeout') {throw 'collection'}
+$limits = @{StartupTimeoutSeconds=2; CollectionTimeoutSeconds=30; PerTestTimeoutSeconds=15}
+$lifecycleState = 'startup'
+$nowTicks = 1999
+if (& $check @limits) {throw 'short startup fired early'}
+$nowTicks = 2000
+if ((& $check @limits) -ne 'startup_timeout') {throw 'short startup ignored'}
+$lifecycleState = 'collecting'
+$collectionStartTicks = 1500
+$nowTicks = $collectionStartTicks + 29999
+if (& $check @limits) {throw 'long collection fired early'}
+$nowTicks++
+if ((& $check @limits) -ne 'collection_timeout') {throw 'long collection ignored'}
+
+# Run the real idle and phase checks at the same tick with a harmless child.
+$start = $source.IndexOf('$effectiveIdleSeconds = [Math]')
+$end = $source.IndexOf('if ($renewActive -and', $start)
+$loop = $source.Substring($start, $end - $start)
+$child = [pscustomobject]@{StartTicks=0}
+$child | Add-Member ScriptMethod GetJobCpuTimeMs { 0 }
+$child | Add-Member ScriptMethod GetActiveJobProcesses { 1 }
+$child | Add-Member ScriptMethod TerminateOwnedTree { $true }
+$nowTicks = 2000
+$lastIdleActivityTicks = 0
+$lifecycleState = 'startup'
+$startupBound = 2
+$hasExplicitStartupTimeout = $true
+$probe = [scriptblock]::Create('param($IdleTimeoutSeconds)
+$timeoutReason = ""
+do {
+' + $loop + '
+} while ($false)
+if (-not $timedOut -or $renewStop -ne $timeoutReason) {throw "inconsistent timeout"}
+$timeoutReason')
+if ((& $probe 2) -ne 'idle_timeout') {throw 'idle must win a tie'}
+if ((& $probe 3) -ne 'startup_timeout') {throw 'startup must win before idle'}
+""")
+    result = _ps(shell, ["-File", str(probe), str(RUNNER)], _env())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("shell", SHELLS, ids=lambda s: s.split(".")[0])
 def test_real_pytest_lifecycle_bounds_stuck_chatty_item_passes_two_items_and_distinguishes_collection(
     tmp_path: Path, shell: str
 ) -> None:
@@ -1029,6 +1158,10 @@ def test_real_pytest_lifecycle_bounds_stuck_chatty_item_passes_two_items_and_dis
     repo = tmp_path / "pytest-repo"
     (repo / "tests").mkdir(parents=True)
 
+    # Bound discovery to the fixture even when pytest temp files live in a checkout.
+    _write(repo / "pytest.ini", "[pytest]\n")
+
+    # Budget Python startup separately so the short collection limit tests collection.
     # 1. Single chatty/stuck real pytest item printing "." continuously to raw stdout + spawning grandchild ->
     #    MUST hit per_test_timeout with exact nodeid and clean up owned grandchild!
     gc_pid_file = tmp_path / "real-stuck-gc.pid"
@@ -1048,7 +1181,7 @@ def test_real_pytest_lifecycle_bounds_stuck_chatty_item_passes_two_items_and_dis
     stuck = _run_real_pytest(
         shell, tmp_path / "real-stuck", repo, root, py_exe,
         ["tests/test_stuck.py"],
-        ["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2", "-CollectionTimeoutSeconds", "15"],
+        ["-StartupTimeoutSeconds", "30", "-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2", "-CollectionTimeoutSeconds", "15"],
     )
     assert stuck.returncode != 0
     assert "timed out (per_test_timeout)" in stuck.stderr
@@ -1075,11 +1208,13 @@ def test_real_pytest_lifecycle_bounds_stuck_chatty_item_passes_two_items_and_dis
     two_items = _run_real_pytest(
         shell, tmp_path / "real-two", repo, root, py_exe,
         ["tests/test_two_items.py"],
-        ["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "3", "-CollectionTimeoutSeconds", "15"],
+        ["-StartupTimeoutSeconds", "30", "-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "3", "-CollectionTimeoutSeconds", "15"],
     )
     assert two_items.returncode == 0, two_items.stdout + two_items.stderr
     two_meta = _load(tmp_path / "real-two" / "SHORT.json")
     assert two_meta["timed_out"] is False
+    assert two_meta["startup_timeout_seconds"] == 30
+    assert two_meta["per_test_timeout_seconds"] == 3
     assert two_meta["exit_code"] == 0
     assert two_meta["lifecycle_seen"] is True
     assert two_meta["collected_items"] == 2
@@ -1097,7 +1232,7 @@ def test_real_pytest_lifecycle_bounds_stuck_chatty_item_passes_two_items_and_dis
     slow_col = _run_real_pytest(
         shell, tmp_path / "real-slow-collect", repo, root, py_exe,
         ["tests/test_slow_collect.py"],
-        ["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2", "-CollectionTimeoutSeconds", "15"],
+        ["-StartupTimeoutSeconds", "30", "-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "2", "-CollectionTimeoutSeconds", "15"],
     )
     assert slow_col.returncode == 0, slow_col.stdout + slow_col.stderr
     slow_col_meta = _load(tmp_path / "real-slow-collect" / "SHORT.json")
@@ -1122,12 +1257,14 @@ def test_real_pytest_lifecycle_bounds_stuck_chatty_item_passes_two_items_and_dis
     hung_col = _run_real_pytest(
         shell, tmp_path / "real-hung-collect", repo, root, py_exe,
         ["tests/test_hung_collect.py"],
-        ["-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "15", "-CollectionTimeoutSeconds", "2"],
+        ["-StartupTimeoutSeconds", "30", "-IdleTimeoutSeconds", "15", "-PerTestTimeoutSeconds", "15", "-CollectionTimeoutSeconds", "2"],
         extra_addopts="-s",
     )
     assert hung_col.returncode != 0
     assert "timed out (collection_timeout)" in hung_col.stderr
     hung_col_meta = _load(tmp_path / "real-hung-collect" / "SHORT.json")
+    assert hung_col_meta["startup_timeout_seconds"] == 30
+    assert hung_col_meta["collection_timeout_seconds"] == 2
     assert hung_col_meta["timed_out"] is True
     assert hung_col_meta["timeout_reason"] == "collection_timeout"
     assert hung_col_meta["lifecycle_state"] == "collecting"

@@ -151,6 +151,9 @@ $historicalPins=[ordered]@{
     'lead-mind-cell-age-review-rco2-20261110-v1'=@(
         @('30f6a39fadca963de7e4497900c78df6226f6ad308b27cb504512fe92758e8d7','3d3659f54b1a1a06ff2f228ff797529a51c9a2706b869d7c940bc564d5ab3a35'),
         @('0ce713e5d2a073fe5523f333f3d04d8f2cafad5e77d863d21bf5db83020071ca','f5c3e3ab2f3242dd83adef1d9f866dc28ebd18ebd7a0e6bbbde9bc98c64449d7'))
+    'q2052-0841-gemini-build-1'=@(
+        @('ee8324528b1e113a83196d2778aa0e1be694990c126f4b08798ff7b1a70b06c9','be850bd34e4ab5b74ced1414d06cbc3a20438050f2d07f9b8ca937870362a713'),
+        @('4c4b0c6362b5fc57eb208a9834525706058d9743ea6a3d8e17e8770880954ffd','495960a739c24c8af723c8358b6a9ead7ce3c470fea8a04e8bb7037f7bc30253'))
 }
 # Request IDs are ordinal: [ordered] keys compare case-insensitively, so membership goes through this set only.
 $historicalPinIds=[Collections.Generic.HashSet[string]]::new([string[]]@($historicalPins.Keys),[StringComparer]::Ordinal)

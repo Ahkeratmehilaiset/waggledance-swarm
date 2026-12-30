@@ -70,6 +70,33 @@ def _read(env):
     return record
 
 
+def _observe_sender_files(env):
+    from datetime import datetime, timezone
+
+    from tools import wd_bridge_mind_session as session
+
+    ledger = _ledger_path(env)
+    overflow = _overflow(env)
+    before = ledger.read_bytes(), overflow.read_bytes()
+    view = session._alert_passive_status(
+        ledger_dir=ledger.parent, thread_id=_support["THREAD"],
+        agent=_support["AGENT"], as_of=datetime.now(timezone.utc),
+    )
+    assert (ledger.read_bytes(), overflow.read_bytes()) == before
+    return view
+
+
+def _check_overflow_view(env, record):
+    view = _observe_sender_files(env)
+    assert view["observation_status"] == view["overflow_record"] == "OBSERVED"
+    assert view["used_slots"] == 256
+    assert view["queue_depth"] == view["uncertain_slots"] == 0
+    assert view["latched_overflow"] is True
+    assert view["dropped_count_lower_bound"] == record["dropped_count"]
+    for key in ("first_dropped_utc", "last_dropped_utc"):
+        assert view[key] == record[key]
+
+
 def test_displaced_request_and_later_refusal_count_but_duplicate_does_not(env):
     _fill(env, 254)
     ok(*env.run(), "published")
@@ -78,6 +105,7 @@ def test_displaced_request_and_later_refusal_count_but_duplicate_does_not(env):
     ok(*notice, "unknown", 1)
     assert notice[1]["ledger_full_notice"] == "published"
     first = _read(env)
+    _check_overflow_view(env, first)
     assert first["dropped_count"] == 1
     assert first["first_dropped_utc"] == first["last_dropped_utc"]
     before = _ledger_path(env).read_bytes()
@@ -85,6 +113,7 @@ def test_displaced_request_and_later_refusal_count_but_duplicate_does_not(env):
     assert _read(env) == first
     ok(*env.run(digest="c" * 64), "unknown", 1)
     second = _read(env)
+    _check_overflow_view(env, second)
     assert second["dropped_count"] == 2
     assert second["first_dropped_utc"] == first["first_dropped_utc"]
     assert second["last_dropped_utc"] >= first["last_dropped_utc"]
@@ -112,6 +141,9 @@ def test_corrupt_counter_preserves_notice_and_reports_uncertainty(env):
     notice = env.run()
     ok(*notice, "unknown", 1)
     assert notice[1]["overflow_accounting"] == "unknown"
+    view = _observe_sender_files(env)
+    assert view["observation_status"] == view["overflow_record"] == "UNKNOWN"
+    assert view["dropped_count_lower_bound"] is None
     assert notice[1]["ledger_full_notice"] == "published"
     refusal = env.run()
     ok(*refusal, "unknown", 1)

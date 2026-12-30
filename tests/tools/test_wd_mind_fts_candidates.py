@@ -1,7 +1,4 @@
-"""Synthetic regressions for the offset candidate index.
-
-Not run while pair1006 is active. Do not treat this file as green.
-"""
+"""Synthetic regressions for the offset candidate index."""
 
 import hashlib
 import sqlite3
@@ -69,6 +66,30 @@ class Candidates(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="fts-cand-")
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
+
+    def test_build_rejects_spans_past_verified_prefix_before_publication(self):
+        path = self.dir / "outside.idx"
+        for offset, length in ((29, 2), (30, 1), (2**65, 1)):
+            with self.subTest(offset=offset), self.assertRaisesRegex(fts.Refused, "offset"):
+                fts.build(path, source_identity="synthetic-log", generation="g1",
+                          indexed_end_offset=30, policy_sha256=POLICY, boundary_sha256=BOUNDARY,
+                          rows=[dict(rows()[0], source_offset=offset, source_length=length)])
+            self.assertFalse(path.exists())
+
+    def test_invalid_span_refuses_the_whole_candidate_list(self):
+        from contextlib import closing
+        path = self.dir / "invalid-span.idx"
+        build(path)
+        for length in (10, 11, 0, -1, 1.5, "invalid"):
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE spans SET source_length=? WHERE source_offset=20", (length,))
+            got = ask(path, "synthetic")
+            if length == 10:
+                self.assertEqual(got["index_state"], "READY")
+                self.assertEqual(len(got["candidates"]), 2)
+            else:
+                self.assertEqual(got["index_state"], "REBUILD_REQUIRED")
+                self.assertEqual(got["candidates"], [])
 
     def test_query_returns_offset_and_length_only(self):
         path = self.dir / "ready.idx"

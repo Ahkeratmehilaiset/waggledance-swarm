@@ -75,7 +75,12 @@ def _envelope(state: str, identity: str, generation: str, end: int, policy: str,
     }
 
 
-def _prepare(rows: list[dict]) -> list[tuple[int, int, str]]:
+def _valid_span(offset: int, length: int, end: int) -> bool:
+    return (type(offset) is int and type(length) is int
+            and 0 <= offset < end and 0 < length <= end - offset)
+
+
+def _prepare(rows: list[dict], end: int) -> list[tuple[int, int, str]]:
     prepared: list[tuple[int, int, str]] = []
     seen: set[int] = set()
     for row in rows:
@@ -86,9 +91,7 @@ def _prepare(rows: list[dict]) -> list[tuple[int, int, str]]:
         offset = row.get("source_offset", row.get("offset"))
         length = row.get("source_length")
         text = row.get("text")
-        if type(offset) is not int or offset < 0 or offset in seen:
-            raise Refused("offset")
-        if type(length) is not int or length <= 0:
+        if not _valid_span(offset, length, end) or offset in seen:
             raise Refused("offset")
         if type(text) is not str or not text:
             raise Refused("text")
@@ -140,7 +143,7 @@ def build(
     boundary = _hex64(boundary_sha256, "unknown")
     if type(indexed_end_offset) is not int or indexed_end_offset < 0:
         raise Refused("partial_tail")
-    prepared = _prepare(rows)
+    prepared = _prepare(rows, indexed_end_offset)
     target = _path(path)
     if target.exists() or any(item.exists() for item in _sidecars(target)):
         raise Refused("rebuild")
@@ -257,9 +260,9 @@ def query(
                 "SELECT source_length FROM spans WHERE source_offset = ?",
                 (int(rowid),),
             ).fetchone()
-            if span is None:
+            if span is None or not _valid_span(rowid, span[0], log_end):
                 return _envelope("REBUILD_REQUIRED", identity, gen, end, stored_policy, [])
-            candidates.append({"source_offset": int(rowid), "source_length": int(span[0])})
+            candidates.append({"source_offset": rowid, "source_length": span[0]})
         return _envelope("READY", identity, gen, end, stored_policy, candidates)
     except sqlite3.OperationalError as exc:
         if _busy(exc):

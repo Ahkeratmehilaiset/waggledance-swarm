@@ -6,11 +6,8 @@ The boundary hash is compared with the caller's own anchor and is not source
 proof. A missing screened flag is refused. Missing identity or policy is
 unknown. An existing path is refused. This module does not rebuild in place.
 
-Withdrawal uses a contentless-delete table and SQL DELETE. It does not use
-the FTS5 delete command. That command needs the original body; without it,
-MATCH can still return the row. SQL DELETE hides the row from MATCH with a
-tombstone. This module does not claim the token bytes or the source row
-were erased.
+Withdrawal compacts the FTS index in the same transaction as the row
+deletion. This does not erase the source log, backups or physical media.
 """
 
 from __future__ import annotations
@@ -286,6 +283,8 @@ def withdraw(path: str | Path, *, policy_sha256: str, source_offset: int, log_en
         raise Refused("unknown")
     conn = sqlite3.connect(target, timeout=0, isolation_level=None)
     try:
+        if conn.execute("PRAGMA secure_delete=ON").fetchone() != (1,):
+            raise Refused("secure_delete")
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT policy_sha256, indexed_end, schema_name FROM meta"
@@ -302,6 +301,9 @@ def withdraw(path: str | Path, *, policy_sha256: str, source_offset: int, log_en
         if deleted.rowcount != 1:
             raise Refused("offset")
         conn.execute("DELETE FROM spans WHERE source_offset = ?", (source_offset,))
+        # Contentless DELETE alone leaves the old postings in FTS segments.
+        # Merge them before commit so a failed compaction rolls back both tables.
+        conn.execute("INSERT INTO cand(cand) VALUES('optimize')")
         conn.execute("COMMIT")
     except Refused:
         try:

@@ -636,3 +636,131 @@ def test_max_results_cap_live_path_refusal_and_unknown_types(tmp_path: Path) -> 
     with pytest.raises(mod.FilteredDirectRefused) as exc_live:
         mod.compute_source_anchor(fake_live, source_identity="live", generation="live")
     assert exc_live.value.code == "live_log_forbidden"
+
+
+def test_iban_screening_with_trailing_prose_spaced_and_non_iban_controls(tmp_path: Path) -> None:
+    """Regression: IBANs followed by prose (contiguous/spaced/hyphenated) must be blocked without over-blocking SHAs or plain prose."""
+    log_path = tmp_path / "synthetic_iban_prose.jsonl"
+    events = [
+        _make_event(agent="codex-lead-1", message="opal FI2112345600000785 iban row"),
+        _make_event(agent="codex-tools-1", message="opal FI21 1234 5600 0007 85 transfer note"),
+        _make_event(agent="fable-5", message="opal DE89-3704-0044-0532-0130-00 invoice paid"),
+        _make_event(agent="gemini-build-1", message="opal account=FI2112345600000785, checked"),
+        _make_event(agent="grok-build-1", message="opal GB82 WEST 1234 5698 7654 32 payment"),
+        # Negative controls (must survive screening):
+        _make_event(
+            agent="codex-lead-1",
+            message="opal commit de893704004405320130001234567890abcdef12 verified",
+        ),
+        _make_event(agent="gemini-build-1", message="opal FI21 hello world test case"),
+    ]
+    meta = _write_synthetic_log(log_path, events)
+    anchor = mod.compute_source_anchor(log_path, source_identity="syn-iban-1", generation="syn-iban-gen-1")
+    policy = mod.build_default_five_builder_policy()
+
+    expected_offsets = {meta[5]["source_offset"], meta[6]["source_offset"]}
+
+    res_direct = mod.search_filtered_direct(
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane="gemini-build-1",
+        reader_scope="builders_shared",
+        query="opal",
+        reference_time_utc=_REF_TIME,
+        max_results=3,
+    )
+    assert res_direct["status"] == "FOUND"
+    assert {h["source_offset"] for h in res_direct["results"]} == expected_offsets
+
+    # Verify candidate API enforces identical IBAN screening on malicious offsets.
+    res_iban_only = mod.verify_candidate_offsets(
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane="gemini-build-1",
+        reader_scope="builders_shared",
+        offsets=[meta[0]["source_offset"], meta[1]["source_offset"], meta[2]["source_offset"]],
+        reference_time_utc=_REF_TIME,
+        max_results=3,
+    )
+    assert res_iban_only["status"] == "NOT_FOUND"
+    assert res_iban_only["results"] == []
+
+    res_mixed = mod.verify_candidate_offsets(
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane="gemini-build-1",
+        reader_scope="builders_shared",
+        offsets=[meta[3]["source_offset"], meta[4]["source_offset"], meta[5]["source_offset"]],
+        reference_time_utc=_REF_TIME,
+        max_results=3,
+    )
+    assert res_mixed["status"] == "FOUND"
+    assert [h["source_offset"] for h in res_mixed["results"]] == [meta[5]["source_offset"]]
+
+
+def test_identifier_matching_no_broad_subtoken_bleed_and_and_semantics(tmp_path: Path) -> None:
+    """Regression: identifier queries must not bleed via shared subtokens and multi-term queries require all terms."""
+    log_path = tmp_path / "synthetic_ident_match.jsonl"
+    events = [
+        _make_event(agent="codex-lead-1", message="Lead fixed wd_bridge_mind_session.py."),
+        _make_event(agent="codex-tools-1", message="Tools edited tools/wd_bridge_mind_session.py cleanly"),
+        _make_event(agent="fable-5", message="Fable reviewed wd_mind_filtered_direct.py"),
+        _make_event(agent="gemini-build-1", message="Gemini reviewed wd_mind_fts_candidates.py"),
+        _make_event(agent="grok-build-1", message="Grok ignored wd_bridge_mind_session.pyc and wd_bridge_mind_session.py.bak"),
+        _make_event(agent="codex-lead-1", message="Lead ignored extra_wd_bridge_mind_session.py"),
+        _make_event(agent="codex-tools-1", message="Tools checked create_selected_row_resolver only"),
+        _make_event(agent="fable-5", message="Fable checked jatkuvuushälytys only"),
+        _make_event(agent="gemini-build-1", message="Gemini checked create_selected_row_resolver jatkuvuushälytys together"),
+        _make_event(agent="grok-build-1", message="Grok noted standalone mind session started"),
+    ]
+    meta = _write_synthetic_log(log_path, events)
+    anchor = mod.compute_source_anchor(log_path, source_identity="syn-ident-1", generation="syn-ident-gen-1")
+    policy = mod.build_default_five_builder_policy()
+
+    # 1. Exact identifier matches sentence-ending and path-prefixed forms ONLY — no subtoken/prefix/suffix bleed.
+    res_ident = mod.search_filtered_direct(
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane="gemini-build-1",
+        reader_scope="builders_shared",
+        query="wd_bridge_mind_session.py",
+        reference_time_utc=_REF_TIME,
+        max_results=3,
+    )
+    assert res_ident["status"] == "FOUND"
+    assert {h["source_offset"] for h in res_ident["results"]} == {
+        meta[0]["source_offset"],
+        meta[1]["source_offset"],
+    }
+
+    # 2. Multi-term query enforces AND semantics (partial single-term rows excluded).
+    res_and = mod.search_filtered_direct(
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane="gemini-build-1",
+        reader_scope="builders_shared",
+        query="create_selected_row_resolver jatkuvuushälytys",
+        reference_time_utc=_REF_TIME,
+        max_results=3,
+    )
+    assert res_and["status"] == "FOUND"
+    assert [h["source_offset"] for h in res_and["results"]] == [meta[8]["source_offset"]]
+
+    # 3. Standalone word query does not bleed into underscore-joined identifier subtokens.
+    res_word = mod.search_filtered_direct(
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane="gemini-build-1",
+        reader_scope="builders_shared",
+        query="session",
+        reference_time_utc=_REF_TIME,
+        max_results=3,
+    )
+    assert res_word["status"] == "FOUND"
+    assert [h["source_offset"] for h in res_word["results"]] == [meta[9]["source_offset"]]

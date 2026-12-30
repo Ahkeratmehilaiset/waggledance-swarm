@@ -147,7 +147,6 @@ _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
 _TOKEN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
 _TS_UTC_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|\+00:00)\Z")
 _QUERY_TOKEN_RE = re.compile(r"[0-9A-Za-zÀ-ÖØ-öø-ÿ_./:-]{2,}")
-_SUBTOKEN_SPLIT_RE = re.compile(r"[_./:-]+")
 _UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 # Real secret/credential detectors (deliberately avoiding >=16-char blind word
@@ -188,7 +187,8 @@ _IBAN_LENGTHS = {
         "SI19 SK24 SM27 ST25 SV28 TL23 TN24 TR26 UA29 VA22 VG24 XK20"
     ).split()
 }
-_IBAN_CANDIDATE_RE = re.compile(r"(?i)\b[A-Z]{2}\d{2}(?:[ ./-]*[A-Z0-9]){11,30}\b")
+_IBAN_START_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])([A-Z]{2}\d{2})([A-Za-z0-9]*)(?![A-Za-z0-9_])")
+_IBAN_NEXT_GROUP_RE = re.compile(r"[ -]+([A-Za-z0-9]+)(?![A-Za-z0-9_])")
 
 
 class FilteredDirectRefused(ValueError):
@@ -528,12 +528,56 @@ def _has_private_marker(text: str) -> bool:
     return True
 
 
+def _iban_mod97_valid(compact: str) -> bool:
+    rearranged = compact[4:] + compact[:4]
+    remainder = 0
+    for ch in rearranged:
+        if "0" <= ch <= "9":
+            remainder = (remainder * 10 + (ord(ch) - 48)) % 97
+        elif "A" <= ch <= "Z":
+            val = ord(ch) - 55
+            remainder = (remainder * 100 + val) % 97
+        else:
+            return False
+    return remainder == 1
+
+
 def _has_valid_iban(text: str) -> bool:
-    for match in _IBAN_CANDIDATE_RE.finditer(text):
-        compact = re.sub(r"[ ./-]+", "", match.group(0)).upper()
-        expected = _IBAN_LENGTHS.get(compact[:2])
-        if expected is not None and len(compact) == expected:
-            return True
+    for match in _IBAN_START_RE.finditer(text):
+        prefix = match.group(1).upper()
+        expected = _IBAN_LENGTHS.get(prefix[:2])
+        if expected is None:
+            continue
+        rest = match.group(2).upper()
+        compact = prefix + rest
+        if len(compact) == expected:
+            if _iban_mod97_valid(compact) or sum(ch.isdigit() for ch in compact[4:]) >= 6:
+                return True
+            continue
+        if len(compact) > expected:
+            # Longer contiguous token (e.g., 40/64-char Git SHA) — never truncate.
+            continue
+        # Grouped IBAN separated by spaces/hyphens: accumulate group-by-group
+        # and stop immediately at expected country length so trailing prose is
+        # never swallowed.
+        pos = match.end()
+        groups: list[str] = []
+        while len(compact) < expected:
+            next_group = _IBAN_NEXT_GROUP_RE.match(text, pos)
+            if next_group is None:
+                break
+            part = next_group.group(1).upper()
+            groups.append(part)
+            compact += part
+            pos = next_group.end()
+        if len(compact) == expected and groups:
+            if _iban_mod97_valid(compact):
+                return True
+            if (
+                sum(ch.isdigit() for ch in compact[4:]) >= 6
+                and all(any(ch.isdigit() for ch in grp) for grp in groups[1:])
+            ):
+                return True
     return False
 
 
@@ -777,13 +821,21 @@ def _tokenize_query(query: str) -> tuple[str, tuple[str, ...]]:
         if raw_tok not in seen:
             seen.add(raw_tok)
             tokens.append(raw_tok)
-        for part in _SUBTOKEN_SPLIT_RE.split(raw_tok):
-            if len(part) >= 2 and part not in seen:
-                seen.add(part)
-                tokens.append(part)
     if not tokens:
         raise FilteredDirectRefused("query_invalid")
     return folded, tuple(tokens)
+
+
+def _compile_query_matchers(query_tokens: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
+    """Compile boundary-aware matchers so identifiers never bleed across subtokens."""
+    return tuple(
+        re.compile(
+            r"(?<![0-9A-Za-zÀ-ÖØ-öø-ÿ_])"
+            + re.escape(tok)
+            + r"(?![0-9A-Za-zÀ-ÖØ-öø-ÿ_]|\.[0-9A-Za-zÀ-ÖØ-öø-ÿ_])"
+        )
+        for tok in query_tokens
+    )
 
 
 def _validate_max_results(max_results: int) -> int:
@@ -976,6 +1028,7 @@ def search_filtered_direct(
             "results": [],
         }
 
+    token_matchers = _compile_query_matchers(query_tokens)
     scored_spans: list[tuple[int, int, int, int]] = []
     for offset, length, row, event_sha in parsed_rows:
         if task_id is not None and row.get("task_id") != task_id:
@@ -992,10 +1045,10 @@ def search_filtered_direct(
         if not ok:
             continue
         haystack = unicodedata.normalize("NFKC", row["message"]).casefold()
-        phrase_hit = 1 if folded_query in haystack else 0
-        matched_tokens = sum(1 for tok in query_tokens if tok in haystack)
-        if phrase_hit == 0 and matched_tokens == 0:
+        if not all(matcher.search(haystack) is not None for matcher in token_matchers):
             continue
+        phrase_hit = 1 if folded_query in haystack else 0
+        matched_tokens = len(query_tokens)
         # Internal ranking only — never emitted in returned hits.
         scored_spans.append((phrase_hit, matched_tokens, offset, length))
 

@@ -58,6 +58,47 @@ def read_json_snapshot(path: Path):
         return json.load(handle)
 
 
+def poll_owner_snapshot(path: Path):
+    """Allow a missed sample only within the existing bounded owner polls."""
+    try:
+        owner = read_json_snapshot(path)
+    except FileNotFoundError:
+        return None
+    except PermissionError as exc:
+        if getattr(exc, "winerror", None) != 32:  # ERROR_SHARING_VIOLATION
+            raise
+        return None
+    if not isinstance(owner, dict):
+        raise ValueError("invalid owner snapshot")
+    return owner
+
+
+def test_owner_poll_distinguishes_sharing_from_invalid_evidence(monkeypatch, tmp_path):
+    path = tmp_path / "owner.json"
+    assert poll_owner_snapshot(path) is None
+    path.write_text("null")
+    with pytest.raises(ValueError, match="invalid owner"):
+        poll_owner_snapshot(path)
+    path.write_text("{")
+    with pytest.raises(json.JSONDecodeError):
+        poll_owner_snapshot(path)
+    error = PermissionError("locked")
+    error.winerror = 32
+    samples = iter((error, {"status": "waiting"}, PermissionError("denied")))
+
+    def sample(_):
+        item = next(samples)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(sys.modules[__name__], "read_json_snapshot", sample)
+    assert poll_owner_snapshot(path) is None
+    assert poll_owner_snapshot(path) == {"status": "waiting"}
+    with pytest.raises(PermissionError, match="denied"):
+        poll_owner_snapshot(path)
+
+
 def run_ps(script: str, timeout: int = 30, executable: str | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [executable or PS, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
@@ -386,12 +427,8 @@ Invoke-WdLaneTurnLoop -Agent codex-lead-1 -Backend codex -CliPath {quote(PYTHON)
         deadline = time.monotonic() + 10
         status = ""
         while time.monotonic() < deadline:
-            owner_path = journal / "owner.json"
-            try:
-                status = read_json_snapshot(owner_path)["status"]
-            except FileNotFoundError:
-                # The observer may sample before the first atomic publication.
-                status = ""
+            owner = poll_owner_snapshot(journal / "owner.json")
+            status = "" if owner is None else owner["status"]
             if status == "waiting_wake" or process.poll() is not None: break
             time.sleep(0.05)
         assert status == "waiting_wake", f"sharing conflict was not deferred: {status}"
@@ -408,11 +445,10 @@ Invoke-WdLaneTurnLoop -Agent codex-lead-1 -Backend codex -CliPath {quote(PYTHON)
         if forever:
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
-                try:
-                    deferred = read_json_snapshot(journal / "owner.json")
-                except FileNotFoundError:
-                    continue
-                if deferred["status"] == "waiting" and deferred["last_disposition"] == "deferred_wake_busy": break
+                deferred = poll_owner_snapshot(journal / "owner.json")
+                if (deferred is not None and deferred["status"] == "waiting"
+                        and deferred["last_disposition"] == "deferred_wake_busy"):
+                    break
                 time.sleep(0.05)
             else: pytest.fail("Forever owner did not schedule a bounded snapshot backstop")
             assert deferred["pid"] == process.pid

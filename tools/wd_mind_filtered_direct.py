@@ -28,7 +28,7 @@ policy). Never grants merge, review, claim, or gate authority.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -53,6 +53,7 @@ MAX_CANDIDATE_PROPOSALS = 32
 MAX_QUERY_CHARS = 512
 MAX_ROW_BYTES = 65536
 MAX_MESSAGE_CHARS = 4096
+MIN_ELIGIBLE_AGE_SECONDS = 60
 DEFAULT_MAX_SOURCE_BYTES = 16 * 1024 * 1024
 
 BUILDER_SOURCE_ALLOWLIST = frozenset((
@@ -285,29 +286,56 @@ def _assert_plain_synthetic_file(source_path: Path, *, synthetic_only: bool = Tr
 
 def _read_bounded_prefix(path: Path, boundary_offset: int, max_source_bytes: int) -> tuple[bytes, int]:
     """Read ``[0..boundary_offset]`` and return ``(prefix_bytes, total_file_bytes)``."""
+    prefix, _, total_bytes = _read_bounded_snapshot(path, boundary_offset, max_source_bytes)
+    return prefix, total_bytes
+
+
+def _read_bounded_snapshot(
+    path: Path,
+    boundary_offset: int,
+    max_source_bytes: int,
+) -> tuple[bytes, bytes, int]:
+    """Single-open-handle bounded read of ``prefix`` and ``tail`` with drift detection.
+
+    Reads the full bounded source once from one open descriptor and rechecks
+    handle and path identity so concurrent truncation, replacement, or drift
+    fails closed as ``source_changed``.
+    """
     if type(max_source_bytes) is not int or not 0 < max_source_bytes <= 64 * 1024 * 1024:
         raise FilteredDirectRefused("source_budget_invalid")
     if type(boundary_offset) is not int or boundary_offset < 0:
         raise FilteredDirectRefused("boundary_invalid")
     try:
+        lstat_before = path.lstat()
         with path.open("rb") as stream:
             before = os.fstat(stream.fileno())
             if not stat.S_ISREG(before.st_mode):
                 raise FilteredDirectRefused("source_not_regular_file")
-            total_bytes = before.st_size
-            if total_bytes > max_source_bytes or boundary_offset > total_bytes:
-                raise FilteredDirectRefused("source_over_budget" if total_bytes > max_source_bytes else "boundary_out_of_range")
-            prefix = stream.read(boundary_offset)
-            after = os.fstat(stream.fileno())
-            if (
-                len(prefix) != boundary_offset
-                or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
-                or after.st_size < total_bytes
-            ):
+            if (before.st_dev, before.st_ino) != (lstat_before.st_dev, lstat_before.st_ino):
                 raise FilteredDirectRefused("source_changed")
-            if boundary_offset > 0 and not prefix.endswith(b"\n"):
-                raise FilteredDirectRefused("boundary_not_line_aligned")
-            return prefix, after.st_size
+            if before.st_size > max_source_bytes:
+                raise FilteredDirectRefused("source_over_budget")
+            if boundary_offset > before.st_size:
+                raise FilteredDirectRefused("boundary_out_of_range")
+            raw = stream.read(max_source_bytes + 1)
+            after = os.fstat(stream.fileno())
+        lstat_after = path.lstat()
+        if len(raw) > max_source_bytes:
+            raise FilteredDirectRefused("source_over_budget")
+        if (
+            (after.st_dev, after.st_ino, after.st_size) != (before.st_dev, before.st_ino, before.st_size)
+            or (lstat_after.st_dev, lstat_after.st_ino, lstat_after.st_size)
+            != (before.st_dev, before.st_ino, before.st_size)
+            or len(raw) != before.st_size
+        ):
+            raise FilteredDirectRefused("source_changed")
+        prefix = raw[:boundary_offset]
+        tail = raw[boundary_offset:]
+        if boundary_offset > 0 and not prefix.endswith(b"\n"):
+            raise FilteredDirectRefused("boundary_not_line_aligned")
+        if tail and not tail.endswith(b"\n"):
+            raise FilteredDirectRefused("tail_partial_line")
+        return prefix, tail, len(raw)
     except FilteredDirectRefused:
         raise
     except OSError:
@@ -604,14 +632,39 @@ def _is_quarantined(row: Mapping[str, Any], event_sha256: str, policy: FilteredD
     return False
 
 
+def _parse_utc_timestamp(value: Any, refusal_code: str) -> datetime:
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() != timedelta(0):
+            raise FilteredDirectRefused(refusal_code)
+        return value.astimezone(timezone.utc)
+    if type(value) is not str or _TS_UTC_RE.fullmatch(value) is None:
+        raise FilteredDirectRefused(refusal_code)
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise FilteredDirectRefused(refusal_code) from None
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise FilteredDirectRefused(refusal_code)
+    return parsed.astimezone(timezone.utc)
+
+
+def _validate_min_eligible_age(min_eligible_age_seconds: int) -> int:
+    if type(min_eligible_age_seconds) is not int or min_eligible_age_seconds < MIN_ELIGIBLE_AGE_SECONDS:
+        raise FilteredDirectRefused("min_eligible_age_invalid")
+    return min_eligible_age_seconds
+
+
 def _validate_row_for_policy(
     row: Mapping[str, Any],
     event_sha256: str,
     policy: FilteredDirectPolicy,
     effective_authors: frozenset[str],
+    *,
+    reference_dt: datetime,
+    min_eligible_age_seconds: int = MIN_ELIGIBLE_AGE_SECONDS,
     extra_withdrawn_refs: frozenset[str] = frozenset(),
 ) -> tuple[bool, str]:
-    """Fail-closed per-row eligibility check. Unknown fields/authors are denied."""
+    """Fail-closed per-row eligibility check with deterministic 60s quarantine age."""
     for str_field in ("task_id", "status", "role"):
         val = row.get(str_field)
         if val is not None and type(val) is not str:
@@ -633,9 +686,13 @@ def _validate_row_for_policy(
     if type(ts_utc) is not str or _TS_UTC_RE.fullmatch(ts_utc) is None:
         return False, "timestamp_invalid"
     try:
-        datetime.fromisoformat(ts_utc.replace("Z", "+00:00")).astimezone(timezone.utc)
-    except ValueError:
+        row_dt = _parse_utc_timestamp(ts_utc, "timestamp_invalid")
+    except FilteredDirectRefused:
         return False, "timestamp_invalid"
+    if row_dt > reference_dt:
+        return False, "future_timestamp"
+    if (reference_dt - row_dt) < timedelta(seconds=min_eligible_age_seconds):
+        return False, "quarantine_age_window"
     if event_sha256 in policy.removed_source_refs or event_sha256 in extra_withdrawn_refs:
         return False, "removed_source_ref"
     if _is_quarantined(row, event_sha256, policy):
@@ -652,20 +709,58 @@ def _validate_row_for_policy(
 
 
 def _extract_withdrawals(rows: Iterable[Mapping[str, Any]]) -> frozenset[str]:
-    """Extract canonical event digests withdrawn by later rows."""
+    """Fail-closed extraction of canonical withdrawal digests from prefix and tail rows.
+
+    Any malformed revocation record (bad container type, non-64-hex digest, or a
+    withdrawal event missing valid targets) raises ``malformed_revocation_record``
+    so a broken revocation can never be silently ignored.
+    """
     withdrawn: set[str] = set()
     for row in rows:
+        is_explicit_withdrawal_event = (
+            type(row.get("type")) is str and row["type"].strip().lower() == "withdrawal"
+        )
+        # Top-level revocation fields (if present) must also be well-formed.
+        found_for_row = 0
+        for top_key in ("removed_source_refs", "withdrawn_event_sha256"):
+            if top_key in row and row[top_key] is not None:
+                found_for_row += _collect_revocation_field(top_key, row[top_key], withdrawn)
+
         payload = row.get("payload")
+        if is_explicit_withdrawal_event and not isinstance(payload, Mapping):
+            raise FilteredDirectRefused("malformed_revocation_record")
         if isinstance(payload, Mapping):
-            refs = payload.get("removed_source_refs")
-            if isinstance(refs, list):
-                for ref in refs:
-                    if type(ref) is str and _HEX64_RE.fullmatch(ref.lower()):
-                        withdrawn.add(ref.lower())
-            target = payload.get("withdrawn_event_sha256")
-            if type(target) is str and _HEX64_RE.fullmatch(target.lower()):
-                withdrawn.add(target.lower())
+            for key in ("removed_source_refs", "withdrawn_event_sha256"):
+                if key in payload and payload[key] is not None:
+                    found_for_row += _collect_revocation_field(key, payload[key], withdrawn)
+
+        if is_explicit_withdrawal_event and found_for_row == 0:
+            raise FilteredDirectRefused("malformed_revocation_record")
     return frozenset(withdrawn)
+
+
+def _collect_revocation_field(key: str, value: Any, withdrawn: set[str]) -> int:
+    count = 0
+    if key == "removed_source_refs":
+        if type(value) is not list:
+            raise FilteredDirectRefused("malformed_revocation_record")
+        for ref in value:
+            if type(ref) is not str:
+                raise FilteredDirectRefused("malformed_revocation_record")
+            low = ref.lower()
+            if _HEX64_RE.fullmatch(low) is None:
+                raise FilteredDirectRefused("malformed_revocation_record")
+            withdrawn.add(low)
+            count += 1
+    elif key == "withdrawn_event_sha256":
+        if type(value) is not str:
+            raise FilteredDirectRefused("malformed_revocation_record")
+        low = value.lower()
+        if _HEX64_RE.fullmatch(low) is None:
+            raise FilteredDirectRefused("malformed_revocation_record")
+        withdrawn.add(low)
+        count += 1
+    return count
 
 
 def _tokenize_query(query: str) -> tuple[str, tuple[str, ...]]:
@@ -697,125 +792,114 @@ def _validate_max_results(max_results: int) -> int:
     return max_results
 
 
-def _verify_anchor_against_file(
+def _verify_anchor_snapshot(
     path: Path,
     anchor: SourceAnchor,
     max_source_bytes: int,
-) -> tuple[bytes, int]:
+) -> tuple[bytes, bytes, int]:
+    """Atomically read and verify ``prefix`` against ``anchor`` plus appended ``tail``."""
     if not isinstance(anchor, SourceAnchor):
         raise FilteredDirectRefused("anchor_invalid")
-    prefix, total_bytes = _read_bounded_prefix(path, anchor.boundary_offset, max_source_bytes)
+    prefix, tail, total_bytes = _read_bounded_snapshot(path, anchor.boundary_offset, max_source_bytes)
     actual_sha = hashlib.sha256(prefix).hexdigest()
     if not hmac.compare_digest(actual_sha, anchor.boundary_sha256):
         raise FilteredDirectRefused("boundary_mismatch")
-    return prefix, total_bytes
+    return prefix, tail, total_bytes
 
 
 def _canonical_reverify_selected_offsets(
-    path: Path,
+    verified_prefix: bytes,
     selected_spans: list[tuple[int, int | None]],
     *,
-    boundary_offset: int,
     policy: FilteredDirectPolicy,
     effective_authors: frozenset[str],
+    reference_dt: datetime,
+    min_eligible_age_seconds: int,
     extra_withdrawn_refs: frozenset[str],
     strict_eligibility: bool,
 ) -> list[dict[str, Any]]:
     """Final canonical verification strictly capped at 1..3 selected rows.
 
-    Accepts ``(offset, length)`` or offset-only ``(offset, None)`` (for FTS5
-    rowid-offset candidates) and always reads one bounded newline-terminated
-    row directly from disk. Returns strictly offset-only verified references
-    (no ``rank_score``, no content).
+    Slices selected bytes directly from the already anchor-verified ``verified_prefix``
+    in memory (never reopening the source file, eliminating reopen TOCTOU drift).
+    Accepts ``(offset, length)`` or offset-only ``(offset, None)`` and returns
+    strictly offset-only verified references (no ``rank_score``, no content).
     """
     if len(selected_spans) > MAX_SELECTED_ROWS:
         raise FilteredDirectRefused("selected_rows_over_limit")
+    boundary_offset = len(verified_prefix)
     verified: list[dict[str, Any]] = []
     seen_offsets: set[int] = set()
-    try:
-        with path.open("rb") as stream:
-            for offset, length in selected_spans:
-                if type(offset) is not int or offset < 0 or offset >= boundary_offset:
-                    raise FilteredDirectRefused("candidate_span_invalid")
-                if length is not None and (
-                    type(length) is not int
-                    or length <= 0
-                    or length > MAX_ROW_BYTES
-                    or offset + length > boundary_offset
-                ):
-                    raise FilteredDirectRefused("candidate_span_invalid")
-                if offset in seen_offsets:
-                    continue
-                seen_offsets.add(offset)
-                if offset > 0:
-                    stream.seek(offset - 1)
-                    if stream.read(1) != b"\n":
-                        raise FilteredDirectRefused("candidate_boundary_invalid")
-                stream.seek(offset)
-                if length is not None:
-                    raw_line = stream.read(length)
-                    if len(raw_line) != length:
-                        raise FilteredDirectRefused("candidate_short_read")
-                    actual_length = length
-                else:
-                    read_cap = min(MAX_ROW_BYTES, boundary_offset - offset)
-                    raw_line = stream.readline(read_cap + 1)
-                    if not raw_line or len(raw_line) > read_cap or not raw_line.endswith(b"\n"):
-                        raise FilteredDirectRefused("candidate_boundary_invalid")
-                    actual_length = len(raw_line)
-                row = _parse_event_line(raw_line)
-                event_sha = canonical_event_sha256(row)
-                ok, _ = _validate_row_for_policy(
-                    row,
-                    event_sha,
-                    policy,
-                    effective_authors,
-                    extra_withdrawn_refs=extra_withdrawn_refs,
-                )
-                if not ok:
-                    if strict_eligibility:
-                        raise FilteredDirectRefused("selected_row_reverify_failed")
-                    continue
-                verified.append(
-                    {
-                        "source_offset": offset,
-                        "source_length": actual_length,
-                        "source_event_sha256": event_sha,
-                        "verification": "CANONICAL_ROW_VERIFIED",
-                    }
-                )
-    except FilteredDirectRefused:
-        raise
-    except OSError:
-        raise FilteredDirectRefused("source_unreadable") from None
+    for offset, length in selected_spans:
+        if type(offset) is not int or offset < 0 or offset >= boundary_offset:
+            raise FilteredDirectRefused("candidate_span_invalid")
+        if length is not None and (
+            type(length) is not int
+            or length <= 0
+            or length > MAX_ROW_BYTES
+            or offset + length > boundary_offset
+        ):
+            raise FilteredDirectRefused("candidate_span_invalid")
+        if offset in seen_offsets:
+            continue
+        seen_offsets.add(offset)
+        if offset > 0 and verified_prefix[offset - 1 : offset] != b"\n":
+            raise FilteredDirectRefused("candidate_boundary_invalid")
+        if length is not None:
+            raw_line = verified_prefix[offset : offset + length]
+            if len(raw_line) != length:
+                raise FilteredDirectRefused("candidate_short_read")
+            actual_length = length
+        else:
+            nl_index = verified_prefix.find(b"\n", offset, min(boundary_offset, offset + MAX_ROW_BYTES))
+            if nl_index < 0:
+                raise FilteredDirectRefused("candidate_boundary_invalid")
+            actual_length = (nl_index - offset) + 1
+            raw_line = verified_prefix[offset : offset + actual_length]
+        row = _parse_event_line(raw_line)
+        event_sha = canonical_event_sha256(row)
+        ok, _ = _validate_row_for_policy(
+            row,
+            event_sha,
+            policy,
+            effective_authors,
+            reference_dt=reference_dt,
+            min_eligible_age_seconds=min_eligible_age_seconds,
+            extra_withdrawn_refs=extra_withdrawn_refs,
+        )
+        if not ok:
+            if strict_eligibility:
+                raise FilteredDirectRefused("selected_row_reverify_failed")
+            continue
+        verified.append(
+            {
+                "source_offset": offset,
+                "source_length": actual_length,
+                "source_event_sha256": event_sha,
+                "verification": "CANONICAL_ROW_VERIFIED",
+            }
+        )
     return verified
 
 
-def _scan_tail_withdrawals(
-    path: Path,
-    boundary_offset: int,
-    total_bytes: int,
-    max_source_bytes: int,
-) -> frozenset[str]:
-    """Read appended bytes ``[boundary_offset..total_bytes]`` for explicit withdrawals."""
-    if total_bytes <= boundary_offset:
-        return frozenset()
-    if total_bytes > max_source_bytes:
-        raise FilteredDirectRefused("source_over_budget")
-    try:
-        with path.open("rb") as stream:
-            stream.seek(boundary_offset)
-            tail = stream.read(total_bytes - boundary_offset)
-    except OSError:
-        raise FilteredDirectRefused("source_unreadable") from None
-    if len(tail) != total_bytes - boundary_offset:
-        raise FilteredDirectRefused("source_changed")
-    if tail and not tail.endswith(b"\n"):
-        raise FilteredDirectRefused("tail_partial_line")
-    rows: list[dict[str, Any]] = []
-    for line in tail.splitlines(keepends=True):
-        rows.append(_parse_event_line(line))
-    return _extract_withdrawals(rows)
+def _parse_prefix_and_all_withdrawals(
+    prefix: bytes,
+    tail: bytes,
+) -> tuple[list[tuple[int, int, dict[str, Any], str]], frozenset[str]]:
+    """Parse all prefix and tail rows and collect all in-prefix + tail withdrawals."""
+    parsed_prefix: list[tuple[int, int, dict[str, Any], str]] = []
+    for offset, length, raw_line in _iter_prefix_lines(prefix):
+        row = _parse_event_line(raw_line)
+        parsed_prefix.append((offset, length, row, canonical_event_sha256(row)))
+
+    tail_rows: list[dict[str, Any]] = []
+    if tail:
+        for raw_line in tail.splitlines(keepends=True):
+            tail_rows.append(_parse_event_line(raw_line))
+
+    in_prefix_withdrawals = _extract_withdrawals(row for _, _, row, _ in parsed_prefix)
+    tail_withdrawals = _extract_withdrawals(tail_rows)
+    return parsed_prefix, in_prefix_withdrawals | tail_withdrawals
 
 
 def _iter_prefix_lines(prefix: bytes) -> Iterable[tuple[int, int, bytes]]:
@@ -834,6 +918,8 @@ def search_filtered_direct(
     reader_lane: str,
     reader_scope: str,
     query: str,
+    reference_time_utc: datetime | str,
+    min_eligible_age_seconds: int = MIN_ELIGIBLE_AGE_SECONDS,
     max_results: int = MAX_SELECTED_ROWS,
     task_id: str | None = None,
     max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES,
@@ -841,19 +927,26 @@ def search_filtered_direct(
 ) -> dict[str, Any]:
     """Filtered direct search baseline on synthetic JSONL inputs (offset-only hits).
 
-    Fail-closed: never falls back to raw unfiltered grep. Final canonical
-    verification is limited to 1..3 selected rows.
+    Fail-closed: never falls back to raw unfiltered grep. Enforces 60s minimum
+    quarantine age against caller-supplied deterministic ``reference_time_utc``.
+    Final canonical verification is limited to 1..3 selected rows bound directly
+    to the anchor-verified prefix bytes in memory.
     """
     if not isinstance(policy, FilteredDirectPolicy):
         raise FilteredDirectRefused("policy_invalid")
+    reference_dt = _parse_utc_timestamp(reference_time_utc, "reference_time_invalid")
+    min_age = _validate_min_eligible_age(min_eligible_age_seconds)
     limit = _validate_max_results(max_results)
     if task_id is not None and (type(task_id) is not str or _TOKEN_ID_RE.fullmatch(task_id) is None):
         raise FilteredDirectRefused("task_id_invalid")
     folded_query, query_tokens = _tokenize_query(query)
     effective_authors = policy.authorize_reader(reader_lane, reader_scope)
     path = _assert_plain_synthetic_file(source_path, synthetic_only=synthetic_only)
-    prefix, total_bytes = _verify_anchor_against_file(path, anchor, max_source_bytes)
+    prefix, tail, total_bytes = _verify_anchor_snapshot(path, anchor, max_source_bytes)
     uncovered_tail = total_bytes - anchor.boundary_offset
+    ref_iso = reference_dt.isoformat().replace("+00:00", "Z")
+
+    parsed_rows, all_withdrawals = _parse_prefix_and_all_withdrawals(prefix, tail)
 
     if not effective_authors:
         return {
@@ -875,21 +968,13 @@ def search_filtered_direct(
                 "covered_end_offset": anchor.boundary_offset,
                 "total_bytes": total_bytes,
                 "uncovered_tail_bytes": uncovered_tail,
+                "reference_time_utc": ref_iso,
+                "min_eligible_age_seconds": min_age,
                 "indexed_authors": sorted(policy.source_authors),
                 "effective_authors": [],
             },
             "results": [],
         }
-
-    # First pass over verified prefix collects in-log withdrawals and eligible matches.
-    parsed_rows: list[tuple[int, int, dict[str, Any], str]] = []
-    for offset, length, raw_line in _iter_prefix_lines(prefix):
-        row = _parse_event_line(raw_line)
-        parsed_rows.append((offset, length, row, canonical_event_sha256(row)))
-
-    in_prefix_withdrawals = _extract_withdrawals(row for _, _, row, _ in parsed_rows)
-    tail_withdrawals = _scan_tail_withdrawals(path, anchor.boundary_offset, total_bytes, max_source_bytes)
-    all_withdrawals = in_prefix_withdrawals | tail_withdrawals
 
     scored_spans: list[tuple[int, int, int, int]] = []
     for offset, length, row, event_sha in parsed_rows:
@@ -900,6 +985,8 @@ def search_filtered_direct(
             event_sha,
             policy,
             effective_authors,
+            reference_dt=reference_dt,
+            min_eligible_age_seconds=min_age,
             extra_withdrawn_refs=all_withdrawals,
         )
         if not ok:
@@ -913,15 +1000,17 @@ def search_filtered_direct(
         scored_spans.append((phrase_hit, matched_tokens, offset, length))
 
     scored_spans.sort(key=lambda item: (-item[0], -item[1], -item[2]))
-    selected = [(offset, length) for _, _, offset, length in scored_spans[:limit]]
+    selected: list[tuple[int, int | None]] = [(offset, length) for _, _, offset, length in scored_spans[:limit]]
 
-    # Final canonical verification strictly limited to the 1..3 selected rows.
+    # Final canonical verification strictly limited to the 1..3 selected rows,
+    # bound directly to verified prefix bytes (zero file reopen).
     verified_hits = _canonical_reverify_selected_offsets(
-        path,
+        prefix,
         selected,
-        boundary_offset=anchor.boundary_offset,
         policy=policy,
         effective_authors=effective_authors,
+        reference_dt=reference_dt,
+        min_eligible_age_seconds=min_age,
         extra_withdrawn_refs=all_withdrawals,
         strict_eligibility=True,
     )
@@ -945,6 +1034,8 @@ def search_filtered_direct(
             "covered_end_offset": anchor.boundary_offset,
             "total_bytes": total_bytes,
             "uncovered_tail_bytes": uncovered_tail,
+            "reference_time_utc": ref_iso,
+            "min_eligible_age_seconds": min_age,
             "indexed_authors": sorted(policy.source_authors),
             "effective_authors": sorted(effective_authors),
         },
@@ -1027,6 +1118,8 @@ def verify_candidate_offsets(
     reader_lane: str,
     reader_scope: str,
     offsets: Iterable[int],
+    reference_time_utc: datetime | str,
+    min_eligible_age_seconds: int = MIN_ELIGIBLE_AGE_SECONDS,
     max_results: int = MAX_SELECTED_ROWS,
     max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES,
     synthetic_only: bool = True,
@@ -1035,7 +1128,8 @@ def verify_candidate_offsets(
 
     Wraps bare offsets into a strict ``wd.mind-candidate-offsets.v1`` envelope
     and delegates to ``verify_candidates`` using the caller's independent
-    ``SourceAnchor`` (no ``rank_score``, no raw content, 1..3 verified rows).
+    ``SourceAnchor`` and deterministic ``reference_time_utc`` (no ``rank_score``,
+    no raw content, 1..3 verified rows).
     """
     if isinstance(offsets, (str, bytes, bytearray)):
         raise FilteredDirectRefused("candidate_list_invalid")
@@ -1064,6 +1158,8 @@ def verify_candidate_offsets(
         reader_lane=reader_lane,
         reader_scope=reader_scope,
         candidate_envelope=envelope,
+        reference_time_utc=reference_time_utc,
+        min_eligible_age_seconds=min_eligible_age_seconds,
         max_results=max_results,
         max_source_bytes=max_source_bytes,
         synthetic_only=synthetic_only,
@@ -1078,6 +1174,8 @@ def verify_candidates(
     reader_lane: str,
     reader_scope: str,
     candidate_envelope: Mapping[str, Any],
+    reference_time_utc: datetime | str,
+    min_eligible_age_seconds: int = MIN_ELIGIBLE_AGE_SECONDS,
     max_results: int = MAX_SELECTED_ROWS,
     max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES,
     synthetic_only: bool = True,
@@ -1085,24 +1183,32 @@ def verify_candidates(
     """Verify untrusted offset-only candidate proposals against a caller-anchored source.
 
     Source integrity NEVER relies on an index-supplied digest alone: ``anchor``
-    is verified directly against ``source_path`` bytes ``[0..anchor.boundary_offset]``.
-    Final canonical verification is capped at 1..3 selected rows, and returned
-    hits are strictly offset-only with ``authority="none"`` and no raw fallback.
+    is verified directly against ``source_path`` bytes ``[0..anchor.boundary_offset]``
+    in a single open-handle read. Selected rows are sliced directly from those
+    verified prefix bytes (zero file reopen), enforcing identical in-prefix +
+    tail withdrawals and 60s quarantine age against deterministic ``reference_time_utc``.
     """
     if not isinstance(policy, FilteredDirectPolicy):
         raise FilteredDirectRefused("policy_invalid")
+    reference_dt = _parse_utc_timestamp(reference_time_utc, "reference_time_invalid")
+    min_age = _validate_min_eligible_age(min_eligible_age_seconds)
     limit = _validate_max_results(max_results)
     policy_sha = policy.policy_sha256()
     effective_authors = policy.authorize_reader(reader_lane, reader_scope)
     path = _assert_plain_synthetic_file(source_path, synthetic_only=synthetic_only)
-    _, total_bytes = _verify_anchor_against_file(path, anchor, max_source_bytes)
+    prefix, tail, total_bytes = _verify_anchor_snapshot(path, anchor, max_source_bytes)
     uncovered_tail = total_bytes - anchor.boundary_offset
+    ref_iso = reference_dt.isoformat().replace("+00:00", "Z")
 
     candidate_spans = _validate_candidate_envelope(
         candidate_envelope,
         anchor=anchor,
         policy_sha=policy_sha,
     )
+
+    # Identical fail-closed in-prefix + tail withdrawal extraction as direct search,
+    # even when malicious candidate offsets target an in-prefix withdrawn row.
+    _, all_withdrawals = _parse_prefix_and_all_withdrawals(prefix, tail)
 
     if not effective_authors:
         return {
@@ -1124,21 +1230,24 @@ def verify_candidates(
                 "covered_end_offset": anchor.boundary_offset,
                 "total_bytes": total_bytes,
                 "uncovered_tail_bytes": uncovered_tail,
+                "reference_time_utc": ref_iso,
+                "min_eligible_age_seconds": min_age,
                 "indexed_authors": sorted(policy.source_authors),
                 "effective_authors": [],
             },
             "results": [],
         }
 
-    tail_withdrawals = _scan_tail_withdrawals(path, anchor.boundary_offset, total_bytes, max_source_bytes)
-    # Cap canonical verification strictly at 1..3 selected rows.
+    # Cap canonical verification strictly at 1..3 selected rows bound directly
+    # to the anchor-verified prefix bytes in memory.
     verified_hits = _canonical_reverify_selected_offsets(
-        path,
+        prefix,
         candidate_spans[:limit],
-        boundary_offset=anchor.boundary_offset,
         policy=policy,
         effective_authors=effective_authors,
-        extra_withdrawn_refs=tail_withdrawals,
+        reference_dt=reference_dt,
+        min_eligible_age_seconds=min_age,
+        extra_withdrawn_refs=all_withdrawals,
         strict_eligibility=False,
     )
 
@@ -1161,6 +1270,8 @@ def verify_candidates(
             "covered_end_offset": anchor.boundary_offset,
             "total_bytes": total_bytes,
             "uncovered_tail_bytes": uncovered_tail,
+            "reference_time_utc": ref_iso,
+            "min_eligible_age_seconds": min_age,
             "indexed_authors": sorted(policy.source_authors),
             "effective_authors": sorted(effective_authors),
         },

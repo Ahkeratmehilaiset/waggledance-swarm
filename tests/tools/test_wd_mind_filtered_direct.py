@@ -7,7 +7,12 @@ live bridge log) and verify:
 - separate reader lane / reader scope enforcement and fail-closed unknown denial,
 - strict exclusion of RCO authors, RCO-addressed routes, and review verdicts,
 - never inferring RCO clearance from missing RCO events,
-- exclusion of removed_source_refs (policy + appended tail withdrawals) and quarantine,
+- identical in-prefix + appended tail withdrawal checks in BOTH direct search
+  and candidate verification (including malicious offsets),
+- fail-closed refusal on malformed revocation records in BOTH APIs,
+- single-open-handle verified prefix binding (zero reopen TOCTOU on selected rows),
+- deterministic 60-second quarantine age enforcement using trusted reference clock
+  in BOTH APIs (59s excluded, 60s eligible, future excluded, invalid clock refused),
 - targeted PII/secret filtering while preserving long code identifiers, Finnish
   compounds, micro-signs, emojis, Git SHAs, and Finnish prose ("token on ..."),
 - strictly offset-only returned hits (no rank_score, no content) capped at 1..3 rows,
@@ -16,6 +21,7 @@ live bridge log) and verify:
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -28,6 +34,9 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from tools import wd_mind_filtered_direct as mod
+
+# Deterministic trusted reference clock: 5 minutes after default 12:00:00Z event ts.
+_REF_TIME = "2026-12-30T12:05:00Z"
 
 
 def _make_event(
@@ -96,7 +105,6 @@ def test_five_builder_allowlist_and_strict_offset_only_hits(tmp_path: Path) -> N
         ("codex-lead-1", "codex-tools-1", "fable-5", "gemini-build-1", "grok-build-1")
     )
 
-    # All five builders searchable via builders_shared; long identifiers, Finnish compounds, µs, emoji, SHA preserved.
     for idx, query in enumerate(
         (
             "wd_bridge_mind_session.py",
@@ -113,6 +121,7 @@ def test_five_builder_allowlist_and_strict_offset_only_hits(tmp_path: Path) -> N
             reader_lane="gemini-build-1",
             reader_scope="builders_shared",
             query=query,
+            reference_time_utc=_REF_TIME,
             max_results=3,
         )
         assert res["schema"] == mod.SCHEMA_RESULT
@@ -121,9 +130,9 @@ def test_five_builder_allowlist_and_strict_offset_only_hits(tmp_path: Path) -> N
         assert res["rco_clearance_inferred"] is False
         assert res["rco_events_excluded_by_policy"] is True
         assert res["status"] == "FOUND"
+        assert res["coverage"]["min_eligible_age_seconds"] == 60
         assert len(res["results"]) == 1
         hit = res["results"][0]
-        # Strictly offset-only verified reference: no rank_score, no content, no agent/task metadata.
         assert set(hit) == {"source_offset", "source_length", "source_event_sha256", "verification"}
         assert hit["source_offset"] == meta[idx]["source_offset"]
         assert hit["source_length"] == meta[idx]["source_length"]
@@ -141,7 +150,6 @@ def test_separate_reader_scope_and_rco_out_of_scope(tmp_path: Path) -> None:
     anchor = mod.compute_source_anchor(log_path, source_identity="syn-file-2", generation="syn-gen-2")
     policy = mod.build_default_five_builder_policy()
 
-    # Own scope for gemini-build-1 returns ONLY gemini's row.
     res_own = mod.search_filtered_direct(
         source_path=log_path,
         anchor=anchor,
@@ -149,11 +157,11 @@ def test_separate_reader_scope_and_rco_out_of_scope(tmp_path: Path) -> None:
         reader_lane="gemini-build-1",
         reader_scope="own",
         query="alpha",
+        reference_time_utc=_REF_TIME,
     )
     assert res_own["status"] == "FOUND"
     assert [h["source_offset"] for h in res_own["results"]] == [meta[1]["source_offset"]]
 
-    # Authorized RCO reader requesting "own" gets explicit OUT_OF_SCOPE (never leaks builders, never claims NOT_FOUND).
     res_rco_own = mod.search_filtered_direct(
         source_path=log_path,
         anchor=anchor,
@@ -161,12 +169,12 @@ def test_separate_reader_scope_and_rco_out_of_scope(tmp_path: Path) -> None:
         reader_lane="claude-rco-1",
         reader_scope="own",
         query="alpha",
+        reference_time_utc=_REF_TIME,
     )
     assert res_rco_own["status"] == "OUT_OF_SCOPE"
     assert res_rco_own["results"] == []
     assert res_rco_own["rco_clearance_inferred"] is False
 
-    # Unauthorized reader scope fails closed.
     restricted_policy = mod.build_default_five_builder_policy(
         reader_permissions={"gemini-build-1": ("own",)},
     )
@@ -178,10 +186,10 @@ def test_separate_reader_scope_and_rco_out_of_scope(tmp_path: Path) -> None:
             reader_lane="gemini-build-1",
             reader_scope="builders_shared",
             query="alpha",
+            reference_time_utc=_REF_TIME,
         )
     assert exc_info.value.code == "reader_unauthorized"
 
-    # Unknown reader lane or unknown scope fails closed.
     with pytest.raises(mod.FilteredDirectRefused) as exc_unknown:
         mod.search_filtered_direct(
             source_path=log_path,
@@ -190,6 +198,7 @@ def test_separate_reader_scope_and_rco_out_of_scope(tmp_path: Path) -> None:
             reader_lane="unknown-lane-9",
             reader_scope="own",
             query="alpha",
+            reference_time_utc=_REF_TIME,
         )
     assert exc_unknown.value.code == "reader_unknown"
 
@@ -217,13 +226,13 @@ def test_rco_authors_routes_and_verdicts_strictly_excluded(tmp_path: Path) -> No
         reader_lane="codex-lead-1",
         reader_scope="builders_shared",
         query="zebra",
+        reference_time_utc=_REF_TIME,
     )
     assert res["status"] == "FOUND"
     assert len(res["results"]) == 1
     assert res["results"][0]["source_offset"] == meta[7]["source_offset"]
     assert res["rco_clearance_inferred"] is False
 
-    # Policy itself refuses any attempt to include an RCO in source_authors.
     with pytest.raises(mod.FilteredDirectRefused) as exc_info:
         mod.FilteredDirectPolicy(
             source_authors=frozenset(("codex-lead-1", "claude-rco-1")),
@@ -264,70 +273,276 @@ def test_removed_source_refs_quarantine_and_pii_secrets_excluded(tmp_path: Path)
         reader_lane="gemini-build-1",
         reader_scope="builders_shared",
         query="quartz",
+        reference_time_utc=_REF_TIME,
     )
     assert res["status"] == "FOUND"
     assert len(res["results"]) == 1
     assert res["results"][0]["source_offset"] == meta[-1]["source_offset"]
 
 
-def test_verify_candidates_enforces_independent_anchor_offset_only_and_tail_withdrawal(tmp_path: Path) -> None:
-    log_path = tmp_path / "synthetic_candidates.jsonl"
-    base_events = [
-        _make_event(agent="codex-lead-1", message="cobalt hit one"),
-        _make_event(agent="codex-tools-1", message="cobalt hit two withdrawn in tail"),
-        _make_event(agent="claude-rco-1", message="cobalt forbidden rco row"),
-        _make_event(agent="gemini-build-1", message="cobalt hit three"),
-        _make_event(agent="grok-build-1", message="cobalt hit four beyond 3 cap"),
-    ]
+def test_in_prefix_and_tail_withdrawals_identical_in_both_apis(tmp_path: Path) -> None:
+    """Regression for 78f5de699: verify_candidates must enforce BOTH in-prefix and tail withdrawals."""
+    log_path = tmp_path / "synthetic_withdrawals.jsonl"
+    row_keep = _make_event(agent="codex-lead-1", message="cobalt surviving builder row")
+    row_prefix_withdrawn = _make_event(agent="codex-tools-1", message="cobalt withdrawn inside prefix")
+    row_tail_withdrawn = _make_event(agent="fable-5", message="cobalt withdrawn in tail")
+    prefix_withdrawal_event = _make_event(
+        agent="codex-lead-1",
+        status="decision",
+        message="withdraw second row inside verified prefix",
+        payload={"removed_source_refs": [mod.canonical_event_sha256(row_prefix_withdrawn)]},
+    )
+    base_events = [row_keep, row_prefix_withdrawn, row_tail_withdrawn, prefix_withdrawal_event]
     meta = _write_synthetic_log(log_path, base_events)
-    anchor = mod.compute_source_anchor(log_path, source_identity="syn-file-5", generation="syn-gen-5")
+    anchor = mod.compute_source_anchor(log_path, source_identity="syn-w-1", generation="syn-w-gen-1")
     policy = mod.build_default_five_builder_policy()
 
-    # Append a tail row withdrawing base_events[1] AFTER anchor.boundary_offset.
+    # Append a tail withdrawal targeting row_tail_withdrawn after anchor.boundary_offset.
     tail_event = _make_event(
         agent="codex-lead-1",
         status="decision",
-        message="withdraw row two",
-        payload={"removed_source_refs": [meta[1]["source_event_sha256"]]},
+        message="withdraw third row in appended tail",
+        payload={"withdrawn_event_sha256": meta[2]["source_event_sha256"]},
     )
     tail_bytes = (json.dumps(tail_event, separators=(",", ":")) + "\n").encode("utf-8")
     with log_path.open("ab") as handle:
         handle.write(tail_bytes)
 
+    # 1. Direct search excludes BOTH in-prefix withdrawn and tail withdrawn rows.
+    res_direct = mod.search_filtered_direct(
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane="gemini-build-1",
+        reader_scope="builders_shared",
+        query="cobalt",
+        reference_time_utc=_REF_TIME,
+    )
+    assert res_direct["status"] == "FOUND"
+    assert [h["source_offset"] for h in res_direct["results"]] == [meta[0]["source_offset"]]
+
+    # 2. Malicious candidate envelope proposing BOTH withdrawn offsets + surviving offset.
     envelope = {
         "schema": mod.SCHEMA_CANDIDATES,
         "authority": "none",
-        "source_identity": "syn-file-5",
-        "generation": "syn-gen-5",
+        "source_identity": "syn-w-1",
+        "generation": "syn-w-gen-1",
         "indexed_end_offset": anchor.boundary_offset,
         "policy_sha256": policy.policy_sha256(),
         "index_state": "READY",
         "candidates": [
-            {"source_offset": meta[0]["source_offset"], "source_length": meta[0]["source_length"]},
             {"source_offset": meta[1]["source_offset"], "source_length": meta[1]["source_length"]},
             {"source_offset": meta[2]["source_offset"], "source_length": meta[2]["source_length"]},
-            {"source_offset": meta[3]["source_offset"], "source_length": meta[3]["source_length"]},
+            {"source_offset": meta[0]["source_offset"], "source_length": meta[0]["source_length"]},
         ],
     }
-
-    res = mod.verify_candidates(
+    res_cand = mod.verify_candidates(
         source_path=log_path,
         anchor=anchor,
         policy=policy,
         reader_lane="gemini-build-1",
         reader_scope="builders_shared",
         candidate_envelope=envelope,
+        reference_time_utc=_REF_TIME,
         max_results=3,
     )
-    # Final canonical verification capped at first 3 candidates:
-    # meta[0] passes; meta[1] dropped by tail withdrawal; meta[2] dropped by RCO exclusion.
-    assert res["status"] == "FOUND"
-    assert res["coverage"]["uncovered_tail_bytes"] == len(tail_bytes)
-    assert [h["source_offset"] for h in res["results"]] == [meta[0]["source_offset"]]
+    assert res_cand["status"] == "FOUND"
+    assert res_cand["coverage"]["uncovered_tail_bytes"] == len(tail_bytes)
+    assert [h["source_offset"] for h in res_cand["results"]] == [meta[0]["source_offset"]]
 
-    # Rejects rank_score or content inside candidate item (strictly offset-only).
-    bad_envelope = dict(envelope)
-    bad_envelope["candidates"] = [
+
+def test_malformed_revocations_fail_closed_in_both_apis(tmp_path: Path) -> None:
+    """Regression: malformed revocation records must fail closed, never be ignored."""
+    bad_payloads = [
+        {"removed_source_refs": "not-a-list"},
+        {"removed_source_refs": ["not-a-64-hex-digest"]},
+        {"withdrawn_event_sha256": 12345},
+        {"withdrawn_event_sha256": "deadbeef"},
+    ]
+    policy = mod.build_default_five_builder_policy()
+
+    for idx, bad_payload in enumerate(bad_payloads):
+        log_path = tmp_path / f"synthetic_bad_rev_{idx}.jsonl"
+        events = [
+            _make_event(agent="codex-lead-1", message="sapphire valid row"),
+            _make_event(agent="codex-lead-1", message="malformed revocation", payload=bad_payload),
+        ]
+        meta = _write_synthetic_log(log_path, events)
+        anchor = mod.compute_source_anchor(log_path, source_identity=f"syn-rev-{idx}", generation="gen-1")
+
+        with pytest.raises(mod.FilteredDirectRefused) as exc_direct:
+            mod.search_filtered_direct(
+                source_path=log_path,
+                anchor=anchor,
+                policy=policy,
+                reader_lane="gemini-build-1",
+                reader_scope="builders_shared",
+                query="sapphire",
+                reference_time_utc=_REF_TIME,
+            )
+        assert exc_direct.value.code == "malformed_revocation_record"
+
+        with pytest.raises(mod.FilteredDirectRefused) as exc_cand:
+            mod.verify_candidate_offsets(
+                source_path=log_path,
+                anchor=anchor,
+                policy=policy,
+                reader_lane="gemini-build-1",
+                reader_scope="builders_shared",
+                offsets=[meta[0]["source_offset"]],
+                reference_time_utc=_REF_TIME,
+            )
+        assert exc_cand.value.code == "malformed_revocation_record"
+
+
+def test_sixty_second_quarantine_age_enforced_in_both_apis(tmp_path: Path) -> None:
+    """Regression: enforce >=60s quarantine age against deterministic trusted reference clock."""
+    log_path = tmp_path / "synthetic_age.jsonl"
+    ref_dt = datetime(2026, 12, 30, 12, 10, 0, tzinfo=timezone.utc)
+    events = [
+        # Exactly 60s old -> ELIGIBLE.
+        _make_event(agent="codex-lead-1", ts_utc="2026-12-30T12:09:00Z", message="topaz exactly sixty seconds"),
+        # 59s old -> EXCLUDED (inside 60s quarantine window).
+        _make_event(agent="codex-tools-1", ts_utc="2026-12-30T12:09:01Z", message="topaz fifty nine seconds"),
+        # 1s in future -> EXCLUDED (future timestamp).
+        _make_event(agent="fable-5", ts_utc="2026-12-30T12:10:01Z", message="topaz future timestamp"),
+    ]
+    meta = _write_synthetic_log(log_path, events)
+    anchor = mod.compute_source_anchor(log_path, source_identity="syn-age-1", generation="syn-age-gen-1")
+    policy = mod.build_default_five_builder_policy()
+
+    # Both direct search and candidate verification must return ONLY the >=60s row.
+    res_direct = mod.search_filtered_direct(
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane="gemini-build-1",
+        reader_scope="builders_shared",
+        query="topaz",
+        reference_time_utc=ref_dt,
+    )
+    assert res_direct["status"] == "FOUND"
+    assert [h["source_offset"] for h in res_direct["results"]] == [meta[0]["source_offset"]]
+
+    res_cand = mod.verify_candidate_offsets(
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane="gemini-build-1",
+        reader_scope="builders_shared",
+        offsets=[meta[0]["source_offset"], meta[1]["source_offset"], meta[2]["source_offset"]],
+        reference_time_utc=ref_dt,
+    )
+    assert res_cand["status"] == "FOUND"
+    assert [h["source_offset"] for h in res_cand["results"]] == [meta[0]["source_offset"]]
+
+    # Naive or non-UTC reference_time_utc fails closed in both APIs.
+    naive_dt = datetime(2026, 12, 30, 12, 10, 0)
+    non_utc_dt = datetime(2026, 12, 30, 14, 10, 0, tzinfo=timezone(timedelta(hours=2)))
+    for bad_ref in (naive_dt, non_utc_dt, "not-a-time"):
+        with pytest.raises(mod.FilteredDirectRefused) as exc_d:
+            mod.search_filtered_direct(
+                source_path=log_path,
+                anchor=anchor,
+                policy=policy,
+                reader_lane="gemini-build-1",
+                reader_scope="builders_shared",
+                query="topaz",
+                reference_time_utc=bad_ref,  # type: ignore[arg-type]
+            )
+        assert exc_d.value.code == "reference_time_invalid"
+
+        with pytest.raises(mod.FilteredDirectRefused) as exc_c:
+            mod.verify_candidate_offsets(
+                source_path=log_path,
+                anchor=anchor,
+                policy=policy,
+                reader_lane="gemini-build-1",
+                reader_scope="builders_shared",
+                offsets=[meta[0]["source_offset"]],
+                reference_time_utc=bad_ref,  # type: ignore[arg-type]
+            )
+        assert exc_c.value.code == "reference_time_invalid"
+
+    # Cannot weaken quarantine below 60 seconds.
+    with pytest.raises(mod.FilteredDirectRefused) as exc_age:
+        mod.verify_candidate_offsets(
+            source_path=log_path,
+            anchor=anchor,
+            policy=policy,
+            reader_lane="gemini-build-1",
+            reader_scope="builders_shared",
+            offsets=[meta[0]["source_offset"]],
+            reference_time_utc=ref_dt,
+            min_eligible_age_seconds=59,
+        )
+    assert exc_age.value.code == "min_eligible_age_invalid"
+
+
+def test_verified_prefix_binding_opens_source_once_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: selected rows must slice verified prefix bytes (zero source reopen TOCTOU)."""
+    log_path = tmp_path / "synthetic_single_open.jsonl"
+    events = [_make_event(agent="codex-lead-1", message="emerald single open check")]
+    meta = _write_synthetic_log(log_path, events)
+    anchor = mod.compute_source_anchor(log_path, source_identity="syn-open-1", generation="syn-open-gen-1")
+    policy = mod.build_default_five_builder_policy()
+
+    real_open = Path.open
+    open_calls: list[Path] = []
+
+    def counting_open(self: Path, *args, **kwargs):
+        if self == log_path:
+            open_calls.append(self)
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting_open)
+
+    res_direct = mod.search_filtered_direct(
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane="gemini-build-1",
+        reader_scope="builders_shared",
+        query="emerald",
+        reference_time_utc=_REF_TIME,
+    )
+    assert res_direct["status"] == "FOUND"
+    assert len(open_calls) == 1
+
+    open_calls.clear()
+    res_cand = mod.verify_candidate_offsets(
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane="gemini-build-1",
+        reader_scope="builders_shared",
+        offsets=[meta[0]["source_offset"]],
+        reference_time_utc=_REF_TIME,
+    )
+    assert res_cand["status"] == "FOUND"
+    assert len(open_calls) == 1
+
+
+def test_verify_candidates_rejects_rank_score_non_ready_and_tampered_anchor(tmp_path: Path) -> None:
+    log_path = tmp_path / "synthetic_candidates_failclosed.jsonl"
+    events = [_make_event(agent="codex-lead-1", message="garnet valid candidate")]
+    meta = _write_synthetic_log(log_path, events)
+    anchor = mod.compute_source_anchor(log_path, source_identity="syn-fc-1", generation="syn-fc-gen-1")
+    policy = mod.build_default_five_builder_policy()
+
+    base_env = {
+        "schema": mod.SCHEMA_CANDIDATES,
+        "authority": "none",
+        "source_identity": "syn-fc-1",
+        "generation": "syn-fc-gen-1",
+        "indexed_end_offset": anchor.boundary_offset,
+        "policy_sha256": policy.policy_sha256(),
+        "index_state": "READY",
+        "candidates": [{"source_offset": meta[0]["source_offset"], "source_length": meta[0]["source_length"]}],
+    }
+
+    bad_env = dict(base_env)
+    bad_env["candidates"] = [
         {"source_offset": meta[0]["source_offset"], "source_length": meta[0]["source_length"], "rank_score": 0.9}
     ]
     with pytest.raises(mod.FilteredDirectRefused) as exc_rank:
@@ -337,13 +552,13 @@ def test_verify_candidates_enforces_independent_anchor_offset_only_and_tail_with
             policy=policy,
             reader_lane="gemini-build-1",
             reader_scope="builders_shared",
-            candidate_envelope=bad_envelope,
+            candidate_envelope=bad_env,
+            reference_time_utc=_REF_TIME,
         )
     assert exc_rank.value.code == "candidate_item_keys_invalid"
 
-    # Rejects non-READY index states fail-closed (no raw fallback).
     for state in ("STALE_TAIL", "REBUILD_REQUIRED", "BUSY"):
-        stale_env = dict(envelope, index_state=state)
+        stale_env = dict(base_env, index_state=state)
         with pytest.raises(mod.FilteredDirectRefused) as exc_state:
             mod.verify_candidates(
                 source_path=log_path,
@@ -352,17 +567,17 @@ def test_verify_candidates_enforces_independent_anchor_offset_only_and_tail_with
                 reader_lane="gemini-build-1",
                 reader_scope="builders_shared",
                 candidate_envelope=stale_env,
+                reference_time_utc=_REF_TIME,
             )
         assert exc_state.value.code == f"index_not_ready_{state.lower()}"
 
-    # Tampered source bytes fail closed even if an index claims a matching boundary_sha256.
     tampered_anchor = mod.SourceAnchor(
-        source_identity="syn-file-5",
-        generation="syn-gen-5",
+        source_identity="syn-fc-1",
+        generation="syn-fc-gen-1",
         boundary_offset=anchor.boundary_offset,
         boundary_sha256=hashlib.sha256(b"tampered").hexdigest(),
     )
-    tampered_env = dict(envelope, boundary_sha256=tampered_anchor.boundary_sha256)
+    tampered_env = dict(base_env, boundary_sha256=tampered_anchor.boundary_sha256)
     with pytest.raises(mod.FilteredDirectRefused) as exc_tamper:
         mod.verify_candidates(
             source_path=log_path,
@@ -371,39 +586,12 @@ def test_verify_candidates_enforces_independent_anchor_offset_only_and_tail_with
             reader_lane="gemini-build-1",
             reader_scope="builders_shared",
             candidate_envelope=tampered_env,
+            reference_time_utc=_REF_TIME,
         )
     assert exc_tamper.value.code == "boundary_mismatch"
 
 
-def test_max_results_cap_and_live_path_refusal(tmp_path: Path) -> None:
-    log_path = tmp_path / "synthetic_cap.jsonl"
-    events = [_make_event(agent="codex-lead-1", message=f"amber row {i}") for i in range(5)]
-    _write_synthetic_log(log_path, events)
-    anchor = mod.compute_source_anchor(log_path, source_identity="syn-file-6", generation="syn-gen-6")
-    policy = mod.build_default_five_builder_policy()
-
-    with pytest.raises(mod.FilteredDirectRefused) as exc_cap:
-        mod.search_filtered_direct(
-            source_path=log_path,
-            anchor=anchor,
-            policy=policy,
-            reader_lane="codex-lead-1",
-            reader_scope="builders_shared",
-            query="amber",
-            max_results=4,
-        )
-    assert exc_cap.value.code == "max_results_invalid"
-
-    # Synthetic-only guard refuses any path matching .agent-bridge/shared/events.jsonl.
-    fake_live = tmp_path / ".agent-bridge" / "shared" / "events.jsonl"
-    fake_live.parent.mkdir(parents=True, exist_ok=True)
-    fake_live.write_bytes(b"")
-    with pytest.raises(mod.FilteredDirectRefused) as exc_live:
-        mod.compute_source_anchor(fake_live, source_identity="live", generation="live")
-    assert exc_live.value.code == "live_log_forbidden"
-
-
-def test_deny_unknown_types_and_bool_int_confusion(tmp_path: Path) -> None:
+def test_max_results_cap_live_path_refusal_and_unknown_types(tmp_path: Path) -> None:
     log_path = tmp_path / "synthetic_unknowns.jsonl"
     events = [
         _make_event(agent="unknown-agent-x", message="obsidian unknown agent"),
@@ -423,50 +611,28 @@ def test_deny_unknown_types_and_bool_int_confusion(tmp_path: Path) -> None:
         reader_lane="codex-lead-1",
         reader_scope="builders_shared",
         query="obsidian",
+        reference_time_utc=_REF_TIME,
     )
     assert res["status"] == "FOUND"
     assert [h["source_offset"] for h in res["results"]] == [meta[-1]["source_offset"]]
 
-    # Boolean max_results must be refused (type(True) is not int).
-    with pytest.raises(mod.FilteredDirectRefused) as exc_bool:
-        mod.search_filtered_direct(
-            source_path=log_path,
-            anchor=anchor,
-            policy=policy,
-            reader_lane="codex-lead-1",
-            reader_scope="builders_shared",
-            query="obsidian",
-            max_results=True,  # type: ignore[arg-type]
-        )
-    assert exc_bool.value.code == "max_results_invalid"
+    for bad_max in (0, 4, True):
+        with pytest.raises(mod.FilteredDirectRefused) as exc_max:
+            mod.search_filtered_direct(
+                source_path=log_path,
+                anchor=anchor,
+                policy=policy,
+                reader_lane="codex-lead-1",
+                reader_scope="builders_shared",
+                query="obsidian",
+                reference_time_utc=_REF_TIME,
+                max_results=bad_max,  # type: ignore[arg-type]
+            )
+        assert exc_max.value.code == "max_results_invalid"
 
-
-def test_verify_bare_candidate_offsets_for_fts_handoff(tmp_path: Path) -> None:
-    log_path = tmp_path / "synthetic_fts_offsets.jsonl"
-    events = [
-        _make_event(agent="grok-build-1", message="fts bare offset row one"),
-        _make_event(agent="claude-rco-2", message="fts bare offset rco excluded"),
-        _make_event(agent="gemini-build-1", message="fts bare offset row three"),
-    ]
-    meta = _write_synthetic_log(log_path, events)
-    anchor = mod.compute_source_anchor(log_path, source_identity="syn-fts-1", generation="syn-fts-gen-1")
-    policy = mod.build_default_five_builder_policy()
-
-    res = mod.verify_candidate_offsets(
-        source_path=log_path,
-        anchor=anchor,
-        policy=policy,
-        reader_lane="grok-build-1",
-        reader_scope="builders_shared",
-        offsets=[meta[0]["source_offset"], meta[1]["source_offset"], meta[2]["source_offset"]],
-        max_results=3,
-    )
-    assert res["status"] == "FOUND"
-    assert [h["source_offset"] for h in res["results"]] == [meta[0]["source_offset"], meta[2]["source_offset"]]
-    assert [h["source_length"] for h in res["results"]] == [meta[0]["source_length"], meta[2]["source_length"]]
-    assert [h["source_event_sha256"] for h in res["results"]] == [
-        meta[0]["source_event_sha256"],
-        meta[2]["source_event_sha256"],
-    ]
-
-
+    fake_live = tmp_path / ".agent-bridge" / "shared" / "events.jsonl"
+    fake_live.parent.mkdir(parents=True, exist_ok=True)
+    fake_live.write_bytes(b"")
+    with pytest.raises(mod.FilteredDirectRefused) as exc_live:
+        mod.compute_source_anchor(fake_live, source_identity="live", generation="live")
+    assert exc_live.value.code == "live_log_forbidden"

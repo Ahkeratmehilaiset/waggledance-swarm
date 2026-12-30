@@ -2986,7 +2986,11 @@ try {
   if ($null -eq $mindHelperPin -or [string]$mindHelperPin.Value -cnotmatch '\A[0-9A-Fa-f]{64}\z' -or
       $mindHelperSnapshot.Hash -cne ([string]$mindHelperPin.Value).ToUpperInvariant()) { throw 'pin' }
   . ([scriptblock]::Create([string]$mindHelperSnapshot.Text))
-  $mindStartupRead = Invoke-WdMindStartupRead -BundleRoot $PSScriptRoot -ExpectedManifestHash $script:LaneManifestAnchor -Lane $Agent -Worktree $worktree
+  $mindAlertArgs = @{}
+  if ($nativeLead -and $null -ne $nativeResume -and $nativeResume.thread_id) {
+    $mindAlertArgs.AlertThreadId = [string]$nativeResume.thread_id
+  }
+  $mindStartupRead = Invoke-WdMindStartupRead -BundleRoot $PSScriptRoot -ExpectedManifestHash $script:LaneManifestAnchor -Lane $Agent -Worktree $worktree @mindAlertArgs
 } catch { }
 $mindOriginalStartupPrompt = $startupPrompt
 $mindOriginalContinuationPrompt = $continuationPrompt

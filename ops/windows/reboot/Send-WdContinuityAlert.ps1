@@ -27,6 +27,11 @@
     (crash, suppressed or unparseable receipt) gives unknown and is never blindly
     retried, so the failure stays visible.
 
+    Coalesce consecutive hold_possible observations with the same verified
+    checkpoint apart from scheduling timestamps. A changed incident after a
+    published receipt can reopen. No unseen recovery is inferred.
+    Capacity refusals latch a separate per-thread overflow record (observed
+    lower bound only, saturating at 2147483647). Missing means unknown.
     Capacity: the ledger holds at most 256 entries and 256 KiB, and nothing is
     ever evicted. The last slot is reserved: the alert that would take it is NOT
     sent; instead ONE operator notice with reason alert_ledger_full is sent (key
@@ -158,6 +163,80 @@ function Write-LedgerAtomic {
     else { [IO.File]::Move($temp, $Path) }
 }
 
+# A single active episode per thread. Only the relay's hold_possible
+# observation may ignore a scheduling-only change. Read one digest-bound
+# snapshot and retain every other field (including veto/correction evidence).
+# Without this proof use the original progress/checkpoint identity.
+function Get-HoldFingerprint {
+    if ($Reason -cne 'hold_possible') { return }
+    $path = Join-Path $Worktree '.codex-audit\wd-current-state.json'
+    try {
+        if ([IO.File]::GetAttributes((Split-Path -Parent $path)) -band [IO.FileAttributes]::ReparsePoint) { return }
+        $info = [IO.FileInfo]::new($path)
+        if (!$info.Exists -or $info.Length -gt 32768 -or
+            ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+        $text = [IO.File]::ReadAllText($path, [Text.UTF8Encoding]::new($false, $true))
+        if ((Get-Sha256Hex $text) -cne $CheckpointDigest) { return }
+        $record = $text | ConvertFrom-Json
+        if ($record.schema -cne 'wd.lane-current.v1' -or $record.agent -cne $Agent -or
+            $record.task_id -cne $TaskId -or $record.blockers -isnot [array] -or
+            $record.bridge_evidence -isnot [array] -or !$record.status -or !$record.next_action) { return }
+        # The writer emits a flat, pretty-printed record. Keep original bytes
+        # of all other lines (including unknown fields) rather than reserialize.
+        $stable = $text -creplace '(?m)^([ \t]*"(?:updated_at_utc|next_wakeup_utc)"[ \t]*:[ \t]*)"[0-9T:Z.+-]+"', '$1""'
+        return Get-Sha256Hex ($Reason + '|' + $stable)
+    } catch { return }
+}
+
+# The relay ledger may have no bytes left. Store only an observed lower
+# bound in a separate fixed-size record, under the same exclusive lock.
+# No record means unknown. Never replace a malformed record with a fresh one.
+function Register-CapacityDrop {
+    param([string] $Path)
+    Assert-NoReparsePoint $Path
+    $schema = 'wd.continuity-alert-overflow.v1'
+    $now = [DateTime]::UtcNow.ToString('o')
+    $first = $now
+    $count = 1
+    if ([IO.File]::Exists($Path)) {
+        if ([IO.FileInfo]::new($Path).Length -gt 1024) { throw 'overflow_size' }
+        $raw = [IO.File]::ReadAllText($Path, [Text.UTF8Encoding]::new($false, $true))
+        $options = @{}
+        if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $options.DateKind = 'String' }
+        if (!$raw.TrimStart().StartsWith('{')) { throw 'overflow_shape' }
+        $old = $raw | ConvertFrom-Json @options
+        if ($old -is [array] -or $old.schema -cne $schema -or $old.agent -cne $Agent -or
+            $old.thread_id -cne $ThreadId -or $old.latched_overflow -isnot [bool] -or
+            !$old.latched_overflow -or ($old.dropped_count -isnot [int] -and $old.dropped_count -isnot [long]) -or
+            $old.dropped_count -lt 1 -or $old.dropped_count -gt [int]::MaxValue) { throw 'overflow_identity' }
+        $first = $old.first_dropped_utc
+        $last = $old.last_dropped_utc
+        # Older pwsh versions automatically parse ISO dates.
+        if ($first -is [DateTime]) { $first = $first.ToUniversalTime().ToString('o') }
+        if ($last -is [DateTime]) { $last = $last.ToUniversalTime().ToString('o') }
+        foreach ($stamp in $first, $last) {
+            if ($stamp -isnot [string] -or !$stamp.EndsWith('Z')) { throw 'overflow_time' }
+            [void][DateTime]::ParseExact($stamp, 'o', [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::RoundtripKind)
+        }
+        if ($first -cgt $last -or $last -cgt $now) { throw 'overflow_clock' }
+        $count = [Math]::Min([long][int]::MaxValue, ([long]$old.dropped_count + 1))
+    }
+    $state = [ordered]@{schema=$schema; agent=$Agent; thread_id=$ThreadId; latched_overflow=$true
+        dropped_count=$count; first_dropped_utc=$first; last_dropped_utc=$now}
+    if ([Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $state -Compress)) -gt 1024) {
+        throw 'overflow_size'
+    }
+    Write-LedgerAtomic $Path $state
+}
+
+function Stop-Capacity {
+    param([string] $Code)
+    try { Register-CapacityDrop $overflowPath }
+    catch { Stop-Unknown 'overflow_accounting_uncertain' $alertKey }
+    Stop-Unknown $Code $alertKey
+}
+
 function Invoke-ContinuityAlert {
     # --- parameter validation (codes and digests only; no free text reaches the bridge) ----
     if ($Agent -cnotmatch '^[a-z][a-z0-9_-]{1,32}$') { Stop-Unknown 'invalid_agent' }
@@ -217,6 +296,7 @@ function Invoke-ContinuityAlert {
     Assert-NoReparsePoint $auditDir
     Assert-NoReparsePoint $journal
     $ledgerPath = Join-Path $journal ('continuity-alert-v1-' + $ThreadId + '.json')
+    $overflowPath = Join-Path $journal ("continuity-alert-overflow-v1-" + $ThreadId + ".json")
     $lockPath = Join-Path $journal ('continuity-alert-v1-' + $ThreadId + '.lock')
     Assert-NoReparsePoint $ledgerPath
     Assert-NoReparsePoint $lockPath
@@ -255,19 +335,44 @@ function Invoke-ContinuityAlert {
             $ledger.entries = $entries
         }
 
-        foreach ($entry in @($ledger.entries)) {
-            if ([string]$entry.key -ceq $alertKey) {
-                if ([string]$entry.status -ceq 'published') {
-                    Write-AlertResult -Status 'already_reported' -AlertKey $alertKey -Extra @{delivery_status = 'canonical'}
-                }
-                if ([string]$entry.status -ceq 'queued') {
-                    # Accepted into the spool earlier: never re-send, never claim operator-visible.
-                    Write-AlertResult -Status 'queued' -AlertKey $alertKey -Extra @{delivery_status = 'queued'}
-                }
-                Stop-Unknown 'delivery_uncertain' $alertKey
+        $hold = Get-HoldFingerprint
+        $incident = if ($hold) { $hold } else { $alertKey }
+        $lastIndex = $ledger.entries.Count - 1
+        if ($lastIndex -ge 0 -and $ledger.entries[$lastIndex].PSObject.Properties['reason'] -and
+            $ledger.entries[$lastIndex].reason -ceq $LedgerFullReason) { $lastIndex-- }
+        $reopen = $false
+        for ($index = $lastIndex; $index -ge 0; $index--) {
+            $entry = $ledger.entries[$index]
+            $sameKey = ([string]$entry.key -ceq $alertKey)
+            $sameIncident = ($entry.PSObject.Properties['incident'] -and $entry.incident -ceq $incident)
+            if (!$sameKey -and !$sameIncident) { continue }
+
+            # Legacy key-only receipts lack lifecycle information. Never
+            # guess that a queued or uncertain submission is safe to retry.
+            $known = $entry.PSObject.Properties['task_id'] -and $entry.PSObject.Properties['reason']
+            $changed = $known -and !$unavailable -and (
+                $index -ne $lastIndex -or $entry.task_id -cne $TaskId -or
+                $entry.reason -cne $Reason -or ($entry.PSObject.Properties['incident'] -and !$sameIncident))
+            if ($changed -and ($entry.status -ceq 'published' -or
+                ($hold -and $entry.PSObject.Properties['incident'] -and !$sameIncident))) {
+                # A -> B -> A needs its own durable key, including on retry.
+                $reopen = $true
+                continue
             }
+            $alertKey = $entry.key
+            if ($entry.status -ceq 'published') {
+                Write-AlertResult -Status 'already_reported' -AlertKey $alertKey -Extra @{delivery_status = 'canonical'}
+            }
+            if ($entry.status -ceq 'queued') {
+                Write-AlertResult -Status 'queued' -AlertKey $alertKey -Extra @{delivery_status = 'queued'}
+            }
+            Stop-Unknown 'delivery_uncertain' $alertKey
         }
-        if (@($ledger.entries).Count -ge $MaxLedgerEntries) { Stop-Unknown 'ledger_full' $alertKey }
+        if ($reopen) {
+            $alertKey = Get-Sha256Hex ("reopen|" + $incident + "|" + $ledger.entries[$lastIndex].key)
+        }
+        if ($ledger.entries.Count -ge $MaxLedgerEntries) { Stop-Capacity 'ledger_full' }
+
         # The last slot is reserved for one notice that the channel is closing; the requested
         # alert is not sent. The notice key is per thread, so it can only ever be spent once.
         $capacityNotice = (@($ledger.entries).Count -eq ($MaxLedgerEntries - 1))
@@ -308,6 +413,7 @@ function Invoke-ContinuityAlert {
             checkpoint_digest = $CheckpointDigest; progress_key = $ProgressKey;
             at_utc = [DateTimeOffset]::UtcNow.ToString('o');
             delivery_status = ''; event_ts_utc = ''}
+        if (!$capacityNotice -and ($hold -or $sendKey -cne $incident)) { $intent.incident = $incident }
         # The final write after the call must not be able to fail on size: check the entry at
         # its largest possible shape now, before anything is sent.
         $largest = [ordered]@{}
@@ -318,7 +424,13 @@ function Invoke-ContinuityAlert {
         $probe = [ordered]@{schema = $ledger.schema; agent = $ledger.agent; thread_id = $ledger.thread_id;
             entries = @(@($ledger.entries) + @($largest))}
         if ([Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $probe -Depth 6 -Compress)) -gt $MaxLedgerBytes) {
-            Stop-Unknown 'ledger_oversized' $alertKey
+            Stop-Capacity 'ledger_oversized'
+        }
+        if ($capacityNotice) {
+            # Count the displaced request, never the notice's transport result.
+            $accounting = 'recorded'
+            try { Register-CapacityDrop $overflowPath }
+            catch { $accounting = 'unknown' }
         }
         $ledger.entries = @($ledger.entries) + @($intent)
         Write-LedgerAtomic $ledgerPath $ledger
@@ -379,7 +491,7 @@ function Invoke-ContinuityAlert {
         if ($capacityNotice) {
             # The requested alert was not sent: report the closing channel, never success.
             Write-AlertResult -Status 'unknown' -AlertKey $alertKey -Extra @{reason_code = 'ledger_full';
-                ledger_full_notice = $outcome; notice_key = $sendKey}
+                overflow_accounting = $accounting; ledger_full_notice = $outcome; notice_key = $sendKey}
         }
         if ($outcome -ceq 'uncertain') { Stop-Unknown 'delivery_uncertain' $alertKey }
         Write-AlertResult -Status $outcome -AlertKey $alertKey -Extra @{delivery_status = $deliveryStatus; event_ts_utc = $eventTs}

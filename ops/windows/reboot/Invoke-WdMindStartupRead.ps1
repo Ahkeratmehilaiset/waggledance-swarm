@@ -48,7 +48,8 @@ function Invoke-WdMindStartupRead {
         [Parameter(Mandatory)] [string] $ExpectedManifestHash,
         [Parameter(Mandatory)] [string] $Lane,
         [string] $Worktree = '',
-        [ValidateRange(1, 90)] [int] $TimeoutSeconds = 15
+        [ValidateRange(1, 90)] [int] $TimeoutSeconds = 15,
+        [string] $AlertThreadId = ''
     )
     $result = [ordered]@{schema='wd.mind-startup-status.v1';outcome='refused';reason='package_refused';
         authority='none';view_json='';view_sha256='';cleanup='not_started';record_written=$false}
@@ -98,6 +99,57 @@ function Invoke-WdMindStartupRead {
         if (($Value -isnot [int] -and $Value -isnot [long] -and
              ($Integer -or $Value -isnot [double])) -or $Value -lt 0 -or
             [double]::IsNaN([double]$Value) -or [double]::IsInfinity([double]$Value)) { throw 'shape' }
+    }
+    function Assert-WdPassiveAlert($Alert, $ExpectedLane, $ObservedAt) {
+        Assert-WdMindObject $Alert @('schema','authority','scope','lane','as_of_utc','observation_status',
+            'reason','capacity_slots','used_slots','queue_depth','uncertain_slots','latched_overflow',
+            'overflow_record','dropped_count_lower_bound','first_dropped_utc','last_dropped_utc')
+        foreach ($field in 'schema','authority','scope','lane','as_of_utc','observation_status','reason','overflow_record') {
+            if ($Alert.PSObject.Properties[$field].Value -isnot [string]) { throw 'shape' }
+        }
+        Assert-WdMindNumber $Alert.capacity_slots -Integer
+        if ($Alert.schema -cne 'wd.alert-passive-status.v1' -or $Alert.authority -cne 'none' -or
+            $Alert.scope -cne 'passive_alert_ledger_not_gate' -or $Alert.lane -cne $ExpectedLane -or
+            $Alert.as_of_utc -cne $ObservedAt -or $Alert.capacity_slots -ne 256) { throw 'shape' }
+        Assert-WdMindString $Alert.as_of_utc '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z\z'
+        $culture = [Globalization.CultureInfo]::InvariantCulture
+        $asOf = [DateTimeOffset]::Parse($Alert.as_of_utc, $culture)
+        if ($Alert.overflow_record -ceq 'OBSERVED') {
+            Assert-WdMindNumber $Alert.dropped_count_lower_bound -Integer
+            if ($Alert.dropped_count_lower_bound -lt 1 -or $Alert.dropped_count_lower_bound -gt 2147483647) { throw 'shape' }
+            foreach ($stamp in $Alert.first_dropped_utc, $Alert.last_dropped_utc) {
+                Assert-WdMindString $stamp '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z\z'
+                if ([DateTimeOffset]::Parse($stamp, $culture) -gt $asOf.AddSeconds(300)) { throw 'shape' }
+            }
+            if ($Alert.first_dropped_utc -cgt $Alert.last_dropped_utc) { throw 'shape' }
+        } elseif ($Alert.overflow_record -cnotin @('UNKNOWN','ABSENT') -or
+            $null -ne $Alert.dropped_count_lower_bound -or $null -ne $Alert.first_dropped_utc -or
+            $null -ne $Alert.last_dropped_utc) { throw 'shape' }
+
+        if ($null -eq $Alert.used_slots) {
+            if ($Alert.observation_status -cne 'UNKNOWN' -or $Alert.overflow_record -cne 'UNKNOWN' -or
+                $null -ne $Alert.queue_depth -or $null -ne $Alert.uncertain_slots -or
+                $null -ne $Alert.latched_overflow -or $Alert.reason -cnotin @('alert_arguments_refused',
+                    'alert_path_refused','ledger_missing','ledger_oversized','ledger_unreadable','ledger_invalid',
+                    'ledger_identity_mismatch','alert_folder_unreadable','alert_folder_unbounded',
+                    'ledger_superseded','ledger_changed')) { throw 'shape' }
+            return
+        }
+        foreach ($count in $Alert.used_slots, $Alert.queue_depth, $Alert.uncertain_slots) {
+            Assert-WdMindNumber $count -Integer
+            if ($count -gt 256) { throw 'shape' }
+        }
+        if (($Alert.queue_depth + $Alert.uncertain_slots) -gt $Alert.used_slots) { throw 'shape' }
+        $full = $Alert.used_slots -eq 256
+        if ($Alert.overflow_record -ceq 'UNKNOWN') {
+            if ($Alert.observation_status -cne 'UNKNOWN' -or $Alert.reason -cne 'overflow_record_unknown') { throw 'shape' }
+            if (!$full) {
+                if ($null -ne $Alert.latched_overflow) { throw 'shape' }
+                return
+            }
+        } elseif ($Alert.observation_status -cne 'OBSERVED' -or $Alert.reason -cne 'observed') { throw 'shape' }
+        if ($Alert.latched_overflow -isnot [bool] -or
+            $Alert.latched_overflow -ne ($full -or $Alert.overflow_record -ceq 'OBSERVED')) { throw 'shape' }
     }
     function Assert-WdMindDirectStatus($View, [string] $ExpectedLane, [string] $FleetHash, $Fleet) {
         # This is a separate observational schema; it cannot impersonate a
@@ -324,6 +376,13 @@ function Invoke-WdMindStartupRead {
                 $command+= ' --worker-lanes ' + (ConvertTo-WdMindLiteral (Join-Path $root $workerFile)) +
                     ' --worker-lanes-sha256 ' + (ConvertTo-WdMindLiteral $workerHash)
             }
+            if ($AlertThreadId) {
+                if ($Lane -cnotin @('codex-tools-1','codex-lead-1') -or !$Worktree -or
+                    $AlertThreadId -cnotmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z') { throw 'identity' }
+                $ledgerDirectory = Join-Path (Get-WdMindReceiptAudit $Worktree) 'wd-turn-loop'
+                $command+= ' --alert-ledger-dir ' + (ConvertTo-WdMindLiteral $ledgerDirectory) +
+                    ' --alert-thread-id ' + (ConvertTo-WdMindLiteral $AlertThreadId)
+            }
             $command+= '; exit $LASTEXITCODE'
             $start = New-Object Diagnostics.ProcessStartInfo
             $shell = if ($PSVersionTable.PSEdition -ceq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
@@ -393,6 +452,14 @@ function Invoke-WdMindStartupRead {
                     if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $jsonArgs.DateKind='String' }
                     $view=ConvertFrom-Json @jsonArgs
                     if ($view -isnot [pscustomobject]) { throw 'shape' }
+                    # Only the outer response can have this extension. Run all original
+                    # shape checks on the remaining fields, including nested observations.
+                    if ($AlertThreadId) {
+                        $property = $view.PSObject.Properties['alert_passive_status']
+                        if ($null -eq $property -or $property.Name -cne 'alert_passive_status') { throw 'shape' }
+                        $alert = $property.Value
+                        $view.PSObject.Properties.Remove('alert_passive_status')
+                    }
                     if ($view.PSObject.Properties['schema'] -and $view.schema -ceq 'wd.mind-direct-status.v1') {
                         Assert-WdMindDirectStatus $view $Lane $snapshots['wd-fleet.json'].Hash $fleet
                     } else {
@@ -437,6 +504,16 @@ function Invoke-WdMindStartupRead {
                         $view.freshness.status -cne 'fresh' -or $age -lt 0 -or $maxAge -le 0 -or
                         $maxAge -gt 900 -or $age -gt $maxAge -or [double]::IsNaN([double]$age) -or
                         [double]::IsNaN([double]$maxAge)) { throw 'shape' }
+                    }
+                    if ($AlertThreadId) {
+                        $observedAt = if ($view.schema -ceq 'wd.mind-direct-status.v1') {
+                            $view.as_of_utc
+                        } else {
+                            if (!$view.PSObject.Properties['status_observation']) { throw 'shape' }
+                            $view.status_observation.as_of_utc
+                        }
+                        Assert-WdPassiveAlert $alert $Lane $observedAt
+                        $view | Add-Member -NotePropertyName alert_passive_status -NotePropertyValue $alert
                     }
                     # Forward only the validated object. The original text can
                     # retain duplicate members that the parser already discarded.

@@ -3385,7 +3385,11 @@ $toolsMindStartupRead = [pscustomobject]@{outcome='refused';reason='startup_help
     if ($null -eq $mindHelperPin -or [string]$mindHelperPin.Value -cnotmatch '\A[0-9A-Fa-f]{64}\z' -or
         $mindHelperSnapshot.Hash -cne ([string]$mindHelperPin.Value).ToUpperInvariant()) { throw 'pin' }
     . ([scriptblock]::Create([string]$mindHelperSnapshot.Text))
-    $toolsMindStartupRead = Invoke-WdMindStartupRead -BundleRoot $PSScriptRoot -ExpectedManifestHash $toolsExpectedManifestHash -Lane $agent -Worktree $worktree
+    $mindAlertArgs = @{}
+    if ($conversationSurface -ceq 'native_terminal' -and $null -ne $nativeToolsSaved -and $nativeToolsSaved.thread_id) {
+      $mindAlertArgs.AlertThreadId = [string]$nativeToolsSaved.thread_id
+    }
+    $toolsMindStartupRead = Invoke-WdMindStartupRead -BundleRoot $PSScriptRoot -ExpectedManifestHash $toolsExpectedManifestHash -Lane $agent -Worktree $worktree @mindAlertArgs
   } catch { }
 $mindOriginalPrompt = $prompt
 $prompt += ' Mind startup status read: ' + [string]$toolsMindStartupRead.outcome +

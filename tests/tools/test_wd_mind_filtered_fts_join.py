@@ -579,8 +579,12 @@ def test_poisoned_fts_offsets_still_enforce_rco_secret_quarantine_and_60s_age(tm
 
     env_all = _query_index(db_path, "quartz", anchor, policy)
     assert len(env_all["candidates"]) == 6
-    res_first3 = _verify_envelope(log_path, anchor, policy, env_all)
-    assert res_first3["status"] == "NOT_FOUND" and res_first3["results"] == [] and res_first3["rco_clearance_inferred"] is False
+    # The sixth proposal is a clean eligible row. Five refused rows ahead of it must not turn the
+    # answer into NOT_FOUND: the result limit applies to eligible rows, not to proposals.
+    res_all = _verify_envelope(log_path, anchor, policy, env_all)
+    assert res_all["status"] == "FOUND" and _offsets(res_all) == [records[5]["source_offset"]]
+    assert res_all["rco_clearance_inferred"] is False
+    assert all(set(h) == _HIT_KEYS for h in res_all["results"])
 
     res_tail3 = _verify_envelope(log_path, anchor, policy, dict(env_all, candidates=env_all["candidates"][3:6]))
     assert res_tail3["status"] == "FOUND"
@@ -1049,3 +1053,204 @@ def test_v3_policy_fresh_build_selection_eligibility_crossing_and_removal_regres
 
     # Prior generations and source log remained byte- and inode-unchanged throughout.
     _assert_unchanged(unchanged)
+
+
+# ---------------------------------------------------------------------------
+# Regression cases for the review of the index route (false NOT_FOUND, and rows
+# that the index proposes although the query text does not match them).
+#
+# Two kinds of assertion are used. Where the index hands over every matching
+# row (fewer than its proposal limit), the index route must give exactly the
+# eligible matching rows, as the direct search does. Where it cannot have seen
+# every row, or where its own matching differs from the direct search, the
+# assertion is the property only: never NOT_FOUND while an eligible match
+# exists, and never FOUND for a row the direct search does not match. How an
+# incomplete answer is expressed (a status of its own or a refusal) is left
+# open. Order of several rows is not asserted here.
+# ---------------------------------------------------------------------------
+
+
+def _route_outcome(fn) -> tuple[str, list[int]]:
+    """Status and offsets of one index-route call; an explicit refusal is its own outcome."""
+    try:
+        result = fn()
+    except (fts.Refused, direct.FilteredDirectRefused):
+        return "REFUSED", []
+    return result["status"], _offsets(result)
+
+
+def _assert_no_false_absence(outcome: tuple[str, list[int]], eligible: list[int]) -> None:
+    """An eligible match exists: the route may find it or say it could not finish, never NOT_FOUND."""
+    status, offsets = outcome
+    assert eligible, "the fixture must hold an eligible match"
+    assert status != "NOT_FOUND"
+    if status == "FOUND":
+        assert offsets and set(offsets) <= set(eligible) and len(offsets) <= direct.MAX_SELECTED_ROWS
+    else:
+        assert offsets == []
+
+
+def _assert_no_false_found(outcome: tuple[str, list[int]]) -> None:
+    """No row matches the query text: whatever the route answers, it returns no row."""
+    status, offsets = outcome
+    assert status != "FOUND" and offsets == []
+
+
+def _append_tail_withdrawals(log_path: Path, events: list[dict]) -> None:
+    """Append one withdrawal row per event after the anchored prefix (the anchor is already computed)."""
+    with log_path.open("ab") as fh:
+        for event in events:
+            withdrawal = _make_event(
+                agent="codex-lead-1",
+                event_type="withdrawal",
+                ts_utc="2026-12-30T12:09:30Z",
+                message="revoke tail target",
+                payload={"withdrawn_event_sha256": _independent_event_sha256(event)},
+            )
+            fh.write((json.dumps(withdrawal, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+
+
+@pytest.mark.parametrize("max_results", [1, 3])
+def test_own_row_after_three_foreign_rows_is_found_through_the_index(tmp_path: Path, max_results: int) -> None:
+    """Scope "own" as a builder: three older rows of another builder stand ahead of the reader's own row."""
+    events = [_make_event(agent="codex-lead-1", message=f"garnet shared marker lead row {i}") for i in range(3)]
+    events.append(_make_event(agent="gemini-build-1", message="garnet shared marker own row"))
+    log_path, db_path, records, anchor, policy = _setup_join(tmp_path, f"own{max_results}", events)
+    own = [records[3]["source_offset"]]
+
+    envelope = _query_index(db_path, "garnet", anchor, policy)
+    assert _offsets(envelope, "candidates") == [rec["source_offset"] for rec in records]
+
+    direct_res = _search_direct(log_path, "garnet", anchor, policy, reader_scope="own", max_results=max_results)
+    assert direct_res["status"] == "FOUND" and _offsets(direct_res) == own
+
+    by_envelope = _verify_envelope(log_path, anchor, policy, envelope, reader_scope="own", max_results=max_results)
+    assert by_envelope["status"] == "FOUND" and _offsets(by_envelope) == own
+    by_query = _query_verified(db_path, "garnet", log_path, anchor, policy, reader_scope="own", max_results=max_results)
+    assert by_query["status"] == "FOUND" and _offsets(by_query) == own
+    assert all(set(h) == _HIT_KEYS for h in by_query["results"])
+
+
+def test_one_foreign_row_ahead_does_not_hide_the_own_row_at_limit_one(tmp_path: Path) -> None:
+    """With max_results=1 a single older row of another builder is enough to trigger the fault."""
+    events = [
+        _make_event(agent="grok-build-1", message="peridot single foreign row"),
+        _make_event(agent="gemini-build-1", message="peridot single own row"),
+    ]
+    log_path, db_path, records, anchor, policy = _setup_join(tmp_path, "own-limit1", events)
+    own = [records[1]["source_offset"]]
+
+    by_query = _query_verified(db_path, "peridot", log_path, anchor, policy, reader_scope="own", max_results=1)
+    assert by_query["status"] == "FOUND" and _offsets(by_query) == own
+    shared = _query_verified(db_path, "peridot", log_path, anchor, policy, max_results=1)
+    assert shared["status"] == "FOUND" and len(shared["results"]) == 1
+    assert set(_offsets(shared)) <= {rec["source_offset"] for rec in records}
+
+
+@pytest.mark.parametrize("max_results", [1, 3])
+def test_rows_withdrawn_in_the_tail_do_not_hide_a_later_valid_row(tmp_path: Path, max_results: int) -> None:
+    """The three oldest matches are withdrawn after the index was built; the fourth is still valid."""
+    events = [_make_event(agent="codex-lead-1", message=f"topaz withdrawn later row {i}") for i in range(3)]
+    events.append(_make_event(agent="codex-lead-1", message="topaz row that stays valid"))
+    log_path, db_path, records, anchor, policy = _setup_join(tmp_path, f"tailw{max_results}", events)
+    valid = [records[3]["source_offset"]]
+    _append_tail_withdrawals(log_path, events[:3])
+
+    envelope = _query_index(db_path, "topaz", anchor, policy)
+    assert _offsets(envelope, "candidates") == [rec["source_offset"] for rec in records]
+
+    direct_res = _search_direct(log_path, "topaz", anchor, policy, max_results=max_results)
+    assert direct_res["status"] == "FOUND" and _offsets(direct_res) == valid
+
+    by_envelope = _verify_envelope(log_path, anchor, policy, envelope, max_results=max_results)
+    assert by_envelope["status"] == "FOUND" and _offsets(by_envelope) == valid
+    by_query = _query_verified(db_path, "topaz", log_path, anchor, policy, max_results=max_results)
+    assert by_query["status"] == "FOUND" and _offsets(by_query) == valid
+
+
+def test_all_matches_withdrawn_in_the_tail_is_still_not_found(tmp_path: Path) -> None:
+    """Control: when every match is withdrawn, absence is the true answer on both routes."""
+    events = [_make_event(agent="codex-lead-1", message=f"beryl withdrawn row {i}") for i in range(4)]
+    log_path, db_path, _records, anchor, policy = _setup_join(tmp_path, "tailw-all", events)
+    _append_tail_withdrawals(log_path, events)
+
+    direct_res = _search_direct(log_path, "beryl", anchor, policy)
+    assert direct_res["status"] == "NOT_FOUND" and direct_res["results"] == []
+    by_query = _query_verified(db_path, "beryl", log_path, anchor, policy)
+    assert by_query["status"] == "NOT_FOUND" and by_query["results"] == []
+
+
+def test_an_own_row_beyond_the_proposal_limit_is_never_reported_absent(tmp_path: Path) -> None:
+    """More foreign matches than the index proposes, then the reader's own row: not a proof of absence."""
+    foreign = fts._PROPOSAL_LIMIT + 1
+    events = [_make_event(agent="codex-lead-1", message=f"onyx crowded marker row {i}") for i in range(foreign)]
+    events.append(_make_event(agent="gemini-build-1", message="onyx crowded marker own row"))
+    log_path, db_path, records, anchor, policy = _setup_join(tmp_path, "beyond", events)
+    own = [records[foreign]["source_offset"]]
+
+    direct_res = _search_direct(log_path, "onyx", anchor, policy, reader_scope="own")
+    assert direct_res["status"] == "FOUND" and _offsets(direct_res) == own
+
+    outcome = _route_outcome(
+        lambda: _query_verified(db_path, "onyx", log_path, anchor, policy, reader_scope="own")
+    )
+    _assert_no_false_absence(outcome, own)
+
+
+def test_words_in_another_order_are_not_reported_absent(tmp_path: Path) -> None:
+    """The direct search needs every word, in any order; the index matches an ordered phrase."""
+    events = [
+        _make_event(agent="codex-lead-1", message="zircon failed to deploy after the second retry"),
+        _make_event(agent="codex-lead-1", message="zircon unrelated maintenance row"),
+    ]
+    log_path, db_path, records, anchor, policy = _setup_join(tmp_path, "unordered", events)
+    match = [records[0]["source_offset"]]
+
+    direct_res = _search_direct(log_path, "deploy failed", anchor, policy)
+    assert direct_res["status"] == "FOUND" and _offsets(direct_res) == match
+    _assert_no_false_absence(
+        _route_outcome(lambda: _query_verified(db_path, "deploy failed", log_path, anchor, policy)), match
+    )
+
+    # Control: one of the two words occurs nowhere, so no row may come back on either route.
+    direct_miss = _search_direct(log_path, "deploy nonexistentwordxyz", anchor, policy)
+    assert direct_miss["status"] == "NOT_FOUND" and direct_miss["results"] == []
+    _assert_no_false_found(
+        _route_outcome(lambda: _query_verified(db_path, "deploy nonexistentwordxyz", log_path, anchor, policy))
+    )
+
+
+_LOOKALIKE_CASES: tuple[tuple[str, str, str, str], ...] = (
+    # (case id, query, message that only looks alike to the index, message that really matches)
+    ("diacritic-plain-query", "saa", "sää on kirkas koko viikon", "saa nähdä mitä tapahtuu"),
+    ("diacritic-accented-query", "sää", "saa nähdä mitä tapahtuu", "sää on kirkas koko viikon"),
+    ("hyphen-query", "jasper-gate", "jasper gate was reached", "jasper-gate was reached"),
+)
+
+
+@pytest.mark.parametrize("case", _LOOKALIKE_CASES, ids=[case[0] for case in _LOOKALIKE_CASES])
+def test_a_row_that_only_looks_alike_to_the_index_is_never_returned_as_found(tmp_path: Path, case) -> None:
+    """The index folds accents and splits on hyphens; the returned rows must match the query text itself."""
+    case_id, query, lookalike, real = case
+    # The look-alike row is the older one, so an oldest-first proposal list puts it ahead.
+    events = [
+        _make_event(agent="codex-lead-1", message=lookalike),
+        _make_event(agent="codex-lead-1", message=real),
+    ]
+    log_path, db_path, records, anchor, policy = _setup_join(tmp_path, f"look-{case_id}", events)
+    match = [records[1]["source_offset"]]
+
+    direct_res = _search_direct(log_path, query, anchor, policy)
+    assert direct_res["status"] == "FOUND" and _offsets(direct_res) == match
+    by_query = _query_verified(db_path, query, log_path, anchor, policy)
+    assert by_query["status"] == "FOUND" and _offsets(by_query) == match
+
+    # Only the look-alike row exists: the direct search finds nothing, and the index route returns no row.
+    solo_log, solo_db, _solo_records, solo_anchor, solo_policy = _setup_join(
+        tmp_path, f"look-solo-{case_id}", [_make_event(agent="codex-lead-1", message=lookalike)]
+    )
+    direct_solo = _search_direct(solo_log, query, solo_anchor, solo_policy)
+    assert direct_solo["status"] == "NOT_FOUND" and direct_solo["results"] == []
+    _assert_no_false_found(
+        _route_outcome(lambda: _query_verified(solo_db, query, solo_log, solo_anchor, solo_policy))
+    )

@@ -198,7 +198,7 @@ _CANDIDATE_ENVELOPE_REQUIRED_KEYS = frozenset((
     "index_state",
     "candidates",
 ))
-_CANDIDATE_ENVELOPE_OPTIONAL_KEYS = frozenset(("boundary_sha256",))
+_CANDIDATE_ENVELOPE_OPTIONAL_KEYS = frozenset(("boundary_sha256", "proposals_truncated"))
 _CANDIDATE_ITEM_OFFSET_ONLY_KEYS = frozenset(("source_offset",))
 _CANDIDATE_ITEM_SPAN_KEYS = frozenset(("source_offset", "source_length"))
 
@@ -1336,16 +1336,31 @@ def _canonical_reverify_selected_offsets(
     min_eligible_age_seconds: int,
     extra_withdrawn_refs: frozenset[str],
     strict_eligibility: bool,
+    max_verified: int | None = None,
+    token_matchers: tuple[re.Pattern[str], ...] | None = None,
 ) -> list[dict[str, Any]]:
-    """Final canonical verification strictly capped at 1..3 selected rows.
+    """Final canonical verification strictly capped at 1..3 returned rows.
 
     Slices selected bytes directly from the already anchor-verified ``verified_prefix``
     in memory (never reopening the source file, eliminating reopen TOCTOU drift).
     Accepts ``(offset, length)`` or offset-only ``(offset, None)`` and returns
     strictly offset-only verified references (no ``rank_score``, no content).
+
+    When ``max_verified`` is omitted (e.g. ``search_filtered_direct``), input
+    ``selected_spans`` is strictly capped at ``MAX_SELECTED_ROWS`` (3). When
+    ``max_verified`` is supplied (``verify_candidates``), up to
+    ``MAX_CANDIDATE_PROPOSALS`` (32) candidate spans are examined in order and
+    the result cap is applied *after* policy eligibility and optional direct
+    query-term matching.
     """
-    if len(selected_spans) > MAX_SELECTED_ROWS:
-        raise FilteredDirectRefused("selected_rows_over_limit")
+    if max_verified is None:
+        if len(selected_spans) > MAX_SELECTED_ROWS:
+            raise FilteredDirectRefused("selected_rows_over_limit")
+        result_cap = MAX_SELECTED_ROWS
+    else:
+        result_cap = _validate_max_results(max_verified)
+        if len(selected_spans) > MAX_CANDIDATE_PROPOSALS:
+            raise FilteredDirectRefused("candidate_list_invalid")
     boundary_offset = len(verified_prefix)
     verified: list[dict[str, Any]] = []
     seen_offsets: set[int] = set()
@@ -1390,6 +1405,12 @@ def _canonical_reverify_selected_offsets(
             if strict_eligibility:
                 raise FilteredDirectRefused("selected_row_reverify_failed")
             continue
+        if token_matchers is not None:
+            haystack = unicodedata.normalize("NFKC", row["message"]).casefold()
+            if not all(matcher.search(haystack) is not None for matcher in token_matchers):
+                if strict_eligibility:
+                    raise FilteredDirectRefused("selected_row_reverify_failed")
+                continue
         verified.append(
             {
                 "source_offset": offset,
@@ -1398,6 +1419,8 @@ def _canonical_reverify_selected_offsets(
                 "verification": "CANONICAL_ROW_VERIFIED",
             }
         )
+        if len(verified) >= result_cap:
+            break
     return verified
 
 
@@ -1618,7 +1641,7 @@ def _validate_candidate_envelope(
     *,
     anchor: SourceAnchor,
     policy_sha: str,
-) -> list[tuple[int, int | None]]:
+) -> tuple[list[tuple[int, int | None]], bool]:
     if type(envelope) is not dict:
         raise FilteredDirectRefused("candidate_envelope_invalid")
     keys = set(envelope)
@@ -1651,6 +1674,12 @@ def _validate_candidate_envelope(
             raise FilteredDirectRefused("candidate_boundary_mismatch")
         if not hmac.compare_digest(idx_sha, anchor.boundary_sha256):
             raise FilteredDirectRefused("candidate_boundary_mismatch")
+    proposals_truncated: bool | None = None
+    if "proposals_truncated" in envelope:
+        raw_trunc = envelope["proposals_truncated"]
+        if type(raw_trunc) is not bool:
+            raise FilteredDirectRefused("candidate_envelope_invalid")
+        proposals_truncated = raw_trunc
 
     raw_candidates = envelope["candidates"]
     if type(raw_candidates) is not list or len(raw_candidates) > MAX_CANDIDATE_PROPOSALS:
@@ -1687,7 +1716,13 @@ def _validate_candidate_envelope(
             continue
         seen_lengths[offset] = length
         spans.append((offset, length))
-    return spans
+    # Fail closed if proposals were explicitly truncated or hit the 32-proposal
+    # cap without an explicit completeness assertion (proposals_truncated=False).
+    scan_truncated = (
+        proposals_truncated is True
+        or (proposals_truncated is None and len(raw_candidates) >= MAX_CANDIDATE_PROPOSALS)
+    )
+    return spans, scan_truncated
 
 
 def verify_candidate_offsets(
@@ -1703,6 +1738,7 @@ def verify_candidate_offsets(
     max_results: int = MAX_SELECTED_ROWS,
     max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES,
     synthetic_only: bool = True,
+    query: str | None = None,
 ) -> dict[str, Any]:
     """Verify bare integer byte offsets (e.g. from ``wd_mind_fts_candidates.py``).
 
@@ -1747,6 +1783,7 @@ def verify_candidate_offsets(
         max_results=max_results,
         max_source_bytes=max_source_bytes,
         synthetic_only=synthetic_only,
+        query=query,
     )
 
 
@@ -1763,27 +1800,40 @@ def verify_candidates(
     max_results: int = MAX_SELECTED_ROWS,
     max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES,
     synthetic_only: bool = True,
+    query: str | None = None,
 ) -> dict[str, Any]:
     """Verify untrusted offset-only candidate proposals against a caller-anchored source.
 
     Source integrity NEVER relies on an index-supplied digest alone: ``anchor``
     is verified directly against ``source_path`` bytes ``[0..anchor.boundary_offset]``
-    in a single open-handle read. Selected rows are sliced directly from those
-    verified prefix bytes (zero file reopen), enforcing identical in-prefix +
-    tail withdrawals and 60s quarantine age against deterministic ``reference_time_utc``.
+    in a single open-handle read. Candidate proposals (<=32) are examined in
+    order directly from those verified prefix bytes (zero file reopen), applying
+    policy eligibility (author/scope, in-prefix + tail withdrawals, RCO/secret/
+    quarantine, and 60s quarantine age) and optional direct query-term recheck
+    (preserving accents and hyphens) *before* enforcing the 1..3 result cap.
+    Never claims ``NOT_FOUND`` when an incomplete/truncated candidate scan or an
+    unindexable punctuation-only query token leaves absence unproven: raises
+    ``FilteredDirectRefused("candidate_scan_incomplete")`` fail-closed instead
+    (zero raw fallback).
     """
     if not isinstance(policy, FilteredDirectPolicy):
         raise FilteredDirectRefused("policy_invalid")
     reference_ns, ref_iso = _parse_utc_timestamp(reference_time_utc, "reference_time_invalid")
     min_age = _validate_min_eligible_age(min_eligible_age_seconds)
     limit = _validate_max_results(max_results)
+    token_matchers: tuple[re.Pattern[str], ...] | None = None
+    unindexable_query_token = False
+    if query is not None:
+        _, query_tokens = _tokenize_query(query)
+        token_matchers = _compile_query_matchers(query_tokens)
+        unindexable_query_token = any(not any(ch.isalnum() for ch in tok) for tok in query_tokens)
     policy_sha = policy.policy_sha256()
     effective_authors = policy.authorize_reader(reader_lane, reader_scope)
     path = _assert_plain_synthetic_file(source_path, synthetic_only=synthetic_only)
     prefix, tail, total_bytes = _verify_anchor_snapshot(path, anchor, max_source_bytes)
     uncovered_tail = total_bytes - anchor.boundary_offset
 
-    candidate_spans = _validate_candidate_envelope(
+    candidate_spans, scan_truncated = _validate_candidate_envelope(
         candidate_envelope,
         anchor=anchor,
         policy_sha=policy_sha,
@@ -1821,18 +1871,22 @@ def verify_candidates(
             "results": [],
         }
 
-    # Cap canonical verification strictly at 1..3 selected rows bound directly
-    # to the anchor-verified prefix bytes in memory.
+    # Examine up to 32 proposals in order on verified prefix bytes and apply the
+    # strict 1..3 result cap AFTER eligibility and direct query-term verification.
     verified_hits = _canonical_reverify_selected_offsets(
         prefix,
-        candidate_spans[:limit],
+        candidate_spans,
         policy=policy,
         effective_authors=effective_authors,
         reference_ns=reference_ns,
         min_eligible_age_seconds=min_age,
         extra_withdrawn_refs=all_withdrawals,
         strict_eligibility=False,
+        max_verified=limit,
+        token_matchers=token_matchers,
     )
+    if not verified_hits and (scan_truncated or unindexable_query_token):
+        raise FilteredDirectRefused("candidate_scan_incomplete")
 
     return {
         "schema": SCHEMA_RESULT,

@@ -22,14 +22,21 @@ closed with ``REBUILD_REQUIRED`` (never migrated in place).
 
 Tiered proposal order (cap 32, unique offsets): for a single whole-identifier
 query, exact whole-identifier postings from ``exact_token`` come first (oldest
-first by ``source_row``), followed by unique FTS5 phrase matches from ``cand``
-(oldest first by ``rowid``). Multi-word or non-single-identifier queries fall
-back to FTS5 phrase matches alone. Known parity boundaries versus
-``tools/wd_mind_filtered_direct.py``: hyphen-joined runs stay one token in
-``exact_token``; colon and slash queries have no exact tier and fall back to
-broad FTS5 phrase matches; non-Latin-1 letters fall outside the Latin-1 exact
-run class and stay in broad FTS5; more than 3 exact rows are ordered oldest
-first here whereas filtered direct search returns the newest 3.
+first by ``source_row``), followed by unique broad FTS5 term-conjunction
+matches from ``cand`` (oldest first by ``rowid``). Multi-word or
+non-single-identifier queries match all alnum-containing terms in any order via
+quoted FTS5 ``AND`` queries, and ``query_verified`` / ``query_fresh_verified``
+pass ``query=text`` to ``wd_mind_filtered_direct.verify_candidates`` so direct
+boundary-aware term matching (preserving diacritics and hyphens) and
+post-eligibility 1..3 limiting run before returning hits. When more than 32
+unique index matches exist, ``query`` sets optional ``proposals_truncated=True``
+(and sets ``proposals_truncated=False`` at exact count 32 with no 33rd match)
+so ``verify_candidates`` never reports false ``NOT_FOUND`` on an incomplete
+scan. Known parity boundaries versus ``tools/wd_mind_filtered_direct.py``:
+more than 3 eligible rows are ordered oldest first here whereas filtered direct
+search returns the newest 3; punctuation-only direct tokens unindexable by FTS5
+or truncated scans with zero surviving verified hits fail closed with
+``candidate_scan_incomplete``.
 
 Only the building process may withdraw or purge. Use a private, quiescent
 directory. Path checks cannot exclude concurrent replacement by another writer.
@@ -72,6 +79,8 @@ _EXACT_TOKEN_COLUMNS = (
     ("source_row", "INTEGER", 1, 2),
 )
 _EXACT_RUN_RE = re.compile(r"[0-9A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff_.-]+")
+_DIRECT_TERM_RE = re.compile(r"[0-9A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff_./:-]{2,}")
+_FTS_TERM_RE = re.compile(r"(?:[^\W_]|[_./:-])+")
 _UNSET = object()
 
 
@@ -220,8 +229,17 @@ def _ro(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(uri, uri=True, timeout=0)
 
 
-def _envelope(state: str, identity: str, generation: str, end: int, policy: str, candidates: list[dict]) -> dict:
-    return {
+def _envelope(
+    state: str,
+    identity: str,
+    generation: str,
+    end: int,
+    policy: str,
+    candidates: list[dict],
+    *,
+    proposals_truncated: bool | None = None,
+) -> dict:
+    env = {
         "schema": SCHEMA,
         "authority": "none",
         "source_identity": identity,
@@ -231,6 +249,46 @@ def _envelope(state: str, identity: str, generation: str, end: int, policy: str,
         "index_state": state,
         "candidates": candidates[:_PROPOSAL_LIMIT],
     }
+    if proposals_truncated is not None:
+        env["proposals_truncated"] = proposals_truncated
+    return env
+
+
+def _fts_match_expression(text: str) -> str | None:
+    """Build a safe FTS5 AND-expression matching all alnum terms in any order.
+
+    Prefers the same ``>=2``-char Latin-1/identifier token class used by
+    ``wd_mind_filtered_direct._tokenize_query`` so FTS5 proposals are always a
+    superset of direct-search matches; falls back to broader Unicode alnum runs
+    only when no direct-class alnum token is present (preserving bare ``query``
+    calls on 1-char or non-Latin-1 terms).
+    """
+    normalized = unicodedata.normalize("NFKC", text)
+    direct_terms = [
+        term
+        for term in _DIRECT_TERM_RE.findall(normalized)
+        if any(ch.isalnum() for ch in term)
+    ]
+    if direct_terms:
+        selected = direct_terms
+    else:
+        raw_terms = [
+            term
+            for term in _FTS_TERM_RE.findall(normalized)
+            if any(ch.isalnum() for ch in term)
+        ]
+        if not raw_terms:
+            return None
+        long_terms = [term for term in raw_terms if len(term) >= 2]
+        selected = long_terms if long_terms else raw_terms
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for term in selected:
+        key = term.casefold()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(term)
+    return " AND ".join('"' + term.replace('"', '""') + '"' for term in deduped)
 
 
 def _whole_identifiers(text: str) -> set[str]:
@@ -792,6 +850,7 @@ def query_verified(
         "candidate_envelope": envelope,
         "reference_time_utc": reference_time_utc,
         "synthetic_only": True,
+        "query": text,
     }
     if min_eligible_age_seconds is not _UNSET:
         kwargs["min_eligible_age_seconds"] = min_eligible_age_seconds
@@ -829,7 +888,7 @@ def query(
     except Refused:
         return _envelope("REBUILD_REQUIRED", source_identity, generation, 0, policy, [])
     assert target is not None
-    phrase = '"' + text.replace('"', '""') + '"'
+    match_expr = _fts_match_expression(text)
     try:
         conn = _ro(target)
     except sqlite3.OperationalError as exc:
@@ -850,13 +909,14 @@ def query(
         if log_end != end:
             return _envelope("STALE_TAIL", identity, gen, end, stored_policy, [])
 
+        probe_limit = _PROPOSAL_LIMIT + 1
         exact_token = _exact_query_token(text)
         ordered_rowids: list[int] = []
         seen_rowids: set[int] = set()
         if exact_token is not None:
             exact_found = conn.execute(
                 "SELECT source_row FROM exact_token WHERE token = ? ORDER BY source_row LIMIT ?",
-                (exact_token, _PROPOSAL_LIMIT),
+                (exact_token, probe_limit),
             ).fetchall()
             for (raw_row,) in exact_found:
                 if type(raw_row) is not int or not 0 <= raw_row < log_end:
@@ -865,11 +925,11 @@ def query(
                     seen_rowids.add(raw_row)
                     ordered_rowids.append(raw_row)
 
-        if len(ordered_rowids) < _PROPOSAL_LIMIT:
-            broad_limit = _PROPOSAL_LIMIT + len(ordered_rowids)
+        if len(ordered_rowids) < probe_limit and match_expr is not None:
+            broad_limit = probe_limit + len(ordered_rowids)
             broad_found = conn.execute(
                 "SELECT rowid FROM cand WHERE cand MATCH ? ORDER BY rowid LIMIT ?",
-                (phrase, broad_limit),
+                (match_expr, broad_limit),
             ).fetchall()
             for (rowid,) in broad_found:
                 if type(rowid) is not int or not 0 <= rowid < log_end:
@@ -877,9 +937,10 @@ def query(
                 if rowid not in seen_rowids:
                     seen_rowids.add(rowid)
                     ordered_rowids.append(rowid)
-                    if len(ordered_rowids) >= _PROPOSAL_LIMIT:
+                    if len(ordered_rowids) >= probe_limit:
                         break
 
+        truncated = len(ordered_rowids) > _PROPOSAL_LIMIT
         candidates: list[dict] = []
         for rowid in ordered_rowids[:_PROPOSAL_LIMIT]:
             span = conn.execute(
@@ -889,7 +950,18 @@ def query(
             if span is None or not _valid_span(rowid, span[0], log_end):
                 return _envelope("REBUILD_REQUIRED", identity, gen, end, stored_policy, [])
             candidates.append({"source_offset": rowid, "source_length": span[0]})
-        return _envelope("READY", identity, gen, end, stored_policy, candidates)
+        trunc_flag: bool | None = (
+            True if truncated else (False if len(candidates) == _PROPOSAL_LIMIT else None)
+        )
+        return _envelope(
+            "READY",
+            identity,
+            gen,
+            end,
+            stored_policy,
+            candidates,
+            proposals_truncated=trunc_flag,
+        )
     except sqlite3.OperationalError as exc:
         if _busy(exc):
             return _envelope("BUSY", source_identity, generation, log_end, policy, [])

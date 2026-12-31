@@ -91,7 +91,7 @@ _FORMAT_MUTATION_SQL: dict[str, tuple[str, ...]] = {
         "DROP TABLE exact_token",
     ),
     "explicit_legacy_marker_with_table": ("UPDATE meta SET internal_format_version = 'fts5_only_v1'",),
-    "unsupported_future_marker": ("UPDATE meta SET internal_format_version = 'exact_tier_v2'",),
+    "pre_normalization_marker": ("UPDATE meta SET internal_format_version = 'exact_tier_v1'",),
     "missing_exact_token_table": ("DROP TABLE exact_token",),
     "bad_exact_token_schema": (
         "DROP TABLE exact_token",
@@ -1254,3 +1254,87 @@ def test_a_row_that_only_looks_alike_to_the_index_is_never_returned_as_found(tmp
     _assert_no_false_found(
         _route_outcome(lambda: _query_verified(solo_db, query, solo_log, solo_anchor, solo_policy))
     )
+
+
+# ---------------------------------------------------------------------------
+# Letters outside Latin-1 and text that changes under normalization.
+#
+# The direct search folds query and row with NFKC and casefold and reads its
+# words with a Latin-1 letter class; the index stores the raw row text with its
+# own tokenizer. Where the two disagree, the index may propose nothing for a
+# row the direct search finds. The property: when the direct search finds the
+# row, the index route returns exactly that row, or refuses with
+# candidate_scan_incomplete. It never answers NOT_FOUND there. Each kind has a
+# single-word and a multi-word case.
+# ---------------------------------------------------------------------------
+
+_UNICODE_MATCH_CASES: tuple[tuple[str, str, str], ...] = (
+    # (case id, query, message of the row that the direct search finds)
+    ("caron-single", "šakki", "šakki on mukava peli"),
+    ("caron-inside-single", "Dvořák", "Dvořák kirjoitti muistion"),
+    ("stroke-single", "Łódź", "kokous pidettiin Łódź toimistolla"),
+    ("caron-multi", "Škoda huolto", "Škoda huolto tehtiin eilen"),
+    ("caron-multi-reordered", "huolto Škoda", "Škoda huolto tehtiin eilen"),
+    ("sharp-s-single", "strasse", "Straße marker row"),
+    ("sharp-s-multi", "strasse closed", "Straße closed for repair"),
+    ("sharp-s-reverse-multi", "Straße closed", "strasse closed since monday"),
+    ("superscript-single", "m2", "the room is 40 m² wide"),
+    ("superscript-multi-as-written", "40 m²", "the room is 40 m² wide"),
+    ("superscript-multi-plain", "40 m2", "the room is 40 m² wide"),
+    ("ligature-single", "file", "\ufb01le open in the editor"),
+    ("ligature-multi", "file open", "\ufb01le open in the editor"),
+)
+
+_UNICODE_ABSENT_CASES: tuple[tuple[str, str, str], ...] = (
+    # (case id, query, message of a row that the direct search does not find)
+    ("caron-absent", "šakki", "tammi on toinen peli"),
+    ("caron-folded-lookalike", "sakki", "šakki on mukava peli"),
+    ("sharp-s-one-word-missing", "strasse closed", "Straße open again"),
+    ("superscript-other-number", "40 m²", "the room is 30 m² wide"),
+)
+
+
+def _assert_found_or_scan_incomplete(fn, match: list[int]) -> None:
+    """The row exists for the direct search: exactly that row, or the one explicit incomplete-scan refusal."""
+    try:
+        result = fn()
+    except direct.FilteredDirectRefused as exc:
+        assert exc.code == "candidate_scan_incomplete"
+        return
+    assert result["status"] == "FOUND" and _offsets(result) == match
+    assert all(set(h) == _HIT_KEYS for h in result["results"])
+
+
+@pytest.mark.parametrize("case", _UNICODE_MATCH_CASES, ids=[case[0] for case in _UNICODE_MATCH_CASES])
+def test_a_row_the_direct_search_finds_is_never_reported_absent_for_unicode_text(tmp_path: Path, case) -> None:
+    """Non-Latin-1 letters and normalized forms, one word and several: FOUND or an explicit incomplete scan."""
+    case_id, query, message = case
+    events = [
+        _make_event(agent="codex-lead-1", message="unrelated quartz maintenance row"),
+        _make_event(agent="codex-lead-1", message=message),
+    ]
+    log_path, db_path, records, anchor, policy = _setup_join(tmp_path, f"uni-{case_id}", events)
+    match = [records[1]["source_offset"]]
+
+    direct_res = _search_direct(log_path, query, anchor, policy)
+    assert direct_res["status"] == "FOUND" and _offsets(direct_res) == match
+
+    _assert_found_or_scan_incomplete(lambda: _query_verified(db_path, query, log_path, anchor, policy), match)
+    _assert_found_or_scan_incomplete(
+        lambda: _query_verified(db_path, query, log_path, anchor, policy, max_results=1), match
+    )
+
+
+@pytest.mark.parametrize("case", _UNICODE_ABSENT_CASES, ids=[case[0] for case in _UNICODE_ABSENT_CASES])
+def test_unicode_text_that_the_direct_search_does_not_find_returns_no_row(tmp_path: Path, case) -> None:
+    """The other side: no row matches for the direct search, so the index route returns no row either."""
+    case_id, query, message = case
+    events = [
+        _make_event(agent="codex-lead-1", message="unrelated quartz maintenance row"),
+        _make_event(agent="codex-lead-1", message=message),
+    ]
+    log_path, db_path, _records, anchor, policy = _setup_join(tmp_path, f"uni-absent-{case_id}", events)
+
+    direct_res = _search_direct(log_path, query, anchor, policy)
+    assert direct_res["status"] == "NOT_FOUND" and direct_res["results"] == []
+    _assert_no_false_found(_route_outcome(lambda: _query_verified(db_path, query, log_path, anchor, policy)))

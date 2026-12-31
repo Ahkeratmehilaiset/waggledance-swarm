@@ -15,12 +15,16 @@ caller's independent anchor and policy and verifies candidates via
 fallback, automatic rebuild, deletion, or live wiring).
 
 Internal SQLite format is versioned separately in meta.internal_format_version
-(``exact_tier_v1``) alongside the ``exact_token(token, source_row)`` postings
+(``exact_tier_v2``) alongside the ``exact_token(token, source_row)`` postings
 table. Older unmarked 6-column indices, unknown/unsupported markers, missing or
 duplicate meta rows, and missing or malformed ``exact_token`` schemas fail
 closed with ``REBUILD_REQUIRED`` (never migrated in place).
 
-Tiered proposal order (cap 32, unique offsets): for a single whole-identifier
+Tiered proposal order (cap 32, unique offsets): both ``exact_token`` and FTS5
+``cand`` store NFKC-normalized, casefolded text so compatibility forms
+(``Straße`` -> ``strasse``, ``m²`` -> ``m2``, ``ﬁle`` -> ``file``) and Unicode
+letters outside Latin-1 (e.g. ``Tšekki``, ``Škoda``, ``Dvořák``, ``Žižek``,
+``Łódź``) align with ``wd_mind_filtered_direct``. For a single whole-identifier
 query, exact whole-identifier postings from ``exact_token`` come first (oldest
 first by ``source_row``), followed by unique broad FTS5 term-conjunction
 matches from ``cand`` (oldest first by ``rowid``). Multi-word or
@@ -34,9 +38,10 @@ unique index matches exist, ``query`` sets optional ``proposals_truncated=True``
 so ``verify_candidates`` never reports false ``NOT_FOUND`` on an incomplete
 scan. Known parity boundaries versus ``tools/wd_mind_filtered_direct.py``:
 more than 3 eligible rows are ordered oldest first here whereas filtered direct
-search returns the newest 3; punctuation-only direct tokens unindexable by FTS5
-or truncated scans with zero surviving verified hits fail closed with
-``candidate_scan_incomplete``.
+search returns the newest 3; truncated scans, punctuation-only direct tokens,
+non-BMP characters, or extended combining marks outside ``U+0300..U+036F`` with
+zero surviving verified hits fail closed with ``candidate_scan_incomplete``
+rather than asserting ``NOT_FOUND``.
 
 Only the building process may withdraw or purge. Use a private, quiescent
 directory. Path checks cannot exclude concurrent replacement by another writer.
@@ -60,7 +65,7 @@ import unicodedata
 from pathlib import Path
 
 SCHEMA = "wd.mind-candidate-offsets.v1"
-INTERNAL_FORMAT_VERSION = "exact_tier_v1"
+INTERNAL_FORMAT_VERSION = "exact_tier_v2"
 _PROPOSAL_LIMIT = 32
 _SQLITE_INT_MAX = (1 << 63) - 1
 _MAX_ROW_BYTES = 65536  # Match the filtered reader's JSONL byte limit.
@@ -78,9 +83,9 @@ _EXACT_TOKEN_COLUMNS = (
     ("token", "TEXT", 1, 1),
     ("source_row", "INTEGER", 1, 2),
 )
-_EXACT_RUN_RE = re.compile(r"[0-9A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff_.-]+")
-_DIRECT_TERM_RE = re.compile(r"[0-9A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff_./:-]{2,}")
-_FTS_TERM_RE = re.compile(r"(?:[^\W_]|[_./:-])+")
+_EXACT_RUN_RE = re.compile(r"(?:[^\W_]|[\u0300-\u036f]|[_.-])+")
+_DIRECT_TERM_RE = re.compile(r"(?:[^\W_]|[\u0300-\u036f]|[_./:-]){2,}")
+_FTS_TERM_RE = re.compile(r"(?:[^\W_]|[\u0300-\u036f]|[_./:-])+")
 _UNSET = object()
 
 
@@ -255,15 +260,16 @@ def _envelope(
 
 
 def _fts_match_expression(text: str) -> str | None:
-    """Build a safe FTS5 AND-expression matching all alnum terms in any order.
+    """Build a safe FTS5 AND-expression over NFKC-normalized casefolded terms.
 
-    Prefers the same ``>=2``-char Latin-1/identifier token class used by
-    ``wd_mind_filtered_direct._tokenize_query`` so FTS5 proposals are always a
-    superset of direct-search matches; falls back to broader Unicode alnum runs
-    only when no direct-class alnum token is present (preserving bare ``query``
-    calls on 1-char or non-Latin-1 terms).
+    Uses the same ``>=2``-char Unicode word/combining-mark/identifier token
+    class as ``wd_mind_filtered_direct._tokenize_query`` (matching the
+    NFKC-normalized casefolded text stored in ``cand``), with a 1-char fallback
+    only when no ``>=2``-char alnum token is present (preserving bare ``query``
+    calls). Residual unindexable/non-BMP/extended-combining-mark misses fail
+    closed with ``candidate_scan_incomplete`` in ``verify_candidates``.
     """
-    normalized = unicodedata.normalize("NFKC", text)
+    normalized = unicodedata.normalize("NFKC", text).casefold()
     direct_terms = [
         term
         for term in _DIRECT_TERM_RE.findall(normalized)
@@ -279,14 +285,12 @@ def _fts_match_expression(text: str) -> str | None:
         ]
         if not raw_terms:
             return None
-        long_terms = [term for term in raw_terms if len(term) >= 2]
-        selected = long_terms if long_terms else raw_terms
+        selected = raw_terms
     deduped: list[str] = []
     seen: set[str] = set()
     for term in selected:
-        key = term.casefold()
-        if key not in seen:
-            seen.add(key)
+        if term not in seen:
+            seen.add(term)
             deduped.append(term)
     return " AND ".join('"' + term.replace('"', '""') + '"' for term in deduped)
 
@@ -322,7 +326,7 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
 def _inspect_index_format(
     conn: sqlite3.Connection,
 ) -> tuple[bool, tuple[object, ...] | None]:
-    """Validate internal exact_tier_v1 schema and single meta row without migrating."""
+    """Validate internal exact_tier_v2 schema and single meta row without migrating."""
     if not _has_table(conn, "meta"):
         return False, None
     meta_cols = tuple(col[1] for col in conn.execute("PRAGMA table_info(meta)").fetchall())
@@ -498,9 +502,10 @@ def build(
             ),
         )
         for offset, length, text in prepared:
+            normalized_text = unicodedata.normalize("NFKC", text).casefold()
             conn.execute("INSERT INTO spans VALUES (?, ?)", (offset, length))
-            conn.execute("INSERT INTO cand(rowid, body) VALUES (?, ?)", (offset, text))
-            tokens = sorted(_whole_identifiers(text))
+            conn.execute("INSERT INTO cand(rowid, body) VALUES (?, ?)", (offset, normalized_text))
+            tokens = sorted(_whole_identifiers(normalized_text))
             if tokens:
                 conn.executemany(
                     "INSERT INTO exact_token(token, source_row) VALUES (?, ?)",

@@ -209,7 +209,7 @@ _TS_UTC_RE = re.compile(
 )
 _UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _NS_PER_SECOND = 1_000_000_000
-_QUERY_TOKEN_RE = re.compile(r"[0-9A-Za-zÀ-ÖØ-öø-ÿ_./:-]{2,}")
+_QUERY_TOKEN_RE = re.compile(r"(?:[^\W_]|[\u0300-\u036f]|[_./:-]){2,}")
 _UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 # Real secret/credential detectors (deliberately avoiding >=16-char blind word
@@ -1297,9 +1297,9 @@ def _compile_query_matchers(query_tokens: tuple[str, ...]) -> tuple[re.Pattern[s
     """Compile boundary-aware matchers so identifiers never bleed across subtokens."""
     return tuple(
         re.compile(
-            r"(?<![0-9A-Za-zÀ-ÖØ-öø-ÿ_])"
+            r"(?<!\w)(?<![\u0300-\u036f])"
             + re.escape(tok)
-            + r"(?![0-9A-Za-zÀ-ÖØ-öø-ÿ_]|\.[0-9A-Za-zÀ-ÖØ-öø-ÿ_])"
+            + r"(?!\w)(?![\u0300-\u036f])(?!\.\w)"
         )
         for tok in query_tokens
     )
@@ -1824,9 +1824,16 @@ def verify_candidates(
     token_matchers: tuple[re.Pattern[str], ...] | None = None
     unindexable_query_token = False
     if query is not None:
-        _, query_tokens = _tokenize_query(query)
+        folded_query, query_tokens = _tokenize_query(query)
         token_matchers = _compile_query_matchers(query_tokens)
-        unindexable_query_token = any(not any(ch.isalnum() for ch in tok) for tok in query_tokens)
+        unindexable_query_token = (
+            any(not any(ch.isalnum() for ch in tok) for tok in query_tokens)
+            or any(
+                ord(ch) > 0xFFFF
+                or (unicodedata.category(ch).startswith("M") and not (0x0300 <= ord(ch) <= 0x036F))
+                for ch in folded_query
+            )
+        )
     policy_sha = policy.policy_sha256()
     effective_authors = policy.authorize_reader(reader_lane, reader_scope)
     path = _assert_plain_synthetic_file(source_path, synthetic_only=synthetic_only)

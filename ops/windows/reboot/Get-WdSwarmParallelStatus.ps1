@@ -666,6 +666,30 @@ function Test-WdStatusPinnedFile {
     return $actual -ceq $ExpectedSha256.ToLowerInvariant()
 }
 
+# A JSON loader without -DateKind (pwsh 6.0 to 7.4) turns an ISO stamp into a DateTime, so the
+# exact text the child wrote is gone before it can be checked. For a stamp that arrived typed, and
+# only then, put the child's own text back from the raw answer. The text must occur exactly once
+# under its key and must name the same instant as the typed value; anything else is refused. The
+# exact syntax checks in Assert-WdStatusPassiveAlertDisplay then judge the original text. A stamp
+# that arrived as text (Windows PowerShell 5.1, pwsh 7.5 and later) is not touched.
+function Restore-WdStatusPassiveAlertStampText {
+    param($Display, [string] $RawJson)
+    if ($null -eq $Display -or $Display -isnot [pscustomobject]) { return }
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    foreach ($key in @('as_of_utc','first_dropped_utc','last_dropped_utc')) {
+        $property = $Display.PSObject.Properties[$key]
+        if ($null -eq $property -or $property.Value -isnot [datetime]) { continue }
+        $found = [regex]::Matches($RawJson, '"' + $key + '"\s*:\s*"([^"\\]{1,64})"')
+        if ($found.Count -ne 1) { throw 'shape' }
+        $text = $found[0].Groups[1].Value
+        $instant = [DateTimeOffset]::MinValue
+        if (-not [DateTimeOffset]::TryParse($text, $culture,
+                [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$instant)) { throw 'shape' }
+        if ($instant.UtcTicks -ne ([datetime]$property.Value).ToUniversalTime().Ticks) { throw 'shape' }
+        $property.Value = $text
+    }
+}
+
 function Assert-WdStatusPassiveAlertDisplay {
     param($Display)
     if ($null -eq $Display -or $Display -isnot [pscustomobject]) { throw 'shape' }
@@ -1075,6 +1099,7 @@ function Get-WdStatusPassiveAlertDisplay {
                     $rawJson = $outText.ToString().Trim()
                     if ([Text.Encoding]::UTF8.GetByteCount($rawJson) -le 65536) {
                         $display = ConvertFrom-Json -InputObject $rawJson @jsonArgs
+                        Restore-WdStatusPassiveAlertStampText -Display $display -RawJson $rawJson
                         Assert-WdStatusPassiveAlertDisplay -Display $display
                         $result = $display
                     }

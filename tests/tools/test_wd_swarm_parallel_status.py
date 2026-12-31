@@ -990,3 +990,118 @@ def test_alert_passive_display_status_script_opt_in_and_guardrails_static() -> N
     # Never reads loose files or startup receipt for passive display.
     assert "alert-passive-status.json" not in text
     assert "wd-mind-startup-view.json" not in text
+
+
+ALERT_STAMP_DRIVER = r"""
+param($Script)
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'the status script does not parse' }
+$wanted = @('Restore-WdStatusPassiveAlertStampText', 'Assert-WdStatusPassiveAlertDisplay')
+$found = @($ast.FindAll({ param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $wanted }, $true))
+if ($found.Count -ne 2) { throw 'expected exactly the two display functions' }
+foreach ($item in $found) { . ([scriptblock]::Create($item.Extent.Text)) }
+$culture = [Globalization.CultureInfo]::InvariantCulture
+$keys = @('as_of_utc', 'first_dropped_utc', 'last_dropped_utc')
+
+function New-Raw {
+    param([string[]] $Stamps, [switch] $NoOverflow)
+    $head = '{"schema":"wd.alert-passive-display.v1","authority":"none","scope":"passive_alert_ledger_not_gate",' +
+        '"observation_status":"OBSERVED","as_of_utc":"' + $Stamps[0] + '","queue_depth":3,'
+    if ($NoOverflow) {
+        return $head + '"latched_overflow":false,"overflow_record":"ABSENT","dropped_count_lower_bound":null,' +
+            '"first_dropped_utc":null,"last_dropped_utc":null}'
+    }
+    $head + '"latched_overflow":true,"overflow_record":"OBSERVED","dropped_count_lower_bound":2,' +
+        '"first_dropped_utc":"' + $Stamps[1] + '","last_dropped_utc":"' + $Stamps[2] + '"}'
+}
+
+# native: the shell's own loader with no date option (types the stamps on pwsh, keeps text on 5.1).
+# utc, local: every stamp replaced by a DateTime of that kind, the shape a loader without the date
+# option hands over, so the typed path is exercised on every shell. text: every stamp is the text.
+function New-Display {
+    param([string] $Raw, [string[]] $Stamps, [string] $Mode)
+    $display = ConvertFrom-Json -InputObject $Raw
+    if ($Mode -ceq 'native') { return $display }
+    for ($index = 0; $index -lt 3; $index++) {
+        $property = $display.PSObject.Properties[$keys[$index]]
+        if ($null -eq $property.Value) { continue }
+        $instant = [DateTimeOffset]::Parse($Stamps[$index], $culture)
+        $property.Value = if ($Mode -ceq 'utc') { $instant.UtcDateTime }
+            elseif ($Mode -ceq 'local') { $instant.LocalDateTime } else { $Stamps[$index] }
+    }
+    $display
+}
+
+function Get-Verdict {
+    param($Display, [string] $Raw, [switch] $SkipRestore)
+    try {
+        if (-not $SkipRestore) { Restore-WdStatusPassiveAlertStampText -Display $Display -RawJson $Raw }
+        Assert-WdStatusPassiveAlertDisplay -Display $Display
+        $values = @($keys | ForEach-Object { $Display.PSObject.Properties[$_].Value })
+        @{ outcome = 'ok'; stamps = $values
+           text = @($values | Where-Object { $null -ne $_ -and $_ -isnot [string] }).Count -eq 0 }
+    } catch { @{ outcome = $_.Exception.Message } }
+}
+
+$good = @('2026-12-30T17:00:00.000000Z', '2026-12-30T16:59:58.0000000Z', '2026-12-30T16:59:59.1234567Z')
+$sevenDigits = @('2026-12-30T17:00:00.0000000Z', $good[1], $good[2])
+$offsetForm = @('2026-12-30T19:00:00.000000+02:00', $good[1], $good[2])
+$later = @('2026-12-30T17:00:01.000000Z', $good[1], $good[2])
+$raw = New-Raw $good
+$result = [ordered]@{}
+foreach ($mode in 'native', 'utc', 'local', 'text') {
+    $result["valid-$mode"] = Get-Verdict (New-Display $raw $good $mode) $raw
+}
+$result['absent-overflow-utc'] = Get-Verdict (New-Display (New-Raw $good -NoOverflow) $good 'utc') (New-Raw $good -NoOverflow)
+$result['text-needs-no-raw'] = Get-Verdict (New-Display $raw $good 'text') ''
+$result['typed-without-restore'] = Get-Verdict (New-Display $raw $good 'utc') $raw -SkipRestore
+$result['seven-digit-as-of'] = Get-Verdict (New-Display (New-Raw $sevenDigits) $sevenDigits 'utc') (New-Raw $sevenDigits)
+$result['offset-form-as-of'] = Get-Verdict (New-Display (New-Raw $offsetForm) $offsetForm 'local') (New-Raw $offsetForm)
+$result['raw-names-another-instant'] = Get-Verdict (New-Display $raw $good 'utc') (New-Raw $later)
+$result['raw-names-the-key-twice'] = Get-Verdict (New-Display $raw $good 'utc') ($raw + (New-Raw $good))
+$result['raw-lacks-the-key'] = Get-Verdict (New-Display $raw $good 'utc') '{}'
+$result | ConvertTo-Json -Compress -Depth 4
+"""
+ALERT_STAMPS = ["2026-12-30T17:00:00.000000Z", "2026-12-30T16:59:58.0000000Z", "2026-12-30T16:59:59.1234567Z"]
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_passive_alert_display_keeps_the_exact_stamp_text_when_the_loader_types_it(shell, tmp_path):
+    """A loader without the date option hands the stamps over as DateTime values (pwsh 6.0 to 7.4).
+
+    The two display functions are taken out of the status script by name and called directly; the
+    rest of the script is not run. Typed stamps must come back as the exact text of the raw answer
+    and then pass the unchanged syntax checks. A stamp whose text has the wrong form, or a raw
+    answer that does not name the same instant exactly once, is still refused, and a display whose
+    stamps are text is not touched and needs no raw answer at all.
+    """
+    text = SCRIPT.read_text(encoding="utf-8")
+    load = text.index("$display = ConvertFrom-Json -InputObject $rawJson @jsonArgs")
+    restore = text.index("Restore-WdStatusPassiveAlertStampText -Display $display -RawJson $rawJson")
+    check = text.index("Assert-WdStatusPassiveAlertDisplay -Display $display")
+    assert load < restore < check
+    driver = tmp_path / "alert-stamp-driver.ps1"
+    driver.write_text(ALERT_STAMP_DRIVER, encoding="ascii")
+    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(driver), str(SCRIPT)],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    reply = json.loads(result.stdout)
+    accepted = {"outcome": "ok", "stamps": ALERT_STAMPS, "text": True}
+    refused = {"outcome": "shape"}
+    assert reply == {
+        "valid-native": accepted,
+        "valid-utc": accepted,
+        "valid-local": accepted,
+        "valid-text": accepted,
+        "absent-overflow-utc": {"outcome": "ok", "stamps": [ALERT_STAMPS[0], None, None], "text": True},
+        "text-needs-no-raw": accepted,
+        "typed-without-restore": refused,
+        "seven-digit-as-of": refused,
+        "offset-form-as-of": refused,
+        "raw-names-another-instant": refused,
+        "raw-names-the-key-twice": refused,
+        "raw-lacks-the-key": refused,
+    }

@@ -357,6 +357,8 @@ MIND_MODULES = (
     "tools.bridge_mind_workspace",
     "tools.wd_bridge_mind_delta_push",
     "tools.wd_bridge_mind_rebuild",
+    "tools.wd_mind_filtered_direct",
+    "tools.wd_mind_fts_candidates",
     "tools.wd_pr_missing_slot_board",
 )
 MIND_CLI_MODULES = (
@@ -472,6 +474,41 @@ def test_staged_mind_modules_import_with_stdlib_only(staged_mind_source):
     assert observed["isolated"] == observed["no_site"] == 1
     assert set(observed["loaded"]) == set(MIND_MODULES)
     assert all(Path(path).is_relative_to(staged_mind_source) for path in observed["loaded"].values())
+    sibling = (
+        "import importlib, pathlib, sys\n"
+        "root = pathlib.Path(sys.argv[1]).resolve()\n"
+        "sys.path.insert(0, str(root))\n"
+        "mod = importlib.import_module('tools.wd_mind_fts_candidates')\n"
+        "loaded = mod._filtered_direct_module()\n"
+        "path = pathlib.Path(loaded.__file__).resolve()\n"
+        "assert path == root / 'tools' / 'wd_mind_filtered_direct.py', path\n"
+        "print('sibling_ok')\n"
+    )
+    sibling_run = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", sibling, str(staged_mind_source)],
+        cwd=staged_mind_source, capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert sibling_run.returncode == 0, sibling_run.stderr
+    assert sibling_run.stdout.strip() == "sibling_ok"
+    removed = (
+        "import importlib, pathlib, sys\n"
+        "root = pathlib.Path(sys.argv[1]).resolve()\n"
+        "(root / 'tools' / 'wd_mind_filtered_direct.py').unlink()\n"
+        "sys.path.insert(0, str(root))\n"
+        "mod = importlib.import_module('tools.wd_mind_fts_candidates')\n"
+        "try:\n"
+        "    mod._filtered_direct_module()\n"
+        "except ModuleNotFoundError:\n"
+        "    print('removal_caught')\n"
+        "else:\n"
+        "    raise SystemExit('removal_not_caught')\n"
+    )
+    removed_run = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", removed, str(staged_mind_source)],
+        cwd=staged_mind_source, capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert removed_run.returncode == 0, removed_run.stderr
+    assert removed_run.stdout.strip() == "removal_caught"
 
 
 @pytest.mark.parametrize("module", MIND_CLI_MODULES)

@@ -872,12 +872,12 @@ def test_alert_passive_display_cli_projection_is_closed_and_fail_closed(tmp_path
     now = datetime.now(timezone.utc)
     stamp = now.strftime("%Y-%m-%dT%H:%M:%S.") + "0000000Z"
 
-    # 1. Valid Lead ledger + observed overflow record -> OBSERVED closed 11-key display.
+    # 1. Valid Lead ledger + observed overflow record -> OBSERVED closed 13-key display.
     _write_synthetic_alert_ledger(
         ledger_dir,
         agent="codex-lead-1",
         thread_id=thread_id,
-        statuses=["published"] * 254 + ["queued", "submitting"],
+        statuses=["published"] * 253 + ["uncertain", "queued", "submitting"],
         overflow={
             "schema": "wd.continuity-alert-overflow.v1",
             "agent": "codex-lead-1",
@@ -899,6 +899,7 @@ def test_alert_passive_display_cli_projection_is_closed_and_fail_closed(tmp_path
     assert shown["schema"] == "wd.alert-passive-display.v1"
     assert shown["authority"] == "none" and shown["scope"] == "passive_alert_ledger_not_gate"
     assert shown["observation_status"] == "OBSERVED"
+    assert shown["used_slots"] == 256 and shown["uncertain_slots"] == 1
     assert shown["queue_depth"] == 2 and shown["latched_overflow"] is True
     assert shown["overflow_record"] == "OBSERVED" and shown["dropped_count_lower_bound"] == 3
     assert shown["first_dropped_utc"] == stamp and shown["last_dropped_utc"] == stamp
@@ -1009,7 +1010,7 @@ $keys = @('as_of_utc', 'first_dropped_utc', 'last_dropped_utc')
 function New-Raw {
     param([string[]] $Stamps, [switch] $NoOverflow)
     $head = '{"schema":"wd.alert-passive-display.v1","authority":"none","scope":"passive_alert_ledger_not_gate",' +
-        '"observation_status":"OBSERVED","as_of_utc":"' + $Stamps[0] + '","queue_depth":3,'
+        '"observation_status":"OBSERVED","as_of_utc":"' + $Stamps[0] + '","queue_depth":3,"used_slots":4,"uncertain_slots":1,'
     if ($NoOverflow) {
         return $head + '"latched_overflow":false,"overflow_record":"ABSENT","dropped_count_lower_bound":null,' +
             '"first_dropped_utc":null,"last_dropped_utc":null}'

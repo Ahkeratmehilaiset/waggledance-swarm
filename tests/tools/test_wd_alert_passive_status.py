@@ -686,3 +686,115 @@ def test_a_verified_publication_carries_the_observation_only_when_asked(publicat
     assert view["used_slots"] == 2 and view["uncertain_slots"] == 1 and view["queue_depth"] == 0
     # The publication's own status observation keeps its shape.
     assert set(asked["status_observation"]) == set(plain["status_observation"])
+
+
+# ---------------------------------------------------------------- a reader must not block the writer
+
+def _replace_file(replaced, replacement):
+    """ReplaceFileW with no backup, the call behind the sender's File.Replace(temp, path, null)."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.ReplaceFileW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                      wintypes.LPVOID, wintypes.LPVOID]
+    kernel32.ReplaceFileW.restype = wintypes.BOOL
+    if not kernel32.ReplaceFileW(str(replaced), str(replacement), None, 0, None, None):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def test_every_alert_read_asks_for_the_shared_opener():
+    """All three reads (ledger twice, overflow record once) go through the same opener."""
+    import inspect
+
+    ledger_source = inspect.getsource(session._alert_passive_status)
+    overflow_source = inspect.getsource(session._alert_overflow_record)
+    assert ledger_source.count('open(ledger_path, "rb", opener=_ALERT_SHARED_OPENER)') == 2
+    assert overflow_source.count('open(path, "rb", opener=_ALERT_SHARED_OPENER)') == 1
+    assert (ledger_source + overflow_source).count("open(") == 3
+    if os.name == "nt":
+        assert session._ALERT_SHARED_OPENER is session._alert_shared_delete_opener
+    else:
+        assert session._ALERT_SHARED_OPENER is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="delete sharing is a property of a Windows file handle")
+@pytest.mark.parametrize("target", ["ledger", "overflow"])
+def test_the_writer_can_replace_a_file_while_the_reader_has_it_open(folder, monkeypatch, target):
+    """The sender's replace succeeds during the read, and the changed file is not reported as observed."""
+    ledger = write_ledger(folder, ["published"])
+    record = write_overflow(folder)
+    path = ledger if target == "ledger" else record
+    replacement = folder / "replacement.tmp"
+    if target == "ledger":
+        new_body = {"schema": LEDGER_SCHEMA, "agent": AGENT, "thread_id": THREAD,
+                    "entries": [entry(index, "queued") for index in range(3)]}
+    else:
+        new_body = overflow_body(dropped_count=55)
+    new_raw = json.dumps(new_body, separators=(",", ":")).encode("utf-8")
+    old_raw = path.read_bytes()
+    assert len(new_raw) != len(old_raw)
+    replacement.write_bytes(new_raw)
+    openers = []
+
+    def replace_while_open(file, *args, **kwargs):
+        stream = open(file, *args, **kwargs)
+        if Path(file) == path and not openers:
+            openers.append(kwargs.get("opener"))
+            try:
+                _replace_file(path, replacement)
+                # The handle that was open before the replace still reads the old bytes.
+                assert stream.read() == old_raw
+                stream.seek(0)
+            except BaseException:
+                stream.close()
+                raise
+        return stream
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session, "open", replace_while_open, raising=False)
+        view = observe(folder)
+    assert openers == [session._alert_shared_delete_opener]
+    assert path.read_bytes() == new_raw and not replacement.exists()
+    # The file changed under the observation, so nothing about it is reported as observed.
+    assert view["observation_status"] == "UNKNOWN"
+    if target == "ledger":
+        assert_unknown(view, "ledger_changed")
+    else:
+        assert view["overflow_record"] == "UNKNOWN" and view["dropped_count_lower_bound"] is None
+    after = observe(folder)
+    assert after["observation_status"] == "OBSERVED"
+    if target == "ledger":
+        assert after["used_slots"] == 3 and after["queue_depth"] == 3
+    else:
+        assert after["dropped_count_lower_bound"] == 55
+
+
+@pytest.mark.skipif(os.name != "nt", reason="delete sharing is a property of a Windows file handle")
+def test_a_default_read_handle_still_blocks_the_same_replace(folder):
+    """Control: without the shared opener the identical replace is refused, so the test above can fail."""
+    ledger = write_ledger(folder, ["published"])
+    old_raw = ledger.read_bytes()
+    replacement = folder / "replacement.tmp"
+    replacement.write_bytes(old_raw + b" ")
+    with open(ledger, "rb"):
+        with pytest.raises(PermissionError):
+            _replace_file(ledger, replacement)
+    assert ledger.read_bytes() == old_raw and replacement.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="delete sharing is a property of a Windows file handle")
+def test_the_shared_opener_only_reads_existing_files(folder):
+    ledger = write_ledger(folder, ["published"])
+    old_raw = ledger.read_bytes()
+    with open(ledger, "rb", opener=session._alert_shared_delete_opener) as stream:
+        assert stream.read() == old_raw
+    for mode in ("wb", "ab", "r+b", "xb"):
+        with pytest.raises(PermissionError):
+            open(ledger, mode, opener=session._alert_shared_delete_opener)
+    assert ledger.read_bytes() == old_raw
+    with pytest.raises(FileNotFoundError):
+        open(folder / "missing.json", "rb", opener=session._alert_shared_delete_opener)
+    assert not (folder / "missing.json").exists()
+    with pytest.raises(PermissionError):
+        open(folder, "rb", opener=session._alert_shared_delete_opener)

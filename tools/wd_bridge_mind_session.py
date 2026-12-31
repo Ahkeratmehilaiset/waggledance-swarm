@@ -188,6 +188,41 @@ _ALERT_LEDGER_NAME = re.compile(
 _ALERT_DROP_UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z\Z")
 
 
+def _alert_shared_delete_opener(path, flags):
+    """opener for open(): a Windows read handle that also shares delete.
+
+    Python's own open() shares read and write but not delete, so while this
+    reader holds a ledger or overflow record the sender's File.Replace on that
+    name fails with a sharing violation. This handle differs from the default
+    one only in that share flag: read access only, an existing file only, links
+    followed exactly as before. Any flag that could write or create is refused.
+    """
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    if flags & (os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC):
+        raise PermissionError("alert_read_only")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    # GENERIC_READ; FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE; OPEN_EXISTING; FILE_ATTRIBUTE_NORMAL.
+    handle = kernel32.CreateFileW(os.fspath(path), 0x80000000, 0x1 | 0x2 | 0x4, None, 3, 0x80, None)
+    if handle is None or handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel32.CloseHandle(handle)
+        raise
+
+
+# Off Windows a reader never blocks a rename, so the default open is kept there.
+_ALERT_SHARED_OPENER = _alert_shared_delete_opener if os.name == "nt" else None
+
+
 def _alert_lstat(path, *, directory: bool):
     """Stat one path without following it; a link, reparse point or wrong kind is refused."""
     info = os.lstat(path)
@@ -228,7 +263,7 @@ def _alert_overflow_record(path, *, agent: str, thread_id: str, as_of: datetime)
     try:
         if info.st_size > _ALERT_OVERFLOW_LIMIT:
             raise ValueError("overflow_oversized")
-        with open(path, "rb") as stream:
+        with open(path, "rb", opener=_ALERT_SHARED_OPENER) as stream:
             raw = stream.read(_ALERT_OVERFLOW_LIMIT + 1)
         if len(raw) > _ALERT_OVERFLOW_LIMIT:
             raise ValueError("overflow_oversized")
@@ -304,7 +339,7 @@ def _alert_passive_status(*, ledger_dir, thread_id, agent: str, as_of: datetime)
         if before.st_size > _ALERT_LEDGER_LIMIT:
             raise ValueError(reason)
         reason = "ledger_unreadable"
-        with open(ledger_path, "rb") as stream:
+        with open(ledger_path, "rb", opener=_ALERT_SHARED_OPENER) as stream:
             raw = stream.read(_ALERT_LEDGER_LIMIT + 1)
         reason = "ledger_oversized"
         if len(raw) > _ALERT_LEDGER_LIMIT:
@@ -350,7 +385,7 @@ def _alert_passive_status(*, ledger_dir, thread_id, agent: str, as_of: datetime)
         if _alert_file_stamp(after) != _alert_file_stamp(before):
             raise ValueError(reason)
         # A same-length in-place update can preserve all Windows stat fields.
-        with open(ledger_path, "rb") as stream:
+        with open(ledger_path, "rb", opener=_ALERT_SHARED_OPENER) as stream:
             if stream.read(_ALERT_LEDGER_LIMIT + 1) != raw:
                 raise ValueError(reason)
         if (stamp is None or stamp != _alert_overflow_stamp(overflow_path)
@@ -386,7 +421,7 @@ _ALERT_DISPLAY_SCHEMA = "wd.alert-passive-display.v1"
 _ALERT_DISPLAY_LANES = frozenset({"codex-lead-1", "codex-tools-1"})
 _ALERT_DISPLAY_KEYS = (
     "schema", "authority", "scope", "observation_status", "as_of_utc",
-    "queue_depth", "latched_overflow", "overflow_record",
+    "used_slots", "uncertain_slots", "queue_depth", "latched_overflow", "overflow_record",
     "dropped_count_lower_bound", "first_dropped_utc", "last_dropped_utc",
 )
 
@@ -405,7 +440,7 @@ def _alert_display_projection(*, ledger_dir, thread_id, agent: str, as_of: datet
     closed = {
         "schema": _ALERT_DISPLAY_SCHEMA, "authority": "none",
         "scope": "passive_alert_ledger_not_gate", "observation_status": "UNKNOWN",
-        "as_of_utc": None, "queue_depth": None, "latched_overflow": None,
+        "as_of_utc": None, "used_slots": None, "uncertain_slots": None, "queue_depth": None, "latched_overflow": None,
         "overflow_record": "UNKNOWN", "dropped_count_lower_bound": None,
         "first_dropped_utc": None, "last_dropped_utc": None,
     }
@@ -419,7 +454,8 @@ def _alert_display_projection(*, ledger_dir, thread_id, agent: str, as_of: datet
         ledger_dir=ledger_dir, thread_id=thread_id, agent=agent, as_of=as_of)
     projected = dict(closed)
     for name in (
-            "scope", "observation_status", "as_of_utc", "queue_depth", "latched_overflow",
+            "scope", "observation_status", "as_of_utc", "used_slots", "uncertain_slots",
+            "queue_depth", "latched_overflow",
             "overflow_record", "dropped_count_lower_bound", "first_dropped_utc", "last_dropped_utc"):
         projected[name] = view[name]
     return projected

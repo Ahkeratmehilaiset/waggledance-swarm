@@ -30,8 +30,9 @@ param(
     [switch] $Json,
     [switch] $IncludePassiveAlertDisplay,
     [string] $ExpectedManifestHash = '',
-    [ValidateRange(1, 15)]
-    [int] $PassiveAlertTimeoutSeconds = 5
+    # The full, pinned package check runs in the child before each opt-in read.
+    [ValidateRange(1, 30)]
+    [int] $PassiveAlertTimeoutSeconds = 30
 )
 
 $ErrorActionPreference = 'Stop'
@@ -635,6 +636,8 @@ function New-WdStatusUnknownPassiveAlertDisplay {
         observation_status = 'UNKNOWN'
         as_of_utc = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ',
             [Globalization.CultureInfo]::InvariantCulture)
+        used_slots = $null
+        uncertain_slots = $null
         queue_depth = $null
         latched_overflow = $null
         overflow_record = 'UNKNOWN'
@@ -695,7 +698,7 @@ function Assert-WdStatusPassiveAlertDisplay {
     if ($null -eq $Display -or $Display -isnot [pscustomobject]) { throw 'shape' }
     $expectedKeys = @(
         'schema','authority','scope','observation_status','as_of_utc',
-        'queue_depth','latched_overflow','overflow_record',
+        'used_slots','uncertain_slots','queue_depth','latched_overflow','overflow_record',
         'dropped_count_lower_bound','first_dropped_utc','last_dropped_utc'
     )
     $actualKeys = @($Display.PSObject.Properties | ForEach-Object { $_.Name })
@@ -714,6 +717,10 @@ function Assert-WdStatusPassiveAlertDisplay {
     }
     $culture = [Globalization.CultureInfo]::InvariantCulture
     $asOf = [DateTimeOffset]::Parse($Display.as_of_utc, $culture)
+    foreach ($count in @($Display.used_slots, $Display.uncertain_slots)) {
+        if ($null -ne $count -and (($count -isnot [int] -and $count -isnot [long]) -or
+                $count -lt 0 -or $count -gt 4096)) { throw 'shape' }
+    }
     if ($null -ne $Display.queue_depth) {
         if ($Display.queue_depth -is [bool] -or
             ($Display.queue_depth -isnot [int] -and $Display.queue_depth -isnot [long]) -or
@@ -742,6 +749,9 @@ function Assert-WdStatusPassiveAlertDisplay {
     }
     if ($Display.observation_status -ceq 'OBSERVED') {
         if ($Display.overflow_record -ceq 'UNKNOWN' -or
+            $null -eq $Display.used_slots -or $Display.used_slots -gt 256 -or
+            $null -eq $Display.uncertain_slots -or
+            $Display.queue_depth + $Display.uncertain_slots -gt $Display.used_slots -or
             $null -eq $Display.queue_depth -or
             $Display.latched_overflow -isnot [bool]) { throw 'shape' }
     }
@@ -996,7 +1006,7 @@ function Get-WdStatusPassiveAlertDisplay {
         [string] $VerifiedThreadId,
         [string] $BundleRoot,
         [string] $ExpectedManifestPin,
-        [int] $TimeoutSeconds = 5
+        [int] $TimeoutSeconds = 30
     )
     $fallback = New-WdStatusUnknownPassiveAlertDisplay
     if ($Agent -cnotin @('codex-lead-1', 'codex-tools-1')) { return $fallback }
@@ -1546,12 +1556,18 @@ if ($Json) {
         $report.lanes | Where-Object { $_.agent -cin @('codex-lead-1','codex-tools-1') } |
             Select-Object agent,
                 @{Name='observation_status';Expression={$_.alert_passive_display.observation_status}},
+                @{Name='used_slots_of_256';Expression={$_.alert_passive_display.used_slots}},
+                @{Name='uncertain_slots';Expression={$_.alert_passive_display.uncertain_slots}},
                 @{Name='queue_depth';Expression={$_.alert_passive_display.queue_depth}},
                 @{Name='latched_overflow';Expression={$_.alert_passive_display.latched_overflow}},
                 @{Name='queue_latch_note';Expression={
                     $display = $_.alert_passive_display
                     if ($null -eq $display.queue_depth -or $null -eq $display.latched_overflow) {
                         'null_not_zero'
+                    } elseif ($display.uncertain_slots -gt 0) {
+                        'delivery_uncertain'
+                    } elseif ($display.used_slots -eq 255) {
+                        'only_closing_notice_remaining'
                     } elseif ($display.queue_depth -eq 0 -and $display.latched_overflow) {
                         'zero_pending_latch_held'
                     } else { $null }

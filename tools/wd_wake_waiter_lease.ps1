@@ -192,6 +192,64 @@ function Test-WdPairedIndexInputsPresent {
     return $available
 }
 
+# Read-only validation of one lane's fleet record and log generation without
+# taking a waiter lock, writing a lease, or checking the stop marker. Shared by
+# Open-WdWakeWaiterLease and parent-side unpaired indexed preflight.
+function Read-WdWakeFleetMetadata {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Directory,
+        [Parameter(Mandatory)][ValidateScript({ $_ -cmatch '\A[a-z][a-z0-9_-]{1,32}\z' })][string]$Agent,
+        [Parameter(Mandatory)][ValidateLength(1,128)][string]$FleetRunId,
+        [Parameter(Mandatory)][string]$FleetDirectory,
+        [ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string]$FleetRecordSha256,
+        [switch]$RequirePinnedStartupCursor,
+        [ValidatePattern('\A[0-9a-f]{32}\z')][string]$ExpectedLogGeneration
+    )
+    $laneDirectory = Get-WdWakeDirectory $Directory
+    $stopDirectory = Get-WdWakeDirectory $FleetDirectory
+    $fleet = Read-WdWakeFleetJson (Join-Path $stopDirectory 'wake-fleet.json') 65536 $FleetRecordSha256
+    if ($RequirePinnedStartupCursor -and $fleet.PSObject.Properties['startup_cursor'] -and !$FleetRecordSha256) {
+        throw 'The startup cursor requires a pinned fleet record'
+    }
+    $startupCursor = $null
+    if ($FleetRecordSha256) {
+        $startupCursor = $fleet.startup_cursor
+        if ($null -eq $startupCursor) { throw 'Pinned fleet record has no startup cursor' }
+    }
+    if ($fleet -isnot [pscustomobject] -or $fleet.schema -isnot [string] -or
+        $fleet.schema -cne 'wd.wake-fleet.v1' -or $fleet.fleet_run_id -isnot [string] -or
+        $fleet.fleet_run_id -cne $FleetRunId -or [IO.Path]::GetFileName($stopDirectory) -cne $FleetRunId -or
+        $fleet.lanes -isnot [array] -or $fleet.lanes.Count -gt 32) {
+        throw 'Unexpected fleet record'
+    }
+    $publication = $fleet.PSObject.Properties['index_publication']
+    $awaitingFirstPublication = $null -ne $publication -and $publication.Value -is [string] -and
+        $publication.Value -ceq 'wd.wake-index-state.v1'
+    if ($FleetRecordSha256 -and !$awaitingFirstPublication) { throw 'Pinned startup cursor requires the index publication contract' }
+    $mine = @($fleet.lanes | Where-Object { $_.agent -is [string] -and $_.agent -ceq $Agent })
+    if ($mine.Count -ne 1 -or $mine[0].folder -isnot [string] -or
+        ![string]::Equals($mine[0].folder, $laneDirectory, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Waiter lane directory does not match the fleet record'
+    }
+    $generationPath = Join-Path $stopDirectory 'wake-log-generation.json'
+    $generation = (Read-WdWakeFleetJson $generationPath 4096).generation
+    if ($generation -isnot [string] -or $generation -cnotmatch '\A[0-9a-f]{32}\z') {
+        throw 'Invalid fleet log generation'
+    }
+    if ($ExpectedLogGeneration -and $generation -cne $ExpectedLogGeneration) {
+        throw 'Indexed wake log generation mismatch'
+    }
+    return [pscustomobject]@{
+        LaneDirectory = $laneDirectory
+        StopDirectory = $stopDirectory
+        GenerationPath = $generationPath
+        LogGeneration = $generation
+        AwaitingFirstPublication = $awaitingFirstPublication
+        StartupCursor = $startupCursor
+    }
+}
+
 function Open-WdWakeWaiterLease {
     [CmdletBinding(DefaultParameterSetName='Independent')]
     param(
@@ -202,43 +260,32 @@ function Open-WdWakeWaiterLease {
         [Parameter(ParameterSetName='Independent')][string]$StopDirectory,
         [Parameter(ParameterSetName='Fleet')][ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string]$FleetRecordSha256,
         [Parameter(ParameterSetName='Fleet')][switch]$RequirePinnedStartupCursor,
+        [Parameter(ParameterSetName='Fleet')][ValidatePattern('\A[0-9a-f]{32}\z')][string]$ExpectedLogGeneration,
         [Parameter(ParameterSetName='Fleet',Mandatory)][string]$FleetDirectory
     )
-    $laneDirectory = Get-WdWakeDirectory $Directory
     $generationPath = $null
     $generation = $null
     $awaitingFirstPublication = $false
     $startupCursor = $null
     if ($PSCmdlet.ParameterSetName -eq 'Fleet') {
-        $StopDirectory = Get-WdWakeDirectory $FleetDirectory
-        $fleet = Read-WdWakeFleetJson (Join-Path $StopDirectory 'wake-fleet.json') 65536 $FleetRecordSha256
-        if ($RequirePinnedStartupCursor -and $fleet.PSObject.Properties['startup_cursor'] -and !$FleetRecordSha256) {
-            throw 'The startup cursor requires a pinned fleet record'
+        $metaArgs = @{
+            Directory = $Directory
+            Agent = $Agent
+            FleetRunId = $FleetRunId
+            FleetDirectory = $FleetDirectory
         }
-        if ($FleetRecordSha256) {
-            $startupCursor = $fleet.startup_cursor
-            if ($null -eq $startupCursor) { throw 'Pinned fleet record has no startup cursor' }
-        }
-        if ($fleet -isnot [pscustomobject] -or $fleet.schema -isnot [string] -or
-            $fleet.schema -cne 'wd.wake-fleet.v1' -or $fleet.fleet_run_id -isnot [string] -or
-            $fleet.fleet_run_id -cne $FleetRunId -or [IO.Path]::GetFileName($StopDirectory) -cne $FleetRunId -or
-            $fleet.lanes -isnot [array] -or $fleet.lanes.Count -gt 32) {
-            throw 'Unexpected fleet record'
-        }
-        $publication = $fleet.PSObject.Properties['index_publication']
-        $awaitingFirstPublication = $null -ne $publication -and $publication.Value -is [string] -and
-            $publication.Value -ceq 'wd.wake-index-state.v1'
-        if ($FleetRecordSha256 -and !$awaitingFirstPublication) { throw 'Pinned startup cursor requires the index publication contract' }
-        $mine = @($fleet.lanes | Where-Object { $_.agent -is [string] -and $_.agent -ceq $Agent })
-        if ($mine.Count -ne 1 -or $mine[0].folder -isnot [string] -or
-            ![string]::Equals($mine[0].folder, $laneDirectory, [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Waiter lane directory does not match the fleet record'
-        }
-        $generationPath = Join-Path $StopDirectory 'wake-log-generation.json'
-        $generation = (Read-WdWakeFleetJson $generationPath 4096).generation
-        if ($generation -isnot [string] -or $generation -cnotmatch '\A[0-9a-f]{32}\z') {
-            throw 'Invalid fleet log generation'
-        }
+        if ($PSBoundParameters.ContainsKey('FleetRecordSha256')) { $metaArgs.FleetRecordSha256 = $FleetRecordSha256 }
+        if ($RequirePinnedStartupCursor) { $metaArgs.RequirePinnedStartupCursor = $true }
+        if ($PSBoundParameters.ContainsKey('ExpectedLogGeneration')) { $metaArgs.ExpectedLogGeneration = $ExpectedLogGeneration }
+        $meta = Read-WdWakeFleetMetadata @metaArgs
+        $laneDirectory = $meta.LaneDirectory
+        $StopDirectory = $meta.StopDirectory
+        $generationPath = $meta.GenerationPath
+        $generation = $meta.LogGeneration
+        $awaitingFirstPublication = $meta.AwaitingFirstPublication
+        $startupCursor = $meta.StartupCursor
+    } else {
+        $laneDirectory = Get-WdWakeDirectory $Directory
     }
     $lockPath = Join-Path $laneDirectory 'wake-waiter.lock'
     $stopPath = if ($StopDirectory) { Get-WdWakeWaiterStopPath $StopDirectory $FleetRunId }

@@ -8,13 +8,17 @@ Only allowlisted projections are printed. Heartbeat or bootstrap-liveness
 references in the optional status observation identify those events alone, not the
 publication's other facts. Any refusal is a fixed token, never raw input,
 paths, capture rows, or a partial projection.
+
+With --alert-ledger-dir and --alert-thread-id the result also carries
+alert_passive_status: counts read from that thread's continuity alert ledger
+without calling its sender. Without those arguments the output is unchanged.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import builtins
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import importlib.util
@@ -159,6 +163,266 @@ def _direct_status(*, rows: list, agent: str, roster: dict[str, str],
             "generation": "UNKNOWN", "continuity": "UNKNOWN",
             "sender_authentication": "UNKNOWN", "as_of_utc": as_of.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
             "observation_status": observation_status, "facts": facts}
+
+
+# Passive read of one thread's continuity alert ledger, as written by
+# Send-WdContinuityAlert.ps1, and of its optional overflow record. Nothing here
+# calls the sender, writes a file or publishes an event, so the observation is
+# still available when that sender has gone silent. Only counts, timestamps and
+# fixed tokens leave it: never an alert key, reason, task id or thread id.
+_ALERT_STATUS_SCHEMA = "wd.alert-passive-status.v1"
+_ALERT_LEDGER_SCHEMA = "wd.continuity-alert-ledger.v1"
+_ALERT_OVERFLOW_SCHEMA = "wd.continuity-alert-overflow.v1"
+_ALERT_LEDGER_SLOTS = 256
+_ALERT_LEDGER_LIMIT = 262144
+_ALERT_OVERFLOW_LIMIT = 1024
+_ALERT_SCAN_LIMIT = 4096
+_ALERT_DROP_LIMIT = 2147483647
+_ALERT_FUTURE_TOLERANCE_SECONDS = 300
+_ALERT_ENTRY_STATES = ("submitting", "published", "queued", "uncertain")
+_ALERT_OVERFLOW_KEYS = frozenset({"schema", "agent", "thread_id", "latched_overflow", "dropped_count",
+                                  "first_dropped_utc", "last_dropped_utc"})
+_ALERT_THREAD = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+_ALERT_LEDGER_NAME = re.compile(
+    r"continuity-alert-v1-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json\Z")
+_ALERT_DROP_UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z\Z")
+
+
+def _alert_lstat(path, *, directory: bool):
+    """Stat one path without following it; a link, reparse point or wrong kind is refused."""
+    info = os.lstat(path)
+    reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    kind = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    if stat.S_ISLNK(info.st_mode) or reparse or not kind:
+        raise ValueError("alert_path_refused")
+    return info
+
+
+def _alert_file_stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _alert_overflow_stamp(path):
+    """Distinguish absence from an unreadable or replaced overflow record."""
+    try:
+        info = _alert_lstat(path, directory=False)
+    except FileNotFoundError:
+        return ()
+    except Exception:
+        return None
+    return _alert_file_stamp(info)
+
+
+def _alert_overflow_record(path, *, agent: str, thread_id: str, as_of: datetime):
+    """Return (state, dropped, first, last) for the overflow record beside a ledger.
+
+    ABSENT means only that no such file exists. A record that exists but cannot
+    be shown valid is UNKNOWN, and its count is unknown rather than zero.
+    """
+    try:
+        info = _alert_lstat(path, directory=False)
+    except FileNotFoundError:
+        return "ABSENT", None, None, None
+    except Exception:
+        return "UNKNOWN", None, None, None
+    try:
+        if info.st_size > _ALERT_OVERFLOW_LIMIT:
+            raise ValueError("overflow_oversized")
+        with open(path, "rb") as stream:
+            raw = stream.read(_ALERT_OVERFLOW_LIMIT + 1)
+        if len(raw) > _ALERT_OVERFLOW_LIMIT:
+            raise ValueError("overflow_oversized")
+        record = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_selected_unique_pairs)
+        if (type(record) is not dict or set(record) != _ALERT_OVERFLOW_KEYS
+                or record["schema"] != _ALERT_OVERFLOW_SCHEMA or record["agent"] != agent
+                or record["thread_id"] != thread_id or record["latched_overflow"] is not True):
+            raise ValueError("overflow_invalid")
+        dropped, first, last = record["dropped_count"], record["first_dropped_utc"], record["last_dropped_utc"]
+        # bool is an int subclass; an exact type check keeps true from counting as one drop.
+        if type(dropped) is not int or not 1 <= dropped <= _ALERT_DROP_LIMIT:
+            raise ValueError("overflow_invalid")
+        for value in (first, last):
+            if type(value) is not str or not _ALERT_DROP_UTC.fullmatch(value):
+                raise ValueError("overflow_invalid")
+        # UTC strings sort chronologically. Python datetime truncates the
+        # seventh digit, so at equality any residual 100 ns tick is too late.
+        newest = datetime.fromisoformat(last[:26] + "+00:00")
+        datetime.fromisoformat(first[:26] + "+00:00")
+        ahead = newest - as_of
+        limit = timedelta(seconds=_ALERT_FUTURE_TOLERANCE_SECONDS)
+        if first > last or ahead > limit or (ahead == limit and last[-2] != "0"):
+            raise ValueError("overflow_invalid")
+    except Exception:
+        return "UNKNOWN", None, None, None
+    return "OBSERVED", dropped, first, last
+
+
+def _alert_passive_status(*, ledger_dir, thread_id, agent: str, as_of: datetime) -> dict:
+    """Observe one thread's alert ledger and overflow record without the sender.
+
+    used_slots counts every ledger entry: the sender never evicts one, so each
+    spends capacity for good. queue_depth counts only the entries that are not
+    yet operator-visible (submitting or queued); uncertain_slots counts
+    deliveries the sender could not confirm. latched_overflow is true for a
+    full ledger or a valid overflow record, false only for a readable,
+    unsuperseded, non-full ledger with no overflow record, and null whenever
+    that cannot be shown. A missing, unreadable, malformed, oversized, foreign
+    or superseded ledger is UNKNOWN with null counts, never healthy.
+
+    The caller names the thread; this function cannot tell which thread is
+    current beyond refusing a ledger that a sibling ledger outdates. It is an
+    observation with no authority, not a gate, and nothing it reads makes it raise.
+    """
+    as_of = as_of.astimezone(timezone.utc)
+    unknown = {"schema": _ALERT_STATUS_SCHEMA, "authority": "none",
+               "scope": "passive_alert_ledger_not_gate", "lane": agent,
+               "as_of_utc": as_of.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+               "observation_status": "UNKNOWN", "reason": "alert_arguments_refused",
+               "capacity_slots": _ALERT_LEDGER_SLOTS, "used_slots": None, "queue_depth": None,
+               "uncertain_slots": None, "latched_overflow": None, "overflow_record": "UNKNOWN",
+               "dropped_count_lower_bound": None, "first_dropped_utc": None, "last_dropped_utc": None}
+    reason = "alert_arguments_refused"
+    try:
+        if type(thread_id) is not str or not _ALERT_THREAD.fullmatch(thread_id) or ledger_dir is None:
+            raise ValueError(reason)
+        directory = Path(ledger_dir)
+        if (not directory.is_absolute() or ".." in directory.parts or directory.name != "wd-turn-loop"
+                or directory.parent.name != ".codex-audit"):
+            raise ValueError(reason)
+        ledger_path = directory / ("continuity-alert-v1-" + thread_id + ".json")
+        reason = "alert_path_refused"
+        try:
+            _alert_lstat(directory.parent, directory=True)
+            _alert_lstat(directory, directory=True)
+            before = _alert_lstat(ledger_path, directory=False)
+        except FileNotFoundError:
+            # The sender creates the folder and the ledger with its first alert.
+            # Absence cannot be told apart from a wrong path, so it is not health.
+            reason = "ledger_missing"
+            raise
+        reason = "ledger_oversized"
+        if before.st_size > _ALERT_LEDGER_LIMIT:
+            raise ValueError(reason)
+        reason = "ledger_unreadable"
+        with open(ledger_path, "rb") as stream:
+            raw = stream.read(_ALERT_LEDGER_LIMIT + 1)
+        reason = "ledger_oversized"
+        if len(raw) > _ALERT_LEDGER_LIMIT:
+            raise ValueError(reason)
+        reason = "ledger_invalid"
+        ledger = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_selected_unique_pairs)
+        if (type(ledger) is not dict or ledger.get("schema") != _ALERT_LEDGER_SCHEMA
+                or type(ledger.get("entries")) is not list):
+            raise ValueError(reason)
+        reason = "ledger_identity_mismatch"
+        if ledger.get("agent") != agent or ledger.get("thread_id") != thread_id:
+            raise ValueError(reason)
+        reason = "ledger_invalid"
+        counts = dict.fromkeys(_ALERT_ENTRY_STATES, 0)
+        for entry in ledger["entries"]:
+            if (type(entry) is not dict or type(entry.get("key")) is not str
+                    or not _SHA256.fullmatch(entry["key"]) or type(entry.get("status")) is not str
+                    or entry["status"] not in counts):
+                raise ValueError(reason)
+            counts[entry["status"]] += 1
+        # A later ledger of another thread in the same folder means the named
+        # thread may no longer be the one that alerts: stale, so unknown.
+        reason = "alert_folder_unreadable"
+        scanned = 0
+        with os.scandir(directory) as listing:
+            for item in listing:
+                scanned += 1
+                if scanned > _ALERT_SCAN_LIMIT:
+                    reason = "alert_folder_unbounded"
+                    raise ValueError(reason)
+                if item.name == ledger_path.name or not _ALERT_LEDGER_NAME.fullmatch(item.name):
+                    continue
+                if os.lstat(item.path).st_mtime_ns > before.st_mtime_ns:
+                    reason = "ledger_superseded"
+                    raise ValueError(reason)
+        overflow_path = directory / ("continuity-alert-overflow-v1-" + thread_id + ".json")
+        stamp = _alert_overflow_stamp(overflow_path)
+        record_state, dropped, first, last = _alert_overflow_record(
+            overflow_path, agent=agent, thread_id=thread_id, as_of=as_of)
+        # The counts describe one unchanged file, or they are not reported.
+        reason = "ledger_changed"
+        after = _alert_lstat(ledger_path, directory=False)
+        if _alert_file_stamp(after) != _alert_file_stamp(before):
+            raise ValueError(reason)
+        # A same-length in-place update can preserve all Windows stat fields.
+        with open(ledger_path, "rb") as stream:
+            if stream.read(_ALERT_LEDGER_LIMIT + 1) != raw:
+                raise ValueError(reason)
+        if (stamp is None or stamp != _alert_overflow_stamp(overflow_path)
+                or (record_state == "ABSENT") != (stamp == ())
+                or (record_state == "OBSERVED" and
+                    _alert_overflow_record(overflow_path, agent=agent, thread_id=thread_id, as_of=as_of)
+                    != (record_state, dropped, first, last))):
+            record_state, dropped, first, last = "UNKNOWN", None, None, None
+        used = sum(counts.values())
+        full = used >= _ALERT_LEDGER_SLOTS
+        if record_state == "OBSERVED":
+            latched = True
+        elif record_state == "ABSENT":
+            latched = full
+        else:
+            # A record that exists but cannot be read may hold a latch.
+            latched = True if full else None
+        over_capacity = used > _ALERT_LEDGER_SLOTS
+        observed = not over_capacity and record_state != "UNKNOWN"
+        return dict(unknown, observation_status="OBSERVED" if observed else "UNKNOWN",
+                    reason="ledger_over_capacity" if over_capacity else (
+                        "observed" if observed else "overflow_record_unknown"),
+                    used_slots=used, queue_depth=counts["submitting"] + counts["queued"],
+                    uncertain_slots=counts["uncertain"], latched_overflow=latched,
+                    overflow_record=record_state, dropped_count_lower_bound=dropped,
+                    first_dropped_utc=first, last_dropped_utc=last)
+    except Exception:
+        # Fixed token only: no path, input, entry or traceback detail.
+        return dict(unknown, reason=reason)
+
+
+_ALERT_DISPLAY_SCHEMA = "wd.alert-passive-display.v1"
+_ALERT_DISPLAY_LANES = frozenset({"codex-lead-1", "codex-tools-1"})
+_ALERT_DISPLAY_KEYS = (
+    "schema", "authority", "scope", "observation_status", "as_of_utc",
+    "queue_depth", "latched_overflow", "overflow_record",
+    "dropped_count_lower_bound", "first_dropped_utc", "last_dropped_utc",
+)
+
+
+def _alert_display_projection(*, ledger_dir, thread_id, agent: str, as_of: datetime) -> dict:
+    """Closed display view for a caller that already validated one Lead or Tools thread.
+
+    Reuses _alert_passive_status and does not change that function. This does
+    not check a live process, write a file, publish, or add a command. Any
+    other lane is refused before the ledger is read. The result has no path
+    and no thread id. observation_status at as_of_utc is the freshness fact;
+    there is no separate receipt age. overflow_record stays so a full ledger
+    with no file is distinct from a file the reader rejected. A null lower
+    bound is unknown or absent, never a stored zero.
+    """
+    closed = {
+        "schema": _ALERT_DISPLAY_SCHEMA, "authority": "none",
+        "scope": "passive_alert_ledger_not_gate", "observation_status": "UNKNOWN",
+        "as_of_utc": None, "queue_depth": None, "latched_overflow": None,
+        "overflow_record": "UNKNOWN", "dropped_count_lower_bound": None,
+        "first_dropped_utc": None, "last_dropped_utc": None,
+    }
+    if type(agent) is not str or agent not in _ALERT_DISPLAY_LANES:
+        try:
+            closed["as_of_utc"] = as_of.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        except Exception:
+            pass
+        return closed
+    view = _alert_passive_status(
+        ledger_dir=ledger_dir, thread_id=thread_id, agent=agent, as_of=as_of)
+    projected = dict(closed)
+    for name in (
+            "scope", "observation_status", "as_of_utc", "queue_depth", "latched_overflow",
+            "overflow_record", "dropped_count_lower_bound", "first_dropped_utc", "last_dropped_utc"):
+        projected[name] = view[name]
+    return projected
 
 
 class MindContentSessionRefused(ValueError):
@@ -1993,9 +2257,52 @@ def _local_candidate_entry(argv, output, error, bundle_root, manifest_pin, contr
             raise interrupted
 
 
+def _alert_display_cli_entry(argv: list[str]) -> int:
+    """Opt-in bounded CLI entry exposing _alert_display_projection only.
+
+    Requires exact canonical argv:
+      --alert-passive-display --agent <lane> --alert-ledger-dir <dir> --alert-thread-id <uuid>
+    (the three valued options may appear in any order, once each; no abbreviations,
+    no duplicates, no --opt=val, no extra arguments). Reads only one validated Lead
+    or Tools alert ledger and optional overflow record via _alert_display_projection.
+    Never reads events.jsonl, mind cache, or loose status files, and never writes.
+    """
+    names = {"--agent", "--alert-ledger-dir", "--alert-thread-id"}
+    try:
+        if (
+            not isinstance(argv, list)
+            or len(argv) != 1 + 2 * len(names)
+            or argv[0] != "--alert-passive-display"
+        ):
+            raise ValueError("alert_display_args")
+        pairs = list(zip(argv[1::2], argv[2::2]))
+        if len(pairs) != len(names) or {key for key, _ in pairs} != names:
+            raise ValueError("alert_display_args")
+        args = dict(pairs)
+        for key in names:
+            val = args[key]
+            if not isinstance(val, str) or not val or val.startswith("-"):
+                raise ValueError("alert_display_args")
+        result = _alert_display_projection(
+            ledger_dir=Path(args["--alert-ledger-dir"]),
+            thread_id=args["--alert-thread-id"],
+            agent=args["--agent"],
+            as_of=datetime.now(timezone.utc),
+        )
+        if type(result) is not dict or set(result) != set(_ALERT_DISPLAY_KEYS):
+            raise ValueError("alert_display_shape")
+        print(json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False))
+        return 0
+    except Exception:
+        print('{"error":"alert_display_refused","authority":"none"}', file=sys.stderr)
+        return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
+    if "--alert-passive-display" in argv:
+        return _alert_display_cli_entry(argv)
     if ('--mind-local-candidate-read' in argv or '--mind-local-candidate-read-controlled' in argv
             or '--mind-local-candidate-ask' in argv):
         pin = os.environ.get('WD_REBOOT_EXPECTED_MANIFEST_HASH', '').lower()
@@ -2014,6 +2321,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fleet-sha256", required=True)
     parser.add_argument("--worker-lanes", type=Path)
     parser.add_argument("--worker-lanes-sha256", type=str.lower)
+    # Opt-in: without both of these the printed keys are exactly as before.
+    parser.add_argument("--alert-ledger-dir", type=Path)
+    parser.add_argument("--alert-thread-id")
     args = parser.parse_args(argv)
     try:
         if os.environ.get("WD_MIND_READ_ENABLED") != "1":
@@ -2051,6 +2361,10 @@ def main(argv: list[str] | None = None) -> int:
             result["worker_lanes_sha256"] = args.worker_lanes_sha256
             if "status_observation" in result:
                 result["status_observation"]["worker_lanes_sha256"] = args.worker_lanes_sha256
+        if args.alert_ledger_dir is not None or args.alert_thread_id is not None:
+            # One argument without the other is reported as UNKNOWN, not ignored.
+            result["alert_passive_status"] = _alert_passive_status(
+                ledger_dir=args.alert_ledger_dir, thread_id=args.alert_thread_id, agent=agent, as_of=now)
         print(json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
         return 0
     except lane_reader.LaneReadRefused as exc:

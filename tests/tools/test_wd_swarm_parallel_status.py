@@ -768,3 +768,225 @@ def test_a_failed_branch_query_with_an_observed_head_is_never_runnable_evidence(
     assert "dubious ownership" in lane["git_observation"]["branch"]["error"]
     assert lane["git_observation"]["head"]["status"] == "observed" and lane["head_matches"] is True
     assert lane["runnable_evidence"] != "observed"
+
+
+_PASSIVE_FIELDS = ("queue_depth", "latched_overflow", "dropped_count_lower_bound")
+
+
+def _keys(value):
+    found = set()
+    if isinstance(value, dict):
+        found.update(value)
+        for item in value.values():
+            found.update(_keys(item))
+    elif isinstance(value, list):
+        for item in value:
+            found.update(_keys(item))
+    return found
+
+
+def test_planted_passive_fields_stay_absent_and_are_not_reported_as_zero(fleet):
+    """The status command has no approved passive-view input.
+
+    A native guard journal, a startup receipt hash, and an overflow file can
+    sit on disk together. None of those is wd.alert-passive-status.v1, so the
+    report must not grow the three fields and must not turn absence into zero.
+    """
+    lead = Path(fleet["lanes"][0]["worktree"])
+    journal = lead / ".codex-audit" / "wd-turn-loop"
+    journal.mkdir()
+    (journal / "continuity-v1-alert.json").write_text(json.dumps({
+        "schema": "wd.native-continuity-alert.v1",
+        "agent": "codex-lead-1",
+        "thread_id": "00000000-0000-4000-8000-000000000009",
+        "observed_at_utc": fleet["started"],
+        "status": "unknown",
+        "error": "guard_only",
+        "queue_depth": 0,
+        "latched_overflow": False,
+        "dropped_count_lower_bound": 0,
+    }), encoding="utf-8")
+    (journal / "continuity-alert-overflow-v1-00000000-0000-4000-8000-000000000009.json").write_text(
+        json.dumps({
+            "schema": "wd.continuity-alert-overflow.v1",
+            "dropped_count": 4,
+            "latched_overflow": True,
+        }), encoding="utf-8")
+    (lead / ".codex-audit" / "wd-mind-startup-view.json").write_text(json.dumps({
+        "schema": "wd.mind-startup-read.v1",
+        "outcome": "success",
+        "view_sha256": "ab" * 32,
+    }), encoding="utf-8")
+    (journal / "alert-passive-status.json").write_text(json.dumps({
+        "schema": "wd.alert-passive-status.v1",
+        "observation_status": "OBSERVED",
+        "queue_depth": 1,
+        "latched_overflow": True,
+        "overflow_record": "OBSERVED",
+        "dropped_count_lower_bound": 4,
+    }), encoding="utf-8")
+    report = run_status(fleet)
+    lane = report["lanes"][0]
+    assert lane["agent"] == "codex-lead-1"
+    assert _PASSIVE_FIELDS not in _keys(report) and not (_keys(report) & set(_PASSIVE_FIELDS))
+    guard = lane["continuity_guard"]
+    assert guard["status"] == "alert"
+    assert guard["reason"] == "guard_only"
+    assert set(guard) == {
+        "status", "source_path", "reason", "observed_at_utc",
+        "runtime_health_verified", "task_completion_verified",
+    }
+    assert all(type(value) is not int for value in guard.values())
+    assert 4 not in list(guard.values())
+
+
+def _write_synthetic_alert_ledger(
+    ledger_dir: Path,
+    *,
+    agent: str,
+    thread_id: str,
+    statuses: list[str],
+    overflow: dict | None = None,
+) -> None:
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    entries = [{"key": f"{i:064x}", "status": st} for i, st in enumerate(statuses)]
+    (ledger_dir / f"continuity-alert-v1-{thread_id}.json").write_text(
+        json.dumps({"schema": "wd.continuity-alert-ledger.v1", "agent": agent, "thread_id": thread_id, "entries": entries}),
+        encoding="utf-8",
+    )
+    if overflow is not None:
+        (ledger_dir / f"continuity-alert-overflow-v1-{thread_id}.json").write_text(
+            json.dumps(overflow), encoding="utf-8",
+        )
+
+
+def test_alert_passive_display_cli_projection_is_closed_and_fail_closed(tmp_path: Path, capsys) -> None:
+    """Pure-Python synthetic check of --alert-passive-display (no shell execution)."""
+    import sys
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from tools import wd_bridge_mind_session as session
+
+    thread_id = "00000000-0000-4000-8000-000000000240"
+    ledger_dir = tmp_path / ".codex-audit" / "wd-turn-loop"
+    now = datetime.now(timezone.utc)
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%S.") + "0000000Z"
+
+    # 1. Valid Lead ledger + observed overflow record -> OBSERVED closed 11-key display.
+    _write_synthetic_alert_ledger(
+        ledger_dir,
+        agent="codex-lead-1",
+        thread_id=thread_id,
+        statuses=["published"] * 254 + ["queued", "submitting"],
+        overflow={
+            "schema": "wd.continuity-alert-overflow.v1",
+            "agent": "codex-lead-1",
+            "thread_id": thread_id,
+            "latched_overflow": True,
+            "dropped_count": 3,
+            "first_dropped_utc": stamp,
+            "last_dropped_utc": stamp,
+        },
+    )
+    rc = session.main([
+        "--alert-passive-display", "--agent", "codex-lead-1",
+        "--alert-ledger-dir", str(ledger_dir), "--alert-thread-id", thread_id,
+    ])
+    out = capsys.readouterr()
+    assert rc == 0 and out.err == ""
+    shown = json.loads(out.out)
+    assert set(shown) == set(session._ALERT_DISPLAY_KEYS)
+    assert shown["schema"] == "wd.alert-passive-display.v1"
+    assert shown["authority"] == "none" and shown["scope"] == "passive_alert_ledger_not_gate"
+    assert shown["observation_status"] == "OBSERVED"
+    assert shown["queue_depth"] == 2 and shown["latched_overflow"] is True
+    assert shown["overflow_record"] == "OBSERVED" and shown["dropped_count_lower_bound"] == 3
+    assert shown["first_dropped_utc"] == stamp and shown["last_dropped_utc"] == stamp
+    assert thread_id not in out.out and str(ledger_dir) not in out.out
+
+    # 2. Full ledger with ABSENT overflow -> latched_overflow True, dropped_count_lower_bound None (never 0).
+    (ledger_dir / f"continuity-alert-overflow-v1-{thread_id}.json").unlink()
+    rc_abs = session.main([
+        "--alert-passive-display", "--agent", "codex-lead-1",
+        "--alert-ledger-dir", str(ledger_dir), "--alert-thread-id", thread_id,
+    ])
+    absent = json.loads(capsys.readouterr().out)
+    assert rc_abs == 0 and absent["observation_status"] == "OBSERVED"
+    assert absent["latched_overflow"] is True and absent["overflow_record"] == "ABSENT"
+    assert absent["dropped_count_lower_bound"] is None
+
+    # 3. Disallowed lane, wrong agent, or missing thread -> closed UNKNOWN with null counts (never 0).
+    for bad_agent, bad_thread in (
+        ("claude-rco-1", thread_id),
+        ("gemini-build-1", thread_id),
+        ("codex-tools-1", thread_id),
+        ("codex-lead-1", "00000000-0000-4000-8000-000000000999"),
+    ):
+        rc_bad = session.main([
+            "--alert-passive-display", "--agent", bad_agent,
+            "--alert-ledger-dir", str(ledger_dir), "--alert-thread-id", bad_thread,
+        ])
+        bad_out = json.loads(capsys.readouterr().out)
+        assert rc_bad == 0 and set(bad_out) == set(session._ALERT_DISPLAY_KEYS)
+        assert bad_out["observation_status"] == "UNKNOWN" and bad_out["overflow_record"] == "UNKNOWN"
+        assert bad_out["queue_depth"] is None and bad_out["latched_overflow"] is None
+        assert bad_out["dropped_count_lower_bound"] is None
+
+    # 4. Reordered canonical options succeed; malformed/abbreviated/duplicate/misplaced invocations fail closed.
+    rc_reord = session.main([
+        "--alert-passive-display", "--alert-thread-id", thread_id,
+        "--agent", "codex-lead-1", "--alert-ledger-dir", str(ledger_dir),
+    ])
+    reord_io = capsys.readouterr()
+    assert rc_reord == 0 and reord_io.err == ""
+    assert json.loads(reord_io.out)["observation_status"] == "OBSERVED"
+
+    for bad_argv in (
+        ["--alert-passive-display", "--agent", "codex-lead-1"],
+        ["--alert-passive-display", "--ag", "codex-lead-1", "--alert-ledger-dir", str(ledger_dir), "--alert-thread-id", thread_id],
+        ["--alert-passive-display", "--agent=codex-lead-1", "--alert-ledger-dir", str(ledger_dir), "--alert-thread-id", thread_id],
+        ["--alert-passive-display", "--agent", "codex-lead-1", "--agent", "codex-tools-1", "--alert-ledger-dir", str(ledger_dir), "--alert-thread-id", thread_id],
+        ["--agent", "codex-lead-1", "--alert-passive-display", "--alert-ledger-dir", str(ledger_dir), "--alert-thread-id", thread_id],
+        ["--alert-passive-display", "--agent", "-bad", "--alert-ledger-dir", str(ledger_dir), "--alert-thread-id", thread_id],
+        ["--alert-passive-display", "--agent", "codex-lead-1", "--alert-ledger-dir", str(ledger_dir), "--alert-thread-id", thread_id, "extra"],
+    ):
+        rc_err = session.main(bad_argv)
+        err_io = capsys.readouterr()
+        assert rc_err == 2 and err_io.out == ""
+        assert json.loads(err_io.err) == {"error": "alert_display_refused", "authority": "none"}
+
+
+def test_alert_passive_display_status_script_opt_in_and_guardrails_static() -> None:
+    """Pure-Python static contract check on Get-WdSwarmParallelStatus.ps1 and wrapper chain (no shell execution)."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert "[switch] $IncludePassiveAlertDisplay" in text
+    assert "if ($IncludePassiveAlertDisplay)" in text
+    assert "AGENT_BRIDGE_OWNER_TOKEN" in text and "WD_MIND_" in text
+    assert "65536" in text and "4096" in text
+    assert "deployment-manifest.json" in text and "Test-WdStatusPinnedFile" in text
+    assert "wd.alert-passive-display.v1" in text and "Assert-WdStatusPassiveAlertDisplay" in text
+    assert "$turnExecution.external_wake_support -ceq 'native_queue_bridge'" in text
+    assert "$runtime.identity -ceq 'matched'" in text and "$runtime.readiness_scope -ceq 'native_cli_only'" in text
+    # Explicit named parameter routing to Invoke-WdBridgePython.ps1 and fail-closed LASTEXITCODE.
+    assert "$global:LASTEXITCODE=1;" in text
+    assert " -Tool ''tools/wd_bridge_mind_session.py'' -VerifyPackage -ToolArguments $toolArgs; exit $LASTEXITCODE" in text
+    assert "--alert-passive-display" in text
+    # Bounded Job-Object wrapper+descendant containment; no bare Process.Start or silent .Kill() swallow.
+    assert "Initialize-WdStatusBoundedChildType" in text
+    assert "CreateJobObject" in text and "0x2000" in text and "0x08000404" in text
+    assert "AssignProcessToJobObject" in text and "ResumeThread" in text
+    assert "TerminateJobObject" in text and "QueryInformationJobObject" in text
+    assert "WaitForZeroActive" in text and "StopAndVerifyCleanup" in text
+    assert "if ($null -ne $cleanupError) { throw $cleanupError }" in text
+    assert "Diagnostics.Process]::Start" not in text
+    assert ".Kill(" not in text
+    # Cross-check wrapper and BridgeCodeContext static routing contract.
+    wrapper_text = (ROOT / "ops" / "windows" / "reboot" / "Invoke-WdBridgePython.ps1").read_text(encoding="utf-8")
+    context_text = (ROOT / "ops" / "windows" / "reboot" / "BridgeCodeContext.ps1").read_text(encoding="utf-8")
+    pkg = json.loads((ROOT / "ops" / "windows" / "reboot" / "bridge-code-files.json").read_text(encoding="utf-8"))
+    assert "[string] $Tool" in wrapper_text and "[switch] $VerifyPackage" in wrapper_text and "[string[]] $ToolArguments" in wrapper_text
+    assert "tools/wd_bridge_mind_session.py" in pkg["python_entrypoints"].values()
+    assert "& $python.Path @($script:WdBridgeCodePythonFlags) $toolPath @ToolArguments" in context_text
+    # Never reads loose files or startup receipt for passive display.
+    assert "alert-passive-status.json" not in text
+    assert "wd-mind-startup-view.json" not in text

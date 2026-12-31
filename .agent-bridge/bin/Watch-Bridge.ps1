@@ -44,6 +44,11 @@
 
 .PARAMETER ReadyPath
     Test/diagnostic hook: write a marker after the initial baseline is ready.
+
+.PARAMETER ValidateOnly
+    Unpaired indexed preflight hook: verify manifest pins and read-only fleet
+    metadata, emit the validation sentinel, and return before any runtime side
+    effects.
 #>
 [CmdletBinding(DefaultParameterSetName='Legacy')]
 param(
@@ -74,15 +79,28 @@ param(
     [Parameter(Mandatory, ParameterSetName='Indexed')][string] $WakeSessionGeneration,
     [Parameter(ParameterSetName='Indexed')][ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string] $WakeFleetRecordSha256,
     [Parameter(ParameterSetName='Indexed')][ValidateRange(1,10000)]
-    [int] $WakeReadBudgetMilliseconds = 8000
+    [int] $WakeReadBudgetMilliseconds = 8000,
+    [switch] $ValidateOnly
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 if ($env:WAGGLE_BRIDGE_WAKE_ENABLED -eq '0') {
+    if ($ValidateOnly) { throw 'Indexed wake ValidateOnly is unavailable when WAGGLE_BRIDGE_WAKE_ENABLED=0' }
     Write-Output "Watch-Bridge: disabled via WAGGLE_BRIDGE_WAKE_ENABLED=0; exiting."
     return
+}
+if ($ValidateOnly) {
+    if (![string]::IsNullOrEmpty($env:WD_PAIRED_WAKE_RUN_ID)) {
+        throw 'Indexed wake ValidateOnly is not supported for paired wake'
+    }
+    if ($PSCmdlet.ParameterSetName -cne 'Indexed') {
+        throw 'Indexed wake ValidateOnly requires unpaired indexed wake parameters'
+    }
+    if ([string]::IsNullOrWhiteSpace($WakeSessionGeneration) -or $WakeSessionGeneration.Length -gt 128) {
+        throw 'Invalid wake session generation'
+    }
 }
 
 # Mirror bridge-root resolution from Write-AgentEvent.ps1.
@@ -146,6 +164,28 @@ function Get-VerifiedWakeWaiterPath {
             [IO.File]::Exists($expectedWrapper) -and (Get-FileHash -LiteralPath $expectedWrapper).Hash -ieq $wrapperPin.Value
     }
     return Join-Path $bundle $lease
+}
+
+if ($ValidateOnly) {
+    . (Get-VerifiedWakeWaiterPath)
+    $metaArgs = @{
+        Directory = $WakeLaneDirectory
+        Agent = $Agent
+        FleetRunId = $WakeFleetRunId
+        FleetDirectory = $WakeFleetDirectory
+        RequirePinnedStartupCursor = $true
+        ExpectedLogGeneration = $WakeLogGeneration
+    }
+    if ($WakeFleetRecordSha256) { $metaArgs.FleetRecordSha256 = $WakeFleetRecordSha256 }
+    $meta = Read-WdWakeFleetMetadata @metaArgs
+    [pscustomobject]@{
+        schema = 'wd.watch-bridge-validate.v1'
+        status = 'validated'
+        agent = $Agent
+        fleet_run_id = $WakeFleetRunId
+        log_generation = $meta.LogGeneration
+    }
+    return
 }
 
 $bridgeRoot = if ($RuntimeRoot) {

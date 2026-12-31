@@ -1,0 +1,1051 @@
+# SPDX-License-Identifier: BUSL-1.1
+"""Synthetic integration tests joining ``tools/wd_mind_fts_candidates.py`` and
+``tools/wd_mind_filtered_direct.py``.
+
+Both product modules are imported directly. All tests use temporary synthetic
+screened fixtures only (never live bridge logs), an independently computed
+caller ``SourceAnchor``, and a deterministic trusted UTC ``reference_time_utc``.
+No raw search fallback is permitted.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from tools import wd_mind_filtered_direct as direct
+from tools import wd_mind_fts_candidates as fts
+
+
+_REF_TIME = "2026-12-30T12:10:00Z"
+_LANE = "gemini-build-1"
+_SCOPE = "builders_shared"
+_V1_KEYS = frozenset(
+    {
+        "schema",
+        "authority",
+        "source_identity",
+        "generation",
+        "indexed_end_offset",
+        "policy_sha256",
+        "index_state",
+        "candidates",
+    }
+)
+_HIT_KEYS = frozenset({"source_offset", "source_length", "source_event_sha256", "verification"})
+_DEFAULT_READER_PERMISSIONS: dict[str, tuple[str, ...]] = {
+    lane: ("own", "builders_shared")
+    for lane in (*sorted(direct.BUILDER_SOURCE_ALLOWLIST), "claude-rco-1", "claude-rco-2")
+}
+
+_PREINDEX_ELIGIBLE_CASES: tuple[tuple[str, dict], ...] = (
+    (
+        "quartz_preindex_ok_fable.py",
+        dict(
+            agent="fable-5",
+            ts_utc="2026-12-30T12:00:00Z",
+            message="quartz_preindex_ok_fable.py käsittelyaika 42 µs, token on validi",
+        ),
+    ),
+    (
+        "quartz_preindex_ok_gemini.py",
+        dict(
+            agent="gemini-build-1",
+            ts_utc="2026-12-30T12:09:00Z",  # exact 60s boundary before _REF_TIME
+            message="quartz_preindex_ok_gemini.py synkronointi valmis",
+        ),
+    ),
+)
+
+_PREINDEX_EXCLUDED_CASES: tuple[tuple[str, dict, str | None], ...] = (
+    ("canary_nonbuilder_excl.py", dict(agent="external-bot", message="canary_nonbuilder_excl.py unknown author"), None),
+    ("canary_rco_author_excl.py", dict(agent="claude-rco-1", message="canary_rco_author_excl.py rco author"), None),
+    ("canary_rco_route_excl.py", dict(agent="codex-lead-1", to="claude-rco-2", message="canary_rco_route_excl.py routed"), None),
+    ("canary_rco_verdict_excl.py", dict(agent="codex-tools-1", status="rco_pass", message="canary_rco_verdict_excl.py verdict"), None),
+    ("canary_policy_removed_excl.py", dict(agent="grok-build-1", message="canary_policy_removed_excl.py removed"), "policy_removed"),
+    ("canary_prefix_withdrawn_excl.py", dict(agent="codex-lead-1", message="canary_prefix_withdrawn_excl.py prefix"), "prefix_withdrawn"),
+    ("canary_tail_withdrawn_excl.py", dict(agent="fable-5", message="canary_tail_withdrawn_excl.py tail"), "tail_withdrawn"),
+    ("canary_quarantined_task_excl.py", dict(agent="gemini-build-1", task_id="syn-preidx-q", message="canary_quarantined_task_excl.py task"), None),
+    ("canary_quarantined_status_excl.py", dict(agent="codex-tools-1", status="quarantined", message="canary_quarantined_status_excl.py status"), None),
+    ("canary_too_young_59s_excl.py", dict(agent="codex-lead-1", ts_utc="2026-12-30T12:09:01Z", message="canary_too_young_59s_excl.py 59s"), None),
+    ("canary_future_ts_excl.py", dict(agent="gemini-build-1", ts_utc="2026-12-30T12:10:01Z", message="canary_future_ts_excl.py future"), None),
+    ("canary_secret_excl.py", dict(agent="codex-lead-1", message="canary_secret_excl.py api_key=sk-live1234567890abcdef"), None),
+    ("canary_pii_email_excl.py", dict(agent="grok-build-1", message="canary_pii_email_excl.py contact person@example.com"), None),
+    ("canary_sealed_excl.py", dict(agent="fable-5", message="canary_sealed_excl.py heldout dataset"), None),
+)
+
+_PREINDEX_FORBIDDEN_RAW_BYTES = (b"sk-live1234567890abcdef", b"person@example.com")
+
+_FORMAT_MUTATION_SQL: dict[str, tuple[str, ...]] = {
+    "explicit_legacy_marker_no_table": (
+        "UPDATE meta SET internal_format_version = 'fts5_only_v1'",
+        "DROP TABLE exact_token",
+    ),
+    "explicit_legacy_marker_with_table": ("UPDATE meta SET internal_format_version = 'fts5_only_v1'",),
+    "unsupported_future_marker": ("UPDATE meta SET internal_format_version = 'exact_tier_v2'",),
+    "missing_exact_token_table": ("DROP TABLE exact_token",),
+    "bad_exact_token_schema": (
+        "DROP TABLE exact_token",
+        "CREATE TABLE exact_token (term TEXT NOT NULL, source_row INTEGER NOT NULL)",
+    ),
+    "duplicate_meta_row": (
+        "INSERT INTO meta SELECT source_identity, generation, indexed_end,"
+        " policy_sha256, boundary_sha256, schema_name, internal_format_version FROM meta",
+    ),
+}
+
+
+def _make_event(
+    *,
+    agent: str = "codex-lead-1",
+    event_type: str = "message",
+    message: str = "synthetic screened builder event",
+    ts_utc: str = "2026-12-30T12:00:00Z",
+    to: str = "codex-tools-1",
+    task_id: str = "syn-join-1",
+    status: str = "info",
+    role: str = "builder",
+    payload: dict | None = None,
+) -> dict:
+    return {
+        "ts_utc": ts_utc,
+        "agent": agent,
+        "type": event_type,
+        "task_id": task_id,
+        "status": status,
+        "to": to,
+        "role": role,
+        "message": message,
+        "payload": payload if payload is not None else {},
+    }
+
+
+def _independent_event_sha256(event: dict) -> str:
+    """Compute canonical UTF-8 sorted-key JSON SHA-256 independently via stdlib."""
+    raw = json.dumps(
+        event, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _write_log(path: Path, events: list[dict]) -> list[dict]:
+    """Write synthetic JSONL and return per-row offset, length, independent sha256, and text."""
+    records: list[dict] = []
+    offset = 0
+    chunks: list[bytes] = []
+    for event in events:
+        raw = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        chunks.append(raw)
+        records.append(
+            {
+                "source_offset": offset,
+                "source_length": len(raw),
+                "source_event_sha256": _independent_event_sha256(event),
+                "text": event["message"],
+            }
+        )
+        offset += len(raw)
+    path.write_bytes(b"".join(chunks))
+    return records
+
+
+def _screened_fts_rows(records: list[dict], indices: list[int] | None = None) -> list[dict]:
+    chosen = records if indices is None else [records[i] for i in indices]
+    return [
+        {
+            "screened": True,
+            "source_offset": rec["source_offset"],
+            "source_length": rec["source_length"],
+            "text": rec["text"],
+        }
+        for rec in chosen
+    ]
+
+
+def _build_index(
+    db_path: Path,
+    anchor: direct.SourceAnchor,
+    policy: direct.FilteredDirectPolicy,
+    records: list[dict],
+    indices: list[int] | None = None,
+) -> None:
+    fts.build(
+        db_path,
+        source_identity=anchor.source_identity,
+        generation=anchor.generation,
+        indexed_end_offset=anchor.boundary_offset,
+        policy_sha256=policy.policy_sha256(),
+        boundary_sha256=anchor.boundary_sha256,
+        rows=_screened_fts_rows(records, indices),
+    )
+
+
+def _setup_join(
+    tmp_path: Path,
+    stem: str,
+    events: list[dict],
+    *,
+    policy: direct.FilteredDirectPolicy | None = None,
+    build: bool = True,
+    indices: list[int] | None = None,
+) -> tuple[Path, Path, list[dict], direct.SourceAnchor, direct.FilteredDirectPolicy]:
+    log_path = tmp_path / f"syn_join_{stem}.jsonl"
+    db_path = tmp_path / f"syn_join_{stem}.sqlite"
+    records = _write_log(log_path, events)
+    anchor = direct.compute_source_anchor(log_path, source_identity=f"syn-{stem}-id", generation=f"syn-{stem}-gen")
+    active_policy = direct.build_default_five_builder_policy() if policy is None else policy
+    if build:
+        _build_index(db_path, anchor, active_policy, records, indices)
+    return log_path, db_path, records, anchor, active_policy
+
+
+def _query_index(
+    db_path: Path,
+    text: str,
+    anchor: direct.SourceAnchor,
+    policy: direct.FilteredDirectPolicy,
+    *,
+    log_end: int | None = None,
+    boundary_sha256: str | None = None,
+) -> dict:
+    return fts.query(
+        db_path,
+        text,
+        source_identity=anchor.source_identity,
+        generation=anchor.generation,
+        policy_sha256=policy.policy_sha256(),
+        log_end=anchor.boundary_offset if log_end is None else log_end,
+        boundary_sha256=anchor.boundary_sha256 if boundary_sha256 is None else boundary_sha256,
+    )
+
+
+def _file_fingerprint(path: Path) -> tuple[str, int]:
+    """Return (sha256, inode) to prove a file remained byte- and inode-unchanged."""
+    return hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_ino
+
+
+def _assert_unchanged(fingerprints: dict[Path, tuple[str, int]]) -> None:
+    """Every recorded file is still byte- and inode-identical."""
+    for path, fingerprint in fingerprints.items():
+        assert _file_fingerprint(path) == fingerprint
+
+
+def _offsets(result: dict, key: str = "results") -> list[int]:
+    """Source offsets of verified results, or of an envelope's candidates."""
+    return [item["source_offset"] for item in result[key]]
+
+
+def _v3_content_policy(
+    *,
+    removed_source_refs: tuple[str, ...] = (),
+    quarantined_task_ids: tuple[str, ...] = (),
+    reader_permissions: dict[str, tuple[str, ...]] | None = None,
+    lanes: tuple[str, ...] | None = None,
+    types: tuple[str, ...] | None = None,
+) -> direct.FilteredDirectPolicy:
+    """Build a FilteredDirectPolicy through the real wd.mind-content-policy.v3 JSON adapter."""
+    doc = {
+        "schema": direct.SCHEMA_CONTENT_POLICY_V3,
+        "lanes": list(sorted(direct.BUILDER_SOURCE_ALLOWLIST) if lanes is None else lanes),
+        "types": list(sorted(direct.ALLOWED_EVENT_TYPES) if types is None else types),
+        "task_scope": direct.CONTENT_POLICY_V3_TASK_SCOPE,
+        "removed_source_refs": list(removed_source_refs),
+        "max_message_chars": direct.MAX_MESSAGE_CHARS,
+        "max_chunk_chars": direct.CONTENT_POLICY_V3_MAX_CHUNK_CHARS,
+    }
+    return direct.filtered_direct_policy_from_content_v3(
+        json.dumps(doc, ensure_ascii=False, separators=(",", ":")),
+        reader_permissions=_DEFAULT_READER_PERMISSIONS if reader_permissions is None else reader_permissions,
+        quarantined_task_ids=quarantined_task_ids,
+    )
+
+
+def _verify_envelope(
+    log_path: Path,
+    anchor: direct.SourceAnchor,
+    policy: direct.FilteredDirectPolicy,
+    envelope: dict,
+    *,
+    reader_lane: str = _LANE,
+    reader_scope: str = _SCOPE,
+    reference_time_utc: str = _REF_TIME,
+    max_results: int = 3,
+) -> dict:
+    return direct.verify_candidates(
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane=reader_lane,
+        reader_scope=reader_scope,
+        candidate_envelope=envelope,
+        reference_time_utc=reference_time_utc,
+        max_results=max_results,
+    )
+
+
+def _search_direct(
+    log_path: Path,
+    query: str,
+    anchor: direct.SourceAnchor,
+    policy: direct.FilteredDirectPolicy,
+    *,
+    reader_lane: str = _LANE,
+    reader_scope: str = _SCOPE,
+    reference_time_utc: str = _REF_TIME,
+    **extra: object,
+) -> dict:
+    return direct.search_filtered_direct(
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane=reader_lane,
+        reader_scope=reader_scope,
+        query=query,
+        reference_time_utc=reference_time_utc,
+        **extra,
+    )
+
+
+def _query_verified(
+    db_path: Path,
+    text: str,
+    log_path: Path,
+    anchor: object,
+    policy: object,
+    *,
+    reader_lane: str = _LANE,
+    reader_scope: str = _SCOPE,
+    reference_time_utc: str = _REF_TIME,
+    **extra: object,
+) -> dict:
+    return fts.query_verified(
+        db_path,
+        text,
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane=reader_lane,
+        reader_scope=reader_scope,
+        reference_time_utc=reference_time_utc,
+        **extra,
+    )
+
+
+def _query_fresh_verified(
+    index_dir: Path,
+    text: str,
+    log_path: Path,
+    anchor: object,
+    policy: object,
+    *,
+    reader_lane: str = _LANE,
+    reader_scope: str = _SCOPE,
+    reference_time_utc: str = _REF_TIME,
+    **extra: object,
+) -> dict:
+    return fts.query_fresh_verified(
+        index_dir,
+        text,
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane=reader_lane,
+        reader_scope=reader_scope,
+        reference_time_utc=reference_time_utc,
+        **extra,
+    )
+
+
+def _fresh_path(index_dir: Path, anchor: object, policy: object, *, reference_time_utc: str = _REF_TIME, **extra: object) -> Path:
+    return fts.fresh_screened_index_path(
+        index_dir, anchor=anchor, policy=policy, reference_time_utc=reference_time_utc, **extra
+    )
+
+
+def _build_fresh(
+    index_dir: Path, log_path: Path, anchor: object, policy: object, *, reference_time_utc: str = _REF_TIME, **extra: object
+) -> Path:
+    return fts.build_fresh_screened(
+        index_dir, source_path=log_path, anchor=anchor, policy=policy, reference_time_utc=reference_time_utc, **extra
+    )
+
+
+def _assert_verified_matches_direct(verified: dict, direct_res: dict) -> None:
+    assert verified["mode"] == "verified_candidates"
+    assert direct_res["mode"] == "filtered_direct"
+    assert {k: v for k, v in verified.items() if k != "mode"} == {
+        k: v for k, v in direct_res.items() if k != "mode"
+    }
+    assert verified["raw_fallback_used"] is False
+    assert verified["rco_clearance_inferred"] is False
+    assert verified["rco_events_excluded_by_policy"] is True
+    assert all(set(h) == _HIT_KEYS for h in verified["results"])
+
+
+def _assert_direct_refused(code: str, fn) -> None:
+    with pytest.raises(direct.FilteredDirectRefused) as exc:
+        fn()
+    assert exc.value.code == code
+
+
+def _assert_fts_refused(reason: str, fn) -> None:
+    with pytest.raises(fts.Refused) as exc:
+        fn()
+    assert exc.value.reason == reason
+
+
+def _table_contents(db_path: Path, match_terms: tuple[str, ...]) -> tuple[list[tuple[str, int]], dict[str, list[int]], list[tuple[int, int]]]:
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        exact_rows = [
+            (str(tok), int(row))
+            for tok, row in db.execute(
+                "SELECT token, source_row FROM exact_token ORDER BY token, source_row"
+            ).fetchall()
+        ]
+        cand_hits = {
+            term: [
+                int(row[0])
+                for row in db.execute(
+                    "SELECT rowid FROM cand WHERE cand MATCH ? ORDER BY rowid",
+                    ('"' + term.replace('"', '""') + '"',),
+                ).fetchall()
+            ]
+            for term in match_terms
+        }
+        spans = [
+            (int(off), int(length))
+            for off, length in db.execute(
+                "SELECT source_offset, source_length FROM spans ORDER BY source_offset"
+            ).fetchall()
+        ]
+    return exact_rows, cand_hits, spans
+
+
+def _build_preindex_fixture(
+    tmp_path: Path,
+    *,
+    use_v3_policy: bool = False,
+) -> tuple[Path, list[dict], direct.SourceAnchor, direct.FilteredDirectPolicy]:
+    log_path = tmp_path / "syn_preindex_gate.jsonl"
+    prefix_events = [_make_event(**kwargs) for _, kwargs in _PREINDEX_ELIGIBLE_CASES]
+    tagged: dict[str, dict] = {}
+    for _, kwargs, tag in _PREINDEX_EXCLUDED_CASES:
+        event = _make_event(**kwargs)
+        prefix_events.append(event)
+        if tag is not None:
+            tagged[tag] = event
+            if tag == "prefix_withdrawn":
+                prefix_events.append(
+                    _make_event(
+                        agent="codex-lead-1",
+                        event_type="withdrawal",
+                        message="revoke prefix row",
+                        payload={"withdrawn_event_sha256": _independent_event_sha256(event)},
+                    )
+                )
+    records = _write_log(log_path, prefix_events)
+    anchor = direct.compute_source_anchor(log_path, source_identity="syn-preidx-id", generation="syn-preidx-gen")
+
+    tail_withdrawal = _make_event(
+        agent="codex-lead-1",
+        event_type="withdrawal",
+        ts_utc="2026-12-30T12:09:30Z",
+        message="revoke tail target",
+        payload={"withdrawn_event_sha256": _independent_event_sha256(tagged["tail_withdrawn"])},
+    )
+    with log_path.open("ab") as fh:
+        fh.write((json.dumps(tail_withdrawal, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+
+    removed_refs = (_independent_event_sha256(tagged["policy_removed"]),)
+    if use_v3_policy:
+        policy = _v3_content_policy(removed_source_refs=removed_refs, quarantined_task_ids=("syn-preidx-q",))
+    else:
+        policy = direct.build_default_five_builder_policy(
+            removed_source_refs=removed_refs,
+            quarantined_task_ids=("syn-preidx-q",),
+        )
+    return log_path, records, anchor, policy
+
+
+def test_fts_build_query_to_verify_candidates_five_builders_and_long_finnish_identifiers(tmp_path: Path) -> None:
+    builder_cases = (
+        ("codex-lead-1", "Lead updated wd_bridge_mind_session.py in 420 µs ✅", "wd_bridge_mind_session.py"),
+        ("codex-tools-1", "Tools checked create_selected_row_resolver jatkuvuushälytys", "jatkuvuushälytys"),
+        ("fable-5", "Fable verified tarkistussummavirhe token on validi", "tarkistussummavirhe"),
+        ("gemini-build-1", "Gemini wrote wd_mind_filtered_direct.py peruslinja", "wd_mind_filtered_direct.py"),
+        ("grok-build-1", "Grok built wd_mind_fts_candidates.py sivuindeksi", "wd_mind_fts_candidates.py"),
+    )
+    log_path, db_path, records, anchor, policy = _setup_join(
+        tmp_path, "builders", [_make_event(agent=agent, message=msg) for agent, msg, _ in builder_cases]
+    )
+
+    for idx, (_, _, query_text) in enumerate(builder_cases):
+        envelope = _query_index(db_path, query_text, anchor, policy)
+        assert set(envelope) == _V1_KEYS
+        assert envelope["schema"] == direct.SCHEMA_CANDIDATES
+        assert envelope["authority"] == "none" and envelope["index_state"] == "READY"
+        assert len(envelope["candidates"]) == 1 and set(envelope["candidates"][0]) == {"source_offset", "source_length"}
+
+        verified = _verify_envelope(log_path, anchor, policy, envelope)
+        assert verified["schema"] == direct.SCHEMA_RESULT and verified["mode"] == "verified_candidates"
+        assert verified["authority"] == "none" and verified["raw_fallback_used"] is False
+        assert verified["rco_clearance_inferred"] is False and verified["rco_events_excluded_by_policy"] is True
+        assert verified["status"] == "FOUND" and len(verified["results"]) == 1
+        hit = verified["results"][0]
+        assert set(hit) == _HIT_KEYS
+        assert hit["source_offset"] == records[idx]["source_offset"]
+        assert hit["source_length"] == records[idx]["source_length"]
+        assert hit["source_event_sha256"] == records[idx]["source_event_sha256"]
+        assert hit["verification"] == "CANONICAL_ROW_VERIFIED"
+
+
+def test_withdrawals_fts_delete_and_malicious_stale_offsets_blocked(tmp_path: Path) -> None:
+    """Exercise FTS withdraw() across all 3 tables plus malicious envelopes on withdrawn rows."""
+    keep_row = _make_event(agent="codex-lead-1", message="cobalt surviving builder notice")
+    in_prefix_withdrawn = _make_event(agent="codex-tools-1", message="cobalt withdrawn inside prefix")
+    fts_withdrawn_row = _make_event(agent="fable-5", message="cobalt withdrawn from fts and policy")
+    prefix_revocation = _make_event(
+        agent="codex-lead-1",
+        status="decision",
+        message="revoke second row inside prefix",
+        payload={"removed_source_refs": [_independent_event_sha256(in_prefix_withdrawn)]},
+    )
+    policy = direct.build_default_five_builder_policy(
+        removed_source_refs=(_independent_event_sha256(fts_withdrawn_row),)
+    )
+    log_path, db_path, records, anchor, policy = _setup_join(
+        tmp_path,
+        "withdraw",
+        [keep_row, in_prefix_withdrawn, fts_withdrawn_row, prefix_revocation],
+        policy=policy,
+        indices=[0, 1, 2],
+    )
+
+    # 1. Pre-withdrawal FTS query returns [0, 1, 2]; verify_candidates drops 1 and 2.
+    stale_env = _query_index(db_path, "cobalt", anchor, policy)
+    assert _offsets(stale_env, "candidates") == [records[i]["source_offset"] for i in range(3)]
+    res_before = _verify_envelope(log_path, anchor, policy, stale_env)
+    assert res_before["status"] == "FOUND"
+    assert _offsets(res_before) == [records[0]["source_offset"]]
+
+    # 2. Real product withdraw removes offset[2] across exact_token, cand, and spans.
+    fts.withdraw(
+        db_path,
+        policy_sha256=policy.policy_sha256(),
+        source_offset=records[2]["source_offset"],
+        log_end=anchor.boundary_offset,
+    )
+    exact_rows, cand_hits, spans = _table_contents(db_path, ("cobalt",))
+    surviving = [records[0]["source_offset"], records[1]["source_offset"]]
+    assert all(row_off != records[2]["source_offset"] for _, row_off in exact_rows)
+    assert cand_hits["cobalt"] == surviving and [off for off, _ in spans] == surviving
+
+    after_env = _query_index(db_path, "cobalt", anchor, policy)
+    assert _offsets(after_env, "candidates") == surviving
+
+    # 3. Crafted malicious envelope targeting ONLY withdrawn offsets yields NOT_FOUND.
+    malicious_env = dict(
+        after_env,
+        candidates=[{"source_offset": records[i]["source_offset"], "source_length": records[i]["source_length"]} for i in (1, 2)],
+    )
+    res_malicious = _verify_envelope(log_path, anchor, policy, malicious_env)
+    assert res_malicious["status"] == "NOT_FOUND" and res_malicious["results"] == []
+
+    # 4. Owned purge removes the index file.
+    fts.purge(db_path)
+    assert not db_path.exists()
+
+
+def test_poisoned_fts_offsets_still_enforce_rco_secret_quarantine_and_60s_age(tmp_path: Path) -> None:
+    """Even if a poisoned FTS index stores forbidden offsets, verify_candidates drops them all."""
+    events = [
+        _make_event(agent="claude-rco-1", message="quartz rco author row"),
+        _make_event(agent="codex-lead-1", to="claude-rco-2", message="quartz rco route row"),
+        _make_event(agent="codex-tools-1", message="quartz secret sk-1234567890abcdef"),
+        _make_event(agent="fable-5", status="quarantined", message="quartz quarantined status"),
+        _make_event(agent="gemini-build-1", ts_utc="2026-12-30T12:09:30Z", message="quartz too young 30s"),
+        _make_event(agent="grok-build-1", message="quartz clean eligible builder row"),
+    ]
+    log_path, db_path, records, anchor, policy = _setup_join(tmp_path, "poison", events)
+
+    env_all = _query_index(db_path, "quartz", anchor, policy)
+    assert len(env_all["candidates"]) == 6
+    res_first3 = _verify_envelope(log_path, anchor, policy, env_all)
+    assert res_first3["status"] == "NOT_FOUND" and res_first3["results"] == [] and res_first3["rco_clearance_inferred"] is False
+
+    res_tail3 = _verify_envelope(log_path, anchor, policy, dict(env_all, candidates=env_all["candidates"][3:6]))
+    assert res_tail3["status"] == "FOUND"
+    assert _offsets(res_tail3) == [records[5]["source_offset"]]
+
+
+def test_partial_tail_stale_boundary_busy_and_rebuild_refusal_fail_closed(tmp_path: Path) -> None:
+    log_path, db_path, records, anchor, policy = _setup_join(
+        tmp_path, "states", [_make_event(agent="codex-lead-1", message="amber state transition check")]
+    )
+
+    # 1. Rebuild in place is refused by FTS module.
+    _assert_fts_refused("rebuild", lambda: _build_index(db_path, anchor, policy, records))
+
+    # 2. Partial tail -> STALE_TAIL -> verify_candidates refuses fail-closed.
+    stale_tail_env = _query_index(db_path, "amber", anchor, policy, log_end=anchor.boundary_offset + 64)
+    assert stale_tail_env["index_state"] == "STALE_TAIL"
+    _assert_direct_refused("index_not_ready_stale_tail", lambda: _verify_envelope(log_path, anchor, policy, stale_tail_env))
+
+    # 3. Stale boundary hash -> REBUILD_REQUIRED -> verify_candidates refuses fail-closed.
+    rebuild_env = _query_index(db_path, "amber", anchor, policy, boundary_sha256=hashlib.sha256(b"different-prefix").hexdigest())
+    assert rebuild_env["index_state"] == "REBUILD_REQUIRED"
+    _assert_direct_refused("index_not_ready_rebuild_required", lambda: _verify_envelope(log_path, anchor, policy, rebuild_env))
+
+    # 4. Locked SQLite DB -> BUSY -> verify_candidates and query_verified both refuse fail-closed.
+    lock_conn = sqlite3.connect(db_path, timeout=0, isolation_level=None)
+    try:
+        lock_conn.execute("BEGIN EXCLUSIVE")
+        busy_env = _query_index(db_path, "amber", anchor, policy)
+        _assert_direct_refused("index_not_ready_busy", lambda: _query_verified(db_path, "amber", log_path, anchor, policy))
+    finally:
+        lock_conn.execute("ROLLBACK")
+        lock_conn.close()
+    assert busy_env["index_state"] == "BUSY"
+    _assert_direct_refused("index_not_ready_busy", lambda: _verify_envelope(log_path, anchor, policy, busy_env))
+
+    # 5. Paired query_verified preserves REBUILD_REQUIRED (missing & advanced anchor) and STALE_TAIL without rebuild/deletion.
+    before_fp = _file_fingerprint(db_path)
+    missing_db = tmp_path / "missing_qv.sqlite"
+    _assert_direct_refused("index_not_ready_rebuild_required", lambda: _query_verified(missing_db, "amber", log_path, anchor, policy))
+    assert not missing_db.exists()
+
+    # Pure STALE_TAIL: stored boundary matches anchor, indexed_end < anchor.boundary_offset.
+    stale_end_db = tmp_path / "stale_end_qv.sqlite"
+    fts.build(
+        stale_end_db,
+        source_identity=anchor.source_identity,
+        generation=anchor.generation,
+        indexed_end_offset=0,
+        policy_sha256=policy.policy_sha256(),
+        boundary_sha256=anchor.boundary_sha256,
+        rows=[],
+    )
+    stale_end_fp = _file_fingerprint(stale_end_db)
+    _assert_direct_refused("index_not_ready_stale_tail", lambda: _query_verified(stale_end_db, "amber", log_path, anchor, policy))
+    assert _file_fingerprint(stale_end_db) == stale_end_fp
+
+    # Advanced anchor (new boundary_sha256 + boundary_offset) hits boundary check -> REBUILD_REQUIRED.
+    with log_path.open("ab") as fh:
+        fh.write((json.dumps(_make_event(agent="fable-5", message="amber appended tail"), separators=(",", ":")) + "\n").encode("utf-8"))
+    advanced_anchor = direct.compute_source_anchor(log_path, source_identity=anchor.source_identity, generation=anchor.generation)
+    _assert_direct_refused(
+        "index_not_ready_rebuild_required",
+        lambda: _query_verified(db_path, "amber", log_path, advanced_anchor, policy),
+    )
+    assert _file_fingerprint(db_path) == before_fp
+
+
+def test_empty_query_not_found_out_of_scope_and_cap_three(tmp_path: Path) -> None:
+    events = [_make_event(agent="codex-lead-1", message=f"obsidian shared token item {i}") for i in range(5)]
+    log_path, db_path, records, anchor, policy = _setup_join(tmp_path, "cap3", events)
+
+    _assert_fts_refused("unknown", lambda: _query_index(db_path, "", anchor, policy))
+    _assert_fts_refused("unknown", lambda: _query_verified(db_path, "", log_path, anchor, policy))
+
+    miss_env = _query_index(db_path, "nonexistenttermxyz", anchor, policy)
+    assert miss_env["index_state"] == "READY" and miss_env["candidates"] == []
+    res_miss = _verify_envelope(log_path, anchor, policy, miss_env)
+    assert res_miss["status"] == "NOT_FOUND" and res_miss["results"] == []
+    assert _query_verified(db_path, "nonexistenttermxyz", log_path, anchor, policy) == res_miss
+
+    hit5_env = _query_index(db_path, "obsidian", anchor, policy)
+    assert len(hit5_env["candidates"]) == 5
+    res_cap3 = _verify_envelope(log_path, anchor, policy, hit5_env, max_results=3)
+    assert res_cap3["status"] == "FOUND"
+    assert _offsets(res_cap3) == [records[i]["source_offset"] for i in range(3)]
+    qv_cap3 = _query_verified(db_path, "obsidian", log_path, anchor, policy, max_results=3)
+    assert qv_cap3 == res_cap3 and all(set(h) == _HIT_KEYS for h in qv_cap3["results"])
+
+    _assert_direct_refused("max_results_invalid", lambda: _verify_envelope(log_path, anchor, policy, hit5_env, max_results=4))
+    _assert_direct_refused("max_results_invalid", lambda: _query_verified(db_path, "obsidian", log_path, anchor, policy, max_results=4))
+
+    res_rco_own = _verify_envelope(log_path, anchor, policy, hit5_env, reader_lane="claude-rco-1", reader_scope="own")
+    assert res_rco_own["status"] == "OUT_OF_SCOPE" and res_rco_own["results"] == [] and res_rco_own["rco_clearance_inferred"] is False
+    assert _query_verified(db_path, "obsidian", log_path, anchor, policy, reader_lane="claude-rco-1", reader_scope="own") == res_rco_own
+
+
+@pytest.mark.parametrize("fault", ("unmarked_6col_legacy", *_FORMAT_MUTATION_SQL))
+def test_legacy_unmarked_and_invalid_internal_format_indices_require_rebuild_without_migration(
+    tmp_path: Path, fault: str,
+) -> None:
+    """Old 6-col, legacy-marked, unsupported, and malformed indices fail closed without migration."""
+    log_path, _, records, anchor, policy = _setup_join(
+        tmp_path, "format", [_make_event(agent="codex-lead-1", message="amber legacy_check_v1.py notice")], build=False
+    )
+
+    bad_db = tmp_path / f"bad_{fault}.sqlite"
+    if fault == "unmarked_6col_legacy":
+        with closing(sqlite3.connect(bad_db)) as db:
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute(
+                "CREATE TABLE meta (source_identity TEXT NOT NULL, generation TEXT NOT NULL,"
+                " indexed_end INTEGER NOT NULL, policy_sha256 TEXT NOT NULL,"
+                " boundary_sha256 TEXT NOT NULL, schema_name TEXT NOT NULL)"
+            )
+            db.execute("CREATE TABLE spans (source_offset INTEGER PRIMARY KEY, source_length INTEGER NOT NULL)")
+            db.execute("CREATE VIRTUAL TABLE cand USING fts5(body, content='', contentless_delete=1, tokenize='unicode61')")
+            db.execute(
+                "INSERT INTO meta VALUES (?, ?, ?, ?, ?, ?)",
+                (anchor.source_identity, anchor.generation, anchor.boundary_offset, policy.policy_sha256(), anchor.boundary_sha256, fts.SCHEMA),
+            )
+            db.execute("INSERT INTO spans VALUES (?, ?)", (records[0]["source_offset"], records[0]["source_length"]))
+            db.execute("INSERT INTO cand(rowid, body) VALUES (?, ?)", (records[0]["source_offset"], records[0]["text"]))
+            db.commit()
+    else:
+        _build_index(bad_db, anchor, policy, records)
+        with closing(sqlite3.connect(bad_db)) as db:
+            for sql in _FORMAT_MUTATION_SQL[fault]:
+                db.execute(sql)
+            db.commit()
+
+    before_fp = _file_fingerprint(bad_db)
+    env = _query_index(bad_db, "legacy_check_v1.py", anchor, policy)
+    assert set(env) == _V1_KEYS and env["index_state"] == "REBUILD_REQUIRED" and env["candidates"] == []
+    assert _file_fingerprint(bad_db) == before_fp
+    _assert_direct_refused("index_not_ready_rebuild_required", lambda: _verify_envelope(log_path, anchor, policy, env))
+
+    # Rebuilding to a fresh path restores READY and canonical verification.
+    fresh_db = tmp_path / f"fresh_{fault}.sqlite"
+    _build_index(fresh_db, anchor, policy, records)
+    fresh_env = _query_index(fresh_db, "legacy_check_v1.py", anchor, policy)
+    assert set(fresh_env) == _V1_KEYS and fresh_env["index_state"] == "READY"
+    verified = _verify_envelope(log_path, anchor, policy, fresh_env)
+    assert verified["status"] == "FOUND" and _offsets(verified) == [records[0]["source_offset"]]
+
+
+def test_policy_change_refuses_old_envelope_and_filtered_rebuild_clears_all_three_tables(tmp_path: Path) -> None:
+    """Case 7 product check: policy change refuses old envelope/index and filtered rebuild clears all 3 tables."""
+    events = [
+        _make_event(agent="codex-lead-1", message="amber removed_ident_v1.py notice"),
+        _make_event(agent="gemini-build-1", message="amber kept_ident_v2.py notice"),
+    ]
+    log_path, old_db, records, anchor, old_policy = _setup_join(tmp_path, "policy", events)
+    new_policy = direct.build_default_five_builder_policy(removed_source_refs=(records[0]["source_event_sha256"],))
+
+    old_env = _query_index(old_db, "removed_ident_v1.py", anchor, old_policy)
+    assert old_env["index_state"] == "READY"
+    assert [h["source_offset"] for h in _verify_envelope(log_path, anchor, old_policy, old_env)["results"]] == [records[0]["source_offset"]]
+
+    # 1. Old envelope under new policy is refused whole by the reader.
+    _assert_direct_refused("candidate_policy_mismatch", lambda: _verify_envelope(log_path, anchor, new_policy, old_env))
+
+    # 2. Old index queried under new policy requires rebuild and reader/query_verified refuse it without touching old_db.
+    old_db_fp = _file_fingerprint(old_db)
+    stale_idx_env = _query_index(old_db, "kept_ident_v2.py", anchor, new_policy)
+    assert stale_idx_env["index_state"] == "REBUILD_REQUIRED" and stale_idx_env["candidates"] == []
+    assert stale_idx_env["policy_sha256"] == old_policy.policy_sha256()
+    _assert_direct_refused("index_not_ready_rebuild_required", lambda: _verify_envelope(log_path, anchor, new_policy, stale_idx_env))
+    _assert_direct_refused("index_not_ready_rebuild_required", lambda: _query_verified(old_db, "kept_ident_v2.py", log_path, anchor, new_policy))
+    assert _file_fingerprint(old_db) == old_db_fp
+
+    # 3. Filtered rebuild omits the removed row across exact_token, cand, and spans.
+    new_db = tmp_path / "new_policy.sqlite"
+    _build_index(new_db, anchor, new_policy, records, [1])
+    exact_rows, cand_hits, spans = _table_contents(new_db, ("removed_ident_v1.py", "kept_ident_v2.py", "amber"))
+    assert all(row_off != records[0]["source_offset"] and tok != "removed_ident_v1.py" for tok, row_off in exact_rows)
+    assert ("kept_ident_v2.py", records[1]["source_offset"]) in exact_rows
+    assert cand_hits == {"removed_ident_v1.py": [], "kept_ident_v2.py": [records[1]["source_offset"]], "amber": [records[1]["source_offset"]]}
+    assert spans == [(records[1]["source_offset"], records[1]["source_length"])]
+    assert b"removed_ident_v1.py" not in new_db.read_bytes()
+
+    removed_env = _query_index(new_db, "removed_ident_v1.py", anchor, new_policy)
+    assert removed_env["index_state"] == "READY" and removed_env["candidates"] == []
+    assert _verify_envelope(log_path, anchor, new_policy, removed_env)["status"] == "NOT_FOUND"
+
+    kept_env = _query_index(new_db, "kept_ident_v2.py", anchor, new_policy)
+    assert kept_env["index_state"] == "READY"
+    kept_res = _verify_envelope(log_path, anchor, new_policy, kept_env)
+    assert kept_res["status"] == "FOUND" and _offsets(kept_res) == [records[1]["source_offset"]]
+
+
+def test_prepare_screened_index_rows_enforces_all_gates_before_real_fts_build(tmp_path: Path) -> None:
+    """Pre-index regression: fts.build_screened derives rows only via prepare_screened_index_rows."""
+    log_path, records, anchor, policy = _build_preindex_fixture(tmp_path)
+    db_path = tmp_path / "preindex_real.sqlite"
+    bad_anchor = direct.SourceAnchor(anchor.source_identity, anchor.generation, anchor.boundary_offset, "0" * 64)
+    fake_live = tmp_path / ".agent-bridge" / "shared" / "events.jsonl"
+    fake_live.parent.mkdir(parents=True)
+    fake_live.write_bytes(b"{}\n")
+
+    base_kw = dict(source_path=log_path, anchor=anchor, policy=policy, reference_time_utc=_REF_TIME)
+    eligible_idents = tuple(ident for ident, _ in _PREINDEX_ELIGIBLE_CASES)
+    excluded_canaries = tuple(canary for canary, _, _ in _PREINDEX_EXCLUDED_CASES)
+
+    # Guardrails on prepare_screened_index_rows, build_screened, and query_verified.
+    for extra in ({"screened": True}, {"synthetic_only": False}):
+        with pytest.raises(TypeError):
+            direct.prepare_screened_index_rows(**base_kw, **extra)  # type: ignore[arg-type]
+    for extra in ({"rows": []}, {"screened": True}, {"synthetic_only": False}):
+        with pytest.raises(TypeError):
+            fts.build_screened(db_path, **base_kw, **extra)  # type: ignore[arg-type]
+    for override, code in (
+        ({"min_eligible_age_seconds": 59}, "min_eligible_age_invalid"),
+        ({"anchor": bad_anchor}, "boundary_mismatch"),
+        ({"source_path": fake_live}, "live_log_forbidden"),
+    ):
+        _assert_direct_refused(code, lambda kw=override: direct.prepare_screened_index_rows(**{**base_kw, **kw}))
+        _assert_direct_refused(code, lambda kw=override: fts.build_screened(db_path, **{**base_kw, **kw}))
+    assert not db_path.exists()
+
+    expected_prepared = [
+        {"source_offset": records[i]["source_offset"], "source_length": records[i]["source_length"], "text": records[i]["text"], "screened": True}
+        for i in range(len(_PREINDEX_ELIGIBLE_CASES))
+    ]
+    assert direct.prepare_screened_index_rows(**base_kw) == expected_prepared
+
+    # Build through narrow product synthetic entry; second call on existing path refuses rebuild with bytes intact.
+    fts.build_screened(db_path, **base_kw)
+    raw_db = db_path.read_bytes()
+    _assert_fts_refused("rebuild", lambda: fts.build_screened(db_path, **base_kw))
+    assert db_path.read_bytes() == raw_db
+
+    exact_rows, cand_hits, spans = _table_contents(db_path, (*eligible_idents, *excluded_canaries))
+    expected_offsets = [records[i]["source_offset"] for i in range(len(_PREINDEX_ELIGIBLE_CASES))]
+    assert spans == [(records[i]["source_offset"], records[i]["source_length"]) for i in range(len(_PREINDEX_ELIGIBLE_CASES))]
+    assert {off for _, off in exact_rows} == set(expected_offsets)
+    for i, ident in enumerate(eligible_idents):
+        assert (ident, expected_offsets[i]) in exact_rows and cand_hits[ident] == [expected_offsets[i]]
+    for canary in excluded_canaries:
+        assert cand_hits[canary] == [] and all(tok != canary for tok, _ in exact_rows) and canary.encode("utf-8") not in raw_db
+    assert all(secret_bytes not in raw_db for secret_bytes in _PREINDEX_FORBIDDEN_RAW_BYTES)
+
+    # Round-trip paired build_screened -> query_verified guardrails and parity with verify_candidates / direct search.
+    qv_read_kw = dict(reader_lane=_LANE, reader_scope=_SCOPE, **base_kw)
+    for extra in ({"synthetic_only": False}, {"log_end": 0}, {"policy_sha256": "0" * 64}, {"candidate_envelope": {}}):
+        with pytest.raises(TypeError):
+            fts.query_verified(db_path, eligible_idents[0], **qv_read_kw, **extra)  # type: ignore[arg-type]
+    for override, code in (
+        ({"anchor": object()}, "anchor_invalid"),
+        ({"policy": object()}, "policy_invalid"),
+        ({"min_eligible_age_seconds": 59}, "min_eligible_age_invalid"),
+        ({"anchor": bad_anchor}, "boundary_mismatch"),
+        ({"source_path": fake_live}, "live_log_forbidden"),
+    ):
+        _assert_direct_refused(code, lambda kw=override: fts.query_verified(db_path, eligible_idents[0], **{**qv_read_kw, **kw}))
+
+    for i, ident in enumerate(eligible_idents):
+        env = _query_index(db_path, ident, anchor, policy)
+        assert set(env) == _V1_KEYS and env["index_state"] == "READY"
+        verified = _verify_envelope(log_path, anchor, policy, env)
+        paired = _query_verified(db_path, ident, log_path, anchor, policy)
+        direct_res = _search_direct(log_path, ident, anchor, policy)
+        assert paired == verified and paired["status"] == "FOUND"
+        _assert_verified_matches_direct(paired, direct_res)
+        assert _offsets(paired) == [expected_offsets[i]]
+
+    excl_env = _query_index(db_path, "canary_secret_excl.py", anchor, policy)
+    assert excl_env["index_state"] == "READY" and excl_env["candidates"] == []
+    excl_paired = _query_verified(db_path, "canary_secret_excl.py", log_path, anchor, policy)
+    assert excl_paired["status"] == "NOT_FOUND" and excl_paired["results"] == [] and excl_paired["raw_fallback_used"] is False
+    assert db_path.read_bytes() == raw_db
+
+
+def test_v3_policy_fresh_build_selection_eligibility_crossing_and_removal_regression(tmp_path: Path) -> None:
+    """Permanent MindAge42 + selection regression across real v3 policy -> fresh build -> verified selection.
+
+    Reuses the synthetic pre-index fixture to prove end-to-end that:
+    1. A real ``wd.mind-content-policy.v3`` JSON adapter policy drives
+       ``build_fresh_screened`` and ``query_fresh_verified`` (rejecting 3-core or RCO policies).
+    2. When a fixed source crosses the 60s eligibility threshold (same log, anchor, and policy),
+       the old generation file remains byte- and inode-unchanged, querying the later generation
+       before explicit rebuild fails closed with ``index_not_ready_rebuild_required`` (zero false
+       absence, zero writes), and explicit ``build_fresh_screened`` agrees identically with
+       ``search_filtered_direct``.
+    3. Changing ``min_eligible_age_seconds`` or removing a previously eligible row via v3
+       ``removed_source_refs`` requires a fresh build, leaves prior files untouched, and keeps
+       removed rows excluded across verified selection, SQLite tables, and raw DB bytes.
+    """
+    log_path, records, anchor, policy = _build_preindex_fixture(tmp_path, use_v3_policy=True)
+    index_dir = tmp_path / "fresh_generations"
+    index_dir.mkdir()
+    # The source log and every finished generation, by fingerprint. Nothing below may change them.
+    unchanged = {log_path: _file_fingerprint(log_path)}
+
+    fable, gemini = "quartz_preindex_ok_fable.py", "quartz_preindex_ok_gemini.py"
+    young, removed = "canary_too_young_59s_excl.py", "canary_policy_removed_excl.py"
+    rec_fable, rec_gemini = records[0], records[1]
+    rec_young = next(r for r in records if r["text"].startswith(young))
+    rec_removed = next(r for r in records if r["text"].startswith(removed))
+    t59, t59_equiv, t69 = _REF_TIME, "2026-12-30T12:10:00.000000+00:00", "2026-12-30T12:10:10Z"
+
+    def _fresh_query(
+        term: str, active_policy: direct.FilteredDirectPolicy = policy, ref_time: str = t59, **extra: object
+    ) -> dict:
+        return _query_fresh_verified(
+            index_dir, term, log_path, anchor, active_policy, reference_time_utc=ref_time, **extra
+        )
+
+    def _assert_fresh_parity(
+        cases: tuple[tuple[str, list[int]], ...],
+        *,
+        active_policy: direct.FilteredDirectPolicy = policy,
+        ref_time: str = t59,
+        **extra: object,
+    ) -> None:
+        for term, expected_offsets in cases:
+            fresh_res = _fresh_query(term, active_policy, ref_time, **extra)
+            direct_res = _search_direct(
+                log_path, term, anchor, active_policy, reference_time_utc=ref_time, **extra
+            )
+            _assert_verified_matches_direct(fresh_res, direct_res)
+            assert _offsets(fresh_res) == expected_offsets
+
+    def _assert_unbuilt_then_build(
+        term: str,
+        known: set[Path],
+        *,
+        active_policy: direct.FilteredDirectPolicy = policy,
+        ref_time: str = t69,
+        **extra: object,
+    ) -> Path:
+        """A generation not yet built has its own path, refuses to read and writes nothing; then build it."""
+        expected = _fresh_path(index_dir, anchor, active_policy, reference_time_utc=ref_time, **extra)
+        assert expected not in known and not expected.exists()
+        _assert_direct_refused(
+            "index_not_ready_rebuild_required", lambda: _fresh_query(term, active_policy, ref_time, **extra)
+        )
+        _assert_unchanged(unchanged)
+        assert {p.name for p in index_dir.iterdir()} == {p.name for p in known}
+        built = _build_fresh(index_dir, log_path, anchor, active_policy, reference_time_utc=ref_time, **extra)
+        assert built == expected
+        _assert_unchanged(unchanged)
+        unchanged[built] = _file_fingerprint(built)
+        return built
+
+    # Real v3 policy adapter fail-closed checks (no 3-core subset, no RCO source).
+    _assert_direct_refused(
+        "policy_v3_five_builders_required",
+        lambda: _v3_content_policy(lanes=("codex-lead-1", "codex-tools-1", "fable-5")),
+    )
+    _assert_direct_refused(
+        "policy_v3_rco_source_forbidden",
+        lambda: _v3_content_policy(lanes=(*sorted(direct.BUILDER_SOURCE_ALLOWLIST), "claude-rco-1")),
+    )
+
+    # 1. Missing initial generation and pre-I/O guardrails fail closed with zero directory writes.
+    over_budget = direct.DEFAULT_MAX_SOURCE_BYTES + 1
+    _assert_direct_refused("index_not_ready_rebuild_required", lambda: _fresh_query(fable))
+    _assert_direct_refused(
+        "source_budget_invalid",
+        lambda: _build_fresh(index_dir, log_path, anchor, policy, reference_time_utc=t59, max_source_bytes=over_budget),
+    )
+    _assert_direct_refused("source_budget_invalid", lambda: _fresh_query(fable, max_source_bytes=over_budget))
+    _assert_direct_refused("reader_unknown", lambda: _fresh_query(fable, reader_lane="external-bot"))
+    assert list(index_dir.iterdir()) == []
+
+    # Build t59 generation: 59s row and policy-removed row are excluded; equivalent ISO spelling reuses same path.
+    p59 = _build_fresh(index_dir, log_path, anchor, policy, reference_time_utc=t59)
+    assert p59 == _fresh_path(index_dir, anchor, policy, reference_time_utc=t59)
+    assert p59 == _fresh_path(index_dir, anchor, policy, reference_time_utc=t59_equiv)
+    unchanged[p59] = _file_fingerprint(p59)
+    p59_bytes = p59.read_bytes()
+    assert young.encode("utf-8") not in p59_bytes and removed.encode("utf-8") not in p59_bytes
+    _assert_fts_refused(
+        "rebuild", lambda: _build_fresh(index_dir, log_path, anchor, policy, reference_time_utc=t59_equiv)
+    )
+    _assert_unchanged(unchanged)
+
+    _assert_fresh_parity((
+        (fable, [rec_fable["source_offset"]]),
+        (gemini, [rec_gemini["source_offset"]]),
+        (young, []),
+        (removed, []),
+    ))
+    assert _fresh_query(fable, ref_time=t59_equiv) == _fresh_query(fable)
+
+    # 2. MindAge42 regression: fixed source crosses 60s eligibility threshold at t69 (same log, anchor, policy).
+    _assert_unchanged(unchanged)
+    direct_young_t69 = _search_direct(log_path, young, anchor, policy, reference_time_utc=t69)
+    assert direct_young_t69["status"] == "FOUND"
+    assert _offsets(direct_young_t69) == [rec_young["source_offset"]]
+    assert direct_young_t69["results"][0]["source_event_sha256"] == rec_young["source_event_sha256"]
+
+    # The later generation is refused until built; the explicit build leaves p59 unchanged and agrees with direct search.
+    p69 = _assert_unbuilt_then_build(young, {p59})
+    _assert_fresh_parity(
+        (
+            (young, [rec_young["source_offset"]]),
+            (fable, [rec_fable["source_offset"]]),
+            (gemini, [rec_gemini["source_offset"]]),
+            ("canary_future_ts_excl.py", []),
+            (removed, []),
+            ("canary_rco_author_excl.py", []),
+            ("canary_secret_excl.py", []),
+        ),
+        ref_time=t69,
+    )
+
+    # Non-quiescent directory marker blocks selection and rebuild fail-closed without mutating retained indices.
+    partial_marker = index_dir / "active.partial"
+    partial_marker.write_bytes(b"in-flight")
+    try:
+        _assert_direct_refused("index_not_ready_rebuild_required", lambda: _fresh_query(young, ref_time=t69))
+        _assert_fts_refused(
+            "rebuild",
+            lambda: _build_fresh(
+                index_dir, log_path, anchor, policy, reference_time_utc=t69, min_eligible_age_seconds=120
+            ),
+        )
+    finally:
+        partial_marker.unlink()
+    _assert_unchanged(unchanged)
+
+    # Tightening min_eligible_age_seconds (69s < 120s) also binds to a distinct path and requires explicit build.
+    p69_age120 = _assert_unbuilt_then_build(young, {p59, p69}, min_eligible_age_seconds=120)
+    _assert_fresh_parity(
+        ((young, []), (fable, [rec_fable["source_offset"]])),
+        ref_time=t69,
+        min_eligible_age_seconds=120,
+    )
+
+    # 3. Removing a previously eligible row via v3 policy requires rebuild and keeps removed rows excluded everywhere.
+    policy_removed = _v3_content_policy(
+        removed_source_refs=(rec_removed["source_event_sha256"], rec_gemini["source_event_sha256"]),
+        quarantined_task_ids=("syn-preidx-q",),
+    )
+    p_removed = _assert_unbuilt_then_build(gemini, {p59, p69, p69_age120}, active_policy=policy_removed)
+    p_removed_bytes = p_removed.read_bytes()
+    exact_rows, cand_hits, spans = _table_contents(p_removed, (fable, young, gemini, removed))
+    assert spans == [
+        (rec_fable["source_offset"], rec_fable["source_length"]),
+        (rec_young["source_offset"], rec_young["source_length"]),
+    ]
+    assert cand_hits == {
+        fable: [rec_fable["source_offset"]],
+        young: [rec_young["source_offset"]],
+        gemini: [],
+        removed: [],
+    }
+    assert all(
+        row_off not in {rec_gemini["source_offset"], rec_removed["source_offset"]} and tok not in {gemini, removed}
+        for tok, row_off in exact_rows
+    )
+    assert gemini.encode("utf-8") not in p_removed_bytes and removed.encode("utf-8") not in p_removed_bytes
+
+    _assert_fresh_parity(
+        (
+            (gemini, []),
+            (removed, []),
+            (fable, [rec_fable["source_offset"]]),
+            (young, [rec_young["source_offset"]]),
+        ),
+        active_policy=policy_removed,
+        ref_time=t69,
+    )
+
+    # Prior generations and source log remained byte- and inode-unchanged throughout.
+    _assert_unchanged(unchanged)

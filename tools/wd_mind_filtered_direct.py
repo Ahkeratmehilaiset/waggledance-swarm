@@ -802,8 +802,8 @@ def compute_source_anchor(
 def _has_private_marker(text: str) -> bool:
     form = text
     for _ in range(4):
-        normalized = unicodedata.normalize("NFKC", form).casefold().upper()
-        if "PRIVATE_MARKER" in normalized or "_DO_NOT_LEAK" in normalized:
+        rendered = unicodedata.normalize("NFKC", form).casefold().upper()
+        if any(marker in rendered for marker in ("PRIVATE_MARKER", "_DO_NOT_LEAK")):
             return True
         unescaped = _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), form)
         if unescaped == form:

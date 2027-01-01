@@ -3,6 +3,9 @@
 
 Identifier screening can change while the policy digest stays the same.
 ``exact_tier_v3`` and ``exact_tier_v2`` are then stale posting lists, not a current index.
+From ``exact_tier_v5`` on the stored marker also carries an explicit screening version, so a
+``exact_tier_v4`` file and a file built under another screening version are refused the same way.
+A change of the screening module file fails one test here until a version decision is recorded.
 """
 from __future__ import annotations
 
@@ -112,7 +115,7 @@ def _path_name(anchor: direct.SourceAnchor, policy: direct.FilteredDirectPolicy,
 
 def test_current_build_drops_the_hidden_identifier_and_keeps_the_public_envelope(tmp_path: Path) -> None:
     assert fts.SCHEMA == "wd.mind-candidate-offsets.v1"
-    assert fts.INTERNAL_FORMAT_VERSION == "exact_tier_v4"
+    assert fts.INTERNAL_FORMAT_VERSION == "exact_tier_v5"
     events = [
         _event("codex-lead-1", "visible builder notice"),
         _event("codex-tools-1", "hidden acct-\u200b7741 marker"),
@@ -161,7 +164,8 @@ def test_current_build_drops_the_hidden_identifier_and_keeps_the_public_envelope
     assert found["authority"] == "none" and found["raw_fallback_used"] is False
     with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0) as conn:
         stored = conn.execute("SELECT internal_format_version FROM meta").fetchone()
-    assert stored == ("exact_tier_v4",)
+    assert stored == ("exact_tier_v5:" + fts.screening_policy_version(),)
+    assert stored == (fts.stored_format_marker(),)
 
 
 def test_v2_file_and_its_old_path_no_longer_qualify(tmp_path: Path) -> None:
@@ -217,7 +221,9 @@ def test_v2_file_and_its_old_path_no_longer_qualify(tmp_path: Path) -> None:
         policy=policy,
         reference_time_utc=_REF,
     )
-    assert live.name == _path_name(anchor, policy, "exact_tier_v4")
+    assert live.name == _path_name(anchor, policy, fts.stored_format_marker())
+    assert live.name != _path_name(anchor, policy, "exact_tier_v5")
+    assert live.name != _path_name(anchor, policy, "exact_tier_v4")
     assert live.name != _path_name(anchor, policy, "exact_tier_v3")
     assert live.name != _path_name(anchor, policy, "exact_tier_v2")
     assert live.name != kept.name
@@ -358,3 +364,273 @@ def test_a_reader_without_scope_gets_not_evaluated_limits(tmp_path: Path) -> Non
     outside_indexed = indexed("beacon", scope="own", lane="claude-rco-1")
     assert outside_indexed["status"] == "OUT_OF_SCOPE"
     assert _limits(outside_indexed)["candidate_scan"] == "NOT_EVALUATED"
+
+
+_OTHER_SCREENING = "screening_other"
+# Content digest (LF line endings) of every wd_mind_filtered_direct.py this
+# screening version was decided for. A changed file is not in the table: decide
+# whether screening changed, give a new SCREENING_FORMAT_VERSION if it did, and
+# record the new digest with the version that is right for it.
+_DECIDED_SCREENING_FILES = {
+    "1465b218c7b326547cf998699b04ed5b1d6776cf632939c182bb7b23ff41b183": "screening_v1",
+    "37d230b3d0907743c112c231ed0fcdcb7329de82650a89a8e7b0e5e5cf266e96": "screening_v2",
+}
+
+
+def _version_fixture(tmp_path: Path):
+    events = [
+        _event("codex-lead-1", "visible builder notice"),
+        _event("codex-tools-1", "second visible builder notice"),
+    ]
+    log_path = tmp_path / "syn.jsonl"
+    records = _write_log(log_path, events)
+    anchor = direct.compute_source_anchor(log_path, source_identity="syn-index-id", generation="syn-index-gen")
+    policy = _policy()
+    db_path = tmp_path / "bound.sqlite3"
+    fts.build(
+        db_path,
+        source_identity=anchor.source_identity,
+        generation=anchor.generation,
+        indexed_end_offset=anchor.boundary_offset,
+        policy_sha256=policy.policy_sha256(),
+        boundary_sha256=anchor.boundary_sha256,
+        rows=[{key: row[key] for key in ("source_offset", "source_length", "text", "screened")} for row in records],
+    )
+    return log_path, anchor, policy, db_path
+
+
+def test_screening_version_is_explicit_and_belongs_to_the_loaded_module(monkeypatch) -> None:
+    assert fts._filtered_direct_module() is direct
+    assert fts.SCREENING_FORMAT_VERSION == "screening_v1"
+    expected = getattr(direct, "SCREENING_FORMAT_VERSION", fts.SCREENING_FORMAT_VERSION)
+    assert fts.screening_policy_version() == expected
+    assert fts.stored_format_marker() == "exact_tier_v5:" + expected
+    # A version the loaded module declares wins over this module's own.
+    monkeypatch.setattr(direct, "SCREENING_FORMAT_VERSION", "screening_v9", raising=False)
+    assert fts.screening_policy_version() == "screening_v9"
+    assert fts.stored_format_marker() == "exact_tier_v5:screening_v9"
+    # A declared value that is no plain label is refused, never replaced by the own value.
+    for bad in (None, "", 7, "Screening_V9", "screening v9", "x" * 65, "exact_tier_v5:screening_v1"):
+        monkeypatch.setattr(direct, "SCREENING_FORMAT_VERSION", bad, raising=False)
+        with pytest.raises(fts.Refused):
+            fts.screening_policy_version()
+        with pytest.raises(fts.Refused):
+            fts.stored_format_marker()
+
+
+def test_version_is_not_taken_from_a_file_on_disk() -> None:
+    names = set(fts.screening_policy_version.__code__.co_names) | set(fts.stored_format_marker.__code__.co_names)
+    assert names.isdisjoint({"read_bytes", "read_text", "open", "hashlib", "sha256", "__file__", "Path"})
+
+
+def test_changed_screening_module_file_needs_a_version_decision() -> None:
+    content = Path(direct.__file__).read_bytes().replace(b"\r\n", b"\n")
+    digest = hashlib.sha256(content).hexdigest()
+    assert digest in _DECIDED_SCREENING_FILES, (
+        "wd_mind_filtered_direct.py changed: decide whether screening changed, "
+        "give a new SCREENING_FORMAT_VERSION if it did, then record " + digest
+    )
+    if not hasattr(direct, "SCREENING_FORMAT_VERSION"):
+        assert _DECIDED_SCREENING_FILES[digest] == fts.SCREENING_FORMAT_VERSION
+    assert _DECIDED_SCREENING_FILES[digest] == fts.screening_policy_version()
+
+
+def test_index_built_under_other_screening_code_needs_a_rebuild(tmp_path: Path, monkeypatch) -> None:
+    log_path, anchor, policy, db_path = _version_fixture(tmp_path)
+    ready = _query(db_path, "visible", anchor, policy)
+    assert ready["index_state"] == "READY" and ready["candidates"]
+    current = fts.stored_format_marker()
+    current_name = fts.fresh_screened_index_path(
+        tmp_path, anchor=anchor, policy=policy, reference_time_utc=_REF
+    ).name
+
+    # Same policy digest, same format constant, other screening version.
+    monkeypatch.setattr(fts, "screening_policy_version", lambda: _OTHER_SCREENING)
+    assert policy.policy_sha256() == _policy().policy_sha256()
+    assert fts.stored_format_marker() == fts.INTERNAL_FORMAT_VERSION + ":" + _OTHER_SCREENING
+    assert fts.stored_format_marker() != current
+    stale = _query(db_path, "visible", anchor, policy)
+    assert set(stale) == _PUBLIC_ENVELOPE
+    assert stale["index_state"] == "REBUILD_REQUIRED" and stale["candidates"] == []
+    other_name = fts.fresh_screened_index_path(
+        tmp_path, anchor=anchor, policy=policy, reference_time_utc=_REF
+    ).name
+    assert other_name != current_name
+    with pytest.raises(fts.Refused):
+        fts.withdraw(
+            db_path,
+            policy_sha256=policy.policy_sha256(),
+            source_offset=0,
+            log_end=anchor.boundary_offset,
+        )
+    # The file itself was not touched: under its own screening version it is current again.
+    monkeypatch.undo()
+    again = _query(db_path, "visible", anchor, policy)
+    assert again["index_state"] == "READY" and again["candidates"] == ready["candidates"]
+
+
+def test_builder_and_query_share_one_marker(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(fts, "screening_policy_version", lambda: _OTHER_SCREENING)
+    log_path, anchor, policy, db_path = _version_fixture(tmp_path)
+    with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0) as conn:
+        stored = conn.execute("SELECT internal_format_version FROM meta").fetchone()
+    assert stored == ("exact_tier_v5:" + _OTHER_SCREENING,)
+    assert _query(db_path, "visible", anchor, policy)["index_state"] == "READY"
+    monkeypatch.undo()
+    assert _query(db_path, "visible", anchor, policy)["index_state"] == "REBUILD_REQUIRED"
+
+
+def test_bare_format_constant_and_v4_files_are_refused(tmp_path: Path) -> None:
+    log_path, anchor, policy, db_path = _version_fixture(tmp_path)
+    for marker in (
+        "exact_tier_v5",
+        "exact_tier_v4",
+        "exact_tier_v5:",
+        "exact_tier_v4:" + fts.screening_policy_version(),
+        "exact_tier_v5:screening_v0",
+        "exact_tier_v5:" + "5" * 64,
+        "exact_tier_v5:" + fts.screening_policy_version() + " ",
+    ):
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("UPDATE meta SET internal_format_version = ?", (marker,))
+        refused = _query(db_path, "visible", anchor, policy)
+        assert refused["index_state"] == "REBUILD_REQUIRED" and refused["candidates"] == [], marker
+
+
+def test_unknown_screening_version_accepts_nothing_and_builds_nothing(tmp_path: Path, monkeypatch) -> None:
+    log_path, anchor, policy, db_path = _version_fixture(tmp_path)
+
+    def _unavailable() -> str:
+        raise fts.Refused("screening_version")
+
+    monkeypatch.setattr(fts, "screening_policy_version", _unavailable)
+    assert _query(db_path, "visible", anchor, policy)["index_state"] == "REBUILD_REQUIRED"
+    with pytest.raises(fts.Refused):
+        fts.build(
+            tmp_path / "never.sqlite3",
+            source_identity=anchor.source_identity,
+            generation=anchor.generation,
+            indexed_end_offset=anchor.boundary_offset,
+            policy_sha256=policy.policy_sha256(),
+            boundary_sha256=anchor.boundary_sha256,
+            rows=[],
+        )
+    assert not (tmp_path / "never.sqlite3").exists()
+    with pytest.raises(direct.FilteredDirectRefused) as exc:
+        fts.fresh_screened_index_path(tmp_path, anchor=anchor, policy=policy, reference_time_utc=_REF)
+    assert exc.value.code == "screening_version_unavailable"
+    for bad in ("", "G" * 64, "x" * 65, None, 7):
+        monkeypatch.setattr(fts, "screening_policy_version", lambda bad=bad: bad)
+        with pytest.raises(fts.Refused):
+            fts.stored_format_marker()
+
+
+def test_v4_and_screening_v1_indices_refused_and_fresh_v5_v2_rebuild_succeeds_without_deleting_old_indices(
+    tmp_path: Path,
+) -> None:
+    assert direct.SCREENING_FORMAT_VERSION == "screening_v2"
+    assert fts.screening_policy_version() == "screening_v2"
+    assert fts.stored_format_marker() == "exact_tier_v5:screening_v2"
+
+    events = [
+        _event("codex-lead-1", "jatkuvuustarkistin token on validi 12 \u00b5s"),
+        _event("gemini-build-1", "excluded_v2_probe 010190-123A synteettinen"),
+    ]
+    log_path = tmp_path / "syn.jsonl"
+    records = _write_log(log_path, events)
+    anchor = direct.compute_source_anchor(
+        log_path, source_identity="syn-v2-id", generation="syn-v2-gen"
+    )
+    policy = _policy()
+
+    directory = tmp_path / "quiescent"
+    directory.mkdir()
+
+    # Seed retained pre-existing v4 and v5:screening_v1 index files in the directory.
+    old_specs = (
+        ("exact_tier_v4", directory / _path_name(anchor, policy, "exact_tier_v4")),
+        (
+            "exact_tier_v5:screening_v1",
+            directory / _path_name(anchor, policy, "exact_tier_v5:screening_v1"),
+        ),
+    )
+    old_digests: dict[Path, str] = {}
+    for marker, old_path in old_specs:
+        fts.build(
+            old_path,
+            source_identity=anchor.source_identity,
+            generation=anchor.generation,
+            indexed_end_offset=anchor.boundary_offset,
+            policy_sha256=policy.policy_sha256(),
+            boundary_sha256=anchor.boundary_sha256,
+            rows=[
+                {key: row[key] for key in ("source_offset", "source_length", "text", "screened")}
+                for row in records
+            ],
+        )
+        with sqlite3.connect(old_path) as conn:
+            conn.execute("UPDATE meta SET internal_format_version = ?", (marker,))
+        old_digests[old_path] = hashlib.sha256(old_path.read_bytes()).hexdigest()
+        refused = _query(old_path, "jatkuvuustarkistin", anchor, policy)
+        assert refused["index_state"] == "REBUILD_REQUIRED" and refused["candidates"] == [], marker
+
+    # Before fresh rebuild, query_fresh_verified refuses with index_not_ready_rebuild_required.
+    with pytest.raises(direct.FilteredDirectRefused) as pre_err:
+        fts.query_fresh_verified(
+            directory,
+            "jatkuvuustarkistin",
+            source_path=log_path,
+            anchor=anchor,
+            policy=policy,
+            reader_lane="codex-lead-1",
+            reader_scope="builders_shared",
+            reference_time_utc=_REF,
+        )
+    assert pre_err.value.code == "index_not_ready_rebuild_required"
+
+    # Fresh rebuild succeeds alongside retained old indices without deleting or modifying them.
+    rebuilt = fts.build_fresh_screened(
+        directory,
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reference_time_utc=_REF,
+    )
+    assert rebuilt.name == _path_name(anchor, policy, "exact_tier_v5:screening_v2")
+    assert rebuilt.is_file()
+    with sqlite3.connect(rebuilt.as_uri() + "?mode=ro", uri=True, timeout=0) as conn:
+        stored = conn.execute("SELECT internal_format_version FROM meta").fetchone()
+    assert stored == ("exact_tier_v5:screening_v2",)
+
+    # Old v4 and screening_v1 files remain untouched on disk and still refuse queries.
+    for marker, old_path in old_specs:
+        assert old_path.is_file(), marker
+        assert hashlib.sha256(old_path.read_bytes()).hexdigest() == old_digests[old_path], marker
+        assert _query(old_path, "jatkuvuustarkistin", anchor, policy)["index_state"] == "REBUILD_REQUIRED"
+
+    # Fresh v5:screening_v2 index answers benign rows and excludes newly screened v2 rows.
+    found = fts.query_fresh_verified(
+        directory,
+        "jatkuvuustarkistin",
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane="codex-lead-1",
+        reader_scope="builders_shared",
+        reference_time_utc=_REF,
+    )
+    assert found["status"] == "FOUND"
+    assert len(found["results"]) == 1
+    assert found["results"][0]["source_offset"] == records[0]["source_offset"]
+
+    excluded = fts.query_fresh_verified(
+        directory,
+        "excluded_v2_probe",
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane="codex-lead-1",
+        reader_scope="builders_shared",
+        reference_time_utc=_REF,
+    )
+    assert excluded["status"] == "NOT_FOUND" and excluded["results"] == []

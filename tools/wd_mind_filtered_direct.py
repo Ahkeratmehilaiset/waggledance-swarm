@@ -222,17 +222,78 @@ _CREDENTIAL_PATTERNS = (
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}"),
     re.compile(r"(?i)\bauthorization\s*[:=]\s*\S{8,}"),
     re.compile(
-        r"(?i)(?<![a-z0-9_])(?:[a-z0-9]+_)*(?:password|passwd|pwd|secret|api[_-]?key"
+        r"(?i)(?<![a-z0-9_])(?:[a-z0-9]+_)*(?:password|passwd|pwd|secret|token|api[_-]?key"
         r"|client[_-]?secret|private[_-]?key|access[_-]?key|auth[_-]?token"
-        r"|refresh[_-]?token|salasana|tunnussana|pin[-_]?koodi)\s*[:=]\s*\S{4,}"
+        r"|refresh[_-]?token|salasana|tunnussana|pin[-_ ]?koodi)\s*[:=]\s*\S{4,}"
+    ),
+    # Natural-language "is"/"on" credential assignments for explicit secret words
+    # (deliberately excluding bare "token" to preserve benign Finnish "token on ...";
+    # bare "secret is/on" requires a credential-like value carrying a digit,
+    # uppercase letter, or symbol so benign Finnish prose "secret on selvä" stays).
+    re.compile(
+        r"(?i)(?<![a-z0-9_])(?:[a-z0-9]+_)*(?:password|passwd|pwd|api[_-]?key"
+        r"|client[_-]?secret|private[_-]?key|access[_-]?key|auth[_-]?token"
+        r"|refresh[_-]?token|salasana|tunnussana|pin[-_ ]?koodi)\s+(?:is|on)\s+\S{4,}"
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+_)*[Ss][Ee][Cc][Rr][Ee][Tt]\s+(?:[Ii][Ss]|[Oo][Nn])\s+"
+        r"(?=\S{4,})(?=\S*(?:[0-9A-Z_/+=-]))\S+"
     ),
     re.compile(r"-----BEGIN [A-Z0-9 ]+-----"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"),
     re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"),
+    # Structured recovery/license keys and owner-bound hex secrets (aligned with
+    # wd_mind_content_query_readonly._CREDENTIAL[9..10] and _OWNER_HEX).
+    re.compile(r"(?i)(?<![a-z0-9])\d{2}(?:-[a-z0-9]{4,7}){5,}(?![a-z0-9-])"),
+    re.compile(r"(?i)(?<![a-z0-9])(?:[a-z0-9]{5}-){4}[a-z0-9]{5}(?![a-z0-9-])"),
+    re.compile(r"(?i)(?<![a-z0-9])(?:[a-z0-9]+_)*owner\s*[:=]\s*[0-9a-f]{32,}"),
 )
+
+_HEX32_RE = re.compile(r"[0-9a-fA-F]{32,}")
+_UUID_MASK_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_ISO_TIME_MASK_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?Z?)?")
+_BASE64_STD_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/]{32,}={0,2}(?![A-Za-z0-9+/_=-])")
+_BASE64_URL_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9_-]{32,}={0,2}(?![A-Za-z0-9+/_=-])")
 
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.-])")
 _USER_HOME_PATH_RE = re.compile(r"(?i)(?:[A-Za-z]:\\Users\\[^\\\s]+|/(?:Users|home)/[^/\s]+)")
+
+# Structured PII detectors aligned with wd_mind_content_query_readonly.py.
+_CREDIT_CARD_RE = re.compile(r"\b\d{13,19}\b")
+_HETU_RE = re.compile(r"(?<!\d)[0-3]\d[01]\d\d{2}[ ./]*[+\-A-FYXWVU][ ./]*\d{3}[0-9A-Y](?!\d)")
+_Y_TUNNUS_RE = re.compile(r"\b\d{7}-\d\b")
+_PHONE_RE = re.compile(
+    r"(?i)(?:\+\d(?:[\s-]*\d){5,}"
+    r"|(?<!\w)(?:phone|tel(?:ephone)?|puhelin)(?!\w)\s*"
+    r"(?:[:=#]|\bis\b|\bon\b)?\s*\+?\d(?:[\s-]*\d){4,}"
+    r"|\d(?:[\s-]*\d){6,})"
+)
+_PHONE_EXPLICIT_RE = re.compile(
+    r"(?i)(?:\+\d(?:[\s./()-]*\d){5,}"
+    r"|(?<!\w)(?:phone|tel(?:ephone)?|puhelin)(?!\w)\s*"
+    r"(?:[:=#-]|\bis\b|\bon\b)?\s*\+?\d(?:[\s./()-]*\d){4,})"
+)
+_PHONE_FIELD_RE = re.compile(r"(?i)\b(?:phone|tel(?:ephone)?|puhelin)\s*[:=#]")
+_LOCAL_PHONE_RE = re.compile(r"(?<!\d)0(?:[\s_-]*\d){8,}")
+_LOCAL_SEPARATED_PHONE_RE = re.compile(r"(?<!\d)0(?:[\s_./()-]*\d){8,}")
+_TECH_DOTTED_VERSION_RE = re.compile(r"(?i)(?<!\w)(?:v|version\s*[:=]?\s*v?)\d+(?:\.\d+){2,}\b")
+_NUMERIC_IDENTIFIER_RE = re.compile(
+    r"(?i)\b(?:task(?:_id)?|branch(?:_name)?)(?!\w)\s*[:=#]?\s*"
+    r"[A-Za-z][A-Za-z0-9]*(?:[-_/][A-Za-z0-9]+)+\b"
+)
+_DATED_TASK_IDENTIFIER_RE = re.compile(
+    r"(?i)(?<!\w)(?P<prefix>[a-z][a-z0-9]*[-_/](?:[a-z0-9]+[-_/])*)"
+    r"(?P<date>(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))"
+    r"(?P<suffix>[-_/]\d{1,6}(?!\d))?"
+    r"(?=$|[-_/]|\W)"
+)
+_DATED_TASK_DATE_RE = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)"
+)
+_DATED_TASK_MAX_SEPARATORS = 64
+_CI_RUN_RE = re.compile(
+    r"(?i)\b(?:ci\s+)?run\s*(?:(?:id|number)\s*)?[:=#]?\s*(?:[1-9]\d{10,11}|1\d{9})\b"
+)
 _SEALED_STUDY_PATTERNS = (
     re.compile(r"(?i)\bheldout\b"),
     re.compile(r"(?i)\banswer[_-]?key\b"),
@@ -887,6 +948,78 @@ def _identifier_comparison_text(text: str) -> str:
     return " ".join("".join(chars).split())
 
 
+def _has_control_or_unassigned_char(text: str) -> bool:
+    """Reject non-whitespace control, surrogate, private-use, or unassigned characters."""
+    try:
+        text.encode("utf-8", "strict")
+    except UnicodeError:
+        return True
+    for ch in text:
+        if not ch.isspace() and unicodedata.category(ch) in ("Cc", "Cs", "Co", "Cn"):
+            return True
+    return False
+
+
+def _has_base64_secret(text: str) -> bool:
+    """Detect high-entropy mixed-case+digit base64 secret runs while preserving SHAs/paths/identifiers."""
+    for match in _BASE64_STD_RE.finditer(text):
+        run = match.group(0)
+        if _HEX32_RE.fullmatch(run):
+            continue
+        if any(c.isdigit() for c in run) and any(c.isupper() for c in run) and any(c.islower() for c in run):
+            return True
+    for match in _BASE64_URL_RE.finditer(text):
+        run = match.group(0)
+        if _HEX32_RE.fullmatch(run):
+            continue
+        if (
+            any(c.isdigit() for c in run)
+            and any(c.isupper() for c in run)
+            and any(c.islower() for c in run)
+            and (run.endswith("=") or (run.count("_") + run.count("-")) <= 3)
+        ):
+            return True
+    return False
+
+
+def _contains_phone(text: str) -> bool:
+    """Trusted phone detector aligned with wd_mind_content_query_readonly._contains_phone."""
+    if _PHONE_EXPLICIT_RE.search(text) or _LOCAL_PHONE_RE.search(text):
+        return True
+    if _LOCAL_SEPARATED_PHONE_RE.search(_TECH_DOTTED_VERSION_RE.sub(" version ", text)):
+        return True
+    for field_match in _PHONE_FIELD_RE.finditer(text):
+        if _PHONE_RE.search(text[field_match.end() :]):
+            return True
+    without_ids = _NUMERIC_IDENTIFIER_RE.sub(" identifier ", text)
+    words_out: list[str] = []
+    for word in without_ids.split():
+        if _DATED_TASK_DATE_RE.search(word) is not None:
+            if sum(word.count(sep) for sep in "-_/") > _DATED_TASK_MAX_SEPARATORS:
+                return True
+            word = _DATED_TASK_IDENTIFIER_RE.sub(
+                lambda m: m.group("prefix") + "date-redacted", word
+            )
+        words_out.append(word)
+    without_ids = " ".join(words_out)
+    without_ids = _CI_RUN_RE.sub(" run identifier ", without_ids)
+    return _PHONE_RE.search(without_ids) is not None
+
+
+def _has_disallowed_script(normalized: str) -> bool:
+    """Reject non-Latin scripts/digits while explicitly preserving SI micro-sign/mu and emojis."""
+    for ch in normalized:
+        if ch == "\u03bc":  # NFKC(U+00B5 micro sign) and U+03BC Greek small mu for SI units (e.g. µs)
+            continue
+        category = unicodedata.category(ch)
+        if category.startswith("L"):
+            if not unicodedata.name(ch, "").startswith("LATIN"):
+                return True
+        elif category == "Nd" and not ch.isascii():
+            return True
+    return False
+
+
 def screen_text(
     text: Any,
     *,
@@ -904,19 +1037,37 @@ def screen_text(
         return False, "invalid_text"
     if not text.strip() or len(text) > MAX_MESSAGE_CHARS or "\x00" in text:
         return False, "text_bounds"
+    if _has_control_or_unassigned_char(text):
+        return False, "text_bounds"
     if _has_private_marker(text):
         return False, "private_marker"
 
     normalized = unicodedata.normalize("NFKC", text)
+    if _has_control_or_unassigned_char(normalized):
+        return False, "text_bounds"
     for pattern in _CREDENTIAL_PATTERNS:
         if pattern.search(text) or pattern.search(normalized):
             return False, "secret"
+    if _has_base64_secret(text) or _has_base64_secret(normalized):
+        return False, "secret"
     if _EMAIL_RE.search(normalized):
         return False, "pii_email"
     if _USER_HOME_PATH_RE.search(normalized):
         return False, "pii_path"
     if _has_valid_iban(normalized):
         return False, "pii_iban"
+    non_hex = _HEX32_RE.sub(" ", normalized)
+    if _HETU_RE.search(non_hex):
+        return False, "pii_hetu"
+    if _Y_TUNNUS_RE.search(non_hex):
+        return False, "pii_ytunnus"
+    if _CREDIT_CARD_RE.search(non_hex):
+        return False, "pii_credit_card"
+    phone_surface = _ISO_TIME_MASK_RE.sub(" ", _UUID_MASK_RE.sub(" ", non_hex))
+    if _contains_phone(phone_surface):
+        return False, "pii_phone"
+    if _has_disallowed_script(normalized):
+        return False, "mixed_script"
 
     folded = normalized.casefold()
     comparable = _identifier_comparison_text(text)

@@ -375,6 +375,7 @@ _DECIDED_SCREENING_FILES = {
     "1465b218c7b326547cf998699b04ed5b1d6776cf632939c182bb7b23ff41b183": "screening_v1",
     "37d230b3d0907743c112c231ed0fcdcb7329de82650a89a8e7b0e5e5cf266e96": "screening_v2",
     "93ea4027ca08a72749feb9b6727c4771126f3e3143a9abb52d73bfc03f094fd6": "screening_v3",
+    "7b991091cd9797d4a12b07cd016d01c2795ddea2266b313a9244ea18b7cf5d76": "screening_v4",
 }
 
 
@@ -526,20 +527,21 @@ def test_unknown_screening_version_accepts_nothing_and_builds_nothing(tmp_path: 
             fts.stored_format_marker()
 
 
-def test_v4_screening_v1_and_screening_v2_indices_refused_and_fresh_v5_v3_rebuild_keeps_old_files(
+def test_screening_v4_rebuild_refuses_and_preserves_every_previous_index(
     tmp_path: Path,
 ) -> None:
-    assert direct.SCREENING_FORMAT_VERSION == "screening_v3"
-    assert fts.screening_policy_version() == "screening_v3"
-    assert fts.stored_format_marker() == "exact_tier_v5:screening_v3"
-    # No two recorded module files share a version unless a person decided so; v2 is not reused for v3.
-    assert sorted(_DECIDED_SCREENING_FILES.values()) == ["screening_v1", "screening_v2", "screening_v3"]
+    assert direct.SCREENING_FORMAT_VERSION == "screening_v4"
+    assert fts.screening_policy_version() == "screening_v4"
+    assert fts.stored_format_marker() == "exact_tier_v5:screening_v4"
+    # No two recorded module files share a version unless a person decided so; v3 is not reused for v4.
+    assert sorted(_DECIDED_SCREENING_FILES.values()) == ["screening_v1", "screening_v2", "screening_v3", "screening_v4"]
 
     events = [
         _event("codex-lead-1", "jatkuvuustarkistin token on validi 12 \u00b5s"),
         _event("gemini-build-1", "excluded_v2_probe 010190-123A synteettinen"),
         # Kept by screening v2, dropped by the shared minimum of screening v3.
         _event("gemini-build-1", "excluded_v3_probe was prejudged early"),
+        _event("gemini-build-1", "excluded_v4_probe https://example.invalid/path"),
     ]
     log_path = tmp_path / "syn.jsonl"
     records = _write_log(log_path, events)
@@ -551,7 +553,7 @@ def test_v4_screening_v1_and_screening_v2_indices_refused_and_fresh_v5_v3_rebuil
     directory = tmp_path / "quiescent"
     directory.mkdir()
 
-    # Seed retained pre-existing v4, v5:screening_v1 and v5:screening_v2 index files in the directory.
+    # Seed retained pre-existing v4, v5:screening_v1 through v5:screening_v3 index files in the directory.
     old_specs = (
         ("exact_tier_v4", directory / _path_name(anchor, policy, "exact_tier_v4")),
         (
@@ -562,8 +564,12 @@ def test_v4_screening_v1_and_screening_v2_indices_refused_and_fresh_v5_v3_rebuil
             "exact_tier_v5:screening_v2",
             directory / _path_name(anchor, policy, "exact_tier_v5:screening_v2"),
         ),
+        (
+            "exact_tier_v5:screening_v3",
+            directory / _path_name(anchor, policy, "exact_tier_v5:screening_v3"),
+        ),
     )
-    assert len({old_path for _, old_path in old_specs}) == 3
+    assert len({old_path for _, old_path in old_specs}) == 4
     old_digests: dict[Path, str] = {}
     for marker, old_path in old_specs:
         fts.build(
@@ -606,20 +612,20 @@ def test_v4_screening_v1_and_screening_v2_indices_refused_and_fresh_v5_v3_rebuil
         policy=policy,
         reference_time_utc=_REF,
     )
-    assert rebuilt.name == _path_name(anchor, policy, "exact_tier_v5:screening_v3")
+    assert rebuilt.name == _path_name(anchor, policy, "exact_tier_v5:screening_v4")
     assert rebuilt.is_file()
     assert rebuilt not in {old_path for _, old_path in old_specs}
     with sqlite3.connect(rebuilt.as_uri() + "?mode=ro", uri=True, timeout=0) as conn:
         stored = conn.execute("SELECT internal_format_version FROM meta").fetchone()
-    assert stored == ("exact_tier_v5:screening_v3",)
+    assert stored == ("exact_tier_v5:screening_v4",)
 
-    # Old v4, screening_v1 and screening_v2 files remain untouched on disk and still refuse queries.
+    # Old v4, screening_v1 through screening_v3 files remain untouched on disk and still refuse queries.
     for marker, old_path in old_specs:
         assert old_path.is_file(), marker
         assert hashlib.sha256(old_path.read_bytes()).hexdigest() == old_digests[old_path], marker
         assert _query(old_path, "jatkuvuustarkistin", anchor, policy)["index_state"] == "REBUILD_REQUIRED"
 
-    # Fresh v5:screening_v3 index answers benign rows and excludes the rows screened since v1 and since v2.
+    # Fresh v5:screening_v4 index answers benign rows and excludes the rows screened since prior versions.
     found = fts.query_fresh_verified(
         directory,
         "jatkuvuustarkistin",
@@ -634,26 +640,15 @@ def test_v4_screening_v1_and_screening_v2_indices_refused_and_fresh_v5_v3_rebuil
     assert len(found["results"]) == 1
     assert found["results"][0]["source_offset"] == records[0]["source_offset"]
 
-    excluded = fts.query_fresh_verified(
-        directory,
-        "excluded_v2_probe",
-        source_path=log_path,
-        anchor=anchor,
-        policy=policy,
-        reader_lane="codex-lead-1",
-        reader_scope="builders_shared",
-        reference_time_utc=_REF,
-    )
-    assert excluded["status"] == "NOT_FOUND" and excluded["results"] == []
-
-    excluded_v3 = fts.query_fresh_verified(
-        directory,
-        "excluded_v3_probe",
-        source_path=log_path,
-        anchor=anchor,
-        policy=policy,
-        reader_lane="codex-lead-1",
-        reader_scope="builders_shared",
-        reference_time_utc=_REF,
-    )
-    assert excluded_v3["status"] == "NOT_FOUND" and excluded_v3["results"] == []
+    for probe in ("excluded_v2_probe", "excluded_v3_probe", "excluded_v4_probe"):
+        excluded = fts.query_fresh_verified(
+            directory,
+            probe,
+            source_path=log_path,
+            anchor=anchor,
+            policy=policy,
+            reader_lane="codex-lead-1",
+            reader_scope="builders_shared",
+            reference_time_utc=_REF,
+        )
+        assert excluded["status"] == "NOT_FOUND" and excluded["results"] == [], probe

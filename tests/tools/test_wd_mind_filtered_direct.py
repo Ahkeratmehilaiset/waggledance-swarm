@@ -429,3 +429,405 @@ def test_both_default_policies_exclude_the_four_rows_at_build_and_at_read(tmp_pa
             reference_time_utc=_FLOOR_REF,
         )
         assert [hit["source_offset"] for hit in visible["results"]] == [0], name
+
+
+# --------------------------------------------------------------------------- structural privacy (screening_v4)
+
+_STRUCTURAL_CORE_FIVE = (
+    ("struct_uuid", "probe_uuid_1", "probe_uuid_1 12345678-1234-4123-8123-123456789abc", "pii_uuid", "12345678-1234"),
+    ("struct_win_path", "probe_win_1", r"probe_win_1 D:\Private\My Folder\report.txt", "pii_path", "Private"),
+    ("struct_unc_path", "probe_unc_1", r"probe_unc_1 \\fileserver\private\report.txt", "pii_path", "fileserver"),
+    ("struct_posix_etc", "probe_etc_1", "probe_etc_1 /etc/shadow/sample", "pii_path", "shadow"),
+    ("struct_url_plain", "probe_url_1", "probe_url_1 https://internal.example.invalid/path?k=v", "pii_url", "internal.example"),
+)
+
+_STRUCTURAL_EXTRA_CASES = (
+    ("struct_uuid_zw", "probe_uuid_zw", "probe_uuid_zw 12345678-1234-\u200b4123-8123-123456789abc", "pii_uuid"),
+    ("struct_win_fwd", "probe_win_fwd", "probe_win_fwd D:/Private/report.txt", "pii_path"),
+    ("struct_tilde", "probe_tilde_1", "probe_tilde_1 ~/private/notes.txt", "pii_path"),
+    ("struct_tilde_user", "probe_tilde_u", "probe_tilde_u ~alice/secrets.txt", "pii_path"),
+    ("struct_posix_wrap", "probe_etc_wrap", "probe_etc_wrap (/etc/shadow) and /et\u200bc/passwd", "pii_path"),
+    ("struct_url_zw", "probe_url_zw", "probe_url_zw htt\u200bps://internal.example.invalid/path", "pii_url"),
+    ("struct_url_num", "probe_url_num", "probe_url_num 123.http://internal.example.invalid/path", "pii_url"),
+    ("struct_url_cred", "probe_url_cred", "probe_url_cred https://user:pass@internal.example.invalid/path", "secret"),
+)
+
+_FIVE_LANE_BENIGN_CASES = (
+    ("codex-lead-1", "jatkuvuustarkistin", "Ajetaan jatkuvuustarkistin tiedostolle tools/wd_mind_filtered_direct.py."),
+    ("codex-tools-1", "tietokantayhteysvirhe", "Korjattu tietokantayhteysvirhe nopeus 12.5 MB/s ja ~15 ms."),
+    ("fable-5", "create_selected_row_resolver", "Kutsuttiin create_selected_row_resolver latenssi 420 \u00b5s ja 85 \u03bcs."),
+    ("gemini-build-1", "tarkiste_suomi_ok", "Laskettu tarkiste_suomi_ok token on validi ./ops/windows/reboot/Deploy-WdReboot2Bundle.ps1 \u2705."),
+    ("grok-build-1", "build-fix-20261214", "Tehtävä build-fix-20261214 commit 37540033025f3b19dd513212f43adc8ad1d9a4e4 ok."),
+)
+
+
+def test_structural_privacy_enforces_at_least_legacy_protection_and_keeps_benign_text():
+    assert direct.SCREENING_FORMAT_VERSION == "screening_v4"
+    legacy_policy = reader.IdentifierPolicy(frozenset())
+
+    for cid, _, text, expected_reason, raw_fragment in _STRUCTURAL_CORE_FIVE:
+        legacy_action, legacy_value = reader._classify_with_policy(text, 4096, legacy_policy)
+        assert legacy_action == "DROP" or raw_fragment not in legacy_value, (cid, legacy_action, legacy_value)
+        assert direct.screen_text(text) == (False, expected_reason), cid
+
+    for cid, _, text, expected_reason in _STRUCTURAL_EXTRA_CASES:
+        assert direct.screen_text(text) == (False, expected_reason), cid
+
+    for _, _, text in _FIVE_LANE_BENIGN_CASES:
+        assert direct.screen_text(text) == (True, "ok"), text
+    for probe, text in _BENIGN_FINNISH_TECHNICAL_CASES:
+        assert direct.screen_text(text) == (True, "ok"), probe
+
+
+def test_structural_privacy_parity_across_filtered_direct_and_fts_five_lanes_no_exposure(tmp_path: Path):
+    import sqlite3
+    from tools import wd_mind_fts_candidates as fts
+
+    assert direct.BUILDER_SOURCE_ALLOWLIST == frozenset(
+        {"codex-lead-1", "codex-tools-1", "fable-5", "gemini-build-1", "grok-build-1"}
+    )
+    ref_time = "2027-01-01T12:10:00Z"
+    events: list[dict] = []
+    for idx, (lane, _, text) in enumerate(_FIVE_LANE_BENIGN_CASES):
+        events.append(
+            {
+                "ts_utc": "2027-01-01T12:00:00Z",
+                "agent": lane,
+                "type": "message",
+                "task_id": f"syn-s4-benign-{idx}",
+                "status": "info",
+                "to": "codex-lead-1",
+                "role": "builder",
+                "message": text,
+                "payload": {},
+            }
+        )
+    all_struct = [(c[0], c[1], c[2]) for c in _STRUCTURAL_CORE_FIVE] + [
+        (c[0], c[1], c[2]) for c in _STRUCTURAL_EXTRA_CASES
+    ]
+    for idx, (_, _, text) in enumerate(all_struct):
+        events.append(
+            {
+                "ts_utc": "2027-01-01T12:00:00Z",
+                "agent": "gemini-build-1",
+                "type": "message",
+                "task_id": f"syn-s4-struct-{idx}",
+                "status": "info",
+                "to": "fable-5",
+                "role": "builder",
+                "message": text,
+                "payload": {},
+            }
+        )
+    # RCO-authored and RCO-addressed rows remain excluded alongside structural rows.
+    events.append(
+        {
+            "ts_utc": "2027-01-01T12:00:00Z",
+            "agent": "claude-rco-1",
+            "type": "message",
+            "task_id": "syn-s4-rco-author",
+            "status": "info",
+            "to": "codex-lead-1",
+            "role": "rco",
+            "message": "rco_author_probe_secret_free_text",
+            "payload": {},
+        }
+    )
+    events.append(
+        {
+            "ts_utc": "2027-01-01T12:00:00Z",
+            "agent": "codex-lead-1",
+            "type": "message",
+            "task_id": "syn-s4-rco-route",
+            "status": "info",
+            "to": "claude-rco-2",
+            "role": "builder",
+            "message": "rco_route_probe_secret_free_text",
+            "payload": {},
+        }
+    )
+
+    log_path = tmp_path / "syn_structural.jsonl"
+    log_path.write_bytes(
+        b"".join(
+            (json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            for ev in events
+        )
+    )
+    anchor = direct.compute_source_anchor(
+        log_path, source_identity="syn-s4-id", generation="syn-s4-gen"
+    )
+    policy = direct.build_default_five_builder_policy()
+
+    prepared = direct.prepare_screened_index_rows(
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reference_time_utc=ref_time,
+    )
+    assert len(prepared) == len(_FIVE_LANE_BENIGN_CASES)
+
+    idx_dir = tmp_path / "idx_s4"
+    idx_dir.mkdir()
+    db_path = fts.build_fresh_screened(
+        idx_dir,
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reference_time_utc=ref_time,
+    )
+
+    for lane, probe, _ in _FIVE_LANE_BENIGN_CASES:
+        d_res = direct.search_filtered_direct(
+            source_path=log_path,
+            anchor=anchor,
+            policy=policy,
+            reader_lane="gemini-build-1",
+            reader_scope="builders_shared",
+            query=probe,
+            reference_time_utc=ref_time,
+        )
+        f_res = fts.query_fresh_verified(
+            idx_dir,
+            probe,
+            source_path=log_path,
+            anchor=anchor,
+            policy=policy,
+            reader_lane="gemini-build-1",
+            reader_scope="builders_shared",
+            reference_time_utc=ref_time,
+        )
+        assert d_res["status"] == "FOUND", (lane, probe)
+        assert f_res["status"] == "FOUND", (lane, probe)
+        assert d_res["results"] == f_res["results"], (lane, probe)
+        assert d_res["authority"] == "none" and f_res["authority"] == "none"
+
+    excluded_queries = [probe for _, probe, _ in all_struct] + [
+        "12345678-1234-4123-8123-123456789abc",
+        "fileserver",
+        "shadow",
+        "internal.example.invalid",
+        "rco_author_probe_secret_free_text",
+        "rco_route_probe_secret_free_text",
+    ]
+    for query in excluded_queries:
+        d_res = direct.search_filtered_direct(
+            source_path=log_path,
+            anchor=anchor,
+            policy=policy,
+            reader_lane="gemini-build-1",
+            reader_scope="builders_shared",
+            query=query,
+            reference_time_utc=ref_time,
+        )
+        f_res = fts.query_fresh_verified(
+            idx_dir,
+            query,
+            source_path=log_path,
+            anchor=anchor,
+            policy=policy,
+            reader_lane="gemini-build-1",
+            reader_scope="builders_shared",
+            reference_time_utc=ref_time,
+        )
+        assert d_res["status"] == "NOT_FOUND" and d_res["results"] == [], query
+        assert f_res["status"] == "NOT_FOUND" and f_res["results"] == [], query
+        serialized = json.dumps({"d": d_res, "f": f_res}, ensure_ascii=False).casefold()
+        for forbidden in ("12345678", "fileserver", "shadow", "internal.example", "rco_author_probe", "rco_route_probe"):
+            assert forbidden not in serialized, (query, forbidden)
+
+    # Confirm neither the SQLite file bytes nor exact_token holds any excluded structural or RCO token.
+    raw_db_text = db_path.read_bytes().decode("latin-1").casefold()
+    with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0) as conn:
+        exact_blob = " ".join(row[0] for row in conn.execute("SELECT token FROM exact_token").fetchall()).casefold()
+    for forbidden in (
+        "12345678",
+        "probe_uuid_1",
+        "probe_win_1",
+        "fileserver",
+        "shadow",
+        "internal.example",
+        "rco_author_probe",
+        "rco_route_probe",
+    ):
+        assert forbidden not in raw_db_text, forbidden
+        assert forbidden not in exact_blob, forbidden
+
+
+def test_screening_v4_invalidates_older_screening_formats_and_rebuilds_cleanly(tmp_path: Path):
+    import sqlite3
+    import pytest
+    from tools import wd_mind_fts_candidates as fts
+
+    assert direct.SCREENING_FORMAT_VERSION == "screening_v4"
+    assert fts.screening_policy_version() == "screening_v4"
+    assert fts.stored_format_marker() == "exact_tier_v5:screening_v4"
+
+    ref_time = "2027-01-01T12:10:00Z"
+    events = [
+        {
+            "ts_utc": "2027-01-01T12:00:00Z",
+            "agent": "codex-lead-1",
+            "type": "message",
+            "task_id": "syn-v4-benign",
+            "status": "info",
+            "to": "fable-5",
+            "role": "builder",
+            "message": "jatkuvuustarkistin token on validi 420 \u00b5s tools/wd_mind_filtered_direct.py",
+            "payload": {},
+        },
+        {
+            "ts_utc": "2027-01-01T12:00:00Z",
+            "agent": "gemini-build-1",
+            "type": "message",
+            "task_id": "syn-v4-url",
+            "status": "info",
+            "to": "fable-5",
+            "role": "builder",
+            "message": "excluded_v4_url https://internal.example.invalid/path?k=v",
+            "payload": {},
+        },
+        {
+            "ts_utc": "2027-01-01T12:00:00Z",
+            "agent": "grok-build-1",
+            "type": "message",
+            "task_id": "syn-v4-uuid",
+            "status": "info",
+            "to": "fable-5",
+            "role": "builder",
+            "message": "excluded_v4_uuid 12345678-1234-4123-8123-123456789abc",
+            "payload": {},
+        },
+    ]
+    log_path = tmp_path / "syn_v4_invalidation.jsonl"
+    records = []
+    offset = 0
+    chunks = []
+    for ev in events:
+        raw = (json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        chunks.append(raw)
+        records.append(
+            {
+                "source_offset": offset,
+                "source_length": len(raw),
+                "text": ev["message"],
+                "screened": True,
+            }
+        )
+        offset += len(raw)
+    log_path.write_bytes(b"".join(chunks))
+
+    anchor = direct.compute_source_anchor(
+        log_path, source_identity="syn-v4-inv-id", generation="syn-v4-inv-gen"
+    )
+    policy = direct.build_default_five_builder_policy()
+
+    def _expected_name(marker: str) -> str:
+        ref_ns, _ = direct._parse_utc_timestamp(ref_time, "reference_time_invalid")
+        min_age = direct.MIN_ELIGIBLE_AGE_SECONDS
+        binding = {
+            "schema": fts.SCHEMA,
+            "internal_format_version": marker,
+            "source_identity": anchor.source_identity,
+            "generation": anchor.generation,
+            "boundary_offset": anchor.boundary_offset,
+            "boundary_sha256": anchor.boundary_sha256,
+            "policy_sha256": policy.policy_sha256(),
+            "eligibility_reference_ns": ref_ns,
+            "min_eligible_age_seconds": min_age,
+            "eligibility_cutoff_ns": ref_ns - (min_age * direct._NS_PER_SECOND),
+        }
+        encoded = json.dumps(binding, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return "wd-mind-fts-" + hashlib.sha256(encoded).hexdigest()[:32] + ".sqlite3"
+
+    directory = tmp_path / "quiescent_v4"
+    directory.mkdir()
+    older_markers = (
+        "exact_tier_v4",
+        "exact_tier_v5:screening_v1",
+        "exact_tier_v5:screening_v2",
+        "exact_tier_v5:screening_v3",
+    )
+    old_specs = [(m, directory / _expected_name(m)) for m in older_markers]
+    assert len({p for _, p in old_specs}) == len(older_markers)
+
+    old_digests: dict[Path, str] = {}
+    for marker, old_path in old_specs:
+        fts.build(
+            old_path,
+            source_identity=anchor.source_identity,
+            generation=anchor.generation,
+            indexed_end_offset=anchor.boundary_offset,
+            policy_sha256=policy.policy_sha256(),
+            boundary_sha256=anchor.boundary_sha256,
+            rows=records,
+        )
+        with sqlite3.connect(old_path) as conn:
+            conn.execute("UPDATE meta SET internal_format_version = ?", (marker,))
+        old_digests[old_path] = hashlib.sha256(old_path.read_bytes()).hexdigest()
+        refused = fts.query(
+            old_path,
+            "jatkuvuustarkistin",
+            source_identity=anchor.source_identity,
+            generation=anchor.generation,
+            policy_sha256=policy.policy_sha256(),
+            log_end=anchor.boundary_offset,
+            boundary_sha256=anchor.boundary_sha256,
+        )
+        assert refused["index_state"] == "REBUILD_REQUIRED" and refused["candidates"] == [], marker
+
+    with pytest.raises(direct.FilteredDirectRefused) as pre_err:
+        fts.query_fresh_verified(
+            directory,
+            "jatkuvuustarkistin",
+            source_path=log_path,
+            anchor=anchor,
+            policy=policy,
+            reader_lane="gemini-build-1",
+            reader_scope="builders_shared",
+            reference_time_utc=ref_time,
+        )
+    assert pre_err.value.code == "index_not_ready_rebuild_required"
+
+    rebuilt = fts.build_fresh_screened(
+        directory,
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reference_time_utc=ref_time,
+    )
+    assert rebuilt.name == _expected_name("exact_tier_v5:screening_v4")
+    assert rebuilt not in {p for _, p in old_specs}
+    with sqlite3.connect(rebuilt.as_uri() + "?mode=ro", uri=True, timeout=0) as conn:
+        assert conn.execute("SELECT internal_format_version FROM meta").fetchone() == (
+            "exact_tier_v5:screening_v4",
+        )
+
+    for marker, old_path in old_specs:
+        assert old_path.is_file(), marker
+        assert hashlib.sha256(old_path.read_bytes()).hexdigest() == old_digests[old_path], marker
+
+    found = fts.query_fresh_verified(
+        directory,
+        "jatkuvuustarkistin",
+        source_path=log_path,
+        anchor=anchor,
+        policy=policy,
+        reader_lane="gemini-build-1",
+        reader_scope="builders_shared",
+        reference_time_utc=ref_time,
+    )
+    assert found["status"] == "FOUND" and [h["source_offset"] for h in found["results"]] == [0]
+
+    for probe in ("excluded_v4_url", "excluded_v4_uuid"):
+        gone = fts.query_fresh_verified(
+            directory,
+            probe,
+            source_path=log_path,
+            anchor=anchor,
+            policy=policy,
+            reader_lane="gemini-build-1",
+            reader_scope="builders_shared",
+            reference_time_utc=ref_time,
+        )
+        assert gone["status"] == "NOT_FOUND" and gone["results"] == [], probe

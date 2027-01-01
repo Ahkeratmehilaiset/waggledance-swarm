@@ -52,7 +52,7 @@ SCHEMA_POLICY = "wd.mind-filtered-direct-policy.v1"
 SCHEMA_CONTENT_POLICY_V3 = "wd.mind-content-policy.v3"
 SCHEMA_CANDIDATES = "wd.mind-candidate-offsets.v1"
 SCHEMA_RESULT = "wd.mind-filtered-direct-result.v1"
-SCREENING_FORMAT_VERSION = "screening_v3"
+SCREENING_FORMAT_VERSION = "screening_v4"
 
 CONTENT_POLICY_V3_TASK_SCOPE = "all_tasks"
 CONTENT_POLICY_V3_MAX_BYTES = 65536
@@ -257,7 +257,14 @@ _BASE64_STD_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/]{32,}={0,2}(?![A
 _BASE64_URL_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9_-]{32,}={0,2}(?![A-Za-z0-9+/_=-])")
 
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.-])")
+_PLAIN_URL_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]*://\S+")
 _USER_HOME_PATH_RE = re.compile(r"(?i)(?:[A-Za-z]:\\Users\\[^\\\s]+|/(?:Users|home)/[^/\s]+)")
+_LOCAL_PATH_PATTERNS = (
+    _USER_HOME_PATH_RE,
+    re.compile(r"(?i)[a-z]:[\\/]"),
+    re.compile(r"(?<![A-Za-z0-9._/-])(?:~[\w.-]*/\S*|/[\w.-]*(?:/[\w.-]+)+/?)"),
+    re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|(?<!\S)(?:~/|/))[^\s]*[ \t]+[A-Z][A-Za-z]+"),
+)
 
 # Structured PII detectors aligned with wd_mind_content_query_readonly.py.
 _CREDIT_CARD_RE = re.compile(r"\b\d{13,19}\b")
@@ -1007,6 +1014,13 @@ def _contains_phone(text: str) -> bool:
     return _PHONE_RE.search(without_ids) is not None
 
 
+def _has_local_path(text: str) -> bool:
+    """Detect local/host filesystem paths while preserving repo-relative paths and SI units."""
+    if "\\" in text:
+        return True
+    return any(pattern.search(text) for pattern in _LOCAL_PATH_PATTERNS)
+
+
 def _has_disallowed_script(normalized: str) -> bool:
     """Reject non-Latin scripts/digits while explicitly preserving SI micro-sign/mu and emojis."""
     for ch in normalized:
@@ -1057,14 +1071,27 @@ def screen_text(
     normalized = unicodedata.normalize("NFKC", text)
     if _has_control_or_unassigned_char(normalized):
         return False, "text_bounds"
+    comparable = _identifier_comparison_text(text)
     for pattern in _CREDENTIAL_PATTERNS:
         if pattern.search(text) or pattern.search(normalized):
             return False, "secret"
     if _has_base64_secret(text) or _has_base64_secret(normalized):
         return False, "secret"
+    if (
+        _PLAIN_URL_RE.search(text)
+        or _PLAIN_URL_RE.search(normalized)
+        or _PLAIN_URL_RE.search(comparable)
+    ):
+        return False, "pii_url"
+    if (
+        _UUID_MASK_RE.search(text)
+        or _UUID_MASK_RE.search(normalized)
+        or _UUID_MASK_RE.search(comparable)
+    ):
+        return False, "pii_uuid"
     if _EMAIL_RE.search(normalized):
         return False, "pii_email"
-    if _USER_HOME_PATH_RE.search(normalized):
+    if _has_local_path(text) or _has_local_path(normalized) or _has_local_path(comparable):
         return False, "pii_path"
     if _has_valid_iban(normalized):
         return False, "pii_iban"
@@ -1082,7 +1109,6 @@ def screen_text(
         return False, "mixed_script"
 
     folded = normalized.casefold()
-    comparable = _identifier_comparison_text(text)
     for term in identifier_terms:
         clean_term = _identifier_comparison_text(term)
         if clean_term and clean_term in comparable:

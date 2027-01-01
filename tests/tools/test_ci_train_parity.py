@@ -705,6 +705,7 @@ def test_veto_scan_blocks_on_constituent_unretracted_veto_and_clears_after_pass(
             "type": "decision",
             "task_id": "lane-b/v2",
             "status": "changes_requested",
+            "payload": {"head": base},
             "message": "blocking finding on constituent v2",
         },
         {
@@ -782,6 +783,7 @@ def test_veto_scan_blocks_on_constituent_unretracted_veto_and_clears_after_pass(
             "type": "decision",
             "task_id": "lane-b/v2",
             "status": "rco_pass",
+            "payload": {"head": c2},
             "message": "blocker resolved",
         }
     )

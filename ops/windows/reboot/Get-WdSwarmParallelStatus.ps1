@@ -5,8 +5,15 @@
 
 .DESCRIPTION
     Read-only. It does not acknowledge bridge events, consume wake sentinels,
-    change Git state, or start processes. Missing or stale compact state is
-    reported, never repaired implicitly.
+    or change Git state. Default mode invokes only the configured Git
+    executable for worktree branch/HEAD observations and starts no other
+    processes or passive alert reads. Opt-in -IncludePassiveAlertDisplay runs
+    at most one manifest-pinned, Job-Object-contained read-only Python child
+    (owner token stripped, 64 KiB stdout / 4 KiB stderr caps, finite timeout,
+    verified wrapper+descendant cleanup, fail closed on cleanup failure, no
+    retry) per verified Lead (native_queue_bridge) or Tools (native_cli_only +
+    matched) thread and returns closed UNKNOWN otherwise. Missing or stale
+    compact state is reported, never repaired implicitly.
 
     Compatibility: runnable and summary.runnable_lanes retain their v1 meaning
     (a recorded next action outside the literal blocked status). They do not
@@ -20,7 +27,12 @@ param(
     [string] $CurrentStatePath = 'C:\Python\WD_REBOOT_STATE_CURRENT.json',
     [ValidateRange(60, 86400)]
     [int] $StaleAfterSeconds = 1800,
-    [switch] $Json
+    [switch] $Json,
+    [switch] $IncludePassiveAlertDisplay,
+    [string] $ExpectedManifestHash = '',
+    # The full, pinned package check runs in the child before each opt-in read.
+    [ValidateRange(1, 30)]
+    [int] $PassiveAlertTimeoutSeconds = 30
 )
 
 $ErrorActionPreference = 'Stop'
@@ -223,7 +235,8 @@ function Get-WdStatusWakeObservation {
 
 function Get-WdStatusTurnExecution {
     param($Definition, [object[]] $Processes, [bool] $QueryAvailable,
-        [string] $HandshakeRoot, [string] $RuntimeRoot, [DateTimeOffset] $Now)
+        [string] $HandshakeRoot, [string] $RuntimeRoot, [DateTimeOffset] $Now,
+        [hashtable] $VerifiedThreadOut = $null)
     $result = [pscustomobject]@{
         source_domain = 'live_launcher_and_bounded_handshake_observation'
         observed_turn_mode = 'unknown'; external_wake_support = 'unknown'
@@ -337,6 +350,9 @@ function Get-WdStatusTurnExecution {
                     [string]$native[0].CommandLine -match ('\bresume\s+"?' + [regex]::Escape($ready.thread_id) + '"?(?:\s|$)')) {
                     $result.external_wake_support='native_queue_bridge'
                     $result.reason='live_native_lead_and_queue_relay_observed'
+                    if ($null -ne $VerifiedThreadOut) {
+                        $VerifiedThreadOut['thread_id'] = [string]$ready.thread_id
+                    }
                 }
             }
         }
@@ -612,6 +628,529 @@ function Get-WdStatusRuntime {
     return $result
 }
 
+function New-WdStatusUnknownPassiveAlertDisplay {
+    return [pscustomobject]@{
+        schema = 'wd.alert-passive-display.v1'
+        authority = 'none'
+        scope = 'passive_alert_ledger_not_gate'
+        observation_status = 'UNKNOWN'
+        as_of_utc = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ',
+            [Globalization.CultureInfo]::InvariantCulture)
+        used_slots = $null
+        uncertain_slots = $null
+        queue_depth = $null
+        latched_overflow = $null
+        overflow_record = 'UNKNOWN'
+        dropped_count_lower_bound = $null
+        first_dropped_utc = $null
+        last_dropped_utc = $null
+    }
+}
+
+function ConvertTo-WdStatusPsLiteral {
+    param([string] $Value)
+    return "'" + $Value.Replace("'", "''") + "'"
+}
+
+function Test-WdStatusPinnedFile {
+    param([string] $Path, [string] $ExpectedSha256, [int] $MaxBytes)
+    if (-not $Path -or -not [IO.Path]::IsPathRooted($Path)) { return $false }
+    if (-not [IO.File]::Exists($Path)) { return $false }
+    $info = [IO.FileInfo]::new($Path)
+    if (($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+    if ($info.Length -gt $MaxBytes) { return $false }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            $actual = ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+        } finally { $stream.Dispose() }
+    } finally { $sha.Dispose() }
+    return $actual -ceq $ExpectedSha256.ToLowerInvariant()
+}
+
+# A JSON loader without -DateKind (pwsh 6.0 to 7.4) turns an ISO stamp into a DateTime, so the
+# exact text the child wrote is gone before it can be checked. For a stamp that arrived typed, and
+# only then, put the child's own text back from the raw answer. The text must occur exactly once
+# under its key and must name the same instant as the typed value; anything else is refused. The
+# exact syntax checks in Assert-WdStatusPassiveAlertDisplay then judge the original text. A stamp
+# that arrived as text (Windows PowerShell 5.1, pwsh 7.5 and later) is not touched.
+function Restore-WdStatusPassiveAlertStampText {
+    param($Display, [string] $RawJson)
+    if ($null -eq $Display -or $Display -isnot [pscustomobject]) { return }
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    foreach ($key in @('as_of_utc','first_dropped_utc','last_dropped_utc')) {
+        $property = $Display.PSObject.Properties[$key]
+        if ($null -eq $property -or $property.Value -isnot [datetime]) { continue }
+        $found = [regex]::Matches($RawJson, '"' + $key + '"\s*:\s*"([^"\\]{1,64})"')
+        if ($found.Count -ne 1) { throw 'shape' }
+        $text = $found[0].Groups[1].Value
+        $instant = [DateTimeOffset]::MinValue
+        if (-not [DateTimeOffset]::TryParse($text, $culture,
+                [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$instant)) { throw 'shape' }
+        if ($instant.UtcTicks -ne ([datetime]$property.Value).ToUniversalTime().Ticks) { throw 'shape' }
+        $property.Value = $text
+    }
+}
+
+function Assert-WdStatusPassiveAlertDisplay {
+    param($Display)
+    if ($null -eq $Display -or $Display -isnot [pscustomobject]) { throw 'shape' }
+    $expectedKeys = @(
+        'schema','authority','scope','observation_status','as_of_utc',
+        'used_slots','uncertain_slots','queue_depth','latched_overflow','overflow_record',
+        'dropped_count_lower_bound','first_dropped_utc','last_dropped_utc'
+    )
+    $actualKeys = @($Display.PSObject.Properties | ForEach-Object { $_.Name })
+    if ($actualKeys.Count -ne $expectedKeys.Count) { throw 'shape' }
+    foreach ($key in $expectedKeys) {
+        if ($null -eq $Display.PSObject.Properties[$key]) { throw 'shape' }
+    }
+    if ($Display.schema -cne 'wd.alert-passive-display.v1' -or
+        $Display.authority -cne 'none' -or
+        $Display.scope -cne 'passive_alert_ledger_not_gate' -or
+        $Display.observation_status -cnotin @('OBSERVED','UNKNOWN') -or
+        $Display.overflow_record -cnotin @('OBSERVED','ABSENT','UNKNOWN')) { throw 'shape' }
+    if ($Display.as_of_utc -isnot [string] -or
+        $Display.as_of_utc -cnotmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z\z') {
+        throw 'shape'
+    }
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $asOf = [DateTimeOffset]::Parse($Display.as_of_utc, $culture)
+    foreach ($count in @($Display.used_slots, $Display.uncertain_slots)) {
+        if ($null -ne $count -and (($count -isnot [int] -and $count -isnot [long]) -or
+                $count -lt 0 -or $count -gt 4096)) { throw 'shape' }
+    }
+    if ($null -ne $Display.queue_depth) {
+        if ($Display.queue_depth -is [bool] -or
+            ($Display.queue_depth -isnot [int] -and $Display.queue_depth -isnot [long]) -or
+            $Display.queue_depth -lt 0 -or $Display.queue_depth -gt 4096) { throw 'shape' }
+    }
+    if ($null -ne $Display.latched_overflow -and $Display.latched_overflow -isnot [bool]) { throw 'shape' }
+    if ($Display.overflow_record -ceq 'OBSERVED') {
+        if ($Display.dropped_count_lower_bound -is [bool] -or
+            ($Display.dropped_count_lower_bound -isnot [int] -and $Display.dropped_count_lower_bound -isnot [long]) -or
+            $Display.dropped_count_lower_bound -lt 1 -or $Display.dropped_count_lower_bound -gt 2147483647) {
+            throw 'shape'
+        }
+        foreach ($stamp in @($Display.first_dropped_utc, $Display.last_dropped_utc)) {
+            if ($stamp -isnot [string] -or
+                $stamp -cnotmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z\z') {
+                throw 'shape'
+            }
+            if ([DateTimeOffset]::Parse($stamp, $culture) -gt $asOf.AddSeconds(300)) { throw 'shape' }
+        }
+        if ($Display.first_dropped_utc -cgt $Display.last_dropped_utc) { throw 'shape' }
+        if ($Display.latched_overflow -ne $true) { throw 'shape' }
+    } elseif ($null -ne $Display.dropped_count_lower_bound -or
+        $null -ne $Display.first_dropped_utc -or
+        $null -ne $Display.last_dropped_utc) {
+        throw 'shape'
+    }
+    if ($Display.observation_status -ceq 'OBSERVED') {
+        if ($Display.overflow_record -ceq 'UNKNOWN' -or
+            $null -eq $Display.used_slots -or $Display.used_slots -gt 256 -or
+            $null -eq $Display.uncertain_slots -or
+            $Display.queue_depth + $Display.uncertain_slots -gt $Display.used_slots -or
+            $null -eq $Display.queue_depth -or
+            $Display.latched_overflow -isnot [bool]) { throw 'shape' }
+    }
+}
+
+function Initialize-WdStatusBoundedChildType {
+    if ('WdStatusBoundedChild' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Threading;
+using System.Diagnostics;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public sealed class WdStatusBoundedChild : IDisposable {
+    [StructLayout(LayoutKind.Sequential)] struct SA { public int size; public IntPtr descriptor; public int inherit; }
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct SI {
+        public int size; public string reserved, desktop, title;
+        public int x, y, xSize, ySize, xChars, yChars, fill, flags;
+        public short show, reservedSize; public IntPtr reservedPtr, input, output, error;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr process, thread; public int pid, tid; }
+    [StructLayout(LayoutKind.Sequential)] struct BL {
+        public long processTime, jobTime; public uint flags; public UIntPtr min, max;
+        public uint active; public UIntPtr affinity; public uint priority, scheduling;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct IO { public ulong a, b, c, d, e, f; }
+    [StructLayout(LayoutKind.Sequential)] struct EL { public BL basic; public IO io; public UIntPtr a, b, c, d; }
+    [StructLayout(LayoutKind.Sequential)] struct AC { public long a, b, c, d; public uint faults, total, active, terminated; }
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool CreatePipe(out IntPtr r, out IntPtr w, ref SA sa, int size);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetHandleInformation(IntPtr h, uint mask, uint flags);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr a, string name);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetInformationJobObject(IntPtr j, int k, ref EL e, int size);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr j, int k, out AC a, int size, IntPtr returned);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateJobObject(IntPtr j, uint code);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateProcess(IntPtr p, uint code);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateProcess(
+        string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags,
+        IntPtr env, string cwd, ref SI si, out PI pi);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern uint ResumeThread(IntPtr t);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr p, out uint code);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
+    IntPtr job, process;
+    public int Pid { get; private set; }
+    public StreamReader StandardOutput { get; private set; }
+    public StreamReader StandardError { get; private set; }
+
+    static void Check(bool ok) { if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error()); }
+    static string Quote(string s) {
+        var b = new StringBuilder("\""); int n = 0;
+        foreach (char c in s) {
+            if (c == '\\') { n++; continue; }
+            b.Append('\\', c == '\"' ? n * 2 + 1 : n);
+            b.Append(c);
+            n = 0;
+        }
+        b.Append('\\', n * 2);
+        return b.Append('"').ToString();
+    }
+
+    public WdStatusBoundedChild(string exe, string[] args, string cwd, string[] envEntries) {
+        IntPtr ir = IntPtr.Zero, iw = IntPtr.Zero, or = IntPtr.Zero, ow = IntPtr.Zero;
+        IntPtr er = IntPtr.Zero, ew = IntPtr.Zero, t = IntPtr.Zero, envBlock = IntPtr.Zero;
+        try {
+            job = CreateJobObject(IntPtr.Zero, null);
+            Check(job != IntPtr.Zero);
+            var limit = new EL();
+            limit.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            Check(SetInformationJobObject(job, 9, ref limit, Marshal.SizeOf(typeof(EL))));
+
+            var sa = new SA { size = Marshal.SizeOf(typeof(SA)), inherit = 1 };
+            Check(CreatePipe(out ir, out iw, ref sa, 4096));
+            Check(SetHandleInformation(iw, 1, 0));
+            CloseHandle(iw); iw = IntPtr.Zero; // Immediate EOF on child stdin.
+            Check(CreatePipe(out or, out ow, ref sa, 65536));
+            Check(SetHandleInformation(or, 1, 0));
+            Check(CreatePipe(out er, out ew, ref sa, 8192));
+            Check(SetHandleInformation(er, 1, 0));
+
+            var envBuilder = new StringBuilder();
+            if (envEntries != null) {
+                foreach (string entry in envEntries) {
+                    if (!string.IsNullOrEmpty(entry)) {
+                        envBuilder.Append(entry).Append('\0');
+                    }
+                }
+            }
+            if (envBuilder.Length == 0) { envBuilder.Append('\0'); }
+            envBuilder.Append('\0');
+            char[] envChars = envBuilder.ToString().ToCharArray();
+            envBlock = Marshal.AllocHGlobal(envChars.Length * 2);
+            Marshal.Copy(envChars, 0, envBlock, envChars.Length);
+
+            var si = new SI { size = Marshal.SizeOf(typeof(SI)), flags = 0x100, input = ir, output = ow, error = ew };
+            var cmd = new StringBuilder(Quote(exe));
+            if (args != null) {
+                foreach (string a in args) { cmd.Append(" ").Append(Quote(a)); }
+            }
+            PI pi;
+            // CREATE_NO_WINDOW (0x08000000) | CREATE_UNICODE_ENVIRONMENT (0x00000400) | CREATE_SUSPENDED (0x00000004)
+            Check(CreateProcess(exe, cmd, IntPtr.Zero, IntPtr.Zero, true, 0x08000404, envBlock, cwd, ref si, out pi));
+            process = pi.process; t = pi.thread; Pid = pi.pid;
+            Check(AssignProcessToJobObject(job, process));
+
+            StandardOutput = new StreamReader(new FileStream(new SafeFileHandle(or, true), FileAccess.Read), new UTF8Encoding(false, true));
+            or = IntPtr.Zero;
+            StandardError = new StreamReader(new FileStream(new SafeFileHandle(er, true), FileAccess.Read), new UTF8Encoding(false, true));
+            er = IntPtr.Zero;
+
+            Check(ResumeThread(t) != 0xffffffff);
+        } catch {
+            bool prelaunchFailed = false;
+            if (process != IntPtr.Zero) {
+                bool killed = TerminateProcess(process, 125);
+                uint waited = WaitForSingleObject(process, 5000);
+                if (!killed || waited != 0) { prelaunchFailed = true; }
+            }
+            Dispose();
+            if (prelaunchFailed) {
+                throw new InvalidOperationException("alert_display_prelaunch_cleanup_failed");
+            }
+            throw;
+        } finally {
+            if (envBlock != IntPtr.Zero) { Marshal.FreeHGlobal(envBlock); }
+            foreach (IntPtr h in new[] { ir, iw, or, ow, er, ew, t }) {
+                if (h != IntPtr.Zero) { CloseHandle(h); }
+            }
+        }
+    }
+
+    public bool Wait(int ms) {
+        if (process == IntPtr.Zero) return false;
+        uint r = WaitForSingleObject(process, (uint)Math.Max(0, ms));
+        Check(r != 0xffffffff);
+        return r == 0;
+    }
+
+    public int ExitCode {
+        get {
+            uint c;
+            Check(GetExitCodeProcess(process, out c));
+            return (int)c;
+        }
+    }
+
+    public bool WaitForZeroActive(int timeoutMs, out uint remainingActive) {
+        remainingActive = 1;
+        if (job == IntPtr.Zero) return false;
+        var sw = Stopwatch.StartNew();
+        while (true) {
+            AC a;
+            if (!QueryInformationJobObject(job, 1, out a, Marshal.SizeOf(typeof(AC)), IntPtr.Zero)) {
+                return false;
+            }
+            remainingActive = a.active;
+            if (a.active == 0) return true;
+            if (sw.ElapsedMilliseconds >= timeoutMs) return false;
+            Thread.Sleep(10);
+        }
+    }
+
+    public bool StopAndVerifyCleanup(int timeoutMs, out string detail) {
+        detail = "";
+        if (job == IntPtr.Zero || process == IntPtr.Zero) {
+            detail = "job_or_process_handle_missing";
+            return false;
+        }
+        if (!TerminateJobObject(job, 124)) {
+            detail = "terminate_job_failed_" + Marshal.GetLastWin32Error();
+            return false;
+        }
+        var sw = Stopwatch.StartNew();
+        uint waitRes = WaitForSingleObject(process, (uint)Math.Max(1, timeoutMs));
+        if (waitRes != 0) {
+            detail = waitRes == 0x102 ? "wrapper_exit_timeout" : ("wrapper_wait_failed_" + Marshal.GetLastWin32Error());
+            return false;
+        }
+        while (true) {
+            AC a;
+            if (!QueryInformationJobObject(job, 1, out a, Marshal.SizeOf(typeof(AC)), IntPtr.Zero)) {
+                detail = "job_accounting_query_failed_" + Marshal.GetLastWin32Error();
+                return false;
+            }
+            if (a.active == 0) {
+                detail = "job_terminated_zero_active";
+                return true;
+            }
+            if (sw.ElapsedMilliseconds >= timeoutMs) {
+                detail = "descendants_still_active_" + a.active;
+                return false;
+            }
+            Thread.Sleep(10);
+        }
+    }
+
+    public void Dispose() {
+        if (StandardOutput != null) { try { StandardOutput.Dispose(); } catch {} StandardOutput = null; }
+        if (StandardError != null) { try { StandardError.Dispose(); } catch {} StandardError = null; }
+        if (job != IntPtr.Zero) { CloseHandle(job); job = IntPtr.Zero; }
+        if (process != IntPtr.Zero) { CloseHandle(process); process = IntPtr.Zero; }
+    }
+}
+'@
+}
+
+function Get-WdStatusChildEnvironmentEntries {
+    param(
+        [Parameter(Mandatory)] [string] $BundleRoot,
+        [Parameter(Mandatory)] [string] $WrapperPath,
+        [Parameter(Mandatory)] [string] $ExpectedManifestPin
+    )
+    # Build a case-insensitive copy directly from the process environment so
+    # Windows PowerShell 5.1 does not throw on case-duplicate keys (Path/PATH).
+    $vars = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
+        $k = [string]$entry.Key
+        if ([string]::IsNullOrEmpty($k)) { continue }
+        if ($k.StartsWith('WD_MIND_', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($k.Equals('AGENT_BRIDGE_OWNER_TOKEN', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not $vars.ContainsKey($k)) { $vars[$k] = [string]$entry.Value }
+    }
+    $vars['WD_BRIDGE_BUNDLE_ROOT'] = $BundleRoot
+    $vars['WD_BRIDGE_PYTHON_WRAPPER'] = $WrapperPath
+    $vars['WD_REBOOT_EXPECTED_MANIFEST_HASH'] = $ExpectedManifestPin.ToUpperInvariant()
+    if (-not $vars.ContainsKey('PSModulePath') -or [string]::IsNullOrWhiteSpace($vars['PSModulePath'])) {
+        $vars['PSModulePath'] = (Join-Path $PSHOME 'Modules') + ';' +
+            (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules')
+    }
+    $keys = @($vars.Keys | Sort-Object -CaseSensitive:$false)
+    $entries = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($k in $keys) { $entries.Add(($k + '=' + $vars[$k])) }
+    return [string[]]$entries.ToArray()
+}
+
+function Get-WdStatusPassiveAlertDisplay {
+    # Opt-in Job-Object-contained read-only child for a verified Lead or Tools
+    # thread only. Never reads loose files, never retries, strips
+    # AGENT_BRIDGE_OWNER_TOKEN and WD_MIND_*, routes explicit -Tool/-VerifyPackage/
+    # -ToolArguments to Invoke-WdBridgePython.ps1, enforces 65536-char stdout /
+    # 4096-char stderr caps, verifies zero active wrapper+descendant processes,
+    # and throws (fails closed) if bounded cleanup fails rather than succeeding
+    # silently.
+    param(
+        [string] $Agent,
+        [string] $Worktree,
+        [string] $VerifiedThreadId,
+        [string] $BundleRoot,
+        [string] $ExpectedManifestPin,
+        [int] $TimeoutSeconds = 30
+    )
+    $fallback = New-WdStatusUnknownPassiveAlertDisplay
+    if ($Agent -cnotin @('codex-lead-1', 'codex-tools-1')) { return $fallback }
+    if ($VerifiedThreadId -cnotmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z') { return $fallback }
+    if ([string]::IsNullOrWhiteSpace($Worktree) -or -not [IO.Path]::IsPathRooted($Worktree)) { return $fallback }
+    if ([string]::IsNullOrWhiteSpace($BundleRoot) -or -not [IO.Path]::IsPathRooted($BundleRoot)) { return $fallback }
+    $pin = if ($ExpectedManifestPin) { $ExpectedManifestPin } else { [string]$env:WD_REBOOT_EXPECTED_MANIFEST_HASH }
+    if ($pin -cnotmatch '\A[0-9A-Fa-f]{64}\z') { return $fallback }
+
+    $child = $null
+    $result = $fallback
+    $cleanExited = $false
+    $cleanupError = $null
+    try {
+        $root = [IO.Path]::GetFullPath($BundleRoot).TrimEnd('\')
+        $manifestPath = Join-Path $root 'deployment-manifest.json'
+        if (-not (Test-WdStatusPinnedFile -Path $manifestPath -ExpectedSha256 $pin -MaxBytes 4194304)) { return $fallback }
+        $jsonArgs = @{ErrorAction='Stop'}
+        if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $jsonArgs.DateKind='String' }
+        $deployment = [IO.File]::ReadAllText($manifestPath, [Text.Encoding]::UTF8) | ConvertFrom-Json @jsonArgs
+        if ($null -eq $deployment -or $null -eq $deployment.PSObject.Properties['files']) { return $fallback }
+        $wrapperPin = [string](Get-WdStatusProperty $deployment.files 'Invoke-WdBridgePython.ps1')
+        $sessionPin = [string](Get-WdStatusProperty $deployment.files 'tools-bootstrap/tools/wd_bridge_mind_session.py')
+        if ($wrapperPin -cnotmatch '\A[0-9A-Fa-f]{64}\z' -or $sessionPin -cnotmatch '\A[0-9A-Fa-f]{64}\z') { return $fallback }
+        $wrapper = Join-Path $root 'Invoke-WdBridgePython.ps1'
+        $sessionScript = Join-Path $root 'tools-bootstrap\tools\wd_bridge_mind_session.py'
+        if (-not (Test-WdStatusPinnedFile -Path $wrapper -ExpectedSha256 $wrapperPin -MaxBytes 1048576)) { return $fallback }
+        if (-not (Test-WdStatusPinnedFile -Path $sessionScript -ExpectedSha256 $sessionPin -MaxBytes 1048576)) { return $fallback }
+
+        $auditDir = Join-Path ([IO.Path]::GetFullPath($Worktree)) '.codex-audit'
+        $ledgerDir = Join-Path $auditDir 'wd-turn-loop'
+        foreach ($dirPath in @($auditDir, $ledgerDir)) {
+            if ([IO.Directory]::Exists($dirPath)) {
+                if (([IO.File]::GetAttributes($dirPath) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $fallback }
+            }
+        }
+
+        # Require Job Object containment before launching any child. If the
+        # bounded-lifecycle helper cannot initialize, fail closed without
+        # spawning an uncontained process.
+        Initialize-WdStatusBoundedChildType
+
+        $command = '$ErrorActionPreference="Stop"; $ProgressPreference="SilentlyContinue"; ' +
+            'if((Get-FileHash -LiteralPath ' + (ConvertTo-WdStatusPsLiteral $wrapper) +
+            ' -Algorithm SHA256).Hash.ToLowerInvariant() -cne ' +
+            (ConvertTo-WdStatusPsLiteral $wrapperPin.ToLowerInvariant()) + '){exit 2}; ' +
+            '$global:LASTEXITCODE=1; ' +
+            '$toolArgs=@(''--alert-passive-display'',''--agent'',' + (ConvertTo-WdStatusPsLiteral $Agent) +
+            ',''--alert-ledger-dir'',' + (ConvertTo-WdStatusPsLiteral $ledgerDir) +
+            ',''--alert-thread-id'',' + (ConvertTo-WdStatusPsLiteral $VerifiedThreadId) + '); ' +
+            '& ' + (ConvertTo-WdStatusPsLiteral $wrapper) +
+            ' -Tool ''tools/wd_bridge_mind_session.py'' -VerifyPackage -ToolArguments $toolArgs; exit $LASTEXITCODE'
+
+        $shell = if ($PSVersionTable.PSEdition -ceq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+        $shellExe = Join-Path $PSHOME $shell
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        $childArgs = [string[]]@('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)
+        $envEntries = Get-WdStatusChildEnvironmentEntries -BundleRoot $root -WrapperPath $wrapper -ExpectedManifestPin $pin
+
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $child = [WdStatusBoundedChild]::new($shellExe, $childArgs, ([IO.Path]::GetFullPath($Worktree)), $envEntries)
+
+        $outBuffer = New-Object char[] 4096
+        $errBuffer = New-Object char[] 4096
+        $outText = New-Object Text.StringBuilder
+        $errChars = 0
+        $outRead = $child.StandardOutput.ReadAsync($outBuffer, 0, $outBuffer.Length)
+        $errRead = $child.StandardError.ReadAsync($errBuffer, 0, $errBuffer.Length)
+        $outDone = $false; $errDone = $false; $completed = $false
+        $timeoutMs = [long]$TimeoutSeconds * 1000
+        while ($true) {
+            if ($clock.ElapsedMilliseconds -ge $timeoutMs) { break }
+            if (-not $outDone -and $outRead.IsCompleted) {
+                $count = $outRead.Result
+                if ($count -eq 0) { $outDone = $true }
+                else {
+                    if ($outText.Length + $count -gt 65536) { break }
+                    [void]$outText.Append($outBuffer, 0, $count)
+                    $outRead = $child.StandardOutput.ReadAsync($outBuffer, 0, $outBuffer.Length)
+                }
+            }
+            if (-not $errDone -and $errRead.IsCompleted) {
+                $count = $errRead.Result
+                if ($count -eq 0) { $errDone = $true }
+                else {
+                    $errChars += $count
+                    if ($errChars -gt 4096) { break }
+                    $errRead = $child.StandardError.ReadAsync($errBuffer, 0, $errBuffer.Length)
+                }
+            }
+            if ($outDone -and $errDone -and $child.Wait(0)) { $completed = $true; break }
+            [Threading.Thread]::Sleep(5)
+        }
+        if ($completed) {
+            $remainingMs = [int][Math]::Max(50, [Math]::Min(500, ($timeoutMs - $clock.ElapsedMilliseconds)))
+            [uint32]$remainingActive = 1
+            if ($child.WaitForZeroActive($remainingMs, [ref]$remainingActive) -and $remainingActive -eq 0) {
+                $cleanExited = $true
+                if ($child.ExitCode -eq 0) {
+                    $rawJson = $outText.ToString().Trim()
+                    if ([Text.Encoding]::UTF8.GetByteCount($rawJson) -le 65536) {
+                        $display = ConvertFrom-Json -InputObject $rawJson @jsonArgs
+                        Restore-WdStatusPassiveAlertStampText -Display $display -RawJson $rawJson
+                        Assert-WdStatusPassiveAlertDisplay -Display $display
+                        $result = $display
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        $inner = $_.Exception.InnerException
+        if ($_.Exception.Message -ceq 'alert_display_prelaunch_cleanup_failed' -or
+            ($null -ne $inner -and $inner.Message -ceq 'alert_display_prelaunch_cleanup_failed')) {
+            $cleanupError = if ($null -ne $inner) { $inner } else { $_.Exception }
+        }
+        $result = $fallback
+    }
+    finally {
+        if ($null -ne $child) {
+            try {
+                if (-not $cleanExited) {
+                    $cleanupDetail = ''
+                    if (-not $child.StopAndVerifyCleanup(2000, [ref]$cleanupDetail)) {
+                        $cleanupError = [InvalidOperationException]::new(
+                            "passive alert display bounded cleanup failed: $cleanupDetail"
+                        )
+                    }
+                }
+            }
+            catch {
+                $cleanupError = [InvalidOperationException]::new(
+                    "passive alert display bounded cleanup failed: $($_.Exception.Message)"
+                )
+            }
+            finally {
+                try { $child.Dispose() } catch {}
+            }
+        }
+    }
+    if ($null -ne $cleanupError) { throw $cleanupError }
+    return $result
+}
+
 $manifestFull = Resolve-WdStatusManifest -Requested $ManifestPath
 if (-not (Test-Path -LiteralPath $manifestFull -PathType Leaf)) {
     throw "fleet manifest is missing: $manifestFull"
@@ -854,13 +1393,14 @@ foreach ($definition in @($definitions)) {
         $runtime.readiness_status -ceq 'ready' -and $supervisor.status -ceq 'enabled') {
         $runnableEvidence = 'observed'
     }
+    $leadVerifiedThread = @{}
     $turnExecution = Get-WdStatusTurnExecution -Definition $definition `
         -Processes $laneProcesses -QueryAvailable $laneProcessQueryAvailable `
         -HandshakeRoot ([string](Get-WdStatusProperty $manifest 'handshake_root')) `
-        -RuntimeRoot $runtimeRoot -Now $now
+        -RuntimeRoot $runtimeRoot -Now $now -VerifiedThreadOut $leadVerifiedThread
     $wakeObservation = Get-WdStatusWakeObservation -Root $runtimeRoot -Agent $agent `
         -Worktree $worktree -Processes $laneProcesses -MonitorFile (Join-Path $helperBin 'Monitor-AgentBridge.ps1')
-    $lanes.Add([pscustomobject]@{
+    $laneRecord = [pscustomobject]@{
         agent = $agent
         configured_turn_mode = $definition.configured_turn_mode
         configured_conversation_surface = $definition.configured_conversation_surface
@@ -925,7 +1465,25 @@ foreach ($definition in @($definitions)) {
         sentinel_present = $wakeObservation.sentinel_present
         wake_pending = $wakeObservation.pending
         wake_observation = $wakeObservation
-    })
+    }
+    if ($IncludePassiveAlertDisplay) {
+        $verifiedAlertThread = ''
+        if ($agent -ceq 'codex-lead-1' -and
+            $turnExecution.external_wake_support -ceq 'native_queue_bridge' -and
+            $leadVerifiedThread.ContainsKey('thread_id')) {
+            $verifiedAlertThread = [string]$leadVerifiedThread['thread_id']
+        } elseif ($agent -ceq 'codex-tools-1' -and
+            $runtime.identity -ceq 'matched' -and
+            $runtime.readiness_scope -ceq 'native_cli_only' -and
+            [string]$runtime.thread_id -cmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z') {
+            $verifiedAlertThread = [string]$runtime.thread_id
+        }
+        $passiveDisplay = Get-WdStatusPassiveAlertDisplay -Agent $agent -Worktree $worktree `
+            -VerifiedThreadId $verifiedAlertThread -BundleRoot (Split-Path -Parent $manifestFull) `
+            -ExpectedManifestPin $ExpectedManifestHash -TimeoutSeconds $PassiveAlertTimeoutSeconds
+        $laneRecord | Add-Member -NotePropertyName 'alert_passive_display' -NotePropertyValue $passiveDisplay
+    }
+    $lanes.Add($laneRecord)
 }
 
 $collisions = @($claimObservation.collisions)
@@ -980,6 +1538,12 @@ $report = [pscustomobject]@{
     scope_collisions = @($collisions)
 }
 
+if ($IncludePassiveAlertDisplay) {
+    $report.semantics | Add-Member -NotePropertyName 'alert_passive_display' -NotePropertyValue (
+        'opt-in bounded read-only wd.alert-passive-display.v1 projection for verified Lead (native_queue_bridge) or Tools (native_cli_only + matched) threads only; closed UNKNOWN with null counts otherwise; null is never zero; authority none'
+    )
+}
+
 if ($Json) {
     $report | ConvertTo-Json -Depth 8
 } else {
@@ -988,6 +1552,33 @@ if ($Json) {
         runnable_evidence, @{Name='inbox_delivery';Expression={$_.wake_observation.status}},
         sentinel_present -AutoSize
     $report.summary | Format-List
+    if ($IncludePassiveAlertDisplay) {
+        $report.lanes | Where-Object { $_.agent -cin @('codex-lead-1','codex-tools-1') } |
+            Select-Object agent,
+                @{Name='observation_status';Expression={$_.alert_passive_display.observation_status}},
+                @{Name='used_slots_of_256';Expression={$_.alert_passive_display.used_slots}},
+                @{Name='uncertain_slots';Expression={$_.alert_passive_display.uncertain_slots}},
+                @{Name='queue_depth';Expression={$_.alert_passive_display.queue_depth}},
+                @{Name='latched_overflow';Expression={$_.alert_passive_display.latched_overflow}},
+                @{Name='queue_latch_note';Expression={
+                    $display = $_.alert_passive_display
+                    if ($null -eq $display.queue_depth -or $null -eq $display.latched_overflow) {
+                        'null_not_zero'
+                    } elseif ($display.uncertain_slots -gt 0) {
+                        'delivery_uncertain'
+                    } elseif ($display.used_slots -eq 255) {
+                        'only_closing_notice_remaining'
+                    } elseif ($display.queue_depth -eq 0 -and $display.latched_overflow) {
+                        'zero_pending_latch_held'
+                    } else { $null }
+                }},
+                @{Name='overflow_record';Expression={$_.alert_passive_display.overflow_record}},
+                @{Name='dropped_lower_bound';Expression={$_.alert_passive_display.dropped_count_lower_bound}},
+                @{Name='first_dropped';Expression={$_.alert_passive_display.first_dropped_utc}},
+                @{Name='last_dropped';Expression={$_.alert_passive_display.last_dropped_utc}},
+                @{Name='as_of_utc';Expression={$_.alert_passive_display.as_of_utc}} |
+            Format-List
+    }
     $report.lanes | Where-Object { $_.continuity_guard.status -cin @('alert','unknown') } |
         Select-Object agent, @{Name='continuity_alert';Expression={$_.continuity_guard.reason}},
             @{Name='recorded_at';Expression={$_.continuity_guard.observed_at_utc}} | Format-Table -AutoSize -Wrap

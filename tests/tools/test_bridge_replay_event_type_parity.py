@@ -117,6 +117,7 @@ def _isolated_bin(tmp_path: Path, *, drop_type: str | None = None) -> Path:
             text = mutated
         (isolated / name).write_text(text, encoding="utf-8")
     shutil.copy2(BIN / "BridgeNamedMutex.ps1", isolated)
+    shutil.copy2(BIN / "BridgeLogReader.ps1", isolated)
     return isolated
 
 

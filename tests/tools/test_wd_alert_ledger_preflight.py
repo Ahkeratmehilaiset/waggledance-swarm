@@ -22,10 +22,13 @@ from tools import wd_alert_ledger_preflight as preflight  # noqa: E402
 _AGENT = "codex-tools-1"
 _THREAD = "01a0a07b-ca98-71e1-90cb-d588435a2d8d"
 _TASK = "synthetic-task-must-not-leave"
-_AT = "2026-12-30T12:00:00.0000000Z"
+# The entry time comes from a date-with-offset value, so it ends in an offset, not in Z
+# (from memory of the .NET round-trip format; the module does not depend on it).
+_AT = "2026-12-30T12:00:00.0000000+00:00"
+_EVENT_AT = "2026-12-30T12:00:01.0000000Z"
 _COUNT_FIELDS = ("used_slots", "free_slots", "full", "published_alerts", "pending_alerts", "uncertain_alerts",
-                 "pending_notices", "uncertain_notices", "legacy_entries", "unresolved_entries",
-                 "dropped_count_lower_bound")
+                 "pending_notices", "uncertain_notices", "current_entries", "legacy_entries", "older_entries",
+                 "unresolved_entries", "dropped_count_lower_bound")
 _DELIVERY = {"submitting": "", "published": "canonical", "queued": "queued", "uncertain": "suppressed"}
 
 
@@ -37,7 +40,7 @@ def _entry(index: int, status: str = "published", **changes) -> dict:
     """One entry with every field the sender writes for an ordinary alert."""
     entry = {"key": _key(index), "status": status, "reason": "hold_possible", "task_id": _TASK,
              "checkpoint_digest": "c" * 64, "progress_key": "d" * 64, "at_utc": _AT,
-             "delivery_status": _DELIVERY[status], "event_ts_utc": _AT if status == "published" else ""}
+             "delivery_status": _DELIVERY[status], "event_ts_utc": _EVENT_AT if status == "published" else ""}
     entry.update(changes)
     return entry
 
@@ -86,15 +89,18 @@ def test_counts_of_a_partly_used_ledger_keep_alerts_pending_and_uncertain_apart(
                + [_entry(5, "queued"), _entry(6, "submitting"), _entry(7, "submitting")]
                + [_entry(8, "uncertain"), _entry(9, "uncertain", delivery_status=""),
                   _entry(10, "uncertain", delivery_status="canonical")]
-               + [{"key": _key(11), "status": "published"}, {"key": _key(12), "status": "queued"}])
+               + [{"key": _key(11), "status": "published"}, {"key": _key(12), "status": "queued"}]
+               + [{"key": _key(13), "status": "published", "reason": "hold_possible", "task_id": _TASK},
+                  _entry(14, incident="e" * 64), _entry(15, progress_key="")])
     shown = preflight.alert_ledger_preflight(_ledger(entries))
     _assert_never_approves(shown)
     assert shown["observation_status"] == "OBSERVED" and shown["reason"] == "observed"
-    assert shown["used_slots"] == 13 and shown["free_slots"] == 243 and shown["full"] is False
-    assert shown["published_alerts"] == 6 and shown["pending_alerts"] == 4 and shown["uncertain_alerts"] == 3
+    assert shown["used_slots"] == 16 and shown["free_slots"] == 240 and shown["full"] is False
+    assert shown["published_alerts"] == 9 and shown["pending_alerts"] == 4 and shown["uncertain_alerts"] == 3
     assert shown["closing_notice"] == "ABSENT"
     assert shown["pending_notices"] == 0 and shown["uncertain_notices"] == 0
-    assert shown["legacy_entries"] == 2 and shown["unresolved_entries"] == 7
+    assert shown["current_entries"] == 13 and shown["legacy_entries"] == 2 and shown["older_entries"] == 1
+    assert shown["unresolved_entries"] == 7
     assert shown["overflow_record"] == "NOT_GIVEN" and shown["dropped_count_lower_bound"] is None
 
 
@@ -160,9 +166,22 @@ def _mutated(change) -> dict:
     ("queued_not_queued", _mutated(lambda doc: doc["entries"][3].update(status="queued")), "entry_inconsistent"),
     ("submitting_with_delivery", _mutated(lambda doc: doc["entries"][3].update(status="submitting")),
      "entry_inconsistent"),
-    ("uncertain_as_queued", _mutated(lambda doc: doc["entries"][3].update(status="uncertain",
-                                                                           delivery_status="queued")),
+    ("uncertain_delivery_other", _mutated(lambda doc: doc["entries"][3].update(status="uncertain",
+                                                                                delivery_status="lost")),
      "entry_inconsistent"),
+    ("reason_upper", _mutated(lambda doc: doc["entries"][3].update(reason="Hold_Possible")), "entry_inconsistent"),
+    ("reason_empty", _mutated(lambda doc: doc["entries"][3].update(reason="")), "entry_inconsistent"),
+    ("task_with_space", _mutated(lambda doc: doc["entries"][3].update(task_id="a task")), "entry_inconsistent"),
+    ("task_too_long", _mutated(lambda doc: doc["entries"][3].update(task_id="t" * 201)), "entry_inconsistent"),
+    ("digest_short", _mutated(lambda doc: doc["entries"][3].update(checkpoint_digest="c" * 63)),
+     "entry_inconsistent"),
+    ("digest_wide_digits", _mutated(lambda doc: doc["entries"][3].update(checkpoint_digest="\uff11" * 64)),
+     "entry_inconsistent"),
+    ("progress_key_upper", _mutated(lambda doc: doc["entries"][3].update(progress_key="D" * 64)),
+     "entry_inconsistent"),
+    ("key_wide_digits", _mutated(lambda doc: doc["entries"][3].update(key="\u0661" * 64)), "entry_invalid"),
+    ("notice_older_shape", _mutated(lambda doc: doc["entries"][255].pop("at_utc")),
+     "closing_notice_inconsistent"),
     ("delivery_other", _mutated(lambda doc: doc["entries"][3].update(delivery_status="delivered")),
      "entry_inconsistent"),
     ("notice_wrong_key", _mutated(lambda doc: doc["entries"][255].update(key="e" * 64)),
@@ -196,12 +215,109 @@ def test_malformed_or_inconsistent_ledgers_are_unknown_with_no_counts(name, ledg
     ("count_text", _overflow(dropped_count="7")),
     ("count_float", _overflow(dropped_count=7.0)),
     ("count_over_limit", _overflow(dropped_count=2147483648)),
-    ("time_six_digits", _overflow(first_dropped_utc="2026-12-30T12:00:00.000000Z")),
-    ("time_number", _overflow(last_dropped_utc=5)),
-    ("first_after_last", _overflow(first_dropped_utc="2026-12-30T14:00:00.0000000Z")),
 ])
 def test_an_invalid_overflow_record_makes_the_whole_answer_unknown(name, record) -> None:
     _assert_unknown(preflight.alert_ledger_preflight(_full(), record), "overflow_record_invalid")
+
+
+def _both(stamp) -> dict:
+    return _overflow(first_dropped_utc=stamp, last_dropped_utc=stamp)
+
+
+@pytest.mark.parametrize("name,record", [
+    # The reproduced case: the right shape, no such month, day, hour, minute or second.
+    ("impossible_everything", _both("2027-99-99T99:99:99.0000000Z")),
+    ("month_zero", _both("2027-00-10T10:00:00.0000000Z")),
+    ("month_thirteen", _both("2027-13-10T10:00:00.0000000Z")),
+    ("day_zero", _both("2027-01-00T10:00:00.0000000Z")),
+    ("day_32", _both("2027-01-32T10:00:00.0000000Z")),
+    ("april_31", _both("2027-04-31T10:00:00.0000000Z")),
+    ("february_30", _both("2028-02-30T10:00:00.0000000Z")),
+    ("february_29_plain_year", _both("2027-02-29T10:00:00.0000000Z")),
+    ("february_29_century", _both("1900-02-29T10:00:00.0000000Z")),
+    ("hour_24", _both("2027-01-01T24:00:00.0000000Z")),
+    ("minute_60", _both("2027-01-01T10:60:00.0000000Z")),
+    ("leap_second", _both("2027-01-01T23:59:60.0000000Z")),
+    ("year_zero", _both("0000-01-01T00:00:00.0000000Z")),
+    ("arabic_indic_digits", _both("\u0662\u0660\u0662\u0667-01-01T10:00:00.0000000Z")),
+    ("wide_digit_in_fraction", _both("2027-01-01T10:00:00.000000\uff10Z")),
+    ("eight_fraction_digits", _both("2027-01-01T10:00:00.00000000Z")),
+    ("lower_case_t", _both("2027-01-01t10:00:00.0000000Z")),
+    ("lower_case_z", _both("2027-01-01T10:00:00.0000000z")),
+    ("no_zone", _both("2027-01-01T10:00:00.0000000")),
+    ("other_offset", _both("2027-01-01T10:00:00.0000000+02:00")),
+    ("space_separator", _both("2027-01-01 10:00:00.0000000Z")),
+    ("trailing_newline", _both("2027-01-01T10:00:00.0000000Z\n")),
+    ("leading_space", _both(" 2027-01-01T10:00:00.0000000Z")),
+    ("date_only", _both("2027-01-01")),
+    ("empty", _both("")),
+    ("number", _both(5)),
+    ("null", _both(None)),
+    ("list", _both(["2027-01-01T10:00:00.0000000Z"])),
+    ("very_long", _both("2" * 5000)),
+    ("impossible_in_other_form", _both("2027-99-99T99:99:99Z")),
+    ("only_first_impossible", _overflow(first_dropped_utc="2026-02-30T12:00:00.0000000Z")),
+    ("only_last_impossible", _overflow(last_dropped_utc="2026-12-32T13:00:00.0000000Z")),
+])
+def test_a_time_that_does_not_exist_or_is_not_a_time_is_refused(name, record) -> None:
+    _assert_unknown(preflight.alert_ledger_preflight(_full(), record), "overflow_time_invalid")
+
+
+@pytest.mark.parametrize("name,record", [
+    ("six_digits", _both("2026-12-30T12:00:00.000000Z")),
+    ("one_digit", _both("2026-12-30T12:00:00.0Z")),
+    ("no_fraction", _both("2026-12-30T12:00:00Z")),
+    ("zero_offset", _both("2026-12-30T12:00:00.0000000+00:00")),
+    ("only_first_other_form", _overflow(first_dropped_utc="2026-12-30T12:00:00Z")),
+    ("only_last_other_form", _overflow(last_dropped_utc="2026-12-30T13:00:00Z")),
+])
+def test_a_real_time_in_another_spelling_is_told_apart_from_an_impossible_one(name, record) -> None:
+    _assert_unknown(preflight.alert_ledger_preflight(_full(), record), "overflow_time_not_sender_form")
+
+
+@pytest.mark.parametrize("name,first,last", [
+    ("an_hour", "2026-12-30T14:00:00.0000000Z", "2026-12-30T13:00:00.0000000Z"),
+    ("one_tick", "2026-12-30T13:00:00.0000001Z", "2026-12-30T13:00:00.0000000Z"),
+    ("a_year", "2027-01-01T00:00:00.0000000Z", "2026-12-31T23:59:59.9999999Z"),
+])
+def test_a_first_time_later_than_the_last_is_refused(name, first, last) -> None:
+    record = _overflow(first_dropped_utc=first, last_dropped_utc=last)
+    _assert_unknown(preflight.alert_ledger_preflight(_full(), record), "overflow_time_order")
+
+
+@pytest.mark.parametrize("name,first,last", [
+    ("same_instant", "2026-12-30T13:00:00.0000000Z", "2026-12-30T13:00:00.0000000Z"),
+    ("one_tick_apart", "2026-12-30T13:00:00.0000000Z", "2026-12-30T13:00:00.0000001Z"),
+    ("leap_day", "2028-02-29T00:00:00.0000000Z", "2028-02-29T23:59:59.9999999Z"),
+    ("century_leap_day", "2000-02-29T00:00:00.0000000Z", "2000-03-01T00:00:00.0000000Z"),
+    ("first_and_last_year", "0001-01-01T00:00:00.0000000Z", "9999-12-31T23:59:59.9999999Z"),
+])
+def test_real_times_in_the_sender_form_and_in_order_are_observed(name, first, last) -> None:
+    record = _overflow(first_dropped_utc=first, last_dropped_utc=last)
+    shown = preflight.alert_ledger_preflight(_full(), record)
+    _assert_never_approves(shown)
+    assert shown["observation_status"] == "OBSERVED" and shown["overflow_record"] == "OBSERVED", shown
+    assert shown["dropped_count_lower_bound"] == 7
+
+
+def test_an_uncertain_entry_may_keep_the_queued_value_of_its_receipt() -> None:
+    # The sender reads the receipt first; a failure after that leaves status uncertain
+    # beside the delivery value already taken from the receipt.
+    entries = [_entry(0, "uncertain", delivery_status="queued"), _entry(1)]
+    shown = preflight.alert_ledger_preflight(_ledger(entries))
+    assert shown["observation_status"] == "OBSERVED" and shown["uncertain_alerts"] == 1
+    assert shown["pending_alerts"] == 0 and shown["unresolved_entries"] == 1
+
+
+def test_entries_in_older_shapes_are_counted_apart_and_never_refused_for_their_age() -> None:
+    entries = [{"key": _key(0), "status": "uncertain"},
+               {"key": _key(1), "status": "queued", "task_id": "not checked in an older shape !"},
+               {"key": _key(2), "status": "published", "delivery_status": "canonical"},
+               _entry(3)]
+    shown = preflight.alert_ledger_preflight(_ledger(entries))
+    assert shown["observation_status"] == "OBSERVED"
+    assert shown["current_entries"] == 1 and shown["legacy_entries"] == 1 and shown["older_entries"] == 2
+    assert shown["uncertain_alerts"] == 1 and shown["pending_alerts"] == 1 and shown["published_alerts"] == 2
 
 
 def test_the_largest_stored_lower_bound_is_reported_as_given() -> None:
@@ -215,13 +331,14 @@ def test_only_counts_and_fixed_tokens_leave_and_the_inputs_are_not_changed() -> 
     shown = preflight.alert_ledger_preflight(ledger, record)
     assert (ledger, record) == before
     text = json.dumps(shown, sort_keys=True)
-    for private in (_THREAD, _AGENT, _TASK, _AT, "hold_possible", "c" * 64, "d" * 64, _key(1),
+    for private in (_THREAD, _AGENT, _TASK, _AT, _EVENT_AT, "hold_possible", "c" * 64, "d" * 64, _key(1),
                     ledger["entries"][255]["key"], "2026-12-30T13:00:00.0000000Z"):
         assert private not in text
     assert set(shown) == {
         "schema", "authority", "scope", "observation_status", "reason", "capacity_slots", "used_slots",
         "free_slots", "full", "published_alerts", "pending_alerts", "uncertain_alerts", "closing_notice",
-        "pending_notices", "uncertain_notices", "legacy_entries", "unresolved_entries", "overflow_record",
+        "pending_notices", "uncertain_notices", "current_entries", "legacy_entries", "older_entries",
+        "unresolved_entries", "overflow_record",
         "dropped_count_lower_bound", "reset_approved", "automatic_action", "maintenance_decision"}
     for name, value in shown.items():
         assert value is None or type(value) in (str, int, bool), name
@@ -265,3 +382,16 @@ def test_the_module_is_pure_and_matches_the_sender_source() -> None:
             "            delivery_status = ''; event_ts_utc = ''}") in sender
     assert "{ $intent.incident = $incident }" in sender
     assert "[string]$delivery.delivery_status -cin @('canonical', 'queued', 'suppressed')" in sender
+    # The four inputs a current entry is checked against, and the overflow time rule.
+    assert "if ($Reason -cnotmatch '^[a-z0-9][a-z0-9_.:-]{0,127}$')" in sender
+    assert "if ($TaskId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$')" in sender
+    assert "if ($CheckpointDigest -cnotmatch '^[0-9a-f]{64}$')" in sender
+    assert "if ($ProgressKey -cnotmatch '^[0-9a-f]{64}$')" in sender
+    assert "$now = [DateTime]::UtcNow.ToString('o')" in sender
+    assert "if ($stamp -isnot [string] -or !$stamp.EndsWith('Z')) { throw 'overflow_time' }" in sender
+    assert "[void][DateTime]::ParseExact($stamp, 'o', [Globalization.CultureInfo]::InvariantCulture," in sender
+    assert "if ($first -cgt $last -or $last -cgt $now) { throw 'overflow_clock' }" in sender
+    assert "# Legacy key-only receipts lack lifecycle information." in sender
+    # No pattern in the module may use a class that also matches outside ASCII.
+    for pattern in (value.pattern for value in vars(preflight).values() if hasattr(value, "pattern")):
+        assert "\\d" not in pattern and "\\w" not in pattern and "\\s" not in pattern

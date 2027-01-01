@@ -508,8 +508,8 @@ MUTANTS = {
         "rebind",
     ),
     "MUT_FRESH_UUID_END_ANCHOR": (
-        "(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\\z'",
-        "(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$'",
+        "$SupersededThreadId -cnotmatch '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\\z'",
+        "$SupersededThreadId -cnotmatch '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$'",
         "validation",
     ),
     "MUT_FRESH_UUID_CASE_FOLDED": (

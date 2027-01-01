@@ -153,20 +153,26 @@ def test_checked_out_cli_matches_bench_for_every_builder(tmp_path: Path, monkeyp
         "lanes": [{"agent": lane, "agent_uuid": uuids[lane], "role": "worker",
                    "capabilities": ["mind_read"]} for lane in _WORKERS],
     }, separators=(",", ":")).encode("utf-8")
-    # Synthetic bundle whose approval descriptor names exactly this identifier file.
+    # Synthetic bundle whose approval descriptor names exactly this identifier file
+    # and whose deployed message policy is the same bytes as the content policy.
     descriptor_raw = json.dumps({
         "approval_reference_sha256": _APPROVAL_REF,
         "identifier_policy_sha256": hashlib.sha256(identifier_raw).hexdigest(),
         "schema": "wd.mind-identifier-policy-approval.v1",
     }, separators=(",", ":")).encode("utf-8")
+    deployed_name = "wd-mind-message-policy.json"
     manifest_raw = json.dumps({
         "schema_version": 1,
-        "files": {_APPROVAL_DESCRIPTOR: hashlib.sha256(descriptor_raw).hexdigest()},
+        "files": {
+            _APPROVAL_DESCRIPTOR: hashlib.sha256(descriptor_raw).hexdigest(),
+            deployed_name: hashlib.sha256(policy_raw).hexdigest().upper(),
+        },
     }, separators=(",", ":")).encode("utf-8")
     bundle = tmp_path / "approval-bundle"
     bundle.mkdir()
     files = {
         "policy": (tmp_path / "content-policy-v3.json", policy_raw),
+        "deployed_policy": (bundle / deployed_name, policy_raw),
         "fleet": (tmp_path / "fleet.json", fleet_raw),
         "workers": (tmp_path / "worker-lanes.json", worker_raw),
         "quarantine": (tmp_path / "quarantine.json", quarantine_raw),

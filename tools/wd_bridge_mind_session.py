@@ -36,6 +36,7 @@ import struct
 import sys
 import threading
 import time
+import unicodedata
 
 try:
     from tools import bridge_compact_view, wd_bridge_mind_lane_read as lane_reader
@@ -2343,11 +2344,24 @@ _LOCAL_FTS_REQUIRED = frozenset((
     "--mode", "--source", "--source-identity", "--generation", "--boundary-offset",
     "--boundary-sha256", "--content-policy", "--content-policy-sha256", "--fleet",
     "--fleet-sha256", "--reader-scope", "--reference-time-utc", "--query", "--quarantine", "--quarantine-sha256",
+    "--identifier-terms", "--identifier-terms-sha256", "--blocked-markers", "--blocked-markers-sha256",
+    "--bundle-root", "--bundle-manifest-sha256", "--approval-reference-sha256",
 ))
 _LOCAL_FTS_OPTIONAL = frozenset(("--index-dir", "--worker-lanes", "--worker-lanes-sha256"))
 _LOCAL_FTS_QUARANTINE_SCHEMA = "wd.mind-local-quarantine.v1"
 _LOCAL_FTS_QUARANTINE_KEYS = ("quarantined_task_ids", "quarantined_event_refs")
 _LOCAL_FTS_QUARANTINE_LIMIT = 64 * 1024
+_LOCAL_FTS_IDENTIFIER_SCHEMA_V1 = "wd.mind-identifier-policy.v1"
+_LOCAL_FTS_IDENTIFIER_SCHEMA_V2 = "wd.mind-identifier-policy.v2"
+_LOCAL_FTS_IDENTIFIER_KEYS = ("identifiers",)
+_LOCAL_FTS_IDENTIFIER_LIMIT = 64 * 1024
+_LOCAL_FTS_IDENTIFIER_MIN_LEN = 3
+_LOCAL_FTS_IDENTIFIER_MAX_LEN = 128
+_LOCAL_FTS_IDENTIFIER_MAX_ITEMS = 256
+_LOCAL_FTS_BLOCKED_MARKERS_SCHEMA = "wd.mind-local-blocked-markers.v1"
+_LOCAL_FTS_BLOCKED_MARKERS_KEYS = ("extra_blocked_markers",)
+_LOCAL_FTS_BLOCKED_MARKERS_LIMIT = 64 * 1024
+_LOCAL_FTS_RUNTIME_SEALED_MARKERS = ("sealed", "gold", "heldout", "judge")
 _LOCAL_FTS_OFFSET = re.compile(r"(?:0|[1-9][0-9]{0,17})\Z")
 _LOCAL_FTS_REASON = re.compile(r"[a-z0-9_]{1,64}\Z")
 _LOCAL_FTS_RESULT_KEYS = frozenset((
@@ -2359,6 +2373,24 @@ _LOCAL_FTS_RESULT_KEYS = frozenset((
 
 class _LocalFtsRefused(ValueError):
     """Fixed refusal token of the opt-in local query entry."""
+
+
+def _normalize_local_fts_identifier(text: str) -> str:
+    """Match runtime wd_mind_content_query_readonly._normalize_identifier."""
+    normalized = chars = char = category = None
+    try:
+        normalized = unicodedata.normalize("NFKC", text).casefold()
+        chars = []
+        for char in normalized:
+            category = unicodedata.category(char)
+            if category == "Cf":
+                continue
+            if category.startswith("C") and not char.isspace():
+                raise ValueError("control")
+            chars.append(char)
+        return " ".join("".join(chars).split())
+    finally:
+        text = normalized = chars = char = category = None
 
 
 def _local_fts_cli_entry(argv: list[str]) -> int:
@@ -2374,7 +2406,13 @@ def _local_fts_cli_entry(argv: list[str]) -> int:
       --reader-scope own|builders_shared  --reference-time-utc <utc>  --query <text>
       and with --mode fts only: --index-dir <dir>
       optional pair: --worker-lanes <file>  --worker-lanes-sha256 <hex64>
-      required pair: --quarantine <file>  --quarantine-sha256 <hex64>
+      required pairs:
+        --quarantine <file>  --quarantine-sha256 <hex64>
+        --identifier-terms <file>  --identifier-terms-sha256 <hex64>
+        --blocked-markers <file>  --blocked-markers-sha256 <hex64>
+      required approval pins of the identifier file:
+        --bundle-root <dir>  --bundle-manifest-sha256 <hex64>
+        --approval-reference-sha256 <hex64>
     Also requires WD_MIND_READ_ENABLED=1 and WD_MIND_LOCAL_FTS_ENABLED=1 and the
     same session identity check against the pinned fleet roster as the default
     path. Without the flag nothing here runs and the default output is unchanged.
@@ -2388,18 +2426,37 @@ def _local_fts_cli_entry(argv: list[str]) -> int:
     module's own default map, none added here. The two worker lanes are in the
     roster only through the existing pinned worker-lanes file, when it is
     enabled and gives both the mind_read capability; otherwise they are refused
-    like any unknown identity. The pinned quarantine file (closed keys: schema
-    wd.mind-local-quarantine.v1, quarantined_task_ids, quarantined_event_refs)
-    is required in both modes, so the set is never empty by omission: a caller
-    that means the empty set pins a file with two empty lists. The file can
-    only add exclusions: its two lists go to the module's own quarantine checks
-    and become part of the policy digest, so an index built for another set is
-    refused, never read. The caller supplies the source
-    anchor and the reference time; neither is derived from the wall clock or
-    from an index. The fts mode only reads an index that already exists for
-    exactly this anchor, policy and time: it never builds, rebuilds, withdraws
-    or purges, and it never falls back to the direct scan. Nothing is written
-    and no process is started. Any refusal is one fixed token on stderr.
+    like any unknown identity. Three pinned exclusion files are required in both
+    modes so no exclusion set is ever empty by omission:
+      - quarantine: closed keys (schema wd.mind-local-quarantine.v1,
+        quarantined_task_ids, quarantined_event_refs).
+      - private identifiers: existing runtime schemas wd.mind-identifier-policy.v1
+        (1..256 identifiers) or wd.mind-identifier-policy.v2 (explicit empty []),
+        closed keys (schema, identifiers), normalized identically to runtime
+        (NFKC, casefold, strip Cf, reject control chars, collapse whitespace,
+        3..128 chars, no normalized duplicates).
+      - extra blocked markers: closed keys (schema wd.mind-local-blocked-markers.v1,
+        extra_blocked_markers) for custom study/safety markers (explicit []
+        when there are none). The four runtime SEALED_MARKERS (sealed, gold,
+        heldout, judge) are part of every policy built here whatever this file
+        lists: the file can add markers and can remove none.
+    The identifier file counts only when the existing approval anchor
+    (wd_mind_full_runtime.create_operator_pinned_policy_anchor, the one the
+    selected row resolver uses) accepts its digest: the approval descriptor in
+    the manifest-pinned bundle must name this digest and the given approval
+    reference. A digest the caller states for its own file proves only that
+    the caller is consistent, so it is never enough. This is checked after the
+    file's own pin and before the file is parsed. Equal digests still do not
+    authenticate a person: the caller must take the three approval pins from
+    the operator channel, independently of the file. The bundle is read only.
+    All three files can only add exclusions and enter the policy digest
+    (identifier_terms via its SHA-256 digest only, never printed), so any index
+    built for another exclusion set is refused, never read. The caller supplies
+    the source anchor and the reference time; neither is derived from the wall
+    clock or from an index. The fts mode only reads an index that already exists
+    for exactly this anchor, policy and time: it never builds, rebuilds,
+    withdraws or purges, and it never falls back to the direct scan. Nothing is
+    written and no process is started. Any refusal is one fixed token on stderr.
     """
     direct = fts = None
     try:
@@ -2464,12 +2521,103 @@ def _local_fts_cli_entry(argv: list[str]) -> int:
                        for key in _LOCAL_FTS_QUARANTINE_KEYS)):
             raise _LocalFtsRefused("quarantine_invalid")
         quarantine = {key: document[key] for key in _LOCAL_FTS_QUARANTINE_KEYS}
-        # The module validates both lists (form, duplicates) and refuses with its own codes.
+        id_raw = id_doc = item = norm = None
+        id_terms: list[str] = []
+        try:
+            try:
+                id_raw = _selected_pin_read(Path(args["--identifier-terms"]),
+                                            args["--identifier-terms-sha256"].lower(),
+                                            _LOCAL_FTS_IDENTIFIER_LIMIT)
+            except Exception:
+                raise _LocalFtsRefused("identifier_terms_pin") from None
+            # A digest the caller states for its own file is not an approval.
+            # The existing anchor must accept it: descriptor in the pinned
+            # bundle == this digest, and == the independent approval reference.
+            try:
+                from tools import wd_mind_full_runtime as approval_runtime
+                approval_runtime.create_operator_pinned_policy_anchor(
+                    enabled=True, bundle_root=args["--bundle-root"],
+                    expected_manifest_sha256=args["--bundle-manifest-sha256"].lower(),
+                    operator_policy_sha256=args["--identifier-terms-sha256"].lower(),
+                    operator_approval_reference_sha256=args["--approval-reference-sha256"].lower())
+            except Exception:
+                raise _LocalFtsRefused("identifier_policy_unapproved") from None
+            try:
+                id_doc = json.loads(id_raw.decode("utf-8"),
+                                    object_pairs_hook=_selected_unique_pairs)
+            except Exception:
+                raise _LocalFtsRefused("identifier_terms_invalid") from None
+            if (type(id_doc) is not dict
+                    or set(id_doc) != {"schema", *_LOCAL_FTS_IDENTIFIER_KEYS}
+                    or type(id_doc["identifiers"]) is not list):
+                raise _LocalFtsRefused("identifier_terms_invalid")
+            v1 = (id_doc["schema"] == _LOCAL_FTS_IDENTIFIER_SCHEMA_V1
+                  and 1 <= len(id_doc["identifiers"]) <= _LOCAL_FTS_IDENTIFIER_MAX_ITEMS)
+            v2 = (id_doc["schema"] == _LOCAL_FTS_IDENTIFIER_SCHEMA_V2
+                  and id_doc["identifiers"] == [])
+            if not (v1 or v2):
+                raise _LocalFtsRefused("identifier_terms_invalid")
+            seen_ids: set[str] = set()
+            for item in id_doc["identifiers"]:
+                if type(item) is not str:
+                    raise _LocalFtsRefused("identifier_terms_invalid")
+                try:
+                    norm = _normalize_local_fts_identifier(item)
+                except Exception:
+                    raise _LocalFtsRefused("identifier_terms_invalid") from None
+                if (not _LOCAL_FTS_IDENTIFIER_MIN_LEN <= len(norm) <= _LOCAL_FTS_IDENTIFIER_MAX_LEN
+                        or norm != norm.strip()
+                        or any(unicodedata.category(ch).startswith("C") for ch in norm)
+                        or norm in seen_ids):
+                    raise _LocalFtsRefused("identifier_terms_invalid")
+                seen_ids.add(norm)
+                id_terms.append(norm)
+        finally:
+            id_raw = id_doc = item = norm = None
+        try:
+            bm_raw = _selected_pin_read(Path(args["--blocked-markers"]),
+                                        args["--blocked-markers-sha256"].lower(),
+                                        _LOCAL_FTS_BLOCKED_MARKERS_LIMIT)
+        except Exception:
+            raise _LocalFtsRefused("blocked_markers_pin") from None
+        try:
+            bm_doc = json.loads(bm_raw.decode("utf-8"),
+                                object_pairs_hook=_selected_unique_pairs)
+        except Exception:
+            raise _LocalFtsRefused("blocked_markers_invalid") from None
+        if (type(bm_doc) is not dict
+                or set(bm_doc) != {"schema", *_LOCAL_FTS_BLOCKED_MARKERS_KEYS}
+                or bm_doc["schema"] != _LOCAL_FTS_BLOCKED_MARKERS_SCHEMA
+                or type(bm_doc["extra_blocked_markers"]) is not list
+                or any(type(m) is not str for m in bm_doc["extra_blocked_markers"])):
+            raise _LocalFtsRefused("blocked_markers_invalid")
+        blocked_markers: list[str] = []
+        seen_markers: set[str] = set()
+        for raw_marker in bm_doc["extra_blocked_markers"]:
+            if any(unicodedata.category(ch).startswith("C") and not ch.isspace() for ch in raw_marker):
+                raise _LocalFtsRefused("blocked_markers_invalid")
+            folded_marker = unicodedata.normalize("NFKC", raw_marker).strip().casefold()
+            if folded_marker and folded_marker in seen_markers:
+                raise _LocalFtsRefused("blocked_markers_invalid")
+            if folded_marker:
+                seen_markers.add(folded_marker)
+            blocked_markers.append(raw_marker)
+        # Mandatory floor: the runtime drops any text that contains one of its
+        # four sealed markers. No input can leave them out here; a file that
+        # already lists one is not given a duplicate.
+        for floor_marker in _LOCAL_FTS_RUNTIME_SEALED_MARKERS:
+            if floor_marker not in seen_markers:
+                seen_markers.add(floor_marker)
+                blocked_markers.append(floor_marker)
+        # The module validates all exclusion lists (form, duplicates) and refuses with its own codes.
         policy = direct.filtered_direct_policy_from_content_v3(
             policy_raw,
             reader_permissions=dict(direct.build_default_five_builder_policy().reader_permissions),
             quarantined_task_ids=quarantine["quarantined_task_ids"],
-            quarantined_event_refs=quarantine["quarantined_event_refs"])
+            quarantined_event_refs=quarantine["quarantined_event_refs"],
+            identifier_terms=id_terms,
+            extra_blocked_markers=blocked_markers)
+        id_terms = []
         anchor = direct.SourceAnchor(
             source_identity=args["--source-identity"], generation=args["--generation"],
             boundary_offset=int(args["--boundary-offset"]),

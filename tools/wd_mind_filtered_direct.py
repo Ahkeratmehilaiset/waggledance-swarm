@@ -865,6 +865,28 @@ def _has_valid_iban(text: str) -> bool:
     return False
 
 
+def _identifier_comparison_text(text: str) -> str:
+    """Fold one side of an identifier comparison the way runtime folds row text.
+
+    Matches ``wd_mind_content_query_readonly._normalize`` followed by
+    ``_normalize_identifier``: drop format characters, apply NFKC, map
+    whitespace to one space, and casefold. Credential, email, path, and IBAN
+    checks keep their own text. Identifier, sealed, and blocked-marker
+    comparisons also use this fold, and still accept a match on the older text.
+    """
+    stripped = "".join(char for char in text if unicodedata.category(char) != "Cf")
+    normalized = unicodedata.normalize("NFKC", stripped)
+    normalized = "".join(char for char in normalized if unicodedata.category(char) != "Cf")
+    spaced = "".join(" " if char.isspace() else char for char in normalized)
+    folded = unicodedata.normalize("NFKC", spaced).casefold()
+    chars: list[str] = []
+    for char in folded:
+        if unicodedata.category(char) == "Cf":
+            continue
+        chars.append(" " if char.isspace() else char)
+    return " ".join("".join(chars).split())
+
+
 def screen_text(
     text: Any,
     *,
@@ -897,17 +919,19 @@ def screen_text(
         return False, "pii_iban"
 
     folded = normalized.casefold()
+    comparable = _identifier_comparison_text(text)
     for term in identifier_terms:
-        clean_term = unicodedata.normalize("NFKC", term).strip().casefold()
-        if clean_term and clean_term in folded:
+        clean_term = _identifier_comparison_text(term)
+        if clean_term and clean_term in comparable:
             return False, "pii_identifier"
     if block_sealed_markers:
         for pattern in _SEALED_STUDY_PATTERNS:
-            if pattern.search(normalized):
+            if pattern.search(normalized) or pattern.search(comparable):
                 return False, "sealed_marker"
     for marker in extra_blocked_markers:
-        clean_marker = unicodedata.normalize("NFKC", marker).strip().casefold()
-        if clean_marker and clean_marker in folded:
+        legacy = unicodedata.normalize("NFKC", marker).strip().casefold()
+        folded_marker = _identifier_comparison_text(marker)
+        if (legacy and legacy in folded) or (folded_marker and folded_marker in comparable):
             return False, "blocked_marker"
     return True, "ok"
 

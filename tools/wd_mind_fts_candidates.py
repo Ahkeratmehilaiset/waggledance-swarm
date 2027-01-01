@@ -15,10 +15,13 @@ caller's independent anchor and policy and verifies candidates via
 fallback, automatic rebuild, deletion, or live wiring).
 
 Internal SQLite format is versioned separately in meta.internal_format_version
-(``exact_tier_v2``) alongside the ``exact_token(token, source_row)`` postings
-table. Older unmarked 6-column indices, unknown/unsupported markers, missing or
+(``exact_tier_v4``) alongside the ``exact_token(token, source_row)`` postings
+table. ``exact_tier_v3`` and ``exact_tier_v2`` are refused: marker and
+identifier screening can change while ``policy_sha256`` stays the same, so an
+older file is not a current index and is never migrated in place. Older
+unmarked 6-column indices, unknown or unsupported markers, missing or
 duplicate meta rows, and missing or malformed ``exact_token`` schemas fail
-closed with ``REBUILD_REQUIRED`` (never migrated in place).
+closed with ``REBUILD_REQUIRED`` the same way.
 
 Tiered proposal order (cap 32, unique offsets): both ``exact_token`` and FTS5
 ``cand`` store NFKC-normalized, casefolded text so compatibility forms
@@ -65,7 +68,7 @@ import unicodedata
 from pathlib import Path
 
 SCHEMA = "wd.mind-candidate-offsets.v1"
-INTERNAL_FORMAT_VERSION = "exact_tier_v2"
+INTERNAL_FORMAT_VERSION = "exact_tier_v4"
 _PROPOSAL_LIMIT = 32
 _SQLITE_INT_MAX = (1 << 63) - 1
 _MAX_ROW_BYTES = 65536  # Match the filtered reader's JSONL byte limit.
@@ -326,7 +329,7 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
 def _inspect_index_format(
     conn: sqlite3.Connection,
 ) -> tuple[bool, tuple[object, ...] | None]:
-    """Validate internal exact_tier_v2 schema and single meta row without migrating."""
+    """Validate internal exact_tier_v4 schema and single meta row without migrating."""
     if not _has_table(conn, "meta"):
         return False, None
     meta_cols = tuple(col[1] for col in conn.execute("PRAGMA table_info(meta)").fetchall())

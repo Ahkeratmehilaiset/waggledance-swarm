@@ -283,8 +283,14 @@ function Assert-WdMindRuntimeMessagePolicy {
                 }
             } elseif ($value -cnotmatch '^[0-9a-f]{64}\z') { throw 'Mind message policy source ref differs' }
         }
-        if ($name -ceq 'lanes' -and -not $seen.SetEquals([string[]]$coreBuildLanes) -and -not $seen.SetEquals([string[]]$buildLanes)) {
-            throw 'Mind full runtime policy requires the three core sources, optionally with both enrolled workers'
+        if ($name -ceq 'lanes') {
+            $required = if ($WithMindWorkers) { $buildLanes } else { $coreBuildLanes }
+            if (-not $seen.SetEquals([string[]]$required)) {
+                if ($WithMindWorkers) {
+                    throw 'Mind enrolled worker package requires all five builder sources'
+                }
+                throw 'Mind full runtime policy requires the three core sources'
+            }
         }
         if ($name -ceq 'types' -and ($values.Count -lt 1 -or $values.Count -gt 11)) { throw 'Mind message policy type set differs' }
     }

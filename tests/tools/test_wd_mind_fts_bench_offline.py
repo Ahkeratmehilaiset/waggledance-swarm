@@ -296,6 +296,7 @@ def test_withdrawal_removes_row_from_both_paths_consistently(tmp_path: Path) -> 
             target_sha,
         ),
         quarantined_task_ids=(bench.QUARANTINED_TASK_ID,),
+        extra_blocked_markers=bench.RUNTIME_SEALED_MARKERS,
     )
     direct_res = direct.search_filtered_direct(
         source_path=corpus.source_path,
@@ -371,3 +372,35 @@ def test_cli_offline_benchmark_end_to_end() -> None:
     )
     assert bad.returncode == 2
     assert bad.stdout == ""
+
+
+def test_bench_policy_carries_the_runtime_sealed_markers_and_the_old_policy_is_another_policy(
+    tmp_path: Path,
+) -> None:
+    from tools import wd_mind_content_query_readonly as reader
+
+    assert bench.RUNTIME_SEALED_MARKERS == reader.SEALED_MARKERS
+    assert len(set(bench.RUNTIME_SEALED_MARKERS)) == 4
+    corpus = bench.build_synthetic_corpus(tmp_path / "floor", filler_rows=0, seed=bench.DEFAULT_SEED)
+    assert set(corpus.policy.extra_blocked_markers) == set(bench.RUNTIME_SEALED_MARKERS)
+    # The bench policy before this change: the same fields without the four markers.
+    old_policy = direct.build_default_five_builder_policy(
+        reader_permissions=bench.DEFAULT_READER_PERMISSIONS,
+        removed_source_refs=sorted(corpus.policy.removed_source_refs),
+        quarantined_task_ids=(bench.QUARANTINED_TASK_ID,),
+    )
+    assert old_policy.policy_sha256() != corpus.policy.policy_sha256()
+    case = bench.default_bench_cases()[0]
+    current = fts.query_fresh_verified(
+        corpus.index_dir, case.query, source_path=corpus.source_path, anchor=corpus.anchor,
+        policy=corpus.policy, reader_lane=case.reader_lane, reader_scope=case.reader_scope,
+        reference_time_utc=corpus.reference_time_utc)
+    assert current["policy_sha256"] == corpus.policy.policy_sha256()
+    # The index is bound to the policy digest, so the old policy cannot read it.
+    with pytest.raises(direct.FilteredDirectRefused) as caught:
+        fts.query_fresh_verified(
+            corpus.index_dir, case.query, source_path=corpus.source_path, anchor=corpus.anchor,
+            policy=old_policy, reader_lane=case.reader_lane, reader_scope=case.reader_scope,
+            reference_time_utc=corpus.reference_time_utc)
+    assert type(caught.value) is direct.FilteredDirectRefused
+    assert caught.value.code == "index_not_ready_rebuild_required"

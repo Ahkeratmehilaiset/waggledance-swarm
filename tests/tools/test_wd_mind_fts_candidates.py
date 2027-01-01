@@ -244,3 +244,117 @@ def test_removed_ref_still_refuses_the_previous_index(tmp_path: Path) -> None:
     assert env["index_state"] == "REBUILD_REQUIRED" and env["candidates"] == []
     assert set(env) == _PUBLIC_ENVELOPE
     assert records[0]["source_offset"] == 0
+
+
+# ------------------------------------------------------------------ limits of an answer
+
+_LIMIT_KEYS = {"negative_basis", "max_results", "result_cap_reached", "more_matches", "candidate_scan"}
+_LIMIT_VALUES = {
+    "negative_basis": {"FULL_COVERED_PREFIX_SCAN", "CANDIDATE_SET_ONLY", "NOT_EVALUATED"},
+    "more_matches": {"YES", "NO", "UNKNOWN", "NONE_AMONG_CANDIDATES", "NOT_EVALUATED"},
+    "candidate_scan": {"NOT_APPLICABLE", "COMPLETE", "INCOMPLETE", "NOT_EVALUATED"},
+}
+
+
+def _limits_fixture(tmp_path: Path, messages: list[str]):
+    log_path = tmp_path / "syn.jsonl"
+    _write_log(log_path, [_event("codex-lead-1", message) for message in messages])
+    anchor = direct.compute_source_anchor(log_path, source_identity="syn-limits-id", generation="syn-limits-gen")
+    policy = _policy()
+    db_path = tmp_path / "limits.sqlite3"
+    fts.build_screened(db_path, source_path=log_path, anchor=anchor, policy=policy, reference_time_utc=_REF)
+
+    def scan(text: str, scope: str = "builders_shared", lane: str = "codex-lead-1") -> dict:
+        return direct.search_filtered_direct(
+            source_path=log_path, anchor=anchor, policy=policy, reader_lane=lane,
+            reader_scope=scope, query=text, reference_time_utc=_REF)
+
+    def indexed(text: str, scope: str = "builders_shared", lane: str = "codex-lead-1") -> dict:
+        return fts.query_verified(
+            db_path, text, source_path=log_path, anchor=anchor, policy=policy, reader_lane=lane,
+            reader_scope=scope, reference_time_utc=_REF)
+
+    return scan, indexed
+
+
+def _limits(answer: dict) -> dict:
+    coverage = answer["coverage"]
+    assert _LIMIT_KEYS <= set(coverage)
+    assert tuple(sorted(_LIMIT_KEYS)) == tuple(sorted(direct.RESULT_LIMIT_KEYS))
+    picked = {key: coverage[key] for key in _LIMIT_KEYS}
+    for key, allowed in _LIMIT_VALUES.items():
+        assert picked[key] in allowed, key
+    assert type(picked["max_results"]) is int and type(picked["result_cap_reached"]) is bool
+    assert picked["result_cap_reached"] == (len(answer["results"]) >= picked["max_results"])
+    return picked
+
+
+def test_full_scan_says_whether_the_row_limit_cut_the_list_and_what_a_negative_rests_on(tmp_path: Path) -> None:
+    messages = ["beacon report number %d" % index for index in range(5)] + ["solo lighthouse entry"]
+    scan, _ = _limits_fixture(tmp_path, messages)
+    cut = scan("beacon")
+    assert cut["status"] == "FOUND" and len(cut["results"]) == direct.MAX_SELECTED_ROWS
+    assert _limits(cut) == {"negative_basis": "FULL_COVERED_PREFIX_SCAN", "max_results": direct.MAX_SELECTED_ROWS,
+                            "result_cap_reached": True, "more_matches": "YES", "candidate_scan": "NOT_APPLICABLE"}
+    whole = scan("lighthouse")
+    assert whole["status"] == "FOUND" and len(whole["results"]) == 1
+    assert _limits(whole) == {"negative_basis": "FULL_COVERED_PREFIX_SCAN", "max_results": direct.MAX_SELECTED_ROWS,
+                              "result_cap_reached": False, "more_matches": "NO", "candidate_scan": "NOT_APPLICABLE"}
+    absent = scan("zeppelin")
+    assert absent["status"] == "NOT_FOUND" and absent["results"] == []
+    assert _limits(absent)["negative_basis"] == "FULL_COVERED_PREFIX_SCAN"
+    assert _limits(absent)["more_matches"] == "NO"
+
+
+def test_candidate_route_never_presents_its_negative_as_a_statement_about_the_source(tmp_path: Path) -> None:
+    messages = ["beacon report number %d" % index for index in range(5)] + ["solo lighthouse entry"]
+    scan, indexed = _limits_fixture(tmp_path, messages)
+    absent = indexed("zeppelin")
+    assert absent["status"] == "NOT_FOUND" and absent["results"] == []
+    assert _limits(absent) == {"negative_basis": "CANDIDATE_SET_ONLY", "max_results": direct.MAX_SELECTED_ROWS,
+                               "result_cap_reached": False, "more_matches": "NONE_AMONG_CANDIDATES",
+                               "candidate_scan": "COMPLETE"}
+    one = indexed("lighthouse")
+    assert one["status"] == "FOUND" and len(one["results"]) == 1
+    assert _limits(one)["more_matches"] == "NONE_AMONG_CANDIDATES" and _limits(one)["candidate_scan"] == "COMPLETE"
+    capped = indexed("beacon")
+    assert capped["status"] == "FOUND" and len(capped["results"]) == direct.MAX_SELECTED_ROWS
+    assert _limits(capped)["result_cap_reached"] is True and _limits(capped)["more_matches"] == "UNKNOWN"
+    assert _limits(capped)["negative_basis"] == "CANDIDATE_SET_ONLY"
+    # Same top-level contract on both routes, unchanged: the new facts live inside coverage only.
+    assert set(absent) == set(scan("zeppelin")) == {
+        "schema", "mode", "authority", "sender_authentication", "source_authentication", "raw_fallback_used",
+        "rco_clearance_inferred", "rco_events_excluded_by_policy", "status", "reader_lane", "reader_scope",
+        "policy_sha256", "coverage", "results"}
+    assert set(absent["coverage"]) == set(scan("zeppelin")["coverage"])
+    assert absent["schema"] == direct.SCHEMA_RESULT == "wd.mind-filtered-direct-result.v1"
+    assert absent["authority"] == "none" and absent["raw_fallback_used"] is False
+
+
+def test_more_index_matches_than_the_envelope_carries_is_said_in_the_answer(tmp_path: Path) -> None:
+    over = direct.MAX_CANDIDATE_PROPOSALS + 8
+    messages = ["lantern item number %d" % index for index in range(over)]
+    messages += ["harbor item number %d" % index for index in range(direct.MAX_CANDIDATE_PROPOSALS)]
+    scan, indexed = _limits_fixture(tmp_path, messages)
+    cut = indexed("lantern")
+    assert cut["status"] == "FOUND" and len(cut["results"]) == direct.MAX_SELECTED_ROWS
+    assert _limits(cut)["candidate_scan"] == "INCOMPLETE" and _limits(cut)["more_matches"] == "UNKNOWN"
+    exact = indexed("harbor")
+    assert exact["status"] == "FOUND" and _limits(exact)["candidate_scan"] == "COMPLETE"
+    assert _limits(exact)["more_matches"] == "UNKNOWN"  # the row limit was reached
+    assert _limits(scan("lantern"))["more_matches"] == "YES"
+    # Nothing of the rows is carried by the new fields: fixed tokens, bools and the limit only.
+    for answer in (cut, exact):
+        for key in _LIMIT_KEYS:
+            assert type(answer["coverage"][key]) in (str, bool, int)
+            assert "lantern" not in str(answer["coverage"][key]) and "harbor" not in str(answer["coverage"][key])
+
+
+def test_a_reader_without_scope_gets_not_evaluated_limits(tmp_path: Path) -> None:
+    scan, indexed = _limits_fixture(tmp_path, ["beacon report number 0"])
+    outside = scan("beacon", scope="own", lane="claude-rco-1")
+    assert outside["status"] == "OUT_OF_SCOPE" and outside["results"] == []
+    assert _limits(outside)["negative_basis"] == "NOT_EVALUATED" and _limits(outside)["more_matches"] == "NOT_EVALUATED"
+    outside_indexed = indexed("beacon", scope="own", lane="claude-rco-1")
+    assert outside_indexed["status"] == "OUT_OF_SCOPE"
+    assert _limits(outside_indexed)["candidate_scan"] == "NOT_EVALUATED"

@@ -1527,6 +1527,51 @@ def prepare_screened_index_rows(
     return prepared
 
 
+# Facts about the limits of one answer, stated inside ``coverage``. Every value
+# is a fixed token, a bool or the caller's own limit: no row text, offset,
+# count of matches or identifier is added by them.
+RESULT_LIMIT_KEYS = ("negative_basis", "max_results", "result_cap_reached", "more_matches", "candidate_scan")
+NEGATIVE_BASIS_FULL_SCAN = "FULL_COVERED_PREFIX_SCAN"
+NEGATIVE_BASIS_CANDIDATES = "CANDIDATE_SET_ONLY"
+LIMITS_NOT_EVALUATED = "NOT_EVALUATED"
+_NEGATIVE_BASIS_TOKENS = frozenset((NEGATIVE_BASIS_FULL_SCAN, NEGATIVE_BASIS_CANDIDATES, LIMITS_NOT_EVALUATED))
+_MORE_MATCHES_TOKENS = frozenset(("YES", "NO", "UNKNOWN", "NONE_AMONG_CANDIDATES", LIMITS_NOT_EVALUATED))
+_CANDIDATE_SCAN_TOKENS = frozenset(("NOT_APPLICABLE", "COMPLETE", "INCOMPLETE", LIMITS_NOT_EVALUATED))
+
+
+def _result_limits(
+    *,
+    negative_basis: str,
+    max_results: int,
+    returned: int,
+    more_matches: str,
+    candidate_scan: str,
+) -> dict[str, Any]:
+    """What an answer does and does not establish, as five ``coverage`` fields.
+
+    ``negative_basis`` says what a ``NOT_FOUND`` rests on. After a scan of every
+    row of the covered prefix it is a negative for that prefix under this
+    policy. After verification of index candidates it only says that none of
+    the proposed candidates verified; it is not a statement about the source.
+    ``result_cap_reached`` and ``more_matches`` say whether the 1..3 row limit
+    cut the list: the full scan knows (``YES`` or ``NO``); the candidate route
+    can only say ``NONE_AMONG_CANDIDATES`` or ``UNKNOWN``. ``candidate_scan``
+    is ``INCOMPLETE`` when the index had more proposals than the envelope
+    carries or the query has a token the index cannot hold.
+    """
+    if (negative_basis not in _NEGATIVE_BASIS_TOKENS or more_matches not in _MORE_MATCHES_TOKENS
+            or candidate_scan not in _CANDIDATE_SCAN_TOKENS
+            or type(max_results) is not int or type(returned) is not int):
+        raise FilteredDirectRefused("result_limits_invalid")
+    return {
+        "negative_basis": negative_basis,
+        "max_results": max_results,
+        "result_cap_reached": returned >= max_results,
+        "more_matches": more_matches,
+        "candidate_scan": candidate_scan,
+    }
+
+
 def search_filtered_direct(
     *,
     source_path: Path,
@@ -1588,6 +1633,9 @@ def search_filtered_direct(
                 "min_eligible_age_seconds": min_age,
                 "indexed_authors": sorted(policy.source_authors),
                 "effective_authors": [],
+                **_result_limits(
+                    negative_basis=LIMITS_NOT_EVALUATED, max_results=limit, returned=0,
+                    more_matches=LIMITS_NOT_EVALUATED, candidate_scan="NOT_APPLICABLE"),
             },
             "results": [],
         }
@@ -1655,6 +1703,11 @@ def search_filtered_direct(
             "min_eligible_age_seconds": min_age,
             "indexed_authors": sorted(policy.source_authors),
             "effective_authors": sorted(effective_authors),
+            # Every eligible matching row of the covered prefix was counted above.
+            **_result_limits(
+                negative_basis=NEGATIVE_BASIS_FULL_SCAN, max_results=limit, returned=len(verified_hits),
+                more_matches="YES" if len(scored_spans) > limit else "NO",
+                candidate_scan="NOT_APPLICABLE"),
         },
         "results": verified_hits,
     }
@@ -1898,6 +1951,9 @@ def verify_candidates(
                 "min_eligible_age_seconds": min_age,
                 "indexed_authors": sorted(policy.source_authors),
                 "effective_authors": [],
+                **_result_limits(
+                    negative_basis=LIMITS_NOT_EVALUATED, max_results=limit, returned=0,
+                    more_matches=LIMITS_NOT_EVALUATED, candidate_scan=LIMITS_NOT_EVALUATED),
             },
             "results": [],
         }
@@ -1916,7 +1972,8 @@ def verify_candidates(
         max_verified=limit,
         token_matchers=token_matchers,
     )
-    if not verified_hits and (scan_truncated or unindexable_query_token):
+    candidates_incomplete = bool(scan_truncated or unindexable_query_token)
+    if not verified_hits and candidates_incomplete:
         raise FilteredDirectRefused("candidate_scan_incomplete")
 
     return {
@@ -1942,6 +1999,13 @@ def verify_candidates(
             "min_eligible_age_seconds": min_age,
             "indexed_authors": sorted(policy.source_authors),
             "effective_authors": sorted(effective_authors),
+            # Only proposed candidates were verified: a NOT_FOUND here is not a
+            # statement about the source, and a cut list is said, never hidden.
+            **_result_limits(
+                negative_basis=NEGATIVE_BASIS_CANDIDATES, max_results=limit, returned=len(verified_hits),
+                more_matches=("NONE_AMONG_CANDIDATES"
+                              if len(verified_hits) < limit and not candidates_incomplete else "UNKNOWN"),
+                candidate_scan="INCOMPLETE" if candidates_incomplete else "COMPLETE"),
         },
         "results": verified_hits,
     }

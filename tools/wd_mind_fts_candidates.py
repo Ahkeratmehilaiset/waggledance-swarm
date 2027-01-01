@@ -46,6 +46,14 @@ non-BMP characters, or extended combining marks outside ``U+0300..U+036F`` with
 zero surviving verified hits fail closed with ``candidate_scan_incomplete``
 rather than asserting ``NOT_FOUND``.
 
+What an answer of this route establishes is stated in its ``coverage``:
+``negative_basis`` is ``CANDIDATE_SET_ONLY``, so a ``NOT_FOUND`` says that no
+proposed candidate verified and nothing about the source; ``candidate_scan``
+is ``INCOMPLETE`` when more than 32 index matches existed or the query has a
+token the index cannot hold; ``result_cap_reached`` and ``more_matches`` say
+whether the 1..3 row limit may have cut the list. These are fixed tokens and
+bools only. The filtered direct search states ``FULL_COVERED_PREFIX_SCAN``.
+
 Only the building process may withdraw or purge. Use a private, quiescent
 directory. Path checks cannot exclude concurrent replacement by another writer.
 Withdrawal removes ``exact_token``, ``cand``, and ``spans`` (allowing zero

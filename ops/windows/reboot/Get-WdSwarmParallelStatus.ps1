@@ -138,7 +138,12 @@ function Get-WdStatusContinuityAlert {
         # An earlier conversation cannot establish the state of this one.
         if ($VerifiedThreadId -and (
             !$record.PSObject.Properties['thread_id'] -or
-            $record.thread_id -isnot [string] -or $record.thread_id -cne $VerifiedThreadId)) {
+            $record.thread_id -isnot [string] -or
+            $record.thread_id -cnotmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z')) {
+            throw 'invalid continuity thread'
+        }
+        if ($VerifiedThreadId -and $record.thread_id -cne $VerifiedThreadId) {
+            $result.observed_at_utc = [string]$record.observed_at_utc
             $result.status = 'unknown'
             $result.reason = 'continuity_thread_mismatch'
             return $result
@@ -1537,7 +1542,12 @@ $report = [pscustomobject]@{
                 $_.status -ceq 'blocked'
             }).Count
         blocked_wake_transports = @($lanes | Where-Object { $_.turn_execution.relay_status -ceq 'bridge_wake_blocked' }).Count
-        continuity_alerts = @($lanes | Where-Object { $_.continuity_guard.status -cin @('alert','unknown') }).Count
+        # Keep prior conversations visible in the detail table only.
+        continuity_alerts = @($lanes | Where-Object {
+                $_.continuity_guard.status -ceq 'alert' -or
+                ($_.continuity_guard.status -ceq 'unknown' -and
+                    $_.continuity_guard.reason -cne 'continuity_thread_mismatch')
+            }).Count
         pending_wakes = @($lanes | Where-Object { $_.wake_pending }).Count
         unknown_wake_observations = @($lanes | Where-Object { $null -eq $_.wake_pending }).Count
         wake_sentinels_present = @($lanes | Where-Object { $_.sentinel_present }).Count
@@ -1588,7 +1598,7 @@ if ($Json) {
             Format-List
     }
     $report.lanes | Where-Object { $_.continuity_guard.status -cin @('alert','unknown') } |
-        Select-Object agent, @{Name='continuity_alert';Expression={$_.continuity_guard.reason}},
+        Select-Object agent, @{Name='continuity_observation';Expression={$_.continuity_guard.reason}},
             @{Name='recorded_at';Expression={$_.continuity_guard.observed_at_utc}} | Format-Table -AutoSize -Wrap
     $report.lanes | Select-Object agent,
         @{Name='process_presence';Expression={$_.health_observation.process_presence}},

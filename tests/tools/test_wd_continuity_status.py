@@ -35,7 +35,7 @@ def test_operator_sees_guard_alert_without_claiming_runtime_health(tmp_path, ps,
 
 @pytest.mark.parametrize('ps', LANE_TEST_SHELLS, ids=lambda p: Path(p).stem)
 @pytest.mark.parametrize('state', ['unknown', 'cleared'])
-@pytest.mark.parametrize('same', [True, False])
+@pytest.mark.parametrize('same', [True, False, None])
 def test_guard_evidence_is_bound_to_verified_thread(tmp_path, ps, state, same):
     current = '00000000-0000-4000-8000-000000000001'
     previous = '00000000-0000-4000-8000-000000000002'
@@ -43,7 +43,7 @@ def test_guard_evidence_is_bound_to_verified_thread(tmp_path, ps, state, same):
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps(dict(
         schema='wd.native-continuity-alert.v1', agent='codex-lead-1',
-        thread_id=current if same else previous, status=state,
+        **({} if same is None else {'thread_id': current if same else previous}), status=state,
         error='reconciliation' if state == 'unknown' else '',
         observed_at_utc='2026-09-29T05:00:00Z',
     )))
@@ -54,7 +54,10 @@ def test_guard_evidence_is_bound_to_verified_thread(tmp_path, ps, state, same):
     script += (f"Get-WdStatusContinuityAlert -Worktree {q(tmp_path)} -Agent codex-lead-1 "
                f"-VerifiedThreadId '{current}' | ConvertTo-Json -Compress")
     report = json.loads(_run_powershell(script, executable=ps).stdout)
-    if same:
+    if same is None:
+        assert report['status'] == 'unknown'
+        assert report['reason'] == 'invalid_continuity_alert'
+    elif same:
         assert report['status'] == ('alert' if state == 'unknown' else 'cleared')
     else:
         assert report['status'] == 'unknown'

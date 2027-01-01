@@ -37,6 +37,7 @@ Offline, deterministic, no network. SHA must be exactly 40 lowercase hex chars.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -55,6 +56,8 @@ from waggledance.core.work_queue import resolve_bridge_root  # noqa: E402
 from tools.check_bridge_changes_requested import (  # noqa: E402
     APPROVAL_DISQUALIFYING_TOKENS as _BRIDGE_APPROVAL_DISQUALIFYING_TOKENS,
     INFORMATIONAL_FINDING_STATUSES,
+    _can_retract,
+    _vote_heads,
     _author_task_id_aliases,
     _read_events as _read_events,
     _is_blocking_status as _bridge_is_blocking_status,
@@ -343,7 +346,7 @@ def check_rco_pass_present(
 
     Fail-closed: absence, wrong identity, wrong head, missing author, self-review,
     or later veto from any recognized RCO after the satisfying pass -> not ok.
-    Latest is determined by append order in events list (index), not wallclock ts.
+    Latest diagnostics use append order. Retraction also requires strictly later time.
     """
     task_id = (task_id or "").strip()
     head = (head or "").strip().lower()
@@ -528,16 +531,27 @@ def check_rco_pass_present(
 
     # Find qualifying head-bound passes (type-restricted, status=rco_pass, bound to exact head)
     qualifying: list[tuple[int, Mapping[str, Any]]] = []
+    withdrawals: list[tuple[int, Mapping[str, Any]]] = []
     enrollment_context = load_rco_enrollment_context()
     for idx, ev in rco_events:
         agent = str(ev.get("agent", ""))
+        if agent == "claude-rco-3" and not rco_event_enrollment_matches(
+            ev, context=enrollment_context
+        ):
+            continue
+        # A verified withdrawal retires only that reviewer's compatible
+        # objection. It cannot provide an independent approval.
+        if (str(ev.get("type", "")).lower() in DECISION_TYPES_FOR_PASS
+                and _bridge_is_clear_status(str(ev.get("status", "")).lower())):
+            withdrawals.append((idx, ev))
+            continue
         if agent not in eligible_rco_agents:
             continue
-        if _is_qualifying_rco_pass(ev, head, agent) and (
-            agent != "claude-rco-3"
-            or rco_event_enrollment_matches(ev, context=enrollment_context)
-        ):
+        if _is_qualifying_rco_pass(ev, head, agent):
             qualifying.append((idx, ev))
+            withdrawals.append((idx, ev))
+        elif _historical_pass(ev, agent):
+            withdrawals.append((idx, ev))
 
     stale_rco_pass_events = _stale_rco_pass_events(
         rco_events=rco_events,
@@ -562,36 +576,34 @@ def check_rco_pass_present(
         base["has_qualifying_rco_pass_at_head"] = False
         return base
 
-    latest_pass_idx, latest_pass_ev = max(qualifying, key=lambda item: item[0])
+    # Retraction removes an objection but cannot resurrect that reviewer's
+    # earlier approval. Other independent reviewers keep their own passes.
+    last_veto = {str(ev["agent"]): idx for idx, ev in rco_events if _is_rco_veto_event(ev)}
+    active = [(idx, ev) for idx, ev in qualifying if idx > last_veto.get(str(ev["agent"]), -1)]
+    # Keep historical pass evidence for diagnostics even on a blocked result.
+    _, latest_pass_ev = max(active or qualifying, key=lambda item: item[0])
     base["rco_pass_event"] = _summarize_event(latest_pass_ev)
     base["satisfying_rco_agent"] = str(latest_pass_ev.get("agent", ""))
     base["has_qualifying_rco_pass_at_head"] = True
 
-    # Check for vetoes that supersede the satisfying pass. An older veto from a
-    # different RCO belongs to the peer-veto preflight; this tool verifies the
-    # exact-head RCO slot and later RCO vetoes that outrank that slot.
-    blocking_agents: list[str] = []
-    for agent, (latest_agent_idx, latest_agent_ev) in latest_by_agent.items():
-        latest_agent_pass_idx = max(
-            (idx for idx, ev in qualifying if str(ev.get("agent", "")) == agent),
-            default=-1,
+    # A pass from a different reviewer cannot withdraw an outstanding veto.
+    # Require both append order and event time, even across archive replay.
+    now = datetime.now(timezone.utc)
+    base["blocking_rco_agents"] = sorted({
+        str(veto["agent"])
+        for idx, veto in rco_events
+        if _is_rco_veto_event(veto) and not any(
+            pos > idx and _can_retract(veto, positive, now, head)
+            for pos, positive in withdrawals
+            if (_vote_heads(veto) or not _vote_heads(positive)
+                or _vote_heads(positive) == {head})
         )
-        comparison_idx = (
-            latest_agent_pass_idx if latest_agent_pass_idx >= 0 else latest_pass_idx
-        )
-        has_superseding_veto = any(
-            idx > comparison_idx
-            and str(ev.get("agent", "")) == agent
-            and _is_rco_veto_event(ev)
-            for idx, ev in rco_events
-        )
-        if has_superseding_veto or (
-            latest_agent_idx > comparison_idx
-            and _is_rco_veto_event(latest_agent_ev)
-        ):
-            blocking_agents.append(agent)
-    base["blocking_rco_agents"] = sorted(set(blocking_agents))
+    })
 
+    # A reviewer who revoked an exact-head pass must renew it personally.
+    # An explicit withdrawal alone never renews a revoked approval.
+    revoked = {str(ev["agent"]) for _, ev in qualifying} - {str(ev["agent"]) for _, ev in active}
+    base["blocking_rco_agents"] = sorted(set(base["blocking_rco_agents"]) | revoked)
     if base["blocking_rco_agents"]:
         base["ok"] = False
         base["decision"] = "vetoed_after_pass"
@@ -825,6 +837,13 @@ def _normalize_rco_agents(value: str | Sequence[str] | None) -> tuple[str, ...]:
         if agent not in normalized:
             normalized.append(agent)
     return tuple(normalized)
+
+
+def _historical_pass(event: Mapping[str, Any], agent: str) -> bool:
+    heads = _vote_heads(event)
+    return len(heads) == 1 and any(
+        SHA_RE.fullmatch(h) and _is_qualifying_rco_pass(event, h, agent) for h in heads
+    )
 
 
 def _is_qualifying_rco_pass(

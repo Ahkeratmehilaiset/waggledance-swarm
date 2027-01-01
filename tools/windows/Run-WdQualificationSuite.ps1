@@ -37,6 +37,10 @@
     out, and its pytest exit is unchanged. Any other error still aborts through
     the existing cleanup.
 
+.PARAMETER StartupTimeoutSeconds
+    Optional limit before pytest enters collection. If omitted, uses the explicit
+    collection timeout or otherwise the per-test limit. Idle checks still apply.
+
 .EXAMPLE
     # Normal small-PR focused invocation (1-5 narrow files via git diff against base):
     # Escalates fail-closed to FULL if >5 files, broad/unmapped files, or selector uncertainty.
@@ -76,12 +80,23 @@ param(
     [string] $ChangedFromGit = '',
     [switch] $ExplicitBatch,
     [ValidateRange(1, 5)] [int] $MaxFocusedChangedFiles = 5,
-    [string] $SelectorPython = ''
+    [string] $SelectorPython = '',
+    [ValidateRange(1, 86400)] [int] $StartupTimeoutSeconds
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $hasExplicitCollectionTimeout = $PSBoundParameters.ContainsKey('CollectionTimeoutSeconds')
+# Existing callers keep the same startup bound and timeout classification.
+$hasExplicitStartupTimeout = $PSBoundParameters.ContainsKey('StartupTimeoutSeconds')
+$startupBound = if ($hasExplicitStartupTimeout) {
+    $StartupTimeoutSeconds
+} elseif ($hasExplicitCollectionTimeout) {
+    $CollectionTimeoutSeconds
+} else {
+    $PerTestTimeoutSeconds
+}
+
 
 function Get-WdSha256Hex {
     param([Parameter(Mandatory)] [string] $LiteralPath)
@@ -1655,6 +1670,7 @@ try {
         hook_report                = $hookReport
         idle_timeout_seconds       = $IdleTimeoutSeconds
         per_test_timeout_seconds   = $PerTestTimeoutSeconds
+        startup_timeout_seconds    = $startupBound
         collection_timeout_seconds = $CollectionTimeoutSeconds
         status                     = 'RUNNING_NOT_COMPLETION'
         claim_task_id              = $ClaimTaskId
@@ -1746,11 +1762,10 @@ try {
                 $candidateTimeoutReason = 'collection_timeout'
             }
         } elseif ($lifecycleState -ceq 'startup') {
-            $startupBound = if ($hasExplicitCollectionTimeout) { $CollectionTimeoutSeconds } else { $PerTestTimeoutSeconds }
             $startupElapsed = [Math]::Max(0.0, ($nowTicks - $child.StartTicks) / $tickFreq)
             if ($startupElapsed -ge $startupBound) {
                 $phaseTimedOut = $true
-                $candidateTimeoutReason = if ($hasExplicitCollectionTimeout) { 'startup_timeout' } else { 'per_test_timeout' }
+                $candidateTimeoutReason = if ($hasExplicitStartupTimeout -or $hasExplicitCollectionTimeout) { 'startup_timeout' } else { 'per_test_timeout' }
             }
         } else {
             # collected / between_items / teardown: still bounded finitely by PerTestTimeoutSeconds.
@@ -1877,6 +1892,7 @@ $metadata = [ordered]@{
     quiet_cpu_extensions                = $quietCpuExtensions
     idle_timeout_seconds                = $IdleTimeoutSeconds
     per_test_timeout_seconds            = $PerTestTimeoutSeconds
+    startup_timeout_seconds             = $startupBound
     collection_timeout_seconds          = $CollectionTimeoutSeconds
     progress_plugin_path                = $progressPluginPath
     progress_plugin_sha256              = $progressPluginSha256

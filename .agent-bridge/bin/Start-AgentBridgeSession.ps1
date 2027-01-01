@@ -270,6 +270,63 @@ if ((-not $SkipWakeWatcher) -and $wakeEnabled) {
             } else {
                 Stop-AgentBridgeExistingJob -Name $wakeJobName -EnvName 'AGENT_BRIDGE_WAKE_JOB'
             }
+            if ($indexedWake -and [string]::IsNullOrEmpty($env:WD_PAIRED_WAKE_RUN_ID)) {
+                $wakeAnchor = [string]$env:WD_REBOOT_EXPECTED_MANIFEST_HASH
+                if ($wakeAnchor -notmatch '\A[0-9a-f]{64}\z' -or
+                    [string]$env:WD_BRIDGE_BUNDLE_ROOT -notmatch '\A[A-Za-z]:[\\/]') {
+                    throw 'Indexed wake requires a launcher bundle and external manifest anchor'
+                }
+                $wakeBundle = [IO.Path]::GetFullPath($env:WD_BRIDGE_BUNDLE_ROOT).TrimEnd('\')
+                if ($PSScriptRoot -ine (Join-Path $wakeBundle 'tools-bootstrap/.agent-bridge/bin') -or
+                    $env:WD_BRIDGE_PYTHON_WRAPPER -ine (Join-Path $wakeBundle 'Invoke-WdBridgePython.ps1')) {
+                    throw 'Indexed wake requires the installed watcher and bridge wrapper'
+                }
+                $wakeManifestPath = Join-Path $wakeBundle 'deployment-manifest.json'
+                $wakeRelative = 'tools-bootstrap/.agent-bridge/bin/Watch-Bridge.ps1'
+                $wakeManifestStream = [IO.File]::Open($wakeManifestPath, 'Open', 'Read', 'Read')
+                try {
+                    $wakeManifestSize = $wakeManifestStream.Length
+                    if ($wakeManifestSize -lt 1 -or $wakeManifestSize -gt 4194304) {
+                        throw 'Invalid indexed wake manifest size'
+                    }
+                    $wakeManifestBytes = New-Object byte[] ([int]$wakeManifestSize)
+                    $wakeManifestRead = 0
+                    while ($wakeManifestRead -lt $wakeManifestBytes.Length) {
+                        $wakeManifestCount = $wakeManifestStream.Read(
+                            $wakeManifestBytes, $wakeManifestRead, $wakeManifestBytes.Length - $wakeManifestRead)
+                        if ($wakeManifestCount -le 0) { throw 'Truncated indexed wake manifest' }
+                        $wakeManifestRead += $wakeManifestCount
+                    }
+                    if ($wakeManifestRead -ne $wakeManifestSize) { throw 'Truncated indexed wake manifest' }
+                    $wakeManifestSha = [Security.Cryptography.SHA256]::Create()
+                    try { $wakeManifestHash = [BitConverter]::ToString($wakeManifestSha.ComputeHash($wakeManifestBytes)).Replace('-', '') }
+                    finally { $wakeManifestSha.Dispose() }
+                    if ($wakeManifestHash -ine $wakeAnchor) { throw 'Indexed wake manifest anchor mismatch' }
+                    $wakeManifest = ([Text.UTF8Encoding]::new($false, $true).GetString($wakeManifestBytes).TrimStart([char]0xFEFF)) | ConvertFrom-Json
+                    if ($wakeManifest.schema_version -ne 1 -or $wakeManifest.files -isnot [pscustomobject]) {
+                        throw 'Invalid indexed wake deployment manifest'
+                    }
+                    $wakePin = $wakeManifest.files.PSObject.Properties[$wakeRelative]
+                    if ($null -eq $wakePin -or $wakePin.Value -isnot [string]) {
+                        throw "Indexed wake pin mismatch for $wakeRelative"
+                    }
+                    $wakeGate = [IO.File]::Open($watchScript, 'Open', 'Read', 'Read')
+                    try {
+                        $wakeScriptSha = [Security.Cryptography.SHA256]::Create()
+                        try { $wakeScriptHash = [BitConverter]::ToString($wakeScriptSha.ComputeHash($wakeGate)).Replace('-', '') }
+                        finally { $wakeScriptSha.Dispose() }
+                        if ($wakeScriptHash -ine $wakePin.Value) { throw "Indexed wake pin mismatch for $wakeRelative" }
+                        $wakeValidated = @(& $watchScript -Agent $Agent -RuntimeRoot $runtimeFull @watchOptions -ValidateOnly)
+                        if ($wakeValidated.Count -ne 1) { throw 'Indexed wake validation sentinel mismatch' }
+                        $wakeOne = $wakeValidated[0]
+                        if ($wakeOne.schema -cne 'wd.watch-bridge-validate.v1' -or $wakeOne.status -cne 'validated' -or
+                            $wakeOne.agent -cne $Agent -or $wakeOne.fleet_run_id -cne [string]$watchOptions.WakeFleetRunId -or
+                            $wakeOne.log_generation -cne [string]$watchOptions.WakeLogGeneration) {
+                            throw 'Indexed wake validation sentinel mismatch'
+                        }
+                    } finally { $wakeGate.Dispose() }
+                } finally { $wakeManifestStream.Dispose() }
+            }
             if ($requireWakeReady) {
                 $wakeReadyCandidate = Join-Path $runtimeFull ("wake-watcher-ready-" + [guid]::NewGuid().ToString('N'))
                 if (Test-Path -LiteralPath $wakeReadyCandidate) { throw 'Watcher readiness path already exists' }

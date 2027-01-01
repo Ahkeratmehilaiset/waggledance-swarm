@@ -8,6 +8,7 @@ test_wd_worker_lane_launcher.py.
 """
 from __future__ import annotations
 
+import ast
 import importlib
 import json
 import re
@@ -23,7 +24,7 @@ LANE_KEYS = {"agent", "agent_uuid", "role", "capabilities", "cli", "start", "env
              "worktree", "branch", "role_file"}
 
 # Files that decide who is a windowed fleet lane, who is watched, who may ask
-# the Grok helper, and who counts in a review or merge decision. None may name a worker lane.
+# the Grok helper, and who counts in a review or merge decision. Only Rule 12 may name worker contributors.
 SEPARATE = (
     "ops/windows/reboot/wd-fleet.json",
     "ops/windows/reboot/wd_supervisor_loop.json",
@@ -160,8 +161,27 @@ def test_powershell_roster_gives_the_same_class():
 
 
 @pytest.mark.parametrize("path", SEPARATE)
-def test_fleet_watcher_helper_and_gate_files_never_name_a_worker_lane(path):
+def test_worker_names_are_restricted_to_rule12_contributors(path):
     text = read(path)
+    if path == "tools/bridge_rule12_review_eligibility.py":
+        from tools import bridge_rule12_review_eligibility as rule12
+
+        assert not set(WORKERS).intersection(rule12.FAMILIES)
+        assert rule12.CONTRIBUTOR_FAMILIES == {
+            **rule12.FAMILIES, "gemini-build-1": "gemini", "grok-build-1": "grok",
+        }
+        # Only the module documentation and contributor mapping may name workers.
+        module = ast.parse(text)
+        if ast.get_docstring(module) is not None:
+            module.body.pop(0)
+        mappings = [
+            node for node in module.body if isinstance(node, ast.Assign)
+            and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "CONTRIBUTOR_FAMILIES"
+        ]
+        assert len(mappings) == 1
+        module.body.remove(mappings[0])
+        text = ast.unparse(module)
     for agent in WORKERS:
         assert agent not in text, (path, agent)
 

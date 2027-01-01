@@ -2229,6 +2229,7 @@ foreach ($required in @(
         'start-wd-agent.ps1',
         'Get-WdMindReadConfig.ps1',
         'Invoke-WdMindStartupRead.ps1',
+        'Send-WdContinuityAlert.ps1',
         'Invoke-WdLaneTurnLoop.ps1',
         'Invoke-WdCodexConversationLoop.ps1',
         'Show-WdOperatorConversation.ps1',

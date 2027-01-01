@@ -11,21 +11,46 @@ nothing. The caller passes an already parsed ledger document and, optionally,
 the parsed overflow record of the same thread. Only counts and fixed tokens
 leave it: never an alert key, reason, task id, thread id or timestamp.
 
-Anything the sender could not have written is UNKNOWN with no counts, never a
-partial picture. ``reset_approved`` is always False, and the only maintenance
-value is that an operator-reviewed procedure is required.
+A ledger that fails one of the checks listed below is UNKNOWN with no counts,
+never a partial picture. The checks are a lower bound, not a proof that the
+sender wrote the ledger: what is not listed here is not checked.
+``reset_approved`` is always False, and the only maintenance value is that an
+operator-reviewed procedure is required.
+
+Keys. The sender answers a repeated alert from its stored entry and gives a
+reopened alert a new key, so it never stores one key twice. A key that occurs
+twice, in entries of any shape, makes the answer UNKNOWN: one alert would
+otherwise be counted twice.
 
 Entry shapes. The sender accepts any entry that has a valid key and status.
 Three shapes are told apart here and counted apart:
 
 * current: the nine fields the sender writes today (ten with ``incident``),
-  each value within the sender's own input rules;
+  checked field by field as listed next;
 * legacy: key and status only, which the sender itself calls a legacy
   key-only receipt;
-* older: a key, a status and only some of today's fields.
+* older: a key, a status and only some of today's fields. Its other values
+  are checked for type and length only, as before.
 
 An entry with a field the sender never wrote, or a value of the wrong type, is
 not a sender entry and makes the answer UNKNOWN.
+
+Checks on a current entry:
+
+* ``reason``, ``task_id``, ``checkpoint_digest`` and ``progress_key`` follow
+  the patterns the sender applies to its inputs before it writes;
+* ``incident``, when present, is 64 lowercase hexadecimal characters: the
+  sender stores either a checkpoint fingerprint or an alert key there;
+* ``at_utc`` is a real calendar date and clock time in ISO text with an
+  offset. The sender writes seven fraction digits and ``+00:00``. A shell
+  that turns JSON dates into date objects may spell a stored time differently
+  when it rewrites the ledger, so one to seven fraction digits or none, and
+  ``Z`` or any offset up to fourteen hours, are accepted. Text that is not
+  such a time is refused;
+* ``event_ts_utc`` is text taken from the delivery receipt and is not a time
+  the sender validates: any text of at most 64 characters, or empty. It is
+  not parsed here. An entry still in ``submitting`` was written before the
+  delivery call, so there it is empty.
 
 Overflow times. The sender writes both times as seven-digit UTC text ending in
 Z and re-reads them with an exact parse. A time is checked here for ASCII
@@ -51,6 +76,7 @@ LEDGER_SLOTS = 256
 LEDGER_FULL_REASON = "alert_ledger_full"
 DROP_LIMIT = 2147483647
 MAX_TEXT = 4096
+MAX_EVENT_TS = 64
 
 _LEDGER_KEYS = frozenset({"schema", "agent", "thread_id", "entries"})
 _ENTRY_STATES = ("submitting", "published", "queued", "uncertain")
@@ -78,6 +104,9 @@ _SENDER_UTC = re.compile(
     r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})\.([0-9]{7})Z\Z")
 _OTHER_UTC = re.compile(
     r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,7})?(?:Z|\+00:00)\Z")
+_ENTRY_UTC = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,7})?"
+    r"(?:Z|[+-]([0-9]{2}):([0-9]{2}))\Z")
 _MONTH_DAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
 
@@ -97,6 +126,17 @@ def _real_time(year: int, month: int, day: int, hour: int, minute: int, second: 
         return False
     leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
     return 1 <= day <= _MONTH_DAYS[month - 1] + (1 if leap and month == 2 else 0)
+
+
+def _entry_time_is_real(value: str) -> bool:
+    """A stored entry time: a real date and clock time with Z or an offset of at most 14 hours."""
+    match = _ENTRY_UTC.match(value) if len(value) <= 40 else None
+    if match is None or not _real_time(*(int(part) for part in match.groups()[:6])):
+        return False
+    if match.group(7) is None:
+        return True
+    offset_hours, offset_minutes = int(match.group(7)), int(match.group(8))
+    return offset_minutes <= 59 and (offset_hours < 14 or (offset_hours == 14 and offset_minutes == 0))
 
 
 def _overflow_time(value) -> tuple:
@@ -155,6 +195,13 @@ def _check_entry(entry) -> tuple[str, bool, str]:
                 or not _SHA256.match(entry["checkpoint_digest"])
                 or (entry["progress_key"] != "" and not _SHA256.match(entry["progress_key"]))):
             raise _Refused("entry_inconsistent")
+        if "incident" in entry and not _SHA256.match(entry["incident"]):
+            raise _Refused("entry_incident_invalid")
+        if not _entry_time_is_real(entry["at_utc"]):
+            raise _Refused("entry_time_invalid")
+        # Receipt text, bounded by the sender and never parsed; empty until the call returned.
+        if len(entry["event_ts_utc"]) > MAX_EVENT_TS or (status == "submitting" and entry["event_ts_utc"] != ""):
+            raise _Refused("entry_event_time_invalid")
     else:
         shape = "older"
     return status, entry.get("reason") == LEDGER_FULL_REASON, shape
@@ -201,9 +248,14 @@ def alert_ledger_preflight(ledger, overflow=None) -> dict:
         alerts = dict.fromkeys(_ENTRY_STATES, 0)
         shapes = {"current": 0, "legacy": 0, "older": 0}
         notice_status = None
+        seen_keys = set()
         last_index = len(entries) - 1
         for index, entry in enumerate(entries):
             status, is_notice, shape = _check_entry(entry)
+            # The sender never stores one key twice; counting it twice would overstate.
+            if entry["key"] in seen_keys:
+                raise _Refused("entry_key_duplicate")
+            seen_keys.add(entry["key"])
             shapes[shape] += 1
             if not is_notice:
                 alerts[status] += 1

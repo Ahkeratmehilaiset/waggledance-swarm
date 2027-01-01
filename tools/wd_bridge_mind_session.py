@@ -2362,6 +2362,7 @@ _LOCAL_FTS_BLOCKED_MARKERS_SCHEMA = "wd.mind-local-blocked-markers.v1"
 _LOCAL_FTS_BLOCKED_MARKERS_KEYS = ("extra_blocked_markers",)
 _LOCAL_FTS_BLOCKED_MARKERS_LIMIT = 64 * 1024
 _LOCAL_FTS_RUNTIME_SEALED_MARKERS = ("sealed", "gold", "heldout", "judge")
+_LOCAL_FTS_DEPLOYED_POLICY = "wd-mind-message-policy.json"
 _LOCAL_FTS_OFFSET = re.compile(r"(?:0|[1-9][0-9]{0,17})\Z")
 _LOCAL_FTS_REASON = re.compile(r"[a-z0-9_]{1,64}\Z")
 _LOCAL_FTS_RESULT_KEYS = frozenset((
@@ -2393,13 +2394,37 @@ def _normalize_local_fts_identifier(text: str) -> str:
         text = normalized = chars = char = category = None
 
 
+def _local_fts_deployed_message_policy(bundle_root, manifest_sha256, limit):
+    """The bytes of the message policy that the manifest-pinned bundle deploys.
+
+    Reads the deployment manifest under the stated pin, takes the digest the
+    manifest records for wd-mind-message-policy.json and reads that file under
+    that digest, then reads the manifest again and requires the same record.
+    Plain reads only; nothing is imported from the bundle and nothing is
+    written. Raises when the manifest, the record or the file is absent,
+    malformed or changed.
+    """
+    bundle, files = _selected_manifest(bundle_root, manifest_sha256)
+    recorded = _selected_manifest_file_pin(files, _LOCAL_FTS_DEPLOYED_POLICY)
+    raw = _selected_pin_read(bundle / _LOCAL_FTS_DEPLOYED_POLICY, recorded, limit)
+    _, files_again = _selected_manifest(bundle_root, manifest_sha256)
+    if _selected_manifest_file_pin(files_again, _LOCAL_FTS_DEPLOYED_POLICY) != recorded:
+        raise ValueError("changed")
+    return raw
+
+
 def _local_fts_policy_from_pins(direct, args):
     """The one policy of the local query entry and of the offline index builder.
 
     Reads the pinned content policy, quarantine, identifier terms and blocked
     markers files named in ``args``, checks the identifier file against the
-    existing approval anchor after its own pin and before it is parsed, adds
-    the four runtime sealed markers, and returns the policy. ``direct`` is the
+    existing approval anchor after its own pin and before it is parsed, then
+    requires the content policy to be byte for byte the message policy that
+    the same manifest-pinned bundle deploys (``content_policy_unbound`` when
+    the bundle records none, when it differs or when it cannot be read), adds
+    the four runtime sealed markers, and returns the policy. A digest the
+    caller states for its own content policy is therefore never enough: the
+    removed rows, lanes and types are the deployed ones. ``direct`` is the
     imported tools.wd_mind_filtered_direct module. Every refusal is a
     ``_LocalFtsRefused`` with the fixed token of its step, in this order, or the
     module's own refusal. The unpackaged offline index builder calls this same
@@ -2451,6 +2476,17 @@ def _local_fts_policy_from_pins(direct, args):
                 operator_approval_reference_sha256=args["--approval-reference-sha256"].lower())
         except Exception:
             raise _LocalFtsRefused("identifier_policy_unapproved") from None
+        # Same bundle, same manifest pin as the approval just accepted: the
+        # content policy must be the message policy that bundle deploys.
+        try:
+            deployed_raw = _local_fts_deployed_message_policy(
+                args["--bundle-root"], args["--bundle-manifest-sha256"].lower(),
+                direct.CONTENT_POLICY_V3_MAX_BYTES)
+        except Exception:
+            raise _LocalFtsRefused("content_policy_unbound") from None
+        if not hmac.compare_digest(deployed_raw, policy_raw):
+            raise _LocalFtsRefused("content_policy_unbound")
+        deployed_raw = None
         try:
             id_doc = json.loads(id_raw.decode("utf-8"),
                                 object_pairs_hook=_selected_unique_pairs)
@@ -2559,7 +2595,10 @@ def _local_fts_cli_entry(argv: list[str]) -> int:
     defaults: the five-builder source allowlist, RCO exclusion, policy and in-log
     withdrawals, quarantine, minimum age, secret and personal data screening, the
     limit of three verified rows, and refusal of the live log name. The content
-    policy is a pinned wd.mind-content-policy.v3 file; reader rights are the
+    policy is a pinned wd.mind-content-policy.v3 file and must be byte for byte
+    the wd-mind-message-policy.json that the manifest-pinned bundle deploys,
+    so it runs only where the deployed policy itself names all five builder
+    sources, the 4096 message limit and no approved source list; reader rights are the
     module's own default map, none added here. The two worker lanes are in the
     roster only through the existing pinned worker-lanes file, when it is
     enabled and gives both the mind_read capability; otherwise they are refused

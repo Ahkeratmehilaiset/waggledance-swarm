@@ -41,6 +41,8 @@ _BM_TOKEN = "canary_blocked_marker_lambda"
 _ALPHA = "jatkuvuustarkistin_alpha.py"
 _APPROVAL_REF = "b" * 64
 _APPROVAL_DESCRIPTOR = "wd-mind-identifier-policy-approval.json"
+_DEPLOYED_POLICY = "wd-mind-message-policy.json"
+_FIXTURE_POLICY = object()
 
 
 def _event(agent: str, message: str, *, ts_utc: str = "2026-12-30T12:00:00Z",
@@ -108,16 +110,24 @@ def _blocked_markers_doc(markers: list, **extra: object) -> bytes:
     return json.dumps(document, separators=(",", ":")).encode("utf-8")
 
 
-def _approval_bundle(root: Path, policy_sha256: str, reference: str) -> dict[str, str]:
-    """A synthetic bundle: only the approval descriptor and a manifest that pins it."""
+def _approval_bundle(root: Path, policy_sha256: str, reference: str,
+                     message_policy: bytes | None = None) -> dict[str, str]:
+    """A synthetic bundle: the approval descriptor, the deployed message policy and a manifest that pins both.
+
+    ``message_policy=None`` builds a bundle that deploys no message policy.
+    The manifest records that digest in uppercase, as the installer does.
+    """
     root.mkdir()
     descriptor = json.dumps({"approval_reference_sha256": reference,
                              "identifier_policy_sha256": policy_sha256,
                              "schema": "wd.mind-identifier-policy-approval.v1"},
                             separators=(",", ":")).encode("utf-8")
     (root / _APPROVAL_DESCRIPTOR).write_bytes(descriptor)
-    manifest = json.dumps({"schema_version": 1,
-                           "files": {_APPROVAL_DESCRIPTOR: hashlib.sha256(descriptor).hexdigest()}},
+    files = {_APPROVAL_DESCRIPTOR: hashlib.sha256(descriptor).hexdigest()}
+    if message_policy is not None:
+        (root / _DEPLOYED_POLICY).write_bytes(message_policy)
+        files[_DEPLOYED_POLICY] = hashlib.sha256(message_policy).hexdigest().upper()
+    manifest = json.dumps({"schema_version": 1, "files": files},
                           separators=(",", ":")).encode("utf-8")
     (root / "deployment-manifest.json").write_bytes(manifest)
     return {"--bundle-root": str(root),
@@ -211,12 +221,20 @@ class _Fixture:
             identifier_terms=list(identifier_terms),
             extra_blocked_markers=markers)
 
-    def approval(self, policy_sha256: str, reference: str = _APPROVAL_REF) -> dict[str, str]:
-        """The three approval pins of a synthetic bundle whose descriptor names this digest."""
-        key = policy_sha256 + ":" + reference
+    def approval(self, policy_sha256: str, reference: str = _APPROVAL_REF,
+                 message_policy: object = _FIXTURE_POLICY) -> dict[str, str]:
+        """The three approval pins of a synthetic bundle whose descriptor names this digest.
+
+        The bundle deploys this fixture's content policy unless ``message_policy``
+        gives other bytes, or ``None`` for a bundle that deploys none.
+        """
+        deployed = self.policy_raw if message_policy is _FIXTURE_POLICY else message_policy
+        key = policy_sha256 + ":" + reference + ":" + (
+            "none" if deployed is None else hashlib.sha256(deployed).hexdigest())
         if key not in self._approvals:
             self._approvals[key] = _approval_bundle(
-                self.tmp_path / ("approval-bundle-%d" % len(self._approvals)), policy_sha256, reference)
+                self.tmp_path / ("approval-bundle-%d" % len(self._approvals)), policy_sha256, reference,
+                deployed)
         return dict(self._approvals[key])
 
     def other_file(self, name: str, raw: bytes) -> dict[str, str]:
@@ -1036,3 +1054,84 @@ def test_extra_markers_add_to_the_floor_and_the_floor_cannot_be_switched_off(fx:
     fts.build_fresh_screened(fx.index_dir, source_path=fx.log, anchor=fx.anchor,
                              policy=fx.policy_with(floor=False), reference_time_utc=_REF_TIME)
     _refused(capsys, fx.argv(_ALPHA, mode="fts"), "index_not_ready_rebuild_required")
+
+
+# --------------------------------------------------------------------------- content policy bound to the bundle
+
+
+def _other_content_policy(fx: _Fixture, **changes) -> bytes:
+    document = json.loads(fx.policy_raw.decode("utf-8"))
+    document.update(changes)
+    raw = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    assert raw != fx.policy_raw
+    return raw
+
+
+@pytest.mark.parametrize("mode", ["direct", "fts"])
+def test_a_content_policy_with_other_removals_than_the_deployed_one_is_refused(fx: _Fixture, capsys, mode: str) -> None:
+    """The caller states a correct digest for its own file; that is not the deployed policy."""
+    removed_token = "canary_policy_removed_zeta"
+    assert removed_token in _EVENTS[_REMOVED_INDEX]["message"]
+    removed_ref = direct.canonical_event_sha256(_EVENTS[_REMOVED_INDEX])
+    assert json.loads(fx.policy_raw.decode("utf-8"))["removed_source_refs"] == [removed_ref]
+    if mode == "fts":
+        fts.build_fresh_screened(fx.index_dir, source_path=fx.log, anchor=fx.anchor,
+                                 policy=fx.policy, reference_time_utc=_REF_TIME)
+    # Bound: the deployed policy removes the row, and a plain row is found.
+    query = removed_token
+    assert _offsets(_answer(capsys, fx.argv(_ALPHA, mode=mode))) == [fx.offsets[0]]
+    kept_out = _answer(capsys, fx.argv(query, mode=mode))
+    assert kept_out["status"] == "NOT_FOUND" and kept_out["results"] == []
+    # The same document without the removal, and one that removes another row instead.
+    for name, removals in (("no-removals", []), ("other-removal", ["f" * 64])):
+        other = fx.other_file("content-policy-%s.json" % name,
+                              _other_content_policy(fx, removed_source_refs=removals))
+        before = fx.fingerprints()
+        code, out, err = _run(capsys, fx.argv(query, mode=mode, **{
+            "--content-policy": other["path"], "--content-policy-sha256": other["sha256"]}))
+        assert code == 2 and out == "", name
+        assert json.loads(err) == {"error": "mind_local_fts_refused", "reason": "content_policy_unbound",
+                                   "authority": "none"}, name
+        assert removed_token not in err and str(fx.offsets[_REMOVED_INDEX]) not in err, name
+        assert fx.fingerprints() == before, name
+    # A bundle that deploys the other document accepts it: the rule is equality, not a fixed file.
+    deployed_other = _other_content_policy(fx, removed_source_refs=["f" * 64])
+    other = fx.other_file("content-policy-deployed-other.json", deployed_other)
+    pins = fx.approval(hashlib.sha256(fx.empty_identifier_raw).hexdigest(), message_policy=deployed_other)
+    if mode == "direct":
+        shown = _answer(capsys, fx.argv(_ALPHA, mode=mode, **pins, **{
+            "--content-policy": other["path"], "--content-policy-sha256": other["sha256"]}))
+        assert _offsets(shown) == [fx.offsets[0]]
+    # And under that bundle the fixture's own policy is the one that differs.
+    _refused(capsys, fx.argv(_ALPHA, mode=mode, **pins), "content_policy_unbound")
+
+
+def test_content_policy_binding_fails_closed_without_a_deployed_policy(fx: _Fixture, capsys) -> None:
+    digest = hashlib.sha256(fx.empty_identifier_raw).hexdigest()
+    # The bundle records no message policy at all.
+    _refused(capsys, fx.argv(_ALPHA, **fx.approval(digest, message_policy=None)), "content_policy_unbound")
+    # The record exists, the file does not.
+    pins = fx.approval(digest, "c" * 64)
+    assert _offsets(_answer(capsys, fx.argv(_ALPHA, **pins))) == [fx.offsets[0]]
+    deployed = Path(pins["--bundle-root"]) / _DEPLOYED_POLICY
+    deployed.unlink()
+    _refused(capsys, fx.argv(_ALPHA, **pins), "content_policy_unbound")
+    # The file changed after the manifest recorded it.
+    deployed.write_bytes(fx.policy_raw + b" ")
+    _refused(capsys, fx.argv(_ALPHA, **pins), "content_policy_unbound")
+    deployed.write_bytes(fx.policy_raw)
+    assert _offsets(_answer(capsys, fx.argv(_ALPHA, **pins))) == [fx.offsets[0]]
+
+
+def test_binding_runs_after_the_approval_and_keeps_the_earlier_refusals(fx: _Fixture, capsys) -> None:
+    unbound = fx.approval(hashlib.sha256(fx.empty_identifier_raw).hexdigest(), message_policy=None)
+    # Earlier steps still answer first, whatever the bundle deploys.
+    _refused(capsys, fx.argv(_ALPHA, **unbound, **{"--content-policy-sha256": "0" * 64}), "content_policy_pin")
+    _refused(capsys, fx.argv(_ALPHA, **unbound, **{"--quarantine-sha256": "0" * 64}), "quarantine_pin")
+    _refused(capsys, fx.argv(_ALPHA, **{**unbound, "--approval-reference-sha256": "c" * 64}),
+             "identifier_policy_unapproved")
+    # One piece of code for the read and for the offline builder: the same call refuses there.
+    tool_text = Path(session.__file__).read_text(encoding="utf-8")
+    assert tool_text.count('raise _LocalFtsRefused("content_policy_unbound")') == 2
+    assert tool_text.count("_local_fts_deployed_message_policy(") == 2
+    assert tool_text.count("def _local_fts_policy_from_pins(direct, args):") == 1

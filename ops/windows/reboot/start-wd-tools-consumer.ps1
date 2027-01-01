@@ -1400,6 +1400,12 @@ function Invoke-WdContinuityOperatorNotice {
     $receipt = $result | Out-String | ConvertFrom-Json -ErrorAction Stop
     if ($receipt.schema -cne 'wd.continuity-alert-result.v1' -or
         $receipt.status -cnotin @('published','already_reported','queued','unknown')) { throw 'Continuity notice receipt invalid' }
+    # One validated reason gets its own fixed console text. Nothing from the
+    # receipt is printed, and a sender that states no reason keeps the old path.
+    if ($receipt.status -ceq 'unknown' -and $null -ne $receipt.PSObject.Properties['reason_code'] -and
+        $receipt.reason_code -is [string] -and $receipt.reason_code -ceq 'ledger_full') {
+        Write-Warning -WarningAction Continue 'Continuity alert ledger is full for this conversation (ledger_full): this alert was not sent to the bridge; reviewed maintenance is required'
+    }
     return $receipt
 }
 
@@ -1629,7 +1635,12 @@ function Invoke-WdNativeToolsWakeRelay {
                     try {
                         $notice = Invoke-WdContinuityOperatorNotice -Agent $Agent -ThreadId $ThreadId `
                             -Worktree $Worktree -ErrorText $continuityError -RuntimeRoot $RuntimeRoot -SessionId $SessionId
-                        if ($notice.status -ceq 'unknown') { Write-Warning 'Continuity operator notice delivery is unknown; inspect durable alert ledger' }
+                        # A full ledger was already named by the notice call itself.
+                        if ($notice.status -ceq 'unknown' -and -not (
+                                $null -ne $notice.PSObject.Properties['reason_code'] -and
+                                $notice.reason_code -is [string] -and $notice.reason_code -ceq 'ledger_full')) {
+                            Write-Warning 'Continuity operator notice delivery is unknown; inspect durable alert ledger'
+                        }
                         if ($notice.status -ceq 'queued') { Write-Warning 'Continuity operator notice is spooled, not yet confirmed operator-visible' }
                     } catch {
                         Write-Warning ('Continuity operator notice unavailable: ' + $_.Exception.Message)

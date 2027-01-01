@@ -1,7 +1,7 @@
 """Exact historical request-ID conflict pairs in the default request inventory.
 
-Three own codex-lead-1 request IDs were each published twice with different immutable content
-(append-only log, so the conflict is permanent). The default inventory may set exactly those six
+Five own codex-lead-1 request IDs were each published twice with different immutable content
+(append-only log, so the conflict is permanent). The default inventory may set exactly those ten
 rows aside, and only when every row matches its pinned full-event reference AND its stored and
 recomputed request digest. Everything else keeps failing closed.
 
@@ -46,6 +46,18 @@ PINS = {
          "3d3659f54b1a1a06ff2f228ff797529a51c9a2706b869d7c940bc564d5ab3a35"),
         ("0ce713e5d2a073fe5523f333f3d04d8f2cafad5e77d863d21bf5db83020071ca",
          "f5c3e3ab2f3242dd83adef1d9f866dc28ebd18ebd7a0e6bbbde9bc98c64449d7"),
+    ),
+    "q2052-0841-gemini-build-1": (
+        ("ee8324528b1e113a83196d2778aa0e1be694990c126f4b08798ff7b1a70b06c9",
+         "be850bd34e4ab5b74ced1414d06cbc3a20438050f2d07f9b8ca937870362a713"),
+        ("4c4b0c6362b5fc57eb208a9834525706058d9743ea6a3d8e17e8770880954ffd",
+         "495960a739c24c8af723c8358b6a9ead7ce3c470fea8a04e8bb7037f7bc30253"),
+    ),
+    "q2052-2314-grok-build-1": (
+        ("5f3c53194c1fe361bd6c357613cb6b32d8e81c889aa953c11f0ea699d8edc9b5",
+         "a7f9b891fbb08462fea3b573346bb490231ad9a4fbc5a26a25a9df7d0c70a34a"),
+        ("40b1793a48fc5c14454c39ba4312b9d684fca4894b89f21d7d5e1fa94410698f",
+         "6c02cc41cfed0d7f367d33c574736104365c780260db5f9a405baa5355b282e8"),
     ),
 }
 IDS = list(PINS)
@@ -176,7 +188,7 @@ $json=ConvertTo-InventoryReferenceJson $value
 
 
 @pytest.mark.parametrize("shell", SHELLS, **shell_ids)
-def test_exact_three_pairs_are_historical_and_never_requests(tmp_path: Path, shell: str) -> None:
+def test_exact_pinned_pairs_are_historical_and_never_requests(tmp_path: Path, shell: str) -> None:
     by_id = pairs()
     result = invoke(tmp_path, shell, flat(by_id))
     assert result.returncode == 0, result.stderr
@@ -414,7 +426,7 @@ def test_p1_predecessor_naming_a_pinned_id_that_is_not_in_the_log_is_listed(tmp_
 
 
 @pytest.mark.parametrize("shell", SHELLS, **shell_ids)
-@pytest.mark.parametrize("other", (1, 2), ids=("other_pair_1", "other_pair_2"))
+@pytest.mark.parametrize("other", range(1, len(IDS)), ids=lambda i: f"other_pair_{i}")
 def test_p1_predecessor_onto_a_pinned_id_whose_pair_is_absent_while_others_are_set_aside(
         tmp_path: Path, shell: str, other: int) -> None:
     # Only an ACTUALLY set-aside ID refuses: IDS[0] is absent here, the other pairs are set aside.
@@ -554,7 +566,7 @@ def test_non_p1_row_with_a_conflicting_or_invalid_previous_field_stays_legacy(tm
 
 
 CASE_VARIANTS = {"upper": str.upper, "first_char_upper": lambda rid: rid[0].upper() + rid[1:],
-                 "version_letter_upper": lambda rid: rid[:-2] + rid[-2].upper() + rid[-1]}   # ...-v2 -> ...-V2
+                 "version_letter_upper": lambda rid: re.sub(r"[a-z](?=[^a-z]*$)", lambda m: m[0].upper(), rid)}
 
 
 @pytest.mark.parametrize("shell", SHELLS, **shell_ids)
@@ -635,7 +647,7 @@ def test_unrelated_conflict_still_refuses_and_valid_request_is_listed(tmp_path: 
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout)
     assert [row["request_id"] for row in data["requests"]] == ["unrelated-current-id"]
-    assert data["request_count"] == 1 and len(data["historical_conflicts"]) == 3
+    assert data["request_count"] == 1 and len(data["historical_conflicts"]) == len(IDS)
     bad = seal(dict(deepcopy(good), message="unrelated conflicting content"))
     conflict = invoke(tmp_path / "conflict", shell, flat(pairs()) + [good, bad])
     assert refused(conflict) and "unrelated-current-id" in conflict.stderr
@@ -648,7 +660,7 @@ def test_diagnostic_partial_still_lists_all_pairs_as_conflicts(tmp_path: Path, s
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout)
     assert data["schema"] == "wd.request-inventory-diagnostic.v1" and data["complete"] is False
-    assert data["status"] == "partial_unknown" and data["conflict_count"] == 3
+    assert data["status"] == "partial_unknown" and data["conflict_count"] == len(IDS)
     assert [item["top_level_request_id"] for item in data["conflicts"]] == IDS
     assert [row["request_id"] for row in data["requests"]] == ["unrelated-current-id"]
     assert "historical_conflicts" not in data
@@ -662,7 +674,7 @@ def test_filters_never_surface_a_pinned_row(tmp_path: Path, shell: str) -> None:
     by_request = invoke(tmp_path / "rid", shell, log, "-RequestId", IDS[2])
     assert by_request.returncode == 0, by_request.stderr
     data = json.loads(by_request.stdout)
-    assert data["matched_count"] == 0 and data["requests"] == [] and len(data["historical_conflicts"]) == 3
+    assert data["matched_count"] == 0 and data["requests"] == [] and len(data["historical_conflicts"]) == len(IDS)
     include = invoke(tmp_path / "include", shell, log, "-RequestId", IDS[2], "-IncludeRequest")
     assert refused(include) and SECRET_TEXT not in include.stderr
     by_task = invoke(tmp_path / "task", shell, log, "-TaskId", first["task_id"], "-TsUtc", first["ts_utc"])
@@ -672,7 +684,7 @@ def test_filters_never_surface_a_pinned_row(tmp_path: Path, shell: str) -> None:
     assert by_session.returncode == 0, by_session.stderr
     data = json.loads(by_session.stdout)
     assert [row["request_id"] for row in data["requests"]] == ["unrelated-current-id"]
-    assert len(data["historical_conflicts"]) == 3 and SECRET_TEXT not in by_session.stdout
+    assert len(data["historical_conflicts"]) == len(IDS) and SECRET_TEXT not in by_session.stdout
 
 
 @pytest.mark.parametrize("shell", SHELLS, **shell_ids)

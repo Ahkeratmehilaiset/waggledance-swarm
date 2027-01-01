@@ -8755,3 +8755,22 @@ if ($publications -ne 1) {throw 'Direct elevated apply generated optional wake s
 """.replace("__FIXTURE__", str(fixture).replace("'", "''"))
     completed = _run_powershell(script, executable=ps, check=False)
     assert completed.returncode == 0, completed.stderr
+
+
+def test_passive_alert_and_lightweight_mind_package_contract() -> None:
+    deployer = (REBOOT / "Deploy-WdRebootBundle.ps1").read_text(encoding="utf-8-sig")
+    required = deployer.split("foreach ($required in @(", 1)[1].split(")) {", 1)[0]
+    for script in (
+        "Send-WdContinuityAlert.ps1",
+        "Invoke-WdMindStartupRead.ps1",
+        "Get-WdSwarmParallelStatus.ps1",
+    ):
+        assert (REBOOT / script).is_file()
+        assert f"'{script}'," in required
+
+    package = json.loads((REBOOT / "bridge-code-files.json").read_text(encoding="utf-8-sig"))
+    for name in ("wd_bridge_mind_session", "wd_mind_filtered_direct", "wd_mind_fts_candidates"):
+        path = f"tools/{name}.py"
+        assert (ROOT / path).is_file()
+        assert path in package["python_files"]
+        assert f"tools.{name}" in package["import_smoke"]["package_modules"]

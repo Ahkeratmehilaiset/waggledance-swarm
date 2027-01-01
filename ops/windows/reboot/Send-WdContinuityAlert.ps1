@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Publish one operator-visible continuity alert per (agent, thread, reason, checkpoint digest).
+    Publish operator-visible continuity alerts and coalesce consecutive repeats.
 
 .DESCRIPTION
     Called by the lane relay, under its lifetime-exclusive lock, after it has
@@ -23,7 +23,9 @@
     <Worktree>\.codex-audit\wd-turn-loop\continuity-alert-v1-<ThreadId>.json
     records a 'submitting' intent before the call and the receipt after it. A new
     Codex thread after a restart gets its own ledger, so it can still publish. A
-    repeated key gives already_reported (or queued again). An uncertain delivery
+    repeat of the current incident returns its stored receipt. A published
+    incident can reopen after an intervening alert (A, B, A) and consume
+    another slot. An uncertain delivery
     (crash, suppressed or unparseable receipt) gives unknown and is never blindly
     retried, so the failure stays visible.
 
@@ -39,7 +41,8 @@
     Capacity refusals latch a separate per-thread overflow record (observed
     lower bound only, saturating at 2147483647). Missing means unknown.
     dropped_count counts capacity refusals, not incidents: one for each call
-    whose alert was not sent because of ledger_full or ledger_oversized,
+    refused at capacity or during the entry size check on a valid ledger,
+    excluding an already oversized file rejected on read and
     including the request displaced by the closing notice. The same request
     refused twice counts twice. A call answered from a stored receipt is not a
     refusal and is not counted. The closing notice's ledger entry is written
@@ -50,7 +53,7 @@
     ever evicted. The last slot is reserved: the alert that would take it is NOT
     sent; instead ONE operator notice with reason alert_ledger_full is sent (key
     per thread), and the result is unknown ledger_full with ledger_full_notice =
-    published | queued | uncertain. From then on every alert is unknown
+    published | queued | uncertain. Further alerts needing a new entry return unknown
     ledger_full with no call. Starting a new ledger is the ADR-reviewed
     maintenance action, never automatic. Before any call, the ledger must be able
     to hold the final entry at its largest size, else unknown ledger_oversized,

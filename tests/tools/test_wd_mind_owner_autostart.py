@@ -709,7 +709,9 @@ try:
         deadline = time.monotonic() + 60
         if kind == "file":
             while not Path(value).is_file():
-                if time.monotonic() > deadline or not running(process):
+                # After close_console the window exits before its child can
+                # report EOF. Keep the same deadline for the child's files.
+                if time.monotonic() > deadline or (not closed and not running(process)):
                     raise TimeoutError("no file " + Path(value).name)
                 time.sleep(0.1)
         elif kind == "shown":

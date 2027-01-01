@@ -295,3 +295,137 @@ def test_preindex_builder_and_read_time_query_parity_on_defensive_screening(tmp_
         assert d_res["status"] == "NOT_FOUND", probe
         assert f_res["status"] == "NOT_FOUND", probe
         assert d_res["results"] == [] and f_res["results"] == [], probe
+
+
+# --------------------------------------------------------------------------- shared sealed minimum
+
+# One row per runtime sealed marker. Each carries the marker only inside a longer
+# word or in another case, so none of the word-bounded sealed patterns sees it.
+_FLOOR_ROWS = (
+    ("sealed", "canary_floor_a", "floor row canary_floor_a kept in an unsealed envelope"),
+    ("gold", "canary_floor_b", "floor row canary_floor_b about the GOLDEN sample"),
+    ("heldout", "canary_floor_c", "floor row canary_floor_c in the withheldout batch"),
+    ("judge", "canary_floor_d", "floor row canary_floor_d was prejudged early"),
+)
+_FLOOR_VISIBLE = ("canary_floor_visible", "floor row canary_floor_visible is an ordinary builder notice")
+_FLOOR_REF = "2026-12-30T12:10:00Z"
+
+
+def _floor_event(agent: str, message: str, index: int) -> dict:
+    return {
+        "ts_utc": "2026-12-30T12:00:00Z",
+        "agent": agent,
+        "type": "message",
+        "task_id": f"syn-floor-{index}",
+        "status": "info",
+        "to": "codex-tools-1",
+        "role": "builder",
+        "message": message,
+        "payload": {},
+    }
+
+
+def _both_default_policies() -> dict:
+    """The two policy constructors, each called without any optional marker extras."""
+    five = direct.build_default_five_builder_policy()
+    document = {
+        "schema": direct.SCHEMA_CONTENT_POLICY_V3,
+        "lanes": sorted(direct.BUILDER_SOURCE_ALLOWLIST),
+        "types": sorted(direct.ALLOWED_EVENT_TYPES),
+        "task_scope": direct.CONTENT_POLICY_V3_TASK_SCOPE,
+        "removed_source_refs": [direct.canonical_event_sha256(_floor_event("fable-5", "never written", 99))],
+        "max_message_chars": direct.MAX_MESSAGE_CHARS,
+        "max_chunk_chars": direct.CONTENT_POLICY_V3_MAX_CHUNK_CHARS,
+    }
+    content = direct.filtered_direct_policy_from_content_v3(
+        json.dumps(document, separators=(",", ":")).encode("utf-8"),
+        reader_permissions=dict(five.reader_permissions),
+    )
+    return {"five_builder_default": five, "content_v3_default": content}
+
+
+def test_the_shared_minimum_is_exactly_the_runtime_sealed_marker_list():
+    assert direct.RUNTIME_SEALED_MARKERS == reader.SEALED_MARKERS
+    assert direct.RUNTIME_SEALED_MARKERS == ("sealed", "gold", "heldout", "judge")
+    assert [marker for marker, _, _ in _FLOOR_ROWS] == list(direct.RUNTIME_SEALED_MARKERS)
+    for marker, _, text in _FLOOR_ROWS:
+        assert marker in text.casefold()
+        # The gap this closes: no word-bounded sealed pattern matches these rows.
+        assert not any(pattern.search(text) for pattern in direct._SEALED_STUDY_PATTERNS), marker
+
+
+def test_text_screen_applies_the_minimum_without_any_marker_argument():
+    for marker, _, text in _FLOOR_ROWS:
+        assert direct.screen_text(text) == (False, "sealed_marker"), marker
+        # Neither marker argument can switch it off.
+        assert direct.screen_text(text, block_sealed_markers=False) == (False, "sealed_marker"), marker
+        assert direct.screen_text(text, extra_blocked_markers=frozenset()) == (False, "sealed_marker"), marker
+        # A policy that lists the marker itself keeps its own reason.
+        assert direct.screen_text(text, extra_blocked_markers=frozenset({marker})) == (False, "blocked_marker"), marker
+    # Obscured forms fold to the same marker.
+    assert direct.screen_text("floor row kept in a ju\u200bdge note") == (False, "sealed_marker")
+    assert direct.screen_text("floor row about the \uff27\uff2f\uff2c\uff24 sample") == (False, "sealed_marker")
+    assert direct.screen_text(_FLOOR_VISIBLE[1]) == (True, "ok")
+    assert direct.screen_text("see held out now") == (True, "ok")
+
+
+def test_minimum_keeps_stricter_custom_exclusions_and_the_identifier_contract():
+    # Custom markers still exclude, with their own reason, rows the minimum would keep.
+    assert direct.screen_text(_FLOOR_VISIBLE[1], extra_blocked_markers=frozenset({"ordinary builder"})) == (
+        False,
+        "blocked_marker",
+    )
+    # A private identifier is reported as such, before any marker reason.
+    assert direct.screen_text(
+        "floor row acct-7741 was prejudged early", identifier_terms=frozenset({"acct-7741"})
+    ) == (False, "pii_identifier")
+    assert direct.screen_text(_FLOOR_VISIBLE[1], identifier_terms=frozenset({"acct-7741"})) == (True, "ok")
+    # Secrets and personal data keep their earlier, more specific reasons.
+    assert direct.screen_text("write me at person@example.com about the gold sample") == (False, "pii_email")
+    # Every benign technical row of this file is still kept.
+    for probe, text in _BENIGN_FINNISH_TECHNICAL_CASES:
+        assert direct.screen_text(text) == (True, "ok"), probe
+
+
+def test_both_default_policies_exclude_the_four_rows_at_build_and_at_read(tmp_path: Path):
+    events = [_floor_event("codex-lead-1", _FLOOR_VISIBLE[1], 0)]
+    for index, (_, _, text) in enumerate(_FLOOR_ROWS, start=1):
+        events.append(_floor_event("gemini-build-1", text, index))
+    log_path = tmp_path / "synthetic-floor.jsonl"
+    log_path.write_bytes(
+        b"".join(
+            (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            for event in events
+        )
+    )
+    anchor = direct.compute_source_anchor(log_path, source_identity="syn-floor-id", generation="syn-floor-gen")
+    policies = _both_default_policies()
+    assert sorted(policies) == ["content_v3_default", "five_builder_default"]
+    for name, policy in policies.items():
+        # Both are built without optional extras: the minimum does not come from the policy.
+        assert policy.extra_blocked_markers == frozenset(), name
+        prepared = direct.prepare_screened_index_rows(
+            source_path=log_path, anchor=anchor, policy=policy, reference_time_utc=_FLOOR_REF
+        )
+        assert [row["source_offset"] for row in prepared] == [0], name
+        for marker, token, _ in _FLOOR_ROWS:
+            found = direct.search_filtered_direct(
+                source_path=log_path,
+                anchor=anchor,
+                policy=policy,
+                reader_lane="codex-lead-1",
+                reader_scope="builders_shared",
+                query=token,
+                reference_time_utc=_FLOOR_REF,
+            )
+            assert found["status"] == "NOT_FOUND" and found["results"] == [], (name, marker)
+        visible = direct.search_filtered_direct(
+            source_path=log_path,
+            anchor=anchor,
+            policy=policy,
+            reader_lane="codex-lead-1",
+            reader_scope="builders_shared",
+            query=_FLOOR_VISIBLE[0],
+            reference_time_utc=_FLOOR_REF,
+        )
+        assert [hit["source_offset"] for hit in visible["results"]] == [0], name

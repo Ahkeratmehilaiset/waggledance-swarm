@@ -986,14 +986,21 @@ def test_the_floor_is_exactly_the_runtime_sealed_marker_list() -> None:
 
 @pytest.mark.parametrize("mode", ["direct", "fts"])
 def test_no_blocked_markers_file_can_leave_out_a_runtime_sealed_marker(fx: _Fixture, capsys, mode: str) -> None:
-    """The gap first: a policy without the floor returns each of the four rows."""
+    """A policy that lists none of the four markers still drops each of the four rows.
+
+    The text screen applies the four runtime sealed markers as a shared minimum,
+    so the library answers as the entry does. Before that minimum this policy
+    returned the four rows; the entry never did.
+    """
     no_floor = fx.policy_with(floor=False)
     assert no_floor.policy_sha256() != fx.policy.policy_sha256()
-    for index, (marker, token) in enumerate(_FLOOR_TOKENS):
+    assert no_floor.extra_blocked_markers == frozenset()
+    assert direct.RUNTIME_SEALED_MARKERS == session._LOCAL_FTS_RUNTIME_SEALED_MARKERS
+    for marker, token in _FLOOR_TOKENS:
         library = direct.search_filtered_direct(
             source_path=fx.log, anchor=fx.anchor, policy=no_floor, reader_lane=_LANE,
             reader_scope="builders_shared", query=token, reference_time_utc=_REF_TIME)
-        assert [hit["source_offset"] for hit in library["results"]] == [fx.offsets[_FLOOR_ROW_INDEX + index]], marker
+        assert library["status"] == "NOT_FOUND" and library["results"] == [], marker
     if mode == "fts":
         fts.build_fresh_screened(fx.index_dir, source_path=fx.log, anchor=fx.anchor,
                                  policy=fx.policy, reference_time_utc=_REF_TIME)

@@ -52,7 +52,7 @@ SCHEMA_POLICY = "wd.mind-filtered-direct-policy.v1"
 SCHEMA_CONTENT_POLICY_V3 = "wd.mind-content-policy.v3"
 SCHEMA_CANDIDATES = "wd.mind-candidate-offsets.v1"
 SCHEMA_RESULT = "wd.mind-filtered-direct-result.v1"
-SCREENING_FORMAT_VERSION = "screening_v2"
+SCREENING_FORMAT_VERSION = "screening_v3"
 
 CONTENT_POLICY_V3_TASK_SCOPE = "all_tasks"
 CONTENT_POLICY_V3_MAX_BYTES = 65536
@@ -1021,6 +1021,14 @@ def _has_disallowed_script(normalized: str) -> bool:
     return False
 
 
+# The four markers the runtime reader drops wherever they occur in a text, also
+# inside a longer word. They are the shared minimum of every policy: the check
+# does not depend on ``extra_blocked_markers`` or ``block_sealed_markers``, so a
+# policy built without any extras screens them exactly as the pinned session
+# policy does, which lists them itself. They are not part of ``policy_sha256``.
+RUNTIME_SEALED_MARKERS = ("sealed", "gold", "heldout", "judge")
+
+
 def screen_text(
     text: Any,
     *,
@@ -1029,6 +1037,9 @@ def screen_text(
     extra_blocked_markers: frozenset[str] = frozenset(),
 ) -> tuple[bool, str]:
     """Screen message text for real secrets, PII, private markers, and sealed markers.
+
+    The four ``RUNTIME_SEALED_MARKERS`` are always screened, whatever the two
+    marker arguments say; those arguments can only add exclusions.
 
     Intentionally preserves long code/file identifiers (>=16 chars), Finnish
     compound words, micro-signs (``µs``), emojis, Git SHAs, and Finnish prose
@@ -1085,6 +1096,10 @@ def screen_text(
         folded_marker = _identifier_comparison_text(marker)
         if (legacy and legacy in folded) or (folded_marker and folded_marker in comparable):
             return False, "blocked_marker"
+    # Shared minimum, after the policy's own markers so their reason is kept.
+    for floor_marker in RUNTIME_SEALED_MARKERS:
+        if floor_marker in folded or floor_marker in comparable:
+            return False, "sealed_marker"
     return True, "ok"
 
 

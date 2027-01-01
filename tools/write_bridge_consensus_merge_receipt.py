@@ -200,6 +200,15 @@ def write_bridge_consensus_merge_receipt(
                 "exit_code": 2,
             }
         )
+    if review_policy == REVIEW_POLICY_RULE12 and not expected_base_sha:
+        raise BridgeConsensusMergeReceiptError(
+            {
+                "decision": "invalid_input",
+                "ok": False,
+                "errors": ["expected_base_sha is required for a Rule 12 receipt"],
+                "exit_code": 2,
+            }
+        )
     manifest_path = out_dir / "manifest.json"
     enrollment_scope = (
         nullcontext() if rco_enrollment_context is None
@@ -388,6 +397,8 @@ def _receipt_payload(
         # Rule 12 receipts name the policy and keep the evaluator report so a
         # consumer can re-derive the slot holders; legacy payloads are unchanged.
         payload["review_policy"] = REVIEW_POLICY_RULE12
+        if gate_report.get("merge_authority") and not payload["operator_path_exception"]:
+            payload["merge_authority"] = dict(gate_report["merge_authority"])
         payload["rule12_review"] = {
             "now_utc": bridge_consensus.get("now_utc"),
             "contributors": list(bridge_consensus.get("contributors") or []),

@@ -18,13 +18,14 @@ Flow (design: GROK_ADAPTER_DESIGN.md, 2026-10-06):
 
 1. Before the call, a requester lane posts a UUID-bound bridge event
    ``type=message``, ``status=grok_review_requested`` on the PR task with
-   ``payload = {head, slot, nonce}`` (:func:`rule12_grok_request_payload`).
+   ``payload = {head, base, slot, nonce}`` (:func:`rule12_grok_request_payload`).
+   Use the same reviewed_base for the payload and prompt when gating a PR.
 2. The requester builds the prompt with :func:`build_rule12_grok_prompt` from
    the exact-head diff and that nonce, and runs ONE helper consultation with it
    at high effort.
 3. The gate passes the identity-verified request events, the diff and the
    helper root to :func:`collect_rule12_grok_consultations`. Every request
-   record at the head is an attempt; the FIRST one fixes ``expected_nonce`` and
+   record for this head and base is an attempt; the FIRST one fixes ``expected_nonce`` and
    ``expected_prompt_sha256``, so a REJECT can never be dropped and re-asked.
 
 The module never calls Grok and writes nothing.
@@ -121,6 +122,7 @@ def build_rule12_grok_prompt(
     *,
     task_id: str,
     head: str,
+    reviewed_base: str = "",
     slot: str,
     nonce: str,
     diff_text: str,
@@ -132,6 +134,8 @@ def build_rule12_grok_prompt(
     """
     if type(task_id) is not str or not TASK_ID.fullmatch(task_id):
         raise ValueError("task_id is not a bounded task id")
+    if reviewed_base != "" and (type(reviewed_base) is not str or not SHA1_RE.fullmatch(reviewed_base)):
+        raise ValueError("reviewed_base must be a full lowercase commit sha")
     if type(head) is not str or not SHA1_RE.match(head):
         raise ValueError("head must be a full lowercase commit sha")
     if type(slot) is not str or slot not in GROK_SLOT_TAGS:
@@ -154,7 +158,8 @@ def build_rule12_grok_prompt(
         f"WD Rule 12 Grok review request ({PROMPT_SCHEMA})\n"
         f"task_id: {task_id}\n"
         f"head: {head}\n"
-        f"slot: {slot}\n"
+        + (f"base: {reviewed_base}\n" if reviewed_base else "")
+        + f"slot: {slot}\n"
         f"nonce: {nonce}\n"
         f"files_total: {len(changed_paths)}\n\n"
         + _QUESTION
@@ -177,15 +182,20 @@ def rule12_grok_request_bytes(prompt: str, linesep: str = os.linesep) -> bytes:
     return (HELPER_RULES_PREAMBLE + prompt).replace("\n", linesep).encode("utf-8")
 
 
-def rule12_grok_request_payload(*, head: str, slot: str, nonce: str) -> dict[str, str]:
+def rule12_grok_request_payload(*, head: str, slot: str, nonce: str, reviewed_base: str = "") -> dict[str, str]:
     """Payload of the requester's ``grok_review_requested`` bridge event."""
+    if reviewed_base != "" and (type(reviewed_base) is not str or not SHA1_RE.fullmatch(reviewed_base)):
+        raise ValueError("reviewed_base must be a full lowercase commit sha")
     if type(head) is not str or not SHA1_RE.match(head):
         raise ValueError("head must be a full lowercase commit sha")
     if type(slot) is not str or slot not in GROK_SLOT_TAGS:
         raise ValueError("slot is not a Rule 12 Grok slot tag")
     if type(nonce) is not str or not NONCE_HEX.fullmatch(nonce):
         raise ValueError("nonce must be 32 lowercase hex characters")
-    return {"head": head, "slot": slot, "nonce": nonce}
+    payload = {"head": head, "slot": slot, "nonce": nonce}
+    if reviewed_base:
+        payload["base"] = reviewed_base
+    return payload
 
 
 def _is_reparse(path: Path) -> bool:
@@ -239,6 +249,7 @@ def collect_rule12_grok_consultations(
     *,
     task_id: str,
     head: str,
+    reviewed_base: str = "",
     request_events: Iterable[Mapping[str, Any]],
     diff_text: str,
     changed_paths: Sequence[str],
@@ -271,6 +282,8 @@ def collect_rule12_grok_consultations(
     reasons: list[str] = result["reasons"]
     if type(task_id) is not str or not TASK_ID.fullmatch(task_id):
         reasons.append("task_id is not a bounded task id")
+    if reviewed_base != "" and (type(reviewed_base) is not str or not SHA1_RE.fullmatch(reviewed_base)):
+        raise ValueError("reviewed_base must be a full lowercase commit sha")
     if type(head) is not str or not SHA1_RE.match(head):
         reasons.append("head must be a full lowercase commit sha")
     if type(diff_text) is not str or not diff_text.strip():
@@ -316,6 +329,24 @@ def collect_rule12_grok_consultations(
     started = [entry for entry in entries if entry.get("event") == "started"]
     finished = [entry for entry in entries if entry.get("event") == "finished"]
 
+    if reviewed_base:
+        # Only unambiguous records for another base belong to a different
+        # comparison. Missing or conflicting bases must still consume an attempt.
+        current = []
+        for record in records:
+            payload = record["payload"]
+            base = payload.get("base")
+            if (
+                type(base) is str and SHA1_RE.fullmatch(base)
+                and base != reviewed_base and payload.get("base_sha", base) == base
+            ):
+                continue
+            current.append(record)
+        if not current:
+            reasons.append("missing or mismatched reviewed base")
+            return result
+        records = current
+
     timed = sorted(
         ((_parse_utc(record.get("ts_utc")), index, record) for index, record in enumerate(records)),
         key=lambda item: (item[0] is None, item[0] or now_utc, item[1]),
@@ -342,10 +373,17 @@ def collect_rule12_grok_consultations(
         }
         result["consultations"].append(consultation)
         label = f"attempt {position + 1}"
+        if reviewed_base and (
+            payload.get("base") != reviewed_base
+            or payload.get("base_sha", reviewed_base) != reviewed_base
+        ):
+            reasons.append(f"{label}: missing or mismatched reviewed base")
+            continue
         try:
             prompt = build_rule12_grok_prompt(
                 task_id=task_id,
                 head=head,
+                reviewed_base=reviewed_base,
                 slot=slot,
                 nonce=nonce,
                 diff_text=diff_text,

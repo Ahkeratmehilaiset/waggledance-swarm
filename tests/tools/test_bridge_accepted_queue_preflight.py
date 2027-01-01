@@ -1819,6 +1819,7 @@ PINNED_DRAIN_CLOSURE_NAMES = (
     "Drain-AcceptedBridgeQueue.ps1",
     "BridgeNamedMutex.ps1",
     "Restore-BridgeSpool.ps1",
+    "BridgeLogReader.ps1",
 )
 
 

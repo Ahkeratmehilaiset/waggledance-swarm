@@ -251,7 +251,7 @@ def task_observation(root, capture, history, *, task_id, pr_number, author_agent
         if partial:
             raise ValueError("incomplete task history")
         decision = check_bridge_clear_to_merge(
-            events=rows, task_id=task_id, pr_number=pr_number,
+            events=rows, task_id=task_id, pr_number=pr_number, head=head,
             merging_agent=merging_agent, author_agent=author_agent)
 
     try:

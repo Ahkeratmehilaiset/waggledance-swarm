@@ -37,7 +37,7 @@ def test_installed_limit_is_used_and_the_difference_is_reported(tmp_path):
     out = report.measure(path, now=NOW, pointer=_bundle(tmp_path))
     assert out['limit_source'] == 'active_bundle'
     assert out['limit_bytes'] == out['active_bundle_limit_bytes'] == 256 * 1024**2
-    assert out['code_limit_bytes'] == reader._max_eager_source_bytes() == 640 * 1024**2
+    assert out['code_limit_bytes'] == reader._max_eager_source_bytes() == 10 * 1024**3 // 17
     assert out['limits_differ'] is True and out['active_bundle'] == '6' * 40
 
 
@@ -45,7 +45,7 @@ def test_code_limit_when_the_bundle_cannot_be_read(tmp_path):
     path = _log(tmp_path, [(1, 10)])
     out = report.measure(path, now=NOW, pointer=tmp_path / 'missing.json')
     assert out['limit_source'] == 'code' and out['active_bundle_limit_bytes'] is None
-    assert out['limit_bytes'] == 640 * 1024**2 and out['limits_differ'] is False
+    assert out['limit_bytes'] == 10 * 1024**3 // 17 and out['limits_differ'] is False
 
 
 def test_override_wins(tmp_path):

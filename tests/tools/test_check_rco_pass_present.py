@@ -845,7 +845,7 @@ def test_veto_from_other_recognized_rco_blocks_backup_set() -> None:
     assert result["blocking_rco_agents"] == ["claude-rco-2"]
 
 
-def test_stale_other_rco_veto_before_fresh_pass_does_not_block_rco_slot() -> None:
+def test_stale_other_rco_veto_before_fresh_pass_blocks_rco_slot() -> None:
     events = [
         _rco_event(
             ts="2026-06-03T09:00:00Z",
@@ -872,10 +872,10 @@ def test_stale_other_rco_veto_before_fresh_pass_does_not_block_rco_slot() -> Non
 
     result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD)
 
-    assert result["ok"] is True
-    assert result["decision"] == "rco_pass_present"
+    assert result["ok"] is False
+    assert result["decision"] == "vetoed_after_pass"
     assert result["satisfying_rco_agent"] == "claude-rco-1"
-    assert result["blocking_rco_agents"] == []
+    assert result["blocking_rco_agents"] == ["claude-rco-2"]
     assert result["has_stale_rco_pass_at_other_head"] is True
 
 
@@ -1912,3 +1912,161 @@ def test_rco_slot_neutral_record_neither_blocks_nor_clears(
         else:
             assert result["decision"] == "vetoed_after_pass", position
             assert result["blocking_rco_agents"] == [agent], position
+
+@pytest.mark.parametrize("case", [
+    "chronological", "delayed", "duplicate", "tie", "bad_pass", "missing_pass",
+    "bad_veto", "other_reviewer", "other_head", "withdrawal", "split_replay",
+    "older_veto_replayed", "offset_tie", "conflicting_heads", "future",
+])
+def test_vote_order_both_gates(case):
+    from tools.check_bridge_changes_requested import check_bridge_clear_to_merge
+
+    def vote(at, status="rco_pass", agent="claude-rco-1", head=HEAD):
+        return _rco_event(ts=at, status=status, agent=agent,
+                          payload={"exact_head": head, "head": head})
+
+    early = vote("2026-06-03T10:00:00Z")
+    veto = vote("2026-06-03T10:05:00Z", "changes_requested")
+    late = vote("2026-06-03T10:10:00Z")
+    late["payload"]["withdraws_veto_ts_utc"] = veto["ts_utc"]
+    cases = {
+        "chronological": [early, veto],
+        "delayed": [veto, early],
+        "duplicate": [early, veto, dict(early)],
+        "tie": [veto, vote(veto["ts_utc"])],
+        "bad_pass": [veto, vote("bad")],
+        "missing_pass": [veto, {k: v for k, v in late.items() if k != "ts_utc"}],
+        "bad_veto": [dict(veto, ts_utc="bad"), late],
+        "other_reviewer": [veto, vote(late["ts_utc"], agent="claude-rco-2")],
+        "other_head": [veto, vote(late["ts_utc"], head=OTHER_HEAD)],
+        "withdrawal": [veto, late],
+        "split_replay": [veto] + [dict(early)],
+        "older_veto_replayed": [veto, dict(veto, ts_utc="2026-06-03T09:00:00Z"), early],
+        "offset_tie": [veto, vote("2026-06-03T12:05:00+02:00")],
+        "conflicting_heads": [veto, dict(late, payload={"head": OTHER_HEAD, "exact_head": HEAD})],
+        "future": [veto, vote("2099-06-03T10:10:00Z")],
+    }
+    events = cases[case]
+    expected = case == "withdrawal"
+    assert check_bridge_clear_to_merge(
+        events=events, task_id=TASK, merging_agent="codex-lead-1",
+    )["clear_to_merge"] is expected
+    assert check_rco_pass_present(events=events, task_id=TASK, head=HEAD)["ok"] is expected
+
+
+@pytest.mark.parametrize("withdrawal", ["valid", "stale", "forged", "missing"])
+def test_historical_withdrawal_survives_head_change(withdrawal):
+    from tools.idle_consensus_auto_merge import verify_bridge_consensus
+
+    veto = _rco_event(ts="2026-06-03T10:00:00Z", status="changes_requested",
+                      payload={"exact_head": OTHER_HEAD})
+    prior = _rco_event(ts="2026-06-03T10:05:00Z", payload={"exact_head": OTHER_HEAD})
+    current = _rco_event(ts="2026-06-03T10:10:00Z", agent="claude-rco-2",
+                         payload={"exact_head": HEAD}, message=HEAD)
+    if withdrawal == "stale":
+        prior["ts_utc"] = veto["ts_utc"]
+    if withdrawal == "forged":
+        prior["agent_uuid"] = AGENT_UUIDS["claude-rco-2"]
+    events = [veto] + ([] if withdrawal == "missing" else [prior])
+    assert not check_rco_pass_present(events=events, task_id=TASK, head=HEAD)["ok"]
+    events.append(current)
+    expected = withdrawal == "valid"
+    assert check_rco_pass_present(events=events, task_id=TASK, head=HEAD)["ok"] is expected
+    tools = _rco_event(agent="codex-tools-1", status="build_consensus_pass",
+                       payload={"head": HEAD}, message=HEAD)
+    assert verify_bridge_consensus(events=[tools, *events], task_id=TASK, head_sha=HEAD,
+                                   author_agent="codex-lead-1")["ok"] is expected
+
+@pytest.mark.parametrize("kind", ["repair", "multiple_prose", "third", "invalid", "late"])
+def test_review_of_repaired_head(kind):
+    from tools.check_bridge_changes_requested import check_bridge_clear_to_merge
+    from tools.idle_consensus_auto_merge import verify_bridge_consensus
+
+    veto = _rco_event(ts="2026-06-03T10:00:00Z", status="changes_requested",
+                      payload={"exact_head": OTHER_HEAD}, message=OTHER_HEAD)
+    if kind == "multiple_prose":
+        veto.update(payload={}, message=f"head {OTHER_HEAD} base {'c'*40}")
+    if kind == "invalid":
+        veto.update(payload={"head": OTHER_HEAD, "exact_head": HEAD})
+    reviewed = "c"*40 if kind == "third" else HEAD
+    positive = _rco_event(ts="2026-06-03T10:05:00Z", payload={"exact_head": reviewed},
+                          message=reviewed)
+    if kind == "late":
+        positive["ts_utc"] = "2026-06-03T09:50:00Z"
+    other = _rco_event(agent="claude-rco-2", ts="2026-06-03T10:06:00Z",
+                       payload={"exact_head": HEAD}, message=HEAD)
+    tools = _rco_event(agent="codex-tools-1", status="build_consensus_pass",
+                       payload={"head": HEAD}, message=HEAD)
+    events = [tools, veto, positive, other]
+    expected = kind in {"repair", "multiple_prose"}
+    assert check_rco_pass_present(events=events, task_id=TASK, head=HEAD)["ok"] is expected
+    assert verify_bridge_consensus(events=events, task_id=TASK, head_sha=HEAD,
+                                   author_agent="codex-lead-1")["ok"] is expected
+    assert check_bridge_clear_to_merge(events=events, task_id=TASK, head=HEAD,
+                                       merging_agent="codex-lead-1")["clear_to_merge"] is expected
+
+
+@pytest.mark.parametrize("kind", ["valid", "stale", "forged", "wrong", "alone", "chatter", "history"])
+def test_author_can_retract_but_never_supply_own_vote(kind):
+    author = "claude-rco-1"
+    veto = _rco_event(status="changes_requested", payload={"head": HEAD})
+    clear = _rco_event(status="changes_requested_retracted", ts="2026-06-03T12:05:00Z",
+                       payload={"head": OTHER_HEAD if kind == "wrong" else HEAD})
+    if kind == "history":
+        veto["payload"]["head"] = clear["payload"]["head"] = OTHER_HEAD
+    if kind == "stale":
+        clear["ts_utc"] = veto["ts_utc"]
+    if kind == "forged":
+        clear["agent_uuid"] = AGENT_UUIDS["claude-rco-2"]
+    if kind == "chatter":
+        clear["type"] = "message"
+    events = [veto, clear]
+    if kind != "alone":
+        events.append(_rco_event(agent="claude-rco-2", payload={"exact_head": HEAD}))
+    result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD, author_agent=author)
+    assert result["ok"] is (kind in {"valid", "history"})
+
+
+def test_repaired_then_retracted_second_veto():
+    from tools.idle_consensus_auto_merge import verify_bridge_consensus
+
+    def event(i, status, head=HEAD, agent="claude-rco-1"):
+        return _rco_event(agent=agent, status=status, ts=f"2026-06-03T10:00:0{i}Z",
+                          payload={"exact_head": head}, message=head)
+
+    events = [event(1, "changes_requested", OTHER_HEAD), event(2, "rco_pass"),
+              event(3, "changes_requested"), event(4, "changes_requested_retracted"),
+              event(5, "rco_pass", agent="claude-rco-2"),
+              event(6, "build_consensus_pass", agent="codex-tools-1")]
+    result = verify_bridge_consensus(events=events, task_id=TASK, head_sha=HEAD,
+                                     author_agent="codex-lead-1")
+    assert result["ok"], result["reasons"]
+
+
+@pytest.mark.parametrize("kind", ["valid", "stale", "forged", "wrong", "alone", "chatter"])
+def test_non_author_withdrawal_is_not_approval(kind):
+    veto = _rco_event(status="changes_requested", payload={"head": OTHER_HEAD})
+    clear = _rco_event(status="changes_requested_retracted", ts="2026-06-03T12:05:00Z",
+                       payload={"head": HEAD if kind == "wrong" else OTHER_HEAD})
+    if kind == "stale":
+        clear["ts_utc"] = veto["ts_utc"]
+    if kind == "forged":
+        clear["agent_uuid"] = AGENT_UUIDS["claude-rco-2"]
+    if kind == "chatter":
+        clear["type"] = "message"
+    events = [veto, clear]
+    if kind != "alone":
+        events.append(_rco_event(agent="claude-rco-2", payload={"exact_head": HEAD}))
+    result = check_rco_pass_present(events=events, task_id=TASK, head=HEAD)
+    assert result["ok"] is (kind == "valid")
+
+
+@pytest.mark.parametrize("binding", [None, HEAD, OTHER_HEAD])
+def test_headless_veto_needs_task_or_current_withdrawal(binding):
+    events = [
+        _rco_event(status="changes_requested"),
+        _rco_event(status="changes_requested_retracted", ts="2026-06-03T12:05:00Z",
+                   payload={"head": binding} if binding else {}),
+        _rco_event(agent="claude-rco-2", payload={"exact_head": HEAD}),
+    ]
+    assert check_rco_pass_present(events=events, task_id=TASK, head=HEAD)["ok"] is (binding != OTHER_HEAD)

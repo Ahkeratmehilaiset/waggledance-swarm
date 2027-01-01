@@ -1132,6 +1132,7 @@ def test_acceptance_unknown_markerless_pending_never_auto_replays(tmp_path: Path
             )
         (isolated_bin / script_name).write_text(script_text, encoding="utf-8")
     shutil.copy2(source_bin / "BridgeNamedMutex.ps1", isolated_bin)
+    shutil.copy2(source_bin / "BridgeLogReader.ps1", isolated_bin)
     drain = isolated_bin / "Drain-AcceptedBridgeQueue.ps1"
     completed = subprocess.run(
         [

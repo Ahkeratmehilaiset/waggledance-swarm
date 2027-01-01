@@ -2992,7 +2992,9 @@ def test_supervisor_only_replaces_hash_bound_stale_bundle_watcher(
     )
     source_script = source_repo / ".agent-bridge" / "bin" / "Watch-Bridge.ps1"
     source_script.parent.mkdir(parents=True)
-    source_script.write_text("Write-Output 'watcher'\n", encoding="utf-8")
+    (source_repo / ".git/info/attributes").write_text("Watch-Bridge.ps1 -text\n", encoding="ascii")
+    # Keep Git's blob LF and the deployed copy CRLF regardless of core.autocrlf.
+    source_script.write_bytes(b"Write-Output 'watcher'\n")
     subprocess.run(
         ["git", "-C", str(source_repo), "add", ".agent-bridge/bin/Watch-Bridge.ps1"],
         check=True,
@@ -3008,8 +3010,8 @@ def test_supervisor_only_replaces_hash_bound_stale_bundle_watcher(
         text=True,
     ).stdout.strip()
     assert re.fullmatch(r"[0-9a-f]{40}", generation)
-    source_bytes = source_script.read_bytes()
-    source_script.write_text("Write-Output 'replacement'\n", encoding="utf-8")
+    source_bytes = source_script.read_bytes().replace(b"\n", b"\r\n")
+    source_script.write_bytes(b"Write-Output 'replacement'\n")
     subprocess.run(
         ["git", "-C", str(source_repo), "add", ".agent-bridge/bin/Watch-Bridge.ps1"],
         check=True,
@@ -8753,3 +8755,22 @@ if ($publications -ne 1) {throw 'Direct elevated apply generated optional wake s
 """.replace("__FIXTURE__", str(fixture).replace("'", "''"))
     completed = _run_powershell(script, executable=ps, check=False)
     assert completed.returncode == 0, completed.stderr
+
+
+def test_passive_alert_and_lightweight_mind_package_contract() -> None:
+    deployer = (REBOOT / "Deploy-WdRebootBundle.ps1").read_text(encoding="utf-8-sig")
+    required = deployer.split("foreach ($required in @(", 1)[1].split(")) {", 1)[0]
+    for script in (
+        "Send-WdContinuityAlert.ps1",
+        "Invoke-WdMindStartupRead.ps1",
+        "Get-WdSwarmParallelStatus.ps1",
+    ):
+        assert (REBOOT / script).is_file()
+        assert f"'{script}'," in required
+
+    package = json.loads((REBOOT / "bridge-code-files.json").read_text(encoding="utf-8-sig"))
+    for name in ("wd_bridge_mind_session", "wd_mind_filtered_direct", "wd_mind_fts_candidates"):
+        path = f"tools/{name}.py"
+        assert (ROOT / path).is_file()
+        assert path in package["python_files"]
+        assert f"tools.{name}" in package["import_smoke"]["package_modules"]

@@ -42,6 +42,7 @@ PINNED_DRAIN_CLOSURE = (
     "Drain-AcceptedBridgeQueue.ps1",
     "BridgeNamedMutex.ps1",
     "Restore-BridgeSpool.ps1",
+    "BridgeLogReader.ps1",
 )
 MAX_PINNED_INPUT_BYTES = 16 * 1024 * 1024
 
@@ -1860,7 +1861,6 @@ def _verified_pinned_drain(root: Path, script: Path) -> tuple[str, dict[str, str
     dependencies = list(PINNED_DRAIN_CLOSURE)
     pin = os.environ.get(_PIN)
     if pin is not None:
-        dependencies.append("BridgeLogReader.ps1")
         if _CHAIN.fullmatch(pin):
             dependencies.append("BridgeVerifiedChain.ps1")
         elif not _SPLIT.fullmatch(pin):

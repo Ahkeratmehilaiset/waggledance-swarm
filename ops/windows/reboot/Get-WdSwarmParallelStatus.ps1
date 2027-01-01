@@ -125,7 +125,7 @@ function Read-WdStatusRecord {
 }
 
 function Get-WdStatusContinuityAlert {
-    param([string] $Worktree, [string] $Agent)
+    param([string] $Worktree, [string] $Agent, [string] $VerifiedThreadId)
     $path = Join-Path $Worktree '.codex-audit/wd-turn-loop/continuity-v1-alert.json'
     $result = [pscustomobject]@{status='not_observed';source_path=$path;reason='no_record';
         observed_at_utc=$null;runtime_health_verified=$false;task_completion_verified=$false}
@@ -135,6 +135,14 @@ function Get-WdStatusContinuityAlert {
         if ($record.schema -cne 'wd.native-continuity-alert.v1' -or $record.agent -cne $Agent -or
             $record.status -cnotin @('unknown','cleared')) { throw 'invalid continuity alert identity' }
         [void][DateTimeOffset]::Parse([string]$record.observed_at_utc)
+        # An earlier conversation cannot establish the state of this one.
+        if ($VerifiedThreadId -and (
+            !$record.PSObject.Properties['thread_id'] -or
+            $record.thread_id -isnot [string] -or $record.thread_id -cne $VerifiedThreadId)) {
+            $result.status = 'unknown'
+            $result.reason = 'continuity_thread_mismatch'
+            return $result
+        }
         $result.status=if ($record.status -ceq 'cleared') {'cleared'} else {'alert'}
         $result.reason=[string]$record.error
         $result.observed_at_utc=[string]$record.observed_at_utc
@@ -1400,6 +1408,17 @@ foreach ($definition in @($definitions)) {
         -RuntimeRoot $runtimeRoot -Now $now -VerifiedThreadOut $leadVerifiedThread
     $wakeObservation = Get-WdStatusWakeObservation -Root $runtimeRoot -Agent $agent `
         -Worktree $worktree -Processes $laneProcesses -MonitorFile (Join-Path $helperBin 'Monitor-AgentBridge.ps1')
+    $verifiedAlertThread = ''
+    if ($agent -ceq 'codex-lead-1' -and
+        $turnExecution.external_wake_support -ceq 'native_queue_bridge' -and
+        $leadVerifiedThread.ContainsKey('thread_id')) {
+        $verifiedAlertThread = [string]$leadVerifiedThread['thread_id']
+    } elseif ($agent -ceq 'codex-tools-1' -and
+        $runtime.identity -ceq 'matched' -and
+        $runtime.readiness_scope -ceq 'native_cli_only' -and
+        [string]$runtime.thread_id -cmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z') {
+        $verifiedAlertThread = [string]$runtime.thread_id
+    }
     $laneRecord = [pscustomobject]@{
         agent = $agent
         configured_turn_mode = $definition.configured_turn_mode
@@ -1407,7 +1426,7 @@ foreach ($definition in @($definitions)) {
         configured_permission_posture = $definition.configured_permission_posture
         # A manifest/handshake does not prove the GUI is open or a RPC was accepted.
         conversation_control_verified = $false
-        continuity_guard = Get-WdStatusContinuityAlert -Worktree $worktree -Agent $agent
+        continuity_guard = Get-WdStatusContinuityAlert -Worktree $worktree -Agent $agent -VerifiedThreadId $verifiedAlertThread
         turn_execution = $turnExecution
         health_observation = [pscustomobject]@{
             process_presence = $(if ($runtime.identity -ceq 'matched' -or $turnExecution.observed_pid) { 'observed' } else { 'unknown' })
@@ -1467,17 +1486,6 @@ foreach ($definition in @($definitions)) {
         wake_observation = $wakeObservation
     }
     if ($IncludePassiveAlertDisplay) {
-        $verifiedAlertThread = ''
-        if ($agent -ceq 'codex-lead-1' -and
-            $turnExecution.external_wake_support -ceq 'native_queue_bridge' -and
-            $leadVerifiedThread.ContainsKey('thread_id')) {
-            $verifiedAlertThread = [string]$leadVerifiedThread['thread_id']
-        } elseif ($agent -ceq 'codex-tools-1' -and
-            $runtime.identity -ceq 'matched' -and
-            $runtime.readiness_scope -ceq 'native_cli_only' -and
-            [string]$runtime.thread_id -cmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z') {
-            $verifiedAlertThread = [string]$runtime.thread_id
-        }
         $passiveDisplay = Get-WdStatusPassiveAlertDisplay -Agent $agent -Worktree $worktree `
             -VerifiedThreadId $verifiedAlertThread -BundleRoot (Split-Path -Parent $manifestFull) `
             -ExpectedManifestPin $ExpectedManifestHash -TimeoutSeconds $PassiveAlertTimeoutSeconds

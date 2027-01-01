@@ -2393,6 +2393,143 @@ def _normalize_local_fts_identifier(text: str) -> str:
         text = normalized = chars = char = category = None
 
 
+def _local_fts_policy_from_pins(direct, args):
+    """The one policy of the local query entry and of the offline index builder.
+
+    Reads the pinned content policy, quarantine, identifier terms and blocked
+    markers files named in ``args``, checks the identifier file against the
+    existing approval anchor after its own pin and before it is parsed, adds
+    the four runtime sealed markers, and returns the policy. ``direct`` is the
+    imported tools.wd_mind_filtered_direct module. Every refusal is a
+    ``_LocalFtsRefused`` with the fixed token of its step, in this order, or the
+    module's own refusal. The unpackaged offline index builder calls this same
+    function, so an index is always built for the digest a read asks for.
+    """
+    try:
+        policy_raw = _selected_pin_read(Path(args["--content-policy"]),
+                                        args["--content-policy-sha256"].lower(),
+                                        direct.CONTENT_POLICY_V3_MAX_BYTES)
+    except Exception:
+        raise _LocalFtsRefused("content_policy_pin") from None
+    try:
+        quarantine_raw = _selected_pin_read(Path(args["--quarantine"]),
+                                            args["--quarantine-sha256"].lower(),
+                                            _LOCAL_FTS_QUARANTINE_LIMIT)
+    except Exception:
+        raise _LocalFtsRefused("quarantine_pin") from None
+    try:
+        document = json.loads(quarantine_raw.decode("utf-8"),
+                              object_pairs_hook=_selected_unique_pairs)
+    except Exception:
+        raise _LocalFtsRefused("quarantine_invalid") from None
+    if (type(document) is not dict
+            or set(document) != {"schema", *_LOCAL_FTS_QUARANTINE_KEYS}
+            or document["schema"] != _LOCAL_FTS_QUARANTINE_SCHEMA
+            or any(type(document[key]) is not list
+                   or any(type(item) is not str for item in document[key])
+                   for key in _LOCAL_FTS_QUARANTINE_KEYS)):
+        raise _LocalFtsRefused("quarantine_invalid")
+    quarantine = {key: document[key] for key in _LOCAL_FTS_QUARANTINE_KEYS}
+    id_raw = id_doc = item = norm = None
+    id_terms: list[str] = []
+    try:
+        try:
+            id_raw = _selected_pin_read(Path(args["--identifier-terms"]),
+                                        args["--identifier-terms-sha256"].lower(),
+                                        _LOCAL_FTS_IDENTIFIER_LIMIT)
+        except Exception:
+            raise _LocalFtsRefused("identifier_terms_pin") from None
+        # A digest the caller states for its own file is not an approval.
+        # The existing anchor must accept it: descriptor in the pinned
+        # bundle == this digest, and == the independent approval reference.
+        try:
+            from tools import wd_mind_full_runtime as approval_runtime
+            approval_runtime.create_operator_pinned_policy_anchor(
+                enabled=True, bundle_root=args["--bundle-root"],
+                expected_manifest_sha256=args["--bundle-manifest-sha256"].lower(),
+                operator_policy_sha256=args["--identifier-terms-sha256"].lower(),
+                operator_approval_reference_sha256=args["--approval-reference-sha256"].lower())
+        except Exception:
+            raise _LocalFtsRefused("identifier_policy_unapproved") from None
+        try:
+            id_doc = json.loads(id_raw.decode("utf-8"),
+                                object_pairs_hook=_selected_unique_pairs)
+        except Exception:
+            raise _LocalFtsRefused("identifier_terms_invalid") from None
+        if (type(id_doc) is not dict
+                or set(id_doc) != {"schema", *_LOCAL_FTS_IDENTIFIER_KEYS}
+                or type(id_doc["identifiers"]) is not list):
+            raise _LocalFtsRefused("identifier_terms_invalid")
+        v1 = (id_doc["schema"] == _LOCAL_FTS_IDENTIFIER_SCHEMA_V1
+              and 1 <= len(id_doc["identifiers"]) <= _LOCAL_FTS_IDENTIFIER_MAX_ITEMS)
+        v2 = (id_doc["schema"] == _LOCAL_FTS_IDENTIFIER_SCHEMA_V2
+              and id_doc["identifiers"] == [])
+        if not (v1 or v2):
+            raise _LocalFtsRefused("identifier_terms_invalid")
+        seen_ids: set[str] = set()
+        for item in id_doc["identifiers"]:
+            if type(item) is not str:
+                raise _LocalFtsRefused("identifier_terms_invalid")
+            try:
+                norm = _normalize_local_fts_identifier(item)
+            except Exception:
+                raise _LocalFtsRefused("identifier_terms_invalid") from None
+            if (not _LOCAL_FTS_IDENTIFIER_MIN_LEN <= len(norm) <= _LOCAL_FTS_IDENTIFIER_MAX_LEN
+                    or norm != norm.strip()
+                    or any(unicodedata.category(ch).startswith("C") for ch in norm)
+                    or norm in seen_ids):
+                raise _LocalFtsRefused("identifier_terms_invalid")
+            seen_ids.add(norm)
+            id_terms.append(norm)
+    finally:
+        id_raw = id_doc = item = norm = None
+    try:
+        bm_raw = _selected_pin_read(Path(args["--blocked-markers"]),
+                                    args["--blocked-markers-sha256"].lower(),
+                                    _LOCAL_FTS_BLOCKED_MARKERS_LIMIT)
+    except Exception:
+        raise _LocalFtsRefused("blocked_markers_pin") from None
+    try:
+        bm_doc = json.loads(bm_raw.decode("utf-8"),
+                            object_pairs_hook=_selected_unique_pairs)
+    except Exception:
+        raise _LocalFtsRefused("blocked_markers_invalid") from None
+    if (type(bm_doc) is not dict
+            or set(bm_doc) != {"schema", *_LOCAL_FTS_BLOCKED_MARKERS_KEYS}
+            or bm_doc["schema"] != _LOCAL_FTS_BLOCKED_MARKERS_SCHEMA
+            or type(bm_doc["extra_blocked_markers"]) is not list
+            or any(type(m) is not str for m in bm_doc["extra_blocked_markers"])):
+        raise _LocalFtsRefused("blocked_markers_invalid")
+    blocked_markers: list[str] = []
+    seen_markers: set[str] = set()
+    for raw_marker in bm_doc["extra_blocked_markers"]:
+        if any(unicodedata.category(ch).startswith("C") and not ch.isspace() for ch in raw_marker):
+            raise _LocalFtsRefused("blocked_markers_invalid")
+        folded_marker = unicodedata.normalize("NFKC", raw_marker).strip().casefold()
+        if folded_marker and folded_marker in seen_markers:
+            raise _LocalFtsRefused("blocked_markers_invalid")
+        if folded_marker:
+            seen_markers.add(folded_marker)
+        blocked_markers.append(raw_marker)
+    # Mandatory floor: the runtime drops any text that contains one of its
+    # four sealed markers. No input can leave them out here; a file that
+    # already lists one is not given a duplicate.
+    for floor_marker in _LOCAL_FTS_RUNTIME_SEALED_MARKERS:
+        if floor_marker not in seen_markers:
+            seen_markers.add(floor_marker)
+            blocked_markers.append(floor_marker)
+    # The module validates all exclusion lists (form, duplicates) and refuses with its own codes.
+    policy = direct.filtered_direct_policy_from_content_v3(
+        policy_raw,
+        reader_permissions=dict(direct.build_default_five_builder_policy().reader_permissions),
+        quarantined_task_ids=quarantine["quarantined_task_ids"],
+        quarantined_event_refs=quarantine["quarantined_event_refs"],
+        identifier_terms=id_terms,
+        extra_blocked_markers=blocked_markers)
+    id_terms = []
+    return policy
+
+
 def _local_fts_cli_entry(argv: list[str]) -> int:
     """Opt-in local query over one caller-anchored log file, offsets only.
 
@@ -2496,128 +2633,7 @@ def _local_fts_cli_entry(argv: list[str]) -> int:
         except ImportError:
             direct = fts = None
             raise _LocalFtsRefused("local_fts_import_refused") from None
-        try:
-            policy_raw = _selected_pin_read(Path(args["--content-policy"]),
-                                            args["--content-policy-sha256"].lower(),
-                                            direct.CONTENT_POLICY_V3_MAX_BYTES)
-        except Exception:
-            raise _LocalFtsRefused("content_policy_pin") from None
-        try:
-            quarantine_raw = _selected_pin_read(Path(args["--quarantine"]),
-                                                args["--quarantine-sha256"].lower(),
-                                                _LOCAL_FTS_QUARANTINE_LIMIT)
-        except Exception:
-            raise _LocalFtsRefused("quarantine_pin") from None
-        try:
-            document = json.loads(quarantine_raw.decode("utf-8"),
-                                  object_pairs_hook=_selected_unique_pairs)
-        except Exception:
-            raise _LocalFtsRefused("quarantine_invalid") from None
-        if (type(document) is not dict
-                or set(document) != {"schema", *_LOCAL_FTS_QUARANTINE_KEYS}
-                or document["schema"] != _LOCAL_FTS_QUARANTINE_SCHEMA
-                or any(type(document[key]) is not list
-                       or any(type(item) is not str for item in document[key])
-                       for key in _LOCAL_FTS_QUARANTINE_KEYS)):
-            raise _LocalFtsRefused("quarantine_invalid")
-        quarantine = {key: document[key] for key in _LOCAL_FTS_QUARANTINE_KEYS}
-        id_raw = id_doc = item = norm = None
-        id_terms: list[str] = []
-        try:
-            try:
-                id_raw = _selected_pin_read(Path(args["--identifier-terms"]),
-                                            args["--identifier-terms-sha256"].lower(),
-                                            _LOCAL_FTS_IDENTIFIER_LIMIT)
-            except Exception:
-                raise _LocalFtsRefused("identifier_terms_pin") from None
-            # A digest the caller states for its own file is not an approval.
-            # The existing anchor must accept it: descriptor in the pinned
-            # bundle == this digest, and == the independent approval reference.
-            try:
-                from tools import wd_mind_full_runtime as approval_runtime
-                approval_runtime.create_operator_pinned_policy_anchor(
-                    enabled=True, bundle_root=args["--bundle-root"],
-                    expected_manifest_sha256=args["--bundle-manifest-sha256"].lower(),
-                    operator_policy_sha256=args["--identifier-terms-sha256"].lower(),
-                    operator_approval_reference_sha256=args["--approval-reference-sha256"].lower())
-            except Exception:
-                raise _LocalFtsRefused("identifier_policy_unapproved") from None
-            try:
-                id_doc = json.loads(id_raw.decode("utf-8"),
-                                    object_pairs_hook=_selected_unique_pairs)
-            except Exception:
-                raise _LocalFtsRefused("identifier_terms_invalid") from None
-            if (type(id_doc) is not dict
-                    or set(id_doc) != {"schema", *_LOCAL_FTS_IDENTIFIER_KEYS}
-                    or type(id_doc["identifiers"]) is not list):
-                raise _LocalFtsRefused("identifier_terms_invalid")
-            v1 = (id_doc["schema"] == _LOCAL_FTS_IDENTIFIER_SCHEMA_V1
-                  and 1 <= len(id_doc["identifiers"]) <= _LOCAL_FTS_IDENTIFIER_MAX_ITEMS)
-            v2 = (id_doc["schema"] == _LOCAL_FTS_IDENTIFIER_SCHEMA_V2
-                  and id_doc["identifiers"] == [])
-            if not (v1 or v2):
-                raise _LocalFtsRefused("identifier_terms_invalid")
-            seen_ids: set[str] = set()
-            for item in id_doc["identifiers"]:
-                if type(item) is not str:
-                    raise _LocalFtsRefused("identifier_terms_invalid")
-                try:
-                    norm = _normalize_local_fts_identifier(item)
-                except Exception:
-                    raise _LocalFtsRefused("identifier_terms_invalid") from None
-                if (not _LOCAL_FTS_IDENTIFIER_MIN_LEN <= len(norm) <= _LOCAL_FTS_IDENTIFIER_MAX_LEN
-                        or norm != norm.strip()
-                        or any(unicodedata.category(ch).startswith("C") for ch in norm)
-                        or norm in seen_ids):
-                    raise _LocalFtsRefused("identifier_terms_invalid")
-                seen_ids.add(norm)
-                id_terms.append(norm)
-        finally:
-            id_raw = id_doc = item = norm = None
-        try:
-            bm_raw = _selected_pin_read(Path(args["--blocked-markers"]),
-                                        args["--blocked-markers-sha256"].lower(),
-                                        _LOCAL_FTS_BLOCKED_MARKERS_LIMIT)
-        except Exception:
-            raise _LocalFtsRefused("blocked_markers_pin") from None
-        try:
-            bm_doc = json.loads(bm_raw.decode("utf-8"),
-                                object_pairs_hook=_selected_unique_pairs)
-        except Exception:
-            raise _LocalFtsRefused("blocked_markers_invalid") from None
-        if (type(bm_doc) is not dict
-                or set(bm_doc) != {"schema", *_LOCAL_FTS_BLOCKED_MARKERS_KEYS}
-                or bm_doc["schema"] != _LOCAL_FTS_BLOCKED_MARKERS_SCHEMA
-                or type(bm_doc["extra_blocked_markers"]) is not list
-                or any(type(m) is not str for m in bm_doc["extra_blocked_markers"])):
-            raise _LocalFtsRefused("blocked_markers_invalid")
-        blocked_markers: list[str] = []
-        seen_markers: set[str] = set()
-        for raw_marker in bm_doc["extra_blocked_markers"]:
-            if any(unicodedata.category(ch).startswith("C") and not ch.isspace() for ch in raw_marker):
-                raise _LocalFtsRefused("blocked_markers_invalid")
-            folded_marker = unicodedata.normalize("NFKC", raw_marker).strip().casefold()
-            if folded_marker and folded_marker in seen_markers:
-                raise _LocalFtsRefused("blocked_markers_invalid")
-            if folded_marker:
-                seen_markers.add(folded_marker)
-            blocked_markers.append(raw_marker)
-        # Mandatory floor: the runtime drops any text that contains one of its
-        # four sealed markers. No input can leave them out here; a file that
-        # already lists one is not given a duplicate.
-        for floor_marker in _LOCAL_FTS_RUNTIME_SEALED_MARKERS:
-            if floor_marker not in seen_markers:
-                seen_markers.add(floor_marker)
-                blocked_markers.append(floor_marker)
-        # The module validates all exclusion lists (form, duplicates) and refuses with its own codes.
-        policy = direct.filtered_direct_policy_from_content_v3(
-            policy_raw,
-            reader_permissions=dict(direct.build_default_five_builder_policy().reader_permissions),
-            quarantined_task_ids=quarantine["quarantined_task_ids"],
-            quarantined_event_refs=quarantine["quarantined_event_refs"],
-            identifier_terms=id_terms,
-            extra_blocked_markers=blocked_markers)
-        id_terms = []
+        policy = _local_fts_policy_from_pins(direct, args)
         anchor = direct.SourceAnchor(
             source_identity=args["--source-identity"], generation=args["--generation"],
             boundary_offset=int(args["--boundary-offset"]),

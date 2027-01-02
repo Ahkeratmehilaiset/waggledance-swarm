@@ -147,6 +147,13 @@ def test_fresh_canonical_answer_is_separate_from_old_checkpoint(fleet):
     assert lane['health_observation']['task_completion_verified'] is False
 
 
+def _private_monitor_env():
+    # The fixture runs the repository monitor on synthetic data, outside the installed pair.
+    env = os.environ.copy()
+    env.pop("WD_PAIRED_WAKE_RUN_ID", None)
+    return env
+
+
 @pytest.mark.parametrize('case', ['missing', 'legacy', 'filtered', 'wrong_agent', 'invalid',
                                  'drained', 'pending', 'noise', 'partial', 'replaced', 'truncated'])
 def test_wake_sentinel_is_not_pending_work_and_unknown_stays_unknown(fleet, case):
@@ -164,7 +171,7 @@ def test_wake_sentinel_is_not_pending_work_and_unknown_stays_unknown(fleet, case
         result = subprocess.run([fleet['shell'], '-NoProfile', '-NonInteractive', '-Command',
             f"& {quote(ROOT / '.agent-bridge/bin/Monitor-AgentBridge.ps1')} -Agent claude-rco-2 "
             f"-RuntimeRoot {quote(root)} -TargetedOnly -IncludeWakeRequests -Json -MaxIterations 1"],
-            text=True, capture_output=True, timeout=45)
+            env=_private_monitor_env(), text=True, capture_output=True, timeout=45)
         assert result.returncode == 0, result.stdout + result.stderr
         record = json.loads(state.read_text())
         if case == 'legacy': record['metadata'].pop('delivery_scope')
@@ -233,7 +240,7 @@ def test_status_resolves_live_monitor_custom_state_without_guessing(fleet, case)
     result = subprocess.run([fleet['shell'], '-NoProfile', '-NonInteractive', '-Command',
         f'& {quote(monitor)} -Agent {agent} -RuntimeRoot {quote(root)} -StatePath {quote(state)} '
         '-TargetedOnly -IncludeWakeRequests -Json -MaxIterations 1'],
-        text=True, capture_output=True, timeout=45)
+        env=_private_monitor_env(), text=True, capture_output=True, timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr
     selected_path = state if case != 'foreign_path' else ROOT / '.codex-audit/foreign-state.json'
     process = dict(Name='powershell.exe', ProcessId=60001, CommandLine=

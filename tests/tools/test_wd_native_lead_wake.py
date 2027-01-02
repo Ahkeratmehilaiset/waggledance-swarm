@@ -37,7 +37,11 @@ def test_lead_terminal_runs_shared_relay_and_preserves_ui(tmp_path, ps, case):
     (shared / 'events.jsonl').write_text(json.dumps(event) + '\n', encoding='utf-8')
     watcher = REBOOT.parents[2] / '.agent-bridge/bin/Watch-Bridge.ps1'
     # Real producer and incremental reader, exclusively on private fixture data.
-    _run_powershell(f"$env:WAGGLE_BRIDGE_WAKE_ENABLED='1'; & {q(watcher)} -Agent codex-lead-1 "
+    # This watcher is the unpaired fixture. A synthetic paired parent may export
+    # WD_PAIRED_WAKE_RUN_ID; clear it only in this subprocess. Production paired
+    # checks in Watch-Bridge.ps1 stay as they are.
+    _run_powershell("Remove-Item Env:WD_PAIRED_WAKE_RUN_ID -ErrorAction SilentlyContinue; "
+                    f"$env:WAGGLE_BRIDGE_WAKE_ENABLED='1'; & {q(watcher)} -Agent codex-lead-1 "
                     f"-RuntimeRoot {q(runtime)} -StartLineCount 0 -MaxIterations 1 "
                     "-PollIntervalMs 1 -DebounceMs 1", executable=ps)
     initial_wake = wake.read_bytes()
@@ -53,6 +57,7 @@ def test_lead_terminal_runs_shared_relay_and_preserves_ui(tmp_path, ps, case):
     (tmp_path / 'runner.txt').write_text(runner, encoding='utf-8')
     script = load(REBOOT / 'Invoke-WdLaneTurnLoop.ps1', 'Assert-WdTurnPath') + entry
     script += f"""
+Remove-Item Env:WD_PAIRED_WAKE_RUN_ID -ErrorAction SilentlyContinue
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $entry=(Get-Command Invoke-WdNativeLeadTerminal).ScriptBlock.ToString()

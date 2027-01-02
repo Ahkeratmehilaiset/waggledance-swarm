@@ -1270,7 +1270,8 @@ param(
     [string] $FreshSessionReason = '',
     [switch] $PairedWakeControl,
     [string] $WakeFleetRecordSha256 = '',
-    [string] $WakeLogGeneration = ''
+    [string] $WakeLogGeneration = '',
+    [string] $AlertThreadId = ''
 )
 '@
         }
@@ -1281,7 +1282,8 @@ param(
     [Parameter(Mandatory)]
     [ValidatePattern('^[0-9a-f]{40}$')]
     [string] $Generation,
-    [switch] $ValidateOnly
+    [switch] $ValidateOnly,
+    [string] $AlertThreadId = ''
 )
 '@
         }

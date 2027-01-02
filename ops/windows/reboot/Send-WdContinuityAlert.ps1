@@ -66,11 +66,19 @@
     is reported once per thread.
 
     ProgressKey (optional, 64 lowercase hex) is the caller's hash of the stable
-    progress fields (task, status, next action, next wake, blockers). When it is
-    given, the alert key uses it instead of CheckpointDigest, so a heartbeat
-    rewrite that changes only timestamps or history does not alert again. The
-    payload still carries the real CheckpointDigest. The all-zero ProgressKey is
-    accepted only with the unavailable sentinel above.
+    progress fields (task, status, next action, next wake, blockers). For reasons
+    other than hold_possible, the alert key uses ProgressKey instead of
+    CheckpointDigest, so a heartbeat rewrite that changes only timestamps or
+    history reuses the stored receipt while that incident remains the last
+    non-notice ledger entry (reopening if another alert intervened). For
+    hold_possible, ProgressKey alone does not suppress a new send: the incident
+    fingerprint is derived from the verified checkpoint bytes ignoring only the
+    two top-level scheduling timestamps (updated_at_utc, next_wakeup_utc), so
+    changed checkpoint evidence (including history or other fields), or a
+    checkpoint rewritten between the caller's digest and the sender's read so
+    verification returns no fingerprint, opens a new entry and spends another
+    ledger slot. The payload still carries the real CheckpointDigest. The
+    all-zero ProgressKey is accepted only with the unavailable sentinel above.
 
     Runtime root: AGENT_BRIDGE_RUNTIME_ROOT must name an existing absolute
     directory (else unknown runtime_root_missing, before any intent), and the

@@ -69,6 +69,28 @@ def _overflow(**changes) -> dict:
     return record
 
 
+@pytest.mark.parametrize("changes", [
+    {"checkpoint_digest": "0" * 64, "progress_key": ""},
+    {"reason": "checkpoint_unavailable"},
+    {"progress_key": "0" * 64},
+    {"reason": "checkpoint_unavailable", "checkpoint_digest": "0" * 64},
+])
+def test_checkpoint_sentinel_mismatch_refuses_counts(changes):
+    _assert_unknown(preflight.alert_ledger_preflight(_ledger([_entry(1, **changes)])), "entry_inconsistent")
+
+
+@pytest.mark.parametrize("progress", ["", "0" * 64])
+def test_unavailable_checkpoint_and_rewritten_closing_reason(progress):
+    fields = dict(checkpoint_digest="0" * 64, progress_key=progress)
+    ordinary = _entry(1, reason="checkpoint_unavailable", **fields)
+    assert preflight.alert_ledger_preflight(_ledger([ordinary]))["observation_status"] == "OBSERVED"
+    full = _full()
+    full["entries"][-1].update(fields)
+    assert preflight.alert_ledger_preflight(full)["observation_status"] == "OBSERVED"
+    full["entries"][-1]["progress_key"] = "d" * 64
+    _assert_unknown(preflight.alert_ledger_preflight(full), "entry_inconsistent")
+
+
 def _assert_never_approves(shown: dict) -> None:
     assert shown["schema"] == "wd.alert-ledger-preflight.v1" and shown["authority"] == "none"
     assert shown["scope"] == "offline_alert_ledger_preflight_not_approval"

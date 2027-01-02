@@ -195,6 +195,12 @@ def _check_entry(entry) -> tuple[str, bool, str]:
                 or not _SHA256.match(entry["checkpoint_digest"])
                 or (entry["progress_key"] != "" and not _SHA256.match(entry["progress_key"]))):
             raise _Refused("entry_inconsistent")
+        # Closing notices replace the original reason but keep both checkpoint fields.
+        unavailable = entry["checkpoint_digest"] == "0" * 64
+        if entry["reason"] != LEDGER_FULL_REASON and (entry["reason"] == "checkpoint_unavailable") != unavailable:
+            raise _Refused("entry_inconsistent")
+        if entry["progress_key"] and (entry["progress_key"] == "0" * 64) != unavailable:
+            raise _Refused("entry_inconsistent")
         if "incident" in entry and not _SHA256.match(entry["incident"]):
             raise _Refused("entry_incident_invalid")
         if not _entry_time_is_real(entry["at_utc"]):

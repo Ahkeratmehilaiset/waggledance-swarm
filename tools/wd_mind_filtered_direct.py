@@ -52,7 +52,7 @@ SCHEMA_POLICY = "wd.mind-filtered-direct-policy.v1"
 SCHEMA_CONTENT_POLICY_V3 = "wd.mind-content-policy.v3"
 SCHEMA_CANDIDATES = "wd.mind-candidate-offsets.v1"
 SCHEMA_RESULT = "wd.mind-filtered-direct-result.v1"
-SCREENING_FORMAT_VERSION = "screening_v4"
+SCREENING_FORMAT_VERSION = "screening_v5"
 
 CONTENT_POLICY_V3_TASK_SCOPE = "all_tasks"
 CONTENT_POLICY_V3_MAX_BYTES = 65536
@@ -223,22 +223,22 @@ _CREDENTIAL_PATTERNS = (
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}"),
     re.compile(r"(?i)\bauthorization\s*[:=]\s*\S{8,}"),
     re.compile(
-        r"(?i)(?<![a-z0-9_])(?:[a-z0-9]+_)*(?:password|passwd|pwd|secret|token|api[_-]?key"
+        r"(?i)(?<![a-z0-9])(?:password|passwd|pwd|secret|token|api[_-]?key"
         r"|client[_-]?secret|private[_-]?key|access[_-]?key|auth[_-]?token"
-        r"|refresh[_-]?token|salasana|tunnussana|pin[-_ ]?koodi)\s*[:=]\s*\S{4,}"
+        r"|refresh[_-]?token|salasana|tunnussana|pin[-_ ]?koodi)\s*[:=]\s*\S+"
     ),
     # Natural-language "is"/"on" credential assignments for explicit secret words
     # (deliberately excluding bare "token" to preserve benign Finnish "token on ...";
     # bare "secret is/on" requires a credential-like value carrying a digit,
     # uppercase letter, or symbol so benign Finnish prose "secret on selvä" stays).
     re.compile(
-        r"(?i)(?<![a-z0-9_])(?:[a-z0-9]+_)*(?:password|passwd|pwd|api[_-]?key"
+        r"(?i)(?<![a-z0-9])(?:password|passwd|pwd|api[_-]?key"
         r"|client[_-]?secret|private[_-]?key|access[_-]?key|auth[_-]?token"
-        r"|refresh[_-]?token|salasana|tunnussana|pin[-_ ]?koodi)\s+(?:is|on)\s+\S{4,}"
+        r"|refresh[_-]?token|salasana|tunnussana|pin[-_ ]?koodi)\s+(?:is|on)\s+\S+"
     ),
     re.compile(
-        r"(?<![A-Za-z0-9_])(?:[A-Za-z0-9]+_)*[Ss][Ee][Cc][Rr][Ee][Tt]\s+(?:[Ii][Ss]|[Oo][Nn])\s+"
-        r"(?=\S{4,})(?=\S*(?:[0-9A-Z_/+=-]))\S+"
+        r"(?<![A-Za-z0-9])[Ss][Ee][Cc][Rr][Ee][Tt]\s+(?:[Ii][Ss]|[Oo][Nn])\s+"
+        r"(?=\S*(?:[0-9A-Z_/+=-]))\S+"
     ),
     re.compile(r"-----BEGIN [A-Z0-9 ]+-----"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"),
@@ -253,10 +253,10 @@ _CREDENTIAL_PATTERNS = (
 _HEX32_RE = re.compile(r"[0-9a-fA-F]{32,}")
 _UUID_MASK_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _ISO_TIME_MASK_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?Z?)?")
-_BASE64_STD_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/]{32,}={0,2}(?![A-Za-z0-9+/_=-])")
-_BASE64_URL_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9_-]{32,}={0,2}(?![A-Za-z0-9+/_=-])")
+_BASE64_STD_RE = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/]{32,}={0,2}(?![A-Za-z0-9+/_=-])")
+_BASE64_URL_RE = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9_-]{32,}={0,2}(?![A-Za-z0-9+/_=-])")
 
-_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.-])")
+_EMAIL_RE = re.compile(r"(?<![\w.%+-])[\w.%+-]+@[\w.+-]+")
 _PLAIN_URL_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]*://\S+")
 _USER_HOME_PATH_RE = re.compile(r"(?i)(?:[A-Za-z]:\\Users\\[^\\\s]+|/(?:Users|home)/[^/\s]+)")
 _LOCAL_PATH_PATTERNS = (
@@ -1072,41 +1072,45 @@ def screen_text(
     if _has_control_or_unassigned_char(normalized):
         return False, "text_bounds"
     comparable = _identifier_comparison_text(text)
-    for pattern in _CREDENTIAL_PATTERNS:
-        if pattern.search(text) or pattern.search(normalized):
+    # Keep case for structured identifiers and keys. Check both surfaces:
+    # stripping format characters can also join a key to an adjacent word.
+    stripped = unicodedata.normalize("NFKC", "".join(c for c in text if unicodedata.category(c) != "Cf"))
+    for surface in dict.fromkeys((normalized, stripped)):
+        for pattern in _CREDENTIAL_PATTERNS:
+            if pattern.search(text) or pattern.search(surface):
+                return False, "secret"
+        if _has_base64_secret(text) or _has_base64_secret(surface):
             return False, "secret"
-    if _has_base64_secret(text) or _has_base64_secret(normalized):
-        return False, "secret"
-    if (
-        _PLAIN_URL_RE.search(text)
-        or _PLAIN_URL_RE.search(normalized)
-        or _PLAIN_URL_RE.search(comparable)
-    ):
-        return False, "pii_url"
-    if (
-        _UUID_MASK_RE.search(text)
-        or _UUID_MASK_RE.search(normalized)
-        or _UUID_MASK_RE.search(comparable)
-    ):
-        return False, "pii_uuid"
-    if _EMAIL_RE.search(normalized):
-        return False, "pii_email"
-    if _has_local_path(text) or _has_local_path(normalized) or _has_local_path(comparable):
-        return False, "pii_path"
-    if _has_valid_iban(normalized):
-        return False, "pii_iban"
-    non_hex = _HEX32_RE.sub(" ", normalized)
-    if _HETU_RE.search(non_hex):
-        return False, "pii_hetu"
-    if _Y_TUNNUS_RE.search(non_hex):
-        return False, "pii_ytunnus"
-    if _CREDIT_CARD_RE.search(non_hex):
-        return False, "pii_credit_card"
-    phone_surface = _ISO_TIME_MASK_RE.sub(" ", _UUID_MASK_RE.sub(" ", non_hex))
-    if _contains_phone(phone_surface):
-        return False, "pii_phone"
-    if _has_disallowed_script(normalized):
-        return False, "mixed_script"
+        if (
+            _PLAIN_URL_RE.search(text)
+            or _PLAIN_URL_RE.search(surface)
+            or _PLAIN_URL_RE.search(comparable)
+        ):
+            return False, "pii_url"
+        if (
+            _UUID_MASK_RE.search(text)
+            or _UUID_MASK_RE.search(surface)
+            or _UUID_MASK_RE.search(comparable)
+        ):
+            return False, "pii_uuid"
+        if _EMAIL_RE.search(surface):
+            return False, "pii_email"
+        if _has_local_path(text) or _has_local_path(surface) or _has_local_path(comparable):
+            return False, "pii_path"
+        if _has_valid_iban(surface):
+            return False, "pii_iban"
+        non_hex = _HEX32_RE.sub(" ", surface)
+        if _HETU_RE.search(non_hex):
+            return False, "pii_hetu"
+        if _Y_TUNNUS_RE.search(non_hex):
+            return False, "pii_ytunnus"
+        if _CREDIT_CARD_RE.search(non_hex):
+            return False, "pii_credit_card"
+        phone_surface = _ISO_TIME_MASK_RE.sub(" ", _UUID_MASK_RE.sub(" ", non_hex))
+        if _contains_phone(phone_surface):
+            return False, "pii_phone"
+        if _has_disallowed_script(surface):
+            return False, "mixed_script"
 
     folded = normalized.casefold()
     for term in identifier_terms:

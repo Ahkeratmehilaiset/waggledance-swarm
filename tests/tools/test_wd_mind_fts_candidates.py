@@ -376,6 +376,7 @@ _DECIDED_SCREENING_FILES = {
     "37d230b3d0907743c112c231ed0fcdcb7329de82650a89a8e7b0e5e5cf266e96": "screening_v2",
     "93ea4027ca08a72749feb9b6727c4771126f3e3143a9abb52d73bfc03f094fd6": "screening_v3",
     "7b991091cd9797d4a12b07cd016d01c2795ddea2266b313a9244ea18b7cf5d76": "screening_v4",
+    "84de24bf38f6f4024a96e777a1d93b070bd0b06b81f90cb1d6473bcbab59a195": "screening_v5",
 }
 
 
@@ -527,14 +528,14 @@ def test_unknown_screening_version_accepts_nothing_and_builds_nothing(tmp_path: 
             fts.stored_format_marker()
 
 
-def test_screening_v4_rebuild_refuses_and_preserves_every_previous_index(
+def test_screening_v5_rebuild_refuses_and_preserves_every_previous_index(
     tmp_path: Path,
 ) -> None:
-    assert direct.SCREENING_FORMAT_VERSION == "screening_v4"
-    assert fts.screening_policy_version() == "screening_v4"
-    assert fts.stored_format_marker() == "exact_tier_v5:screening_v4"
-    # No two recorded module files share a version unless a person decided so; v3 is not reused for v4.
-    assert sorted(_DECIDED_SCREENING_FILES.values()) == ["screening_v1", "screening_v2", "screening_v3", "screening_v4"]
+    assert direct.SCREENING_FORMAT_VERSION == "screening_v5"
+    assert fts.screening_policy_version() == "screening_v5"
+    assert fts.stored_format_marker() == "exact_tier_v5:screening_v5"
+    # No two recorded module files share a version unless a person decided so; v4 is not reused for v5.
+    assert sorted(_DECIDED_SCREENING_FILES.values()) == ["screening_v1", "screening_v2", "screening_v3", "screening_v4", "screening_v5"]
 
     events = [
         _event("codex-lead-1", "jatkuvuustarkistin token on validi 12 \u00b5s"),
@@ -568,8 +569,12 @@ def test_screening_v4_rebuild_refuses_and_preserves_every_previous_index(
             "exact_tier_v5:screening_v3",
             directory / _path_name(anchor, policy, "exact_tier_v5:screening_v3"),
         ),
+        (
+            "exact_tier_v5:screening_v4",
+            directory / _path_name(anchor, policy, "exact_tier_v5:screening_v4"),
+        ),
     )
-    assert len({old_path for _, old_path in old_specs}) == 4
+    assert len({old_path for _, old_path in old_specs}) == 5
     old_digests: dict[Path, str] = {}
     for marker, old_path in old_specs:
         fts.build(
@@ -612,12 +617,12 @@ def test_screening_v4_rebuild_refuses_and_preserves_every_previous_index(
         policy=policy,
         reference_time_utc=_REF,
     )
-    assert rebuilt.name == _path_name(anchor, policy, "exact_tier_v5:screening_v4")
+    assert rebuilt.name == _path_name(anchor, policy, "exact_tier_v5:screening_v5")
     assert rebuilt.is_file()
     assert rebuilt not in {old_path for _, old_path in old_specs}
     with sqlite3.connect(rebuilt.as_uri() + "?mode=ro", uri=True, timeout=0) as conn:
         stored = conn.execute("SELECT internal_format_version FROM meta").fetchone()
-    assert stored == ("exact_tier_v5:screening_v4",)
+    assert stored == ("exact_tier_v5:screening_v5",)
 
     # Old v4, screening_v1 through screening_v3 files remain untouched on disk and still refuse queries.
     for marker, old_path in old_specs:
@@ -625,7 +630,7 @@ def test_screening_v4_rebuild_refuses_and_preserves_every_previous_index(
         assert hashlib.sha256(old_path.read_bytes()).hexdigest() == old_digests[old_path], marker
         assert _query(old_path, "jatkuvuustarkistin", anchor, policy)["index_state"] == "REBUILD_REQUIRED"
 
-    # Fresh v5:screening_v4 index answers benign rows and excludes the rows screened since prior versions.
+    # Fresh v5:screening_v5 index answers benign rows and excludes the rows screened since prior versions.
     found = fts.query_fresh_verified(
         directory,
         "jatkuvuustarkistin",

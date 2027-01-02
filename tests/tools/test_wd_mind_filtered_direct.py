@@ -431,7 +431,7 @@ def test_both_default_policies_exclude_the_four_rows_at_build_and_at_read(tmp_pa
         assert [hit["source_offset"] for hit in visible["results"]] == [0], name
 
 
-# --------------------------------------------------------------------------- structural privacy (screening_v4)
+# --------------------------------------------------------------------------- structural privacy (screening_v5)
 
 _STRUCTURAL_CORE_FIVE = (
     ("struct_uuid", "probe_uuid_1", "probe_uuid_1 12345678-1234-4123-8123-123456789abc", "pii_uuid", "12345678-1234"),
@@ -439,6 +439,27 @@ _STRUCTURAL_CORE_FIVE = (
     ("struct_unc_path", "probe_unc_1", r"probe_unc_1 \\fileserver\private\report.txt", "pii_path", "fileserver"),
     ("struct_posix_etc", "probe_etc_1", "probe_etc_1 /etc/shadow/sample", "pii_path", "shadow"),
     ("struct_url_plain", "probe_url_1", "probe_url_1 https://internal.example.invalid/path?k=v", "pii_url", "internal.example"),
+)
+
+_SCREENING_V5_CASES = (
+    ("dot", "user@example.invalid.", "pii_email"),
+    ("dash", "user@example.invalid-", "pii_email"),
+    ("local", "k\u00e4ytt\u00e4j\u00e4@example.invalid", "pii_email"),
+    ("domain", "user@esimerkki\u00e4.fi", "pii_email"),
+    ("at", "user\u200b@example.invalid", "pii_email"),
+    ("key", "_password=value", "secret"),
+    ("smtp", "Smtp__Password=value", "secret"),
+    ("attr", "self._token = value", "secret"),
+    ("split", "pass\u200bword=value", "secret"),
+    ("short", "password=abc", "secret"),
+    ("blob", "blob=AbCdEfGhIjKlMnOpQrStUvWxYz1234AbCd", "secret"),
+    ("id", "0101\u200b90-123A", "pii_hetu"),
+    ("company", "1234\u200b567-8", "pii_ytunnus"),
+    ("card", "4111\u200b1111\u200b1111\u200b1111", "pii_credit_card"),
+    ("phone", "04012\u200b34567", "pii_phone"),
+    ("intl", "+35840\u200b123\u200b4567", "pii_phone"),
+    ("bearer", "Bearer abcdefgh\u200bijklmnop", "secret"),
+    ("cloud", "AKIAABCD\u200bEFGHIJKLMNOP", "secret"),
 )
 
 _STRUCTURAL_EXTRA_CASES = (
@@ -450,6 +471,9 @@ _STRUCTURAL_EXTRA_CASES = (
     ("struct_url_zw", "probe_url_zw", "probe_url_zw htt\u200bps://internal.example.invalid/path", "pii_url"),
     ("struct_url_num", "probe_url_num", "probe_url_num 123.http://internal.example.invalid/path", "pii_url"),
     ("struct_url_cred", "probe_url_cred", "probe_url_cred https://user:pass@internal.example.invalid/path", "secret"),
+) + tuple(
+    (key, f"v5_{key}", f"v5_{key} {sample}", reason)
+    for key, sample, reason in _SCREENING_V5_CASES
 )
 
 _FIVE_LANE_BENIGN_CASES = (
@@ -462,7 +486,7 @@ _FIVE_LANE_BENIGN_CASES = (
 
 
 def test_structural_privacy_enforces_at_least_legacy_protection_and_keeps_benign_text():
-    assert direct.SCREENING_FORMAT_VERSION == "screening_v4"
+    assert direct.SCREENING_FORMAT_VERSION == "screening_v5"
     legacy_policy = reader.IdentifierPolicy(frozenset())
 
     for cid, _, text, expected_reason, raw_fragment in _STRUCTURAL_CORE_FIVE:
@@ -654,14 +678,14 @@ def test_structural_privacy_parity_across_filtered_direct_and_fts_five_lanes_no_
         assert forbidden not in exact_blob, forbidden
 
 
-def test_screening_v4_invalidates_older_screening_formats_and_rebuilds_cleanly(tmp_path: Path):
+def test_screening_v5_invalidates_older_screening_formats_and_rebuilds_cleanly(tmp_path: Path):
     import sqlite3
     import pytest
     from tools import wd_mind_fts_candidates as fts
 
-    assert direct.SCREENING_FORMAT_VERSION == "screening_v4"
-    assert fts.screening_policy_version() == "screening_v4"
-    assert fts.stored_format_marker() == "exact_tier_v5:screening_v4"
+    assert direct.SCREENING_FORMAT_VERSION == "screening_v5"
+    assert fts.screening_policy_version() == "screening_v5"
+    assert fts.stored_format_marker() == "exact_tier_v5:screening_v5"
 
     ref_time = "2027-01-01T12:10:00Z"
     events = [
@@ -747,6 +771,7 @@ def test_screening_v4_invalidates_older_screening_formats_and_rebuilds_cleanly(t
         "exact_tier_v5:screening_v1",
         "exact_tier_v5:screening_v2",
         "exact_tier_v5:screening_v3",
+        "exact_tier_v5:screening_v4",
     )
     old_specs = [(m, directory / _expected_name(m)) for m in older_markers]
     assert len({p for _, p in old_specs}) == len(older_markers)
@@ -796,11 +821,11 @@ def test_screening_v4_invalidates_older_screening_formats_and_rebuilds_cleanly(t
         policy=policy,
         reference_time_utc=ref_time,
     )
-    assert rebuilt.name == _expected_name("exact_tier_v5:screening_v4")
+    assert rebuilt.name == _expected_name("exact_tier_v5:screening_v5")
     assert rebuilt not in {p for _, p in old_specs}
     with sqlite3.connect(rebuilt.as_uri() + "?mode=ro", uri=True, timeout=0) as conn:
         assert conn.execute("SELECT internal_format_version FROM meta").fetchone() == (
-            "exact_tier_v5:screening_v4",
+            "exact_tier_v5:screening_v5",
         )
 
     for marker, old_path in old_specs:

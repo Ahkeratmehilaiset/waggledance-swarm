@@ -510,13 +510,18 @@ def _fake_definition(wheel_name: str, sha256: str, module: str) -> dict:
     }
 
 
-def _run_pwsh(script: str, timeout: int = 300, env: dict | None = None):
+def _run_pwsh(script: str, timeout: int = 300, env: dict[str, str | None] | None = None):
     assert PWSH is not None
     # A live lane session exports the real bundle anchor; fixtures must carry
     # their own so the wrapper's anchor check is exercised, not inherited.
     environment = dict(os.environ)
     environment.pop("WD_REBOOT_EXPECTED_MANIFEST_HASH", None)
-    environment.update(env or {})
+    for key, value in (env or {}).items():
+        if value is None:
+            for existing in [k for k in environment if k.upper() == key.upper()]:
+                environment.pop(existing, None)
+        else:
+            environment[key] = value
     return subprocess.run(
         [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
         capture_output=True,
@@ -1267,9 +1272,13 @@ $results['after'] = [ordered]@{{
 }}
 $results | ConvertTo-Json -Depth 4 -Compress
 """
-    anchor = {
+    # This fixture runs against disposable synthetic event logs that carry no
+    # history descriptor; narrowly clear any inherited WD_BRIDGE_EXPECTED_HISTORY
+    # in this child without touching parent env or weakening history checks.
+    anchor: dict[str, str | None] = {
         "WD_REBOOT_EXPECTED_MANIFEST_HASH": _manifest_anchor(bundle),
         "WD_BRIDGE_PYTHON": BRIDGE_PYTHON,
+        "WD_BRIDGE_EXPECTED_HISTORY": None,
     }
     result = _run_pwsh(script, env=anchor)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -1312,6 +1321,19 @@ $results | ConvertTo-Json -Depth 4 -Compress
     )
     assert sibling.returncode != 0
     assert "outside the packaged entrypoints" in (sibling.stdout + sibling.stderr)
+    # Non-weakening control: when a synthetic history pin IS explicitly set on
+    # this child, the checker still refuses the unpinned fixture log (exit 2).
+    pin_cmd = " ".join(literal(arg) for arg in cases["pass_at_head"])
+    pinned = _run_pwsh(
+        f"$ErrorActionPreference='Stop'; $out = @(& '{wrapper}' {pin_cmd} 2>&1 | "
+        "ForEach-Object { [string]$_ }) -join \"`n\"; "
+        "[ordered]@{ exit = $LASTEXITCODE; out = $out } | ConvertTo-Json -Compress",
+        env={**anchor, "WD_BRIDGE_EXPECTED_HISTORY": "wd-history-v1-1-2-" + ("a" * 64)},
+    )
+    assert pinned.returncode == 0, pinned.stdout + pinned.stderr
+    pinned_report = json.loads([line for line in pinned.stdout.splitlines() if line.strip()][-1])
+    assert pinned_report["exit"] == 2, pinned_report
+    assert "missing or inconsistent bridge history pin" in pinned_report["out"], pinned_report
 
 
 def _instrumented_preflight(monkeypatch):

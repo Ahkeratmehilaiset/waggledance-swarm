@@ -24,3 +24,20 @@ ops/windows/reboot/Watch-CodexPrompts.ps1 binary
 
 # The capacity observer verifies the operator-declared pool map by raw SHA-256.
 ops/windows/reboot/wd-capacity-pools.json -text
+
+# Mind session pin checks hash these sources against LF SHA-256 literals.
+# -text stops core.autocrlf=true from rewriting them and leaves text diff on.
+# Empty pin files have no newline, so they are not listed.
+tools/wd_bridge_mind.py -text
+waggledance/core/bridge_log_reader.py -text
+tools/wd_mind_content_prefix_readonly.py -text
+tools/wd_mind_absent_generation_prefix_readonly.py -text
+tools/bridge_compact_view.py -text
+waggledance/__init__.py -text
+tools/wd_mind_history_prefix_readonly.py -text
+
+# These three are hashed as raw checkout bytes against LF literals.
+# -text keeps that comparison true when core.autocrlf=true.
+tools/bridge_segment_chain.py -text
+tools/bridge_chain_source.py -text
+tools/wd_mind_runtime_manifest.py -text

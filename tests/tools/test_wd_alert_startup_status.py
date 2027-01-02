@@ -4,7 +4,8 @@ Validates optional ``Invoke-WdMindStartupRead -AlertThreadId`` integration
 against the #2370 ``wd.alert-passive-status.v1`` contract across both Windows
 PowerShell 5.1 and PowerShell 7 (including DateTime-typed JSON parsing on
 PowerShell 7.0-7.4 without ``-DateKind String``), preserves legacy invocation
-when ``-AlertThreadId`` is omitted, and confirms no launcher activation yet.
+when ``-AlertThreadId`` is omitted, and enforces default-off launcher wiring
+with explicit opt-in.
 """
 
 import hashlib
@@ -293,7 +294,177 @@ def test_datetime_typed_json_restores_exact_stamps_and_rejects_bad_formats(start
     assert run.stdout.strip() == "DATETIME_TYPING_OK"
 
 
+def _run_launcher_default_off_contract(shell, launcher_path: Path, *, launcher_name: str):
+    """Parse real launcher PowerShell AST from disk and execute its extracted
+    ParamBlock, optional AlertThreadId resolver assignment, and
+    Invoke-WdMindStartupRead startup-read slice against a capturing stub
+    (no launcher execution)."""
+    literal = _support["_literal"]
+    if launcher_name == "start-wd-agent.ps1":
+        default_invoke = "& $probe -Agent 'codex-lead-1'"
+        optin_invoke = f"& $probe -Agent 'codex-lead-1' -AlertThreadId {literal(_THREAD)}"
+        ambient_setup = "\n".join([
+            "$script:LaneManifestAnchor = '0' * 64",
+            "$worktree = 'C:\\synthetic\\lead-wt'",
+        ])
+    else:
+        default_invoke = f"& $probe -Generation {literal('a' * 40)}"
+        optin_invoke = f"& $probe -Generation {literal('a' * 40)} -AlertThreadId {literal(_THREAD)}"
+        ambient_setup = "\n".join([
+            "$toolsExpectedManifestHash = '0' * 64",
+            "$agent = 'codex-tools-1'",
+            "$worktree = 'C:\\synthetic\\tools-wt'",
+        ])
+
+    saved_conv_stmt = f"$savedConversation = [pscustomobject]@{{ thread_id = '{_THREAD}' }}"
+    thread_id_stmt = f"$threadId = '{_THREAD}'"
+    ps_script = "\n".join([
+        "$ErrorActionPreference = 'Stop'",
+        "Set-StrictMode -Version Latest",
+        "$tokens = $null; $errors = $null",
+        f"$ast = [Management.Automation.Language.Parser]::ParseFile({literal(str(launcher_path))}, [ref]$tokens, [ref]$errors)",
+        "if ($errors.Count -ne 0) { throw ('parse_error: ' + ($errors[0].Message)) }",
+        # 1. ParamBlock contract: AlertThreadId must exist, be optional, and default to ''.
+        "$alertParams = @($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -ceq 'AlertThreadId' })",
+        "if ($alertParams.Count -ne 1) { throw ('expected_one_alert_param:' + $alertParams.Count) }",
+        "$alertParam = $alertParams[0]",
+        "foreach ($attr in $alertParam.Attributes) {",
+        "    if ($attr -is [Management.Automation.Language.AttributeAst] -and $attr.TypeName.Name -ieq 'Parameter') {",
+        "        foreach ($na in $attr.NamedArguments) {",
+        "            if ($na.ArgumentName -ieq 'Mandatory' -and ($na.ExpressionOmitted -or $na.Argument.Extent.Text -ine '$false')) {",
+        "                throw 'alert_param_must_not_be_mandatory'",
+        "            }",
+        "        }",
+        "    }",
+        "}",
+        "if ($null -eq $alertParam.DefaultValue -or $alertParam.DefaultValue -isnot [Management.Automation.Language.StringConstantExpressionAst] -or $alertParam.DefaultValue.Value -cne '') {",
+        "    throw 'alert_param_default_must_be_empty_string'",
+        "}",
+        # 2. Single assignment to WdOptionalAlertThreadId (blocks hidden fallback assignments later in the file).
+        "$optAssigns = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left -is [Management.Automation.Language.VariableExpressionAst] -and $n.Left.VariablePath.UserPath -imatch '^(?:script:)?WdOptionalAlertThreadId$' }, $true))",
+        "if ($optAssigns.Count -ne 1) { throw ('expected_one_optional_assign:' + $optAssigns.Count) }",
+        # 3. Single Invoke-WdMindStartupRead call site, no direct -AlertThreadId argument, splats @mindOptionalAlertParams.
+        "$mindCalls = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -ceq 'Invoke-WdMindStartupRead' }, $true))",
+        "if ($mindCalls.Count -ne 1) { throw ('expected_one_mind_call:' + $mindCalls.Count) }",
+        "$mindCall = $mindCalls[0]",
+        "$directAlertArg = @($mindCall.CommandElements | Where-Object { $_ -is [Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -ieq 'AlertThreadId' })",
+        "if ($directAlertArg.Count -ne 0) { throw 'direct_alert_thread_arg_forbidden' }",
+        "$splatArgs = @($mindCall.CommandElements | Where-Object { $_ -is [Management.Automation.Language.VariableExpressionAst] -and $_.Splatted })",
+        "if ($splatArgs.Count -ne 1 -or $splatArgs[0].VariablePath.UserPath -cne 'mindOptionalAlertParams') {",
+        "    throw 'expected_mindOptionalAlertParams_splat'",
+        "}",
+        # 4. Guard all writes to mindOptionalAlertParams across the entire script (init + conditional assign only).
+        "$splatAssigns = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and (($n.Left -is [Management.Automation.Language.VariableExpressionAst] -and $n.Left.VariablePath.UserPath -ieq 'mindOptionalAlertParams') -or ($n.Left -is [Management.Automation.Language.IndexExpressionAst] -and $n.Left.Target -is [Management.Automation.Language.VariableExpressionAst] -and $n.Left.Target.VariablePath.UserPath -ieq 'mindOptionalAlertParams')) }, $true))",
+        "if ($splatAssigns.Count -ne 2) { throw ('unexpected_splat_assignments:' + $splatAssigns.Count) }",
+        # 5. Extract real statements from the enclosing block (mindOptionalAlertParams init -> Invoke-WdMindStartupRead call).
+        "$resolverFn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Resolve-WdOptionalAlertThreadId' }, $true)",
+        "if ($null -eq $resolverFn) { throw 'missing_resolver_fn' }",
+        "$stmtBlock = $mindCall.Parent",
+        "while ($null -ne $stmtBlock -and $stmtBlock -isnot [Management.Automation.Language.StatementBlockAst]) { $stmtBlock = $stmtBlock.Parent }",
+        "if ($null -eq $stmtBlock) { throw 'missing_stmt_block' }",
+        "$slice = New-Object 'Collections.Generic.List[string]'",
+        "$collecting = $false",
+        "foreach ($st in $stmtBlock.Statements) {",
+        "    if (-not $collecting -and $st.Extent.Text -cmatch '\\$mindOptionalAlertParams\\s*=') { $collecting = $true }",
+        "    if ($collecting) { [void]$slice.Add($st.Extent.Text) }",
+        "    if ($collecting -and $st.Extent.StartOffset -le $mindCall.Extent.StartOffset -and $st.Extent.EndOffset -ge $mindCall.Extent.EndOffset) { break }",
+        "}",
+        "if ($slice.Count -lt 2) { throw ('startup_slice_incomplete:' + $slice.Count) }",
+        # 6. Execute the extracted real launcher wiring with decoy ambient state against a capturing stub.
+        "$probeSource = @(",
+        "    '[CmdletBinding()]'",
+        "    $ast.ParamBlock.Extent.Text",
+        "    'Set-StrictMode -Version Latest'",
+        "    \"`$ErrorActionPreference = 'Stop'\"",
+        f"    {literal(ambient_setup)}",
+        "    '$PSScriptRoot = ''C:\\synthetic\\bundle'''",
+        f"    {literal(saved_conv_stmt)}",
+        f"    {literal(thread_id_stmt)}",
+        "    $resolverFn.Extent.Text",
+        "    $optAssigns[0].Extent.Text",
+        "    'function Invoke-WdMindStartupRead {'",
+        "    '  [CmdletBinding()]'",
+        "    '  param([Parameter(Mandatory)][string]$BundleRoot,[Parameter(Mandatory)][string]$ExpectedManifestHash,[Parameter(Mandatory)][string]$Lane,[string]$Worktree='''',[string]$AlertThreadId='''')'",
+        "    '  $script:Captured = [pscustomobject]@{ had_alert_param = $PSBoundParameters.ContainsKey(''AlertThreadId''); alert_thread_id = $AlertThreadId; lane = $Lane }'",
+        "    '  return [pscustomobject]@{ outcome = ''success''; reason = ''status_projection''; record_written = $true }'",
+        "    '}'",
+        "    '$script:Captured = $null'",
+        "    ($slice -join \"`n\")",
+        "    'return $script:Captured'",
+        ") -join \"`n\"",
+        "$probe = [scriptblock]::Create($probeSource)",
+        f"$env:WD_ALERT_THREAD_ID = {literal(_THREAD)}",
+        f"$env:ALERT_THREAD_ID = {literal(_THREAD)}",
+        "try {",
+        f"    $defaultRes = {default_invoke}",
+        f"    $optInRes = {optin_invoke}",
+        "} finally {",
+        "    Remove-Item Env:WD_ALERT_THREAD_ID, Env:ALERT_THREAD_ID -ErrorAction SilentlyContinue",
+        "}",
+        "if ($null -eq $defaultRes -or $null -eq $optInRes) { throw 'probe_did_not_capture' }",
+        "if ($defaultRes.had_alert_param -or $defaultRes.alert_thread_id -cne '') { throw 'unintended_default_activation' }",
+        f"if (-not $optInRes.had_alert_param -or $optInRes.alert_thread_id -cne {literal(_THREAD)}) {{ throw 'explicit_opt_in_lost' }}",
+        "[pscustomobject]@{ default = $defaultRes; opt_in = $optInRes } | ConvertTo-Json -Compress",
+    ])
+    return subprocess.run(
+        [str(shell), "-NoProfile", "-NonInteractive", "-Command", ps_script],
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+
+
+@_WINDOWS
 @pytest.mark.parametrize("name", ["start-wd-agent.ps1", "start-wd-tools-consumer.ps1"])
-def test_launchers_do_not_activate_alert_thread_id_yet(name):
-    text = (_support["REBOOT"] / name).read_text(encoding="utf-8-sig")
-    assert "AlertThreadId" not in text
+def test_launchers_keep_alert_thread_id_default_off_unless_explicitly_opted_in(startup_shell, name):
+    shell = _shell_exe(startup_shell)
+    assert shell is not None
+    run = _run_launcher_default_off_contract(shell, _support["REBOOT"] / name, launcher_name=name)
+    assert run.returncode == 0, (startup_shell, name, run.stdout, run.stderr)
+    data = json.loads(run.stdout)
+    assert data["default"]["had_alert_param"] is False
+    assert data["default"]["alert_thread_id"] == ""
+    assert data["opt_in"]["had_alert_param"] is True
+    assert data["opt_in"]["alert_thread_id"] == _THREAD
+
+
+@_WINDOWS
+@pytest.mark.parametrize(
+    ("mutation_name", "old_snippet", "new_snippet", "expected_marker"),
+    [
+        (
+            "non_empty_param_default",
+            "[string] $AlertThreadId = ''",
+            f"[string] $AlertThreadId = '{_THREAD}'",
+            "alert_param_default_must_be_empty_string",
+        ),
+        (
+            "fallback_reassignment",
+            "$mindOptionalAlertParams = @{}",
+            f"$script:WdOptionalAlertThreadId = '{_THREAD}'\n  $mindOptionalAlertParams = @{{}}",
+            "expected_one_optional_assign:2",
+        ),
+        (
+            "unconditional_splat_activation",
+            "if ($script:WdOptionalAlertThreadId) { $mindOptionalAlertParams['AlertThreadId'] = $script:WdOptionalAlertThreadId }",
+            f"$mindOptionalAlertParams['AlertThreadId'] = '{_THREAD}'",
+            "unintended_default_activation",
+        ),
+        (
+            "direct_named_alert_arg",
+            "@mindOptionalAlertParams",
+            f"-AlertThreadId '{_THREAD}'",
+            "direct_alert_thread_arg_forbidden",
+        ),
+    ],
+)
+def test_default_off_contract_detects_unintended_activation_mutations(
+    tmp_path, startup_shell, mutation_name, old_snippet, new_snippet, expected_marker
+):
+    shell = _shell_exe(startup_shell)
+    assert shell is not None
+    source = (_support["REBOOT"] / "start-wd-agent.ps1").read_text(encoding="utf-8-sig")
+    assert old_snippet in source, mutation_name
+    mutated_path = tmp_path / f"mutated-{mutation_name}.ps1"
+    mutated_path.write_text(source.replace(old_snippet, new_snippet, 1), encoding="utf-8")
+    run = _run_launcher_default_off_contract(shell, mutated_path, launcher_name="start-wd-agent.ps1")
+    assert run.returncode != 0, (startup_shell, mutation_name, run.stdout)
+    assert expected_marker in run.stderr, (startup_shell, mutation_name, run.stderr)

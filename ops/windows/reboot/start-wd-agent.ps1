@@ -40,7 +40,8 @@ param(
   [string] $FreshSessionReason = '',
   [switch] $PairedWakeControl,
   [string] $WakeFleetRecordSha256 = '',
-  [string] $WakeLogGeneration = ''
+  [string] $WakeLogGeneration = '',
+  [string] $AlertThreadId = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -103,6 +104,26 @@ function Clear-WdInheritedClaudeSessionMarkers {
   return $removed
 }
 $script:WdScrubbedClaudeMarkers = @(Clear-WdInheritedClaudeSessionMarkers)
+function Resolve-WdOptionalAlertThreadId {
+  param(
+    [Parameter(Mandatory)] [bool] $Supplied,
+    [AllowNull()] [AllowEmptyString()] [string] $ThreadId,
+    [Parameter(Mandatory)] [string] $Lane
+  )
+  # Explicit opt-in only: never infer or guess a thread ID from local state.
+  if (-not $Supplied) { return '' }
+  if ($Lane -cnotin @('codex-lead-1', 'codex-tools-1')) {
+    throw ("AlertThreadId is only supported for codex-lead-1 or codex-tools-1 (got '{0}')." -f $Lane)
+  }
+  if ($null -eq $ThreadId -or $ThreadId -cnotmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z') {
+    throw 'AlertThreadId must be a lowercase UUID when supplied.'
+  }
+  return $ThreadId
+}
+$script:WdOptionalAlertThreadId = Resolve-WdOptionalAlertThreadId `
+  -Supplied ($PSBoundParameters.ContainsKey('AlertThreadId')) `
+  -ThreadId $AlertThreadId `
+  -Lane $Agent
 if ($CheckManagedAdmission -and -not $DryRun) {
   throw 'CheckManagedAdmission requires -DryRun'
 }
@@ -2986,7 +3007,9 @@ try {
   if ($null -eq $mindHelperPin -or [string]$mindHelperPin.Value -cnotmatch '\A[0-9A-Fa-f]{64}\z' -or
       $mindHelperSnapshot.Hash -cne ([string]$mindHelperPin.Value).ToUpperInvariant()) { throw 'pin' }
   . ([scriptblock]::Create([string]$mindHelperSnapshot.Text))
-  $mindStartupRead = Invoke-WdMindStartupRead -BundleRoot $PSScriptRoot -ExpectedManifestHash $script:LaneManifestAnchor -Lane $Agent -Worktree $worktree
+  $mindOptionalAlertParams = @{}
+  if ($script:WdOptionalAlertThreadId) { $mindOptionalAlertParams['AlertThreadId'] = $script:WdOptionalAlertThreadId }
+  $mindStartupRead = Invoke-WdMindStartupRead -BundleRoot $PSScriptRoot -ExpectedManifestHash $script:LaneManifestAnchor -Lane $Agent -Worktree $worktree @mindOptionalAlertParams
 } catch { }
 $mindOriginalStartupPrompt = $startupPrompt
 $mindOriginalContinuationPrompt = $continuationPrompt

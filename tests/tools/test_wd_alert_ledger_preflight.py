@@ -26,7 +26,7 @@ _TASK = "synthetic-task-must-not-leave"
 # (from memory of the .NET round-trip format; the module does not depend on it).
 _AT = "2026-12-30T12:00:00.0000000+00:00"
 _EVENT_AT = "2026-12-30T12:00:01.0000000Z"
-_COUNT_FIELDS = ("used_slots", "free_slots", "full", "published_alerts", "pending_alerts", "uncertain_alerts",
+_COUNT_FIELDS = ("used_slots", "free_slots", "full", "free_alert_slots", "published_alerts", "pending_alerts", "uncertain_alerts",
                  "pending_notices", "uncertain_notices", "current_entries", "legacy_entries", "older_entries",
                  "unresolved_entries", "dropped_count_lower_bound")
 _DELIVERY = {"submitting": "", "published": "canonical", "queued": "queued", "uncertain": "suppressed"}
@@ -118,6 +118,7 @@ def test_counts_of_a_partly_used_ledger_keep_alerts_pending_and_uncertain_apart(
     _assert_never_approves(shown)
     assert shown["observation_status"] == "OBSERVED" and shown["reason"] == "observed"
     assert shown["used_slots"] == 16 and shown["free_slots"] == 240 and shown["full"] is False
+    assert shown["free_alert_slots"] == 239
     assert shown["published_alerts"] == 9 and shown["pending_alerts"] == 4 and shown["uncertain_alerts"] == 3
     assert shown["closing_notice"] == "ABSENT"
     assert shown["pending_notices"] == 0 and shown["uncertain_notices"] == 0
@@ -131,6 +132,7 @@ def test_an_empty_ledger_is_observed_and_still_not_an_approval() -> None:
     _assert_never_approves(shown)
     assert shown["observation_status"] == "OBSERVED"
     assert shown["used_slots"] == 0 and shown["free_slots"] == 256 and shown["full"] is False
+    assert shown["free_alert_slots"] == 255
     assert shown["unresolved_entries"] == 0 and shown["closing_notice"] == "ABSENT"
 
 
@@ -141,6 +143,7 @@ def test_a_full_ledger_counts_its_closing_notice_apart_from_the_alerts(status, p
     _assert_never_approves(shown)
     assert shown["observation_status"] == "OBSERVED"
     assert shown["used_slots"] == 256 and shown["free_slots"] == 0 and shown["full"] is True
+    assert shown["free_alert_slots"] == 0
     assert shown["published_alerts"] == 255 and shown["pending_alerts"] == 0 and shown["uncertain_alerts"] == 0
     assert shown["closing_notice"] == status.upper()
     assert shown["pending_notices"] == pending and shown["uncertain_notices"] == uncertain
@@ -152,6 +155,30 @@ def test_a_full_ledger_without_a_notice_is_observed_with_the_notice_absent() -> 
     shown = preflight.alert_ledger_preflight(_ledger([_entry(index) for index in range(256)]))
     assert shown["observation_status"] == "OBSERVED" and shown["full"] is True
     assert shown["closing_notice"] == "ABSENT" and shown["published_alerts"] == 256
+    assert shown["free_slots"] == 0 and shown["free_alert_slots"] == 0
+
+
+@pytest.mark.parametrize("used,free,full,free_alerts", [
+    (253, 3, False, 2), (254, 2, False, 1), (255, 1, False, 0), (256, 0, True, 0)])
+def test_the_reserved_last_slot_is_not_counted_as_room_for_an_ordinary_alert(used, free, full, free_alerts) -> None:
+    # Synthetic ledgers only. At 255 the file has one free slot and is not full,
+    # yet the sender would store only its closing notice there.
+    shown = preflight.alert_ledger_preflight(_ledger([_entry(index) for index in range(used)]))
+    _assert_never_approves(shown)
+    assert shown["observation_status"] == "OBSERVED" and shown["closing_notice"] == "ABSENT"
+    assert shown["used_slots"] == used and shown["free_slots"] == free and shown["full"] is full
+    assert shown["free_alert_slots"] == free_alerts
+    assert type(shown["free_alert_slots"]) is int
+
+
+@pytest.mark.parametrize("name,entries,reason", [
+    ("over_capacity", [_entry(index) for index in range(257)], "ledger_over_capacity"),
+    ("repeated_key_at_255", [_entry(index) for index in range(254)] + [_entry(0)], "entry_key_duplicate"),
+])
+def test_an_unknown_ledger_states_no_room_for_alerts_either(name, entries, reason) -> None:
+    shown = preflight.alert_ledger_preflight(_ledger(entries))
+    _assert_unknown(shown, reason)
+    assert shown["free_alert_slots"] is None and shown["free_slots"] is None and shown["full"] is None
 
 
 def _mutated(change) -> dict:
@@ -439,7 +466,8 @@ def test_only_counts_and_fixed_tokens_leave_and_the_inputs_are_not_changed() -> 
         assert private not in text
     assert set(shown) == {
         "schema", "authority", "scope", "observation_status", "reason", "capacity_slots", "used_slots",
-        "free_slots", "full", "published_alerts", "pending_alerts", "uncertain_alerts", "closing_notice",
+        "free_slots", "full", "free_alert_slots", "published_alerts", "pending_alerts", "uncertain_alerts",
+        "closing_notice",
         "pending_notices", "uncertain_notices", "current_entries", "legacy_entries", "older_entries",
         "unresolved_entries", "overflow_record",
         "dropped_count_lower_bound", "reset_approved", "automatic_action", "maintenance_decision"}

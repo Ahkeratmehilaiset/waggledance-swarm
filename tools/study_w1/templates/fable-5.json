@@ -1,0 +1,48 @@
+{
+  "schema": "wd.study.template.v1",
+  "templates": [
+    {
+      "class_id": "missing_value",
+      "author_family": "claude",
+      "description": "Scaled average of readings when some readings are absent.",
+      "params": {
+        "scale": [1, 6]
+      },
+      "correct": "Return the sum of the non-null inputs times {scale}, floor-divided by the number of non-null inputs. Return null when no input is non-null.",
+      "mutant": "Return the sum of the non-null inputs times {scale}, floor-divided by the number of all inputs, nulls included.",
+      "correct_expr": {
+        "op": "floordiv",
+        "a": {"op": "mul", "a": {"op": "sum", "items": {"stream": "inputs"}}, "b": {"param": "scale"}},
+        "b": {"op": "len", "items": {"op": "non_null", "items": {"stream": "inputs"}}}
+      },
+      "mutant_expr": {
+        "op": "floordiv",
+        "a": {"op": "mul", "a": {"op": "sum", "items": {"stream": "inputs"}}, "b": {"param": "scale"}},
+        "b": {"op": "len", "items": {"stream": "inputs"}}
+      }
+    },
+    {
+      "class_id": "unit_conversion",
+      "author_family": "claude",
+      "description": "Small units converted to whole larger units, per reading or for the total.",
+      "params": {
+        "per": [2, 9]
+      },
+      "correct": "Each non-null input is an amount in small units. Convert each one to whole larger units by floor-dividing it by {per}, and return the sum of the converted amounts.",
+      "mutant": "The non-null inputs are amounts in small units. Add them up, and return the total converted to whole larger units by floor-dividing it by {per}.",
+      "correct_expr": {
+        "op": "sum",
+        "items": {
+          "op": "map",
+          "items": {"op": "non_null", "items": {"stream": "inputs"}},
+          "expr": {"op": "floordiv", "a": {"var": "x"}, "b": {"param": "per"}}
+        }
+      },
+      "mutant_expr": {
+        "op": "floordiv",
+        "a": {"op": "sum", "items": {"stream": "inputs"}},
+        "b": {"param": "per"}
+      }
+    }
+  ]
+}

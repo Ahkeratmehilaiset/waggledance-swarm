@@ -1,0 +1,502 @@
+{
+ "expect_cli_version": "9.9.1",
+ "fixtures": {
+  "t01_normal_one_row_per_call": {
+   "args": [],
+   "calls_counted": 3,
+   "logs": [
+    "t01_normal_one_row_per_call.jsonl"
+   ],
+   "reasons": [],
+   "status": "ok",
+   "totals": {
+    "cache_creation_input_tokens": 2500,
+    "cache_read_input_tokens": 94500,
+    "input_tokens": 227,
+    "output_tokens": 1690,
+    "thinking_tokens": 950
+   }
+  },
+  "t02_repeated_rows_per_message_id": {
+   "args": [],
+   "calls_counted": 3,
+   "duplicate_rows_folded": 4,
+   "logs": [
+    "t02_repeated_rows_per_message_id.jsonl"
+   ],
+   "naive_row_sum_output_tokens": 2980,
+   "reasons": [],
+   "status": "ok",
+   "totals": {
+    "cache_creation_input_tokens": 2500,
+    "cache_read_input_tokens": 94500,
+    "input_tokens": 227,
+    "output_tokens": 1690,
+    "thinking_tokens": 950
+   },
+   "usage_rows": 7
+  },
+  "t03_other_row_types_ignored": {
+   "args": [],
+   "calls_counted": 3,
+   "logs": [
+    "t03_other_row_types_ignored.jsonl"
+   ],
+   "reasons": [],
+   "status": "ok",
+   "totals": {
+    "cache_creation_input_tokens": 2500,
+    "cache_read_input_tokens": 94500,
+    "input_tokens": 227,
+    "output_tokens": 1690,
+    "thinking_tokens": 950
+   }
+  },
+  "t04_content_is_never_emitted": {
+   "args": [],
+   "calls_counted": 3,
+   "logs": [
+    "t04_content_is_never_emitted.jsonl"
+   ],
+   "reasons": [],
+   "status": "ok",
+   "totals": {
+    "cache_creation_input_tokens": 2500,
+    "cache_read_input_tokens": 94500,
+    "input_tokens": 227,
+    "output_tokens": 1690,
+    "thinking_tokens": 950
+   }
+  },
+  "t05_session_in_two_files": {
+   "args": [],
+   "calls_counted": 3,
+   "logs": [
+    "t05_session_in_two_files.jsonl",
+    "t05_part_b.jsonl"
+   ],
+   "reasons": [],
+   "status": "ok",
+   "totals": {
+    "cache_creation_input_tokens": 2500,
+    "cache_read_input_tokens": 94500,
+    "input_tokens": 227,
+    "output_tokens": 1690,
+    "thinking_tokens": 950
+   }
+  },
+  "t06_two_iterations_that_add_up": {
+   "args": [],
+   "calls_counted": 1,
+   "logs": [
+    "t06_two_iterations_that_add_up.jsonl"
+   ],
+   "reasons": [],
+   "status": "ok",
+   "totals": {
+    "cache_creation_input_tokens": 1000,
+    "cache_read_input_tokens": 10,
+    "input_tokens": 50,
+    "output_tokens": 60,
+    "thinking_tokens": 20
+   }
+  },
+  "t07_cut_at_output_limit_is_counted": {
+   "args": [],
+   "calls_counted": 1,
+   "logs": [
+    "t07_cut_at_output_limit_is_counted.jsonl"
+   ],
+   "reasons": [],
+   "status": "ok",
+   "totals": {
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "input_tokens": 10,
+    "output_tokens": 1000,
+    "thinking_tokens": 0
+   }
+  },
+  "t10_error_row_with_zero_usage": {
+   "args": [],
+   "logs": [
+    "t10_error_row_with_zero_usage.jsonl"
+   ],
+   "reasons": [
+    "error_row_without_usage"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t11_call_started_without_usage_row": {
+   "args": [],
+   "logs": [
+    "t11_call_started_without_usage_row.jsonl"
+   ],
+   "reasons": [
+    "started_call_without_usage"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t12_unknown_usage_field": {
+   "args": [],
+   "logs": [
+    "t12_unknown_usage_field.jsonl"
+   ],
+   "reasons": [
+    "unknown_field"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t13_unknown_field_inside_iterations": {
+   "args": [],
+   "logs": [
+    "t13_unknown_field_inside_iterations.jsonl"
+   ],
+   "reasons": [
+    "unknown_field"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t14_unknown_message_field": {
+   "args": [],
+   "logs": [
+    "t14_unknown_message_field.jsonl"
+   ],
+   "reasons": [
+    "unknown_field"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t15_repeated_rows_disagree": {
+   "args": [],
+   "logs": [
+    "t15_repeated_rows_disagree.jsonl"
+   ],
+   "reasons": [
+    "repeated_rows_disagree"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t16_cli_version_changed_mid_run": {
+   "args": [],
+   "logs": [
+    "t16_cli_version_changed_mid_run.jsonl"
+   ],
+   "reasons": [
+    "cli_version_mismatch"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t17_last_line_cut_off": {
+   "args": [],
+   "logs": [
+    "t17_last_line_cut_off.jsonl"
+   ],
+   "reasons": [
+    "invalid_line"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t18_message_without_ending": {
+   "args": [],
+   "logs": [
+    "t18_message_without_ending.jsonl"
+   ],
+   "reasons": [
+    "unfinished_message"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t19_model_changed_mid_run": {
+   "args": [
+    "--expect-model",
+    "synthetic-model-x1"
+   ],
+   "logs": [
+    "t19_model_changed_mid_run.jsonl"
+   ],
+   "reasons": [
+    "model_mismatch"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t20_counter_missing": {
+   "args": [],
+   "logs": [
+    "t20_counter_missing.jsonl"
+   ],
+   "reasons": [
+    "missing_field"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t21_counter_not_a_count_0": {
+   "args": [],
+   "logs": [
+    "t21_counter_not_a_count_0.jsonl"
+   ],
+   "reasons": [
+    "bad_counter"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t21_counter_not_a_count_1": {
+   "args": [],
+   "logs": [
+    "t21_counter_not_a_count_1.jsonl"
+   ],
+   "reasons": [
+    "bad_counter"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t21_counter_not_a_count_2": {
+   "args": [],
+   "logs": [
+    "t21_counter_not_a_count_2.jsonl"
+   ],
+   "reasons": [
+    "bad_counter"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t21_counter_not_a_count_3": {
+   "args": [],
+   "logs": [
+    "t21_counter_not_a_count_3.jsonl"
+   ],
+   "reasons": [
+    "bad_counter"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t21_counter_not_a_count_4": {
+   "args": [],
+   "logs": [
+    "t21_counter_not_a_count_4.jsonl"
+   ],
+   "reasons": [
+    "bad_counter"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t22_one_message_two_requests": {
+   "args": [],
+   "logs": [
+    "t22_one_message_two_requests.jsonl"
+   ],
+   "reasons": [
+    "request_link_conflict"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t23_one_message_id_under_two_requests": {
+   "args": [],
+   "logs": [
+    "t23_one_message_id_under_two_requests.jsonl"
+   ],
+   "reasons": [
+    "request_link_conflict"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t24_empty_log": {
+   "args": [],
+   "logs": [
+    "t24_empty_log.jsonl"
+   ],
+   "reasons": [
+    "no_calls_observed"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t25_only_other_rows": {
+   "args": [],
+   "logs": [
+    "t25_only_other_rows.jsonl"
+   ],
+   "reasons": [
+    "no_calls_observed"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t26_iterations_do_not_add_up": {
+   "args": [],
+   "logs": [
+    "t26_iterations_do_not_add_up.jsonl"
+   ],
+   "reasons": [
+    "inconsistent_usage"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t27_cache_parts_do_not_add_up": {
+   "args": [],
+   "logs": [
+    "t27_cache_parts_do_not_add_up.jsonl"
+   ],
+   "reasons": [
+    "inconsistent_usage"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t28_thinking_above_output": {
+   "args": [],
+   "logs": [
+    "t28_thinking_above_output.jsonl"
+   ],
+   "reasons": [
+    "inconsistent_usage"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t29_same_key_twice_in_one_object": {
+   "args": [],
+   "logs": [
+    "t29_same_key_twice_in_one_object.jsonl"
+   ],
+   "reasons": [
+    "invalid_line"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t30_row_of_another_session": {
+   "args": [],
+   "logs": [
+    "t30_row_of_another_session.jsonl"
+   ],
+   "reasons": [
+    "session_mismatch"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t31_usage_row_without_request_start": {
+   "args": [],
+   "logs": [
+    "t31_usage_row_without_request_start.jsonl"
+   ],
+   "reasons": [
+    "usage_without_request_start"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t32_usage_row_without_request_link": {
+   "args": [],
+   "logs": [
+    "t32_usage_row_without_request_link.jsonl"
+   ],
+   "reasons": [
+    "missing_field",
+    "started_call_without_usage"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t33_blank_line_inside": {
+   "args": [],
+   "logs": [
+    "t33_blank_line_inside.jsonl"
+   ],
+   "reasons": [
+    "invalid_line"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t34_value_never_seen_before": {
+   "args": [],
+   "logs": [
+    "t34_value_never_seen_before.jsonl"
+   ],
+   "reasons": [
+    "unseen_value"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t35_not_a_number": {
+   "args": [],
+   "logs": [
+    "t35_not_a_number.jsonl"
+   ],
+   "reasons": [
+    "invalid_line"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t36_request_start_row_twice": {
+   "args": [],
+   "logs": [
+    "t36_request_start_row_twice.jsonl"
+   ],
+   "reasons": [
+    "request_link_conflict"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t37_log_file_missing": {
+   "args": [],
+   "logs": [
+    "t37_log_file_missing.jsonl"
+   ],
+   "reasons": [
+    "log_unreadable"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t38_tool_count_not_a_count": {
+   "args": [],
+   "logs": [
+    "t38_tool_count_not_a_count.jsonl"
+   ],
+   "reasons": [
+    "bad_counter"
+   ],
+   "status": "unknown",
+   "totals": null
+  },
+  "t39_same_call_in_two_files": {
+   "args": [],
+   "logs": [
+    "t39_same_call_in_two_files.jsonl",
+    "t39_part_b.jsonl"
+   ],
+   "reasons": [
+    "request_link_conflict"
+   ],
+   "status": "unknown",
+   "totals": null
+  }
+ },
+ "marker": "W1-SYNTHETIC-CONTENT-MARKER-MUST-NEVER-BE-EMITTED",
+ "schema": "wd.study.w1.claude_meter_fixture_expectations.v1"
+}

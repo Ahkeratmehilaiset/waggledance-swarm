@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "wd.study.submission.v1"
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "arm": {
+      "enum": [
+        "A1",
+        "A2",
+        "A3",
+        "A4"
+      ]
+    },
+    "verdict": {
+      "enum": [
+        "CLEAN",
+        "FAULTS",
+        "NONE"
+      ]
+    },
+    "traces": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "module_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "inputs": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 64
+          },
+          "expected": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "module_id",
+          "inputs",
+          "expected"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 0,
+      "maxItems": 6
+    }
+  },
+  "required": [
+    "schema",
+    "task_id",
+    "arm",
+    "verdict",
+    "traces"
+  ],
+  "additionalProperties": false,
+  "if": {
+    "properties": {
+      "verdict": {
+        "enum": [
+          "CLEAN",
+          "NONE"
+        ]
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "traces": {
+        "maxItems": 0
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "traces": {
+        "minItems": 1
+      }
+    }
+  }
+}

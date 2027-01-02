@@ -1,0 +1,396 @@
+{
+  "schema": "wd.study.template.v1",
+  "templates": [
+    {
+      "author_family": "codex",
+      "class_id": "boundary",
+      "correct": "Count each non-null value greater than or equal to {threshold}.",
+      "correct_expr": {
+        "items": {
+          "items": {
+            "items": {
+              "stream": "inputs"
+            },
+            "op": "non_null"
+          },
+          "op": "filter",
+          "where": {
+            "a": {
+              "var": "x"
+            },
+            "b": {
+              "param": "threshold"
+            },
+            "op": "ge"
+          }
+        },
+        "op": "len"
+      },
+      "description": "Count readings relative to a threshold.",
+      "mutant": "Count each non-null value strictly greater than {threshold}.",
+      "mutant_expr": {
+        "items": {
+          "items": {
+            "items": {
+              "stream": "inputs"
+            },
+            "op": "non_null"
+          },
+          "op": "filter",
+          "where": {
+            "a": {
+              "var": "x"
+            },
+            "b": {
+              "param": "threshold"
+            },
+            "op": "gt"
+          }
+        },
+        "op": "len"
+      },
+      "params": {
+        "threshold": [
+          1,
+          3
+        ]
+      }
+    },
+    {
+      "author_family": "codex",
+      "class_id": "aggregation",
+      "correct": "Sum all non-null values including duplicates. Return zero if none.",
+      "correct_expr": {
+        "items": {
+          "stream": "inputs"
+        },
+        "op": "sum"
+      },
+      "description": "Combine non-null readings.",
+      "mutant": "Return the largest non-null value. Return zero if none.",
+      "mutant_expr": {
+        "default": 0,
+        "items": {
+          "stream": "inputs"
+        },
+        "op": "max"
+      },
+      "params": {}
+    },
+    {
+      "author_family": "claude",
+      "class_id": "missing_value",
+      "correct": "Return the sum of the non-null inputs times {scale}, floor-divided by the number of non-null inputs. Return null when no input is non-null.",
+      "correct_expr": {
+        "a": {
+          "a": {
+            "items": {
+              "stream": "inputs"
+            },
+            "op": "sum"
+          },
+          "b": {
+            "param": "scale"
+          },
+          "op": "mul"
+        },
+        "b": {
+          "items": {
+            "items": {
+              "stream": "inputs"
+            },
+            "op": "non_null"
+          },
+          "op": "len"
+        },
+        "op": "floordiv"
+      },
+      "description": "Scaled average of readings when some readings are absent.",
+      "mutant": "Return the sum of the non-null inputs times {scale}, floor-divided by the number of all inputs, nulls included.",
+      "mutant_expr": {
+        "a": {
+          "a": {
+            "items": {
+              "stream": "inputs"
+            },
+            "op": "sum"
+          },
+          "b": {
+            "param": "scale"
+          },
+          "op": "mul"
+        },
+        "b": {
+          "items": {
+            "stream": "inputs"
+          },
+          "op": "len"
+        },
+        "op": "floordiv"
+      },
+      "params": {
+        "scale": [
+          1,
+          6
+        ]
+      }
+    },
+    {
+      "author_family": "claude",
+      "class_id": "unit_conversion",
+      "correct": "Each non-null input is an amount in small units. Convert each one to whole larger units by floor-dividing it by {per}, and return the sum of the converted amounts.",
+      "correct_expr": {
+        "items": {
+          "expr": {
+            "a": {
+              "var": "x"
+            },
+            "b": {
+              "param": "per"
+            },
+            "op": "floordiv"
+          },
+          "items": {
+            "items": {
+              "stream": "inputs"
+            },
+            "op": "non_null"
+          },
+          "op": "map"
+        },
+        "op": "sum"
+      },
+      "description": "Small units converted to whole larger units, per reading or for the total.",
+      "mutant": "The non-null inputs are amounts in small units. Add them up, and return the total converted to whole larger units by floor-dividing it by {per}.",
+      "mutant_expr": {
+        "a": {
+          "items": {
+            "stream": "inputs"
+          },
+          "op": "sum"
+        },
+        "b": {
+          "param": "per"
+        },
+        "op": "floordiv"
+      },
+      "params": {
+        "per": [
+          2,
+          9
+        ]
+      }
+    },
+    {
+      "author_family": "grok",
+      "class_id": "stale_state",
+      "correct": "The result is the last present input.",
+      "correct_expr": {
+        "init": null,
+        "items": {
+          "items": {
+            "stream": "inputs"
+          },
+          "op": "non_null"
+        },
+        "op": "fold",
+        "step": {
+          "var": "x"
+        }
+      },
+      "description": "A stored value is still the old one after a later input should have replaced it.",
+      "mutant": "The result is the first present input.",
+      "mutant_expr": {
+        "init": null,
+        "items": {
+          "items": {
+            "stream": "inputs"
+          },
+          "op": "non_null"
+        },
+        "op": "fold",
+        "step": {
+          "cond": {
+            "op": "is_null",
+            "x": {
+              "var": "acc"
+            }
+          },
+          "else": {
+            "var": "acc"
+          },
+          "op": "if",
+          "then": {
+            "var": "x"
+          }
+        }
+      },
+      "params": {}
+    },
+    {
+      "author_family": "grok",
+      "class_id": "duplicate_handling",
+      "correct": "The result is the sum of the distinct present inputs.",
+      "correct_expr": {
+        "items": {
+          "items": {
+            "items": {
+              "stream": "inputs"
+            },
+            "op": "non_null"
+          },
+          "op": "unique"
+        },
+        "op": "sum"
+      },
+      "description": "The same item is applied twice, so a total grows when the second copy should have been ignored.",
+      "mutant": "The result is the sum of every present input, including repeats.",
+      "mutant_expr": {
+        "items": {
+          "items": {
+            "stream": "inputs"
+          },
+          "op": "non_null"
+        },
+        "op": "sum"
+      },
+      "params": {}
+    },
+    {
+      "author_family": "gemini",
+      "class_id": "wrong_predicate",
+      "correct": "Sum non-null readings x that satisfy BOTH (x >= {t}) AND (x % {d} == 0).",
+      "correct_expr": {
+        "items": {
+          "items": {
+            "items": {
+              "stream": "inputs"
+            },
+            "op": "non_null"
+          },
+          "op": "filter",
+          "where": {
+            "a": {
+              "a": {
+                "var": "x"
+              },
+              "b": {
+                "param": "t"
+              },
+              "op": "ge"
+            },
+            "b": {
+              "a": {
+                "a": {
+                  "var": "x"
+                },
+                "b": {
+                  "param": "d"
+                },
+                "op": "mod"
+              },
+              "b": 0,
+              "op": "eq"
+            },
+            "op": "and"
+          }
+        },
+        "op": "sum"
+      },
+      "description": "Compound threshold-and-divisibility predicate versus strict threshold predicate on present readings.",
+      "mutant": "Sum non-null readings x that satisfy (x > {t}).",
+      "mutant_expr": {
+        "items": {
+          "items": {
+            "items": {
+              "stream": "inputs"
+            },
+            "op": "non_null"
+          },
+          "op": "filter",
+          "where": {
+            "a": {
+              "var": "x"
+            },
+            "b": {
+              "param": "t"
+            },
+            "op": "gt"
+          }
+        },
+        "op": "sum"
+      },
+      "params": {
+        "d": [
+          2,
+          3
+        ],
+        "t": [
+          12,
+          24
+        ]
+      }
+    },
+    {
+      "author_family": "gemini",
+      "class_id": "ordering",
+      "correct": "Clamp each non-null reading to [-{cap}, {cap}] individually, sum the clamped values, and floor the total at 0.",
+      "correct_expr": {
+        "hi": 1000000000,
+        "lo": 0,
+        "op": "clamp",
+        "x": {
+          "items": {
+            "expr": {
+              "hi": {
+                "param": "cap"
+              },
+              "lo": {
+                "op": "neg",
+                "x": {
+                  "param": "cap"
+                }
+              },
+              "op": "clamp",
+              "x": {
+                "var": "x"
+              }
+            },
+            "items": {
+              "items": {
+                "stream": "inputs"
+              },
+              "op": "non_null"
+            },
+            "op": "map"
+          },
+          "op": "sum"
+        }
+      },
+      "description": "Per-reading symmetric clamp before accumulation versus raw accumulation before upper-cap clamp.",
+      "mutant": "Sum all non-null readings raw, then clamp the combined sum to [0, {cap}].",
+      "mutant_expr": {
+        "hi": {
+          "param": "cap"
+        },
+        "lo": 0,
+        "op": "clamp",
+        "x": {
+          "items": {
+            "items": {
+              "stream": "inputs"
+            },
+            "op": "non_null"
+          },
+          "op": "sum"
+        }
+      },
+      "params": {
+        "cap": [
+          20,
+          40
+        ]
+      }
+    }
+  ]
+}

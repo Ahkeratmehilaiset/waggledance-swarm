@@ -1,0 +1,4 @@
+{"type":"user","sessionId":"00000000-0000-4000-8000-0000000000a1","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"W1-SYNTHETIC-CONTENT-MARKER-MUST-NEVER-BE-EMITTED"}}
+{"type":"system","sessionId":"00000000-0000-4000-8000-0000000000a1","timestamp":"2026-01-01T00:00:00.000Z","content":"W1-SYNTHETIC-CONTENT-MARKER-MUST-NEVER-BE-EMITTED"}
+{"type":"call-started","sessionId":"00000000-0000-4000-8000-0000000000a1","timestamp":"2026-01-01T00:00:00.000Z","name":"Tool","input":{"command":"W1-SYNTHETIC-CONTENT-MARKER-MUST-NEVER-BE-EMITTED"}}
+{"type":"last-prompt","sessionId":"00000000-0000-4000-8000-0000000000a1","lastPrompt":"W1-SYNTHETIC-CONTENT-MARKER-MUST-NEVER-BE-EMITTED"}

@@ -1,0 +1,132 @@
+{
+  "schema": "wd.study.template.v1",
+  "templates": [
+    {
+      "class_id": "wrong_predicate",
+      "author_family": "gemini",
+      "description": "Compound threshold-and-divisibility predicate versus strict threshold predicate on present readings.",
+      "params": {
+        "t": [12, 24],
+        "d": [2, 3]
+      },
+      "correct": "Sum non-null readings x that satisfy BOTH (x >= {t}) AND (x % {d} == 0).",
+      "mutant": "Sum non-null readings x that satisfy (x > {t}).",
+      "correct_expr": {
+        "op": "sum",
+        "items": {
+          "op": "filter",
+          "items": {
+            "op": "non_null",
+            "items": {
+              "stream": "inputs"
+            }
+          },
+          "where": {
+            "op": "and",
+            "a": {
+              "op": "ge",
+              "a": {
+                "var": "x"
+              },
+              "b": {
+                "param": "t"
+              }
+            },
+            "b": {
+              "op": "eq",
+              "a": {
+                "op": "mod",
+                "a": {
+                  "var": "x"
+                },
+                "b": {
+                  "param": "d"
+                }
+              },
+              "b": 0
+            }
+          }
+        }
+      },
+      "mutant_expr": {
+        "op": "sum",
+        "items": {
+          "op": "filter",
+          "items": {
+            "op": "non_null",
+            "items": {
+              "stream": "inputs"
+            }
+          },
+          "where": {
+            "op": "gt",
+            "a": {
+              "var": "x"
+            },
+            "b": {
+              "param": "t"
+            }
+          }
+        }
+      }
+    },
+    {
+      "class_id": "ordering",
+      "author_family": "gemini",
+      "description": "Per-reading symmetric clamp before accumulation versus raw accumulation before upper-cap clamp.",
+      "params": {
+        "cap": [20, 40]
+      },
+      "correct": "Clamp each non-null reading to [-{cap}, {cap}] individually, sum the clamped values, and floor the total at 0.",
+      "mutant": "Sum all non-null readings raw, then clamp the combined sum to [0, {cap}].",
+      "correct_expr": {
+        "op": "clamp",
+        "x": {
+          "op": "sum",
+          "items": {
+            "op": "map",
+            "items": {
+              "op": "non_null",
+              "items": {
+                "stream": "inputs"
+              }
+            },
+            "expr": {
+              "op": "clamp",
+              "x": {
+                "var": "x"
+              },
+              "lo": {
+                "op": "neg",
+                "x": {
+                  "param": "cap"
+                }
+              },
+              "hi": {
+                "param": "cap"
+              }
+            }
+          }
+        },
+        "lo": 0,
+        "hi": 1000000000
+      },
+      "mutant_expr": {
+        "op": "clamp",
+        "x": {
+          "op": "sum",
+          "items": {
+            "op": "non_null",
+            "items": {
+              "stream": "inputs"
+            }
+          }
+        },
+        "lo": 0,
+        "hi": {
+          "param": "cap"
+        }
+      }
+    }
+  ]
+}

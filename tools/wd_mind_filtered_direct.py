@@ -52,7 +52,7 @@ SCHEMA_POLICY = "wd.mind-filtered-direct-policy.v1"
 SCHEMA_CONTENT_POLICY_V3 = "wd.mind-content-policy.v3"
 SCHEMA_CANDIDATES = "wd.mind-candidate-offsets.v1"
 SCHEMA_RESULT = "wd.mind-filtered-direct-result.v1"
-SCREENING_FORMAT_VERSION = "screening_v6"
+SCREENING_FORMAT_VERSION = "screening_v7"
 
 CONTENT_POLICY_V3_TASK_SCOPE = "all_tasks"
 CONTENT_POLICY_V3_MAX_BYTES = 65536

@@ -431,7 +431,7 @@ def test_both_default_policies_exclude_the_four_rows_at_build_and_at_read(tmp_pa
         assert [hit["source_offset"] for hit in visible["results"]] == [0], name
 
 
-# --------------------------------------------------------------------------- structural privacy (screening_v6)
+# --------------------------------------------------------------------------- structural privacy (screening_v7)
 
 _STRUCTURAL_CORE_FIVE = (
     ("struct_uuid", "probe_uuid_1", "probe_uuid_1 12345678-1234-4123-8123-123456789abc", "pii_uuid", "12345678-1234"),
@@ -518,7 +518,7 @@ _FIVE_LANE_BENIGN_CASES = (
 
 
 def test_structural_privacy_enforces_at_least_legacy_protection_and_keeps_benign_text():
-    assert direct.SCREENING_FORMAT_VERSION == "screening_v6"
+    assert direct.SCREENING_FORMAT_VERSION == "screening_v7"
     legacy_policy = reader.IdentifierPolicy(frozenset())
 
     for cid, _, text, expected_reason, raw_fragment in _STRUCTURAL_CORE_FIVE:
@@ -716,14 +716,14 @@ def test_structural_privacy_parity_across_filtered_direct_and_fts_five_lanes_no_
         assert forbidden not in exact_blob, forbidden
 
 
-def test_screening_v6_invalidates_older_screening_formats_and_rebuilds_cleanly(tmp_path: Path):
+def test_screening_v7_invalidates_older_screening_formats_and_rebuilds_cleanly(tmp_path: Path):
     import sqlite3
     import pytest
     from tools import wd_mind_fts_candidates as fts
 
-    assert direct.SCREENING_FORMAT_VERSION == "screening_v6"
-    assert fts.screening_policy_version() == "screening_v6"
-    assert fts.stored_format_marker() == "exact_tier_v5:screening_v6"
+    assert direct.SCREENING_FORMAT_VERSION == "screening_v7"
+    assert fts.screening_policy_version() == "screening_v7"
+    assert fts.stored_format_marker() == "exact_tier_v5:screening_v7"
 
     ref_time = "2027-01-01T12:10:00Z"
     events = [
@@ -833,6 +833,7 @@ def test_screening_v6_invalidates_older_screening_formats_and_rebuilds_cleanly(t
         "exact_tier_v5:screening_v3",
         "exact_tier_v5:screening_v4",
         "exact_tier_v5:screening_v5",
+        "exact_tier_v5:screening_v6",
     )
     old_specs = [(m, directory / _expected_name(m)) for m in older_markers]
     assert len({p for _, p in old_specs}) == len(older_markers)
@@ -882,11 +883,11 @@ def test_screening_v6_invalidates_older_screening_formats_and_rebuilds_cleanly(t
         policy=policy,
         reference_time_utc=ref_time,
     )
-    assert rebuilt.name == _expected_name("exact_tier_v5:screening_v6")
+    assert rebuilt.name == _expected_name("exact_tier_v5:screening_v7")
     assert rebuilt not in {p for _, p in old_specs}
     with sqlite3.connect(rebuilt.as_uri() + "?mode=ro", uri=True, timeout=0) as conn:
         assert conn.execute("SELECT internal_format_version FROM meta").fetchone() == (
-            "exact_tier_v5:screening_v6",
+            "exact_tier_v5:screening_v7",
         )
 
     for marker, old_path in old_specs:

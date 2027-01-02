@@ -146,6 +146,13 @@ def snapshot(root):
 
 # ---------------------------------------------------------------- a readable ledger
 
+@pytest.mark.parametrize("repeat_status", ["queued", "published"])
+def test_duplicate_key_cannot_create_a_full_ledger(folder, repeat_status):
+    entries = [entry(index, "queued") for index in range(255)]
+    write_ledger(folder, [], entries=entries + [entry(0, repeat_status)])
+    assert_unknown(observe(folder), "ledger_invalid")
+
+
 def test_used_slots_are_told_apart_from_pending_and_uncertain_entries(folder):
     write_ledger(folder, ["published", "published", "submitting", "queued", "uncertain"])
     view = observe(folder)

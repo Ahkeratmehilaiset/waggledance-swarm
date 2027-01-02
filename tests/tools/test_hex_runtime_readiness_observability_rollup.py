@@ -270,3 +270,94 @@ def test_rollup_cli_json_smoke(tmp_path: Path) -> None:
     assert report["runtime_ready_evidence_available"] is True
     assert report["authority_boundary"]["scheduler_enqueue_allowed"] is False
     assert report["authority_boundary"]["merge_allowed"] is False
+
+
+def test_rollup_fails_closed_on_inconsistent_readiness_evidence_and_missing_proof_gate(
+    tmp_path: Path,
+) -> None:
+    readiness = _valid_readiness_report()
+    readiness["ok"] = False
+    readiness["report_version"] = "wd.hex_subdivision_runtime_readiness_dry_run.v999"
+    readiness["readiness_status"] = "unexpected_readiness_status"
+    readiness["proof_checks"] = {}
+    readiness_path = tmp_path / "inconsistent_readiness.json"
+    _write_report(readiness_path, readiness)
+
+    report = build_hex_runtime_readiness_observability_rollup(
+        readiness_report_path=readiness_path,
+    )
+
+    assert report["ok"] is False
+    assert report["rollup_status"] == "runtime_readiness_rollup_blocked"
+    assert report["runtime_ready_evidence_available"] is False
+    assert report["production_activation_ready"] is False
+    assert report["runtime_mutation_authority"] is False
+    assert report["gate_bypass_allowed"] is False
+    assert report["proof_checks"]["readiness_report_ok"] is False
+    assert report["proof_checks"]["readiness_status_activation_blocked"] is False
+    assert (
+        report["proof_checks"]["dry_run_proof_runtime_authority_false_everywhere"]
+        is False
+    )
+    for expected_blocker in (
+        "readiness_report_not_ok",
+        "readiness_report_version_unexpected",
+        "readiness_status_not_activation_blocked",
+        "dry_run_runtime_authority_false_everywhere_not_true",
+    ):
+        assert expected_blocker in report["blockers"]
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--readiness-report",
+            str(readiness_path),
+            "--json",
+        ],
+        check=False,
+        cwd=".",
+        text=True,
+        capture_output=True,
+    )
+    assert proc.returncode == 1
+    cli_report = json.loads(proc.stdout)
+    assert cli_report["ok"] is False
+    assert cli_report["blockers"] == report["blockers"]
+
+
+def test_rollup_fails_closed_on_omitted_false_gates_and_nested_forbidden_true_flag(
+    tmp_path: Path,
+) -> None:
+    readiness = _valid_readiness_report()
+    del readiness["authority_boundary"]["merge_allowed"]
+    del readiness["source_reports"]["pipeline_e2e"][
+        "execution_request_live_runtime_authorized"
+    ]
+    del readiness["source_reports"]["executor_admission"][
+        "ready_for_runtime_executor_admission"
+    ]
+    readiness["extra_evidence"] = [{"operator_approval": True}]
+    readiness_path = tmp_path / "omitted_and_nested.json"
+    _write_report(readiness_path, readiness)
+
+    report = build_hex_runtime_readiness_observability_rollup(
+        readiness_report_path=readiness_path,
+    )
+
+    assert report["ok"] is False
+    assert report["rollup_status"] == "runtime_readiness_rollup_blocked"
+    assert report["runtime_ready_evidence_available"] is False
+    assert report["proof_checks"]["authority_boundary_false"] is False
+    assert report["proof_checks"]["executor_admission_blocked"] is False
+    assert report["proof_checks"]["rollup_forbidden_true_flags_absent"] is False
+    assert report["forbidden_true_flag_paths"] == [
+        "extra_evidence[0].operator_approval"
+    ]
+    for expected_blocker in (
+        "authority_boundary.merge_allowed_not_false",
+        "pipeline_live_runtime_authorized_not_false",
+        "executor_admission.ready_for_runtime_executor_admission_not_false",
+        "forbidden_true_flag:extra_evidence[0].operator_approval",
+    ):
+        assert expected_blocker in report["blockers"]

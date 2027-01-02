@@ -129,6 +129,18 @@ def test_binding_fails_when_solver_verdict_plan_id_diverges():
     assert checks["solver_verdict_reproduces_canonical_plan_id"] is False
 
 
+def test_binding_fails_when_canonical_plan_id_is_missing():
+    # Equality of two empty plan ids would pass. The link must still fail
+    # closed, and the shared digest chain must stay bound.
+    kwargs = _matched_binding_kwargs()
+    kwargs["canonical_plan_id"] = ""
+    kwargs["solver_plan_id"] = ""
+    checks = evaluate_runtime_readiness_trace_binding(**kwargs)
+    assert checks["solver_verdict_reproduces_canonical_plan_id"] is False
+    assert checks["single_shared_execution_request_digest"] is True
+    assert checks["canonical_execution_request_digest_well_formed"] is True
+
+
 def test_binding_fails_when_routing_intent_targets_other_parent():
     kwargs = _matched_binding_kwargs()
     kwargs["routing_target_parent_cell_id"] = "some_other_cell"

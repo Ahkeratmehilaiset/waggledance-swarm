@@ -55,6 +55,15 @@ def test_neighbor_assist_rung_is_exercised() -> None:
     assert "Neighbor-assist rung" in render_markdown(result)
 
 
+def test_neighbor_outcomes_account_for_every_query_across_rounds() -> None:
+    rounds = 3
+    expected = rounds * len(WORKLOAD)
+    neighbor = run_benchmark(queries_per_category=rounds)["modes"]["neighbor_assist"]
+    outcomes = neighbor["outcomes"]
+    assert neighbor["efficiency"]["total_hex_queries"] == expected
+    assert outcomes["resolved"] + outcomes["fallback_none"] == expected
+
+
 def test_result_schema_and_markdown_render() -> None:
     result = run_benchmark(queries_per_category=1)
     assert result["benchmark"] == "hex_routing_enable_benchmark.v2"

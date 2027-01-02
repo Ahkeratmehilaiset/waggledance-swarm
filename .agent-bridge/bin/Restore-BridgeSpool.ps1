@@ -37,6 +37,53 @@
 #>
 [CmdletBinding(DefaultParameterSetName = 'NoMode')]
 param(
+    [Parameter(ParameterSetName='Helpers')][switch] $Helpers,
+    [Parameter(ParameterSetName='Factory')][switch] $Factory,
+    [Parameter(ParameterSetName = 'LegacyBulk')]
+    [switch] $LegacyBulk,
+    [Parameter(ParameterSetName = 'AcceptedTarget')]
+    [string] $AcceptedWalLeaf = '',
+    [Parameter(ParameterSetName = 'AcceptedTarget')]
+    [string] $ExpectedWalSha256 = '',
+    [string] $BridgeRoot = '',
+    [switch] $DryRun
+)
+
+function ConvertTo-BridgeNativeLongPath {
+    param([Parameter(Mandatory)] [string] $Path)
+
+    # kernel32 W calls in a process without longPathAware (MSIX pwsh) fail with
+    # Win32 error 3 at MAX_PATH unless the name carries the \\?\ prefix. Only a
+    # long, already canonical drive path is prefixed, because \\?\ turns off
+    # Win32 name normalization: for such a path normalization is the identity,
+    # so the prefixed name denotes exactly the file the plain call would open.
+    # A NUL ends the native name early, so a path holding one is never prefixed.
+    # Anything else passes unchanged and keeps the old behavior and failures.
+    if ($Path.IndexOf([char]0) -ge 0) { return $Path }
+    if ($Path.Length -lt 248 -or $Path -cnotmatch '^[A-Za-z]:\\[^\\]') { return $Path }
+    if ($Path.Contains('/')) { return $Path }
+    foreach ($segment in $Path.Substring(3).Split('\')) {
+        if ($segment.Length -eq 0 -or $segment -eq '.' -or $segment -eq '..' -or
+            $segment.EndsWith('.') -or $segment.EndsWith(' ') -or $segment.Contains(':')) { return $Path }
+        $stem = $segment.Split('.')[0].TrimEnd(' ')
+        if ($stem -match '^(?i:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])$') { return $Path }
+    }
+    '\\?\' + $Path
+}
+
+function Test-BridgeSpoolChainPin {
+    param([string] $Pin)
+    return [bool](Test-BridgeChainHistoryPin -Pin $Pin)
+}
+$ErrorActionPreference = 'Stop'
+if ($Helpers) { return }
+$invokeBatch = New-Module -ReturnResult -ArgumentList $MyInvocation.MyCommand.Path -ScriptBlock {
+    param($source)
+    . $source -Helpers
+    $script:batchMemo=@{id='';keys=$null;base=$null}
+    function Invoke-ReplayBatch {
+[CmdletBinding(DefaultParameterSetName = 'NoMode')]
+param(
     [Parameter(ParameterSetName = 'LegacyBulk')]
     [switch] $LegacyBulk,
     [Parameter(ParameterSetName = 'AcceptedTarget')]
@@ -97,33 +144,6 @@ $knownEventTypes = @(
     'decision', 'test', 'blocked', 'handoff', 'done', 'heartbeat',
     'wake_request', 'liveness', 'triage_disposition', 'consumer_tick'
 )
-
-function ConvertTo-BridgeNativeLongPath {
-    param([Parameter(Mandatory)] [string] $Path)
-
-    # kernel32 W calls in a process without longPathAware (MSIX pwsh) fail with
-    # Win32 error 3 at MAX_PATH unless the name carries the \\?\ prefix. Only a
-    # long, already canonical drive path is prefixed, because \\?\ turns off
-    # Win32 name normalization: for such a path normalization is the identity,
-    # so the prefixed name denotes exactly the file the plain call would open.
-    # A NUL ends the native name early, so a path holding one is never prefixed.
-    # Anything else passes unchanged and keeps the old behavior and failures.
-    if ($Path.IndexOf([char]0) -ge 0) { return $Path }
-    if ($Path.Length -lt 248 -or $Path -cnotmatch '^[A-Za-z]:\\[^\\]') { return $Path }
-    if ($Path.Contains('/')) { return $Path }
-    foreach ($segment in $Path.Substring(3).Split('\')) {
-        if ($segment.Length -eq 0 -or $segment -eq '.' -or $segment -eq '..' -or
-            $segment.EndsWith('.') -or $segment.EndsWith(' ') -or $segment.Contains(':')) { return $Path }
-        $stem = $segment.Split('.')[0].TrimEnd(' ')
-        if ($stem -match '^(?i:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])$') { return $Path }
-    }
-    '\\?\' + $Path
-}
-
-function Test-BridgeSpoolChainPin {
-    param([string] $Pin)
-    return [bool](Test-BridgeChainHistoryPin -Pin $Pin)
-}
 
 # Legacy deployments may lack the shared chain module. They must still
 # refuse chain sidecars, even before bulk recovery or torn-tail repair.
@@ -1070,7 +1090,14 @@ function Add-BridgeSealedHistoryKeys {
     } finally {
         $sha.Dispose()
     }
-    Add-BridgeCanonicalKeysFromBytes -Bytes $prefix -Label 'sealed archive' -Keys $Keys
+    $id = "$($History.Cut):$($History.Retained):$($History.Digest)"
+    if ($script:batchMemo.id -cne $id) {
+        $fresh = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    Add-BridgeCanonicalKeysFromBytes -Bytes $prefix -Label 'sealed archive' -Keys $fresh
+        $script:batchMemo.keys=$fresh
+        $script:batchMemo.id=$id
+    }
+    $Keys.UnionWith($script:batchMemo.keys)
 }
 
 function Get-BridgeReplayPrefixHash {
@@ -1972,8 +1999,36 @@ function Get-BridgeCanonicalKeys {
         -Stream $Snapshot.Stream -Offset 0 -Length ([int64]$Snapshot.Length) `
         -Label 'canonical bridge snapshot'
     if ($History) { Add-BridgeSealedHistoryKeys -History $History -Active $bytes -Keys $keys }
-    Add-BridgeCanonicalKeysFromBytes `
-        -Bytes $bytes -Label 'canonical bridge log' -Keys $keys
+    if ($null -eq $History -or $null -ne $History.Chain) {
+        Add-BridgeCanonicalKeysFromBytes -Bytes $bytes -Label 'canonical bridge log' -Keys $keys
+        return ,$keys
+    }
+    $base=$script:batchMemo.base
+    $reuse=$false
+    if ($base -and $bytes.Length -ge $base.size -and $base.id -ceq $Snapshot.FileIdentity -and $base.pin -ceq $script:batchMemo.id) {
+        $hash=[Security.Cryptography.SHA256]::Create()
+        try { $reuse=([BitConverter]::ToString($hash.ComputeHash($bytes,0,$base.size)) -ceq $base.hash) } finally { $hash.Dispose() }
+    }
+    if ($reuse) {
+        $keys.UnionWith($base.keys)
+        $n=$bytes.Length-$base.size
+        if ($n) {
+            $delta=[byte[]]::new($n)
+            [Array]::Copy($bytes,$base.size,$delta,0,$n)
+            try {
+                Add-BridgeCanonicalKeysFromBytes -Bytes $delta -Label 'canonical bridge log' -Keys $keys
+            } catch {
+                # Recover absolute row numbers from the same verified snapshot on failure.
+                $diagnosticKeys = [Collections.Generic.HashSet[string]]::new()
+                Add-BridgeCanonicalKeysFromBytes -Bytes $bytes -Label 'canonical bridge log' -Keys $diagnosticKeys
+                throw
+            }
+        }
+    } else {
+        $n=$bytes.Length
+        Add-BridgeCanonicalKeysFromBytes -Bytes $bytes -Label 'canonical bridge log' -Keys $keys
+        $script:batchMemo.base=@{size=$n;hash=$History.ActiveHash;id=$Snapshot.FileIdentity;pin=$script:batchMemo.id;keys=[Collections.Generic.HashSet[string]]::new($keys)}
+    }
     return ,$keys
 }
 
@@ -2833,3 +2888,10 @@ try {
     Close-BridgeQueuePublicationFence `
         -Mutex $publicationMutex -Acquired $publicationAcquired
 }
+
+    }
+    Export-ModuleMember -Function @()
+    Get-Command Invoke-ReplayBatch -CommandType Function
+}
+if ($Factory) {return $invokeBatch}
+& $invokeBatch @PSBoundParameters

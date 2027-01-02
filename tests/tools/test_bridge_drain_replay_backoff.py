@@ -555,3 +555,73 @@ def test_reader_change(engine, tmp_path):
     assert _calls(root) == 2, _status(result)
     assert _memo(root)["failures"] == 1
     assert _memo(root)["code_sha256"] == _code_sha256(code) != previous["code_sha256"]
+
+
+@NATIVE_DRAIN
+@pytest.mark.parametrize("engine", SHELLS)
+@pytest.mark.parametrize("case", ["steady", "archive", "malformed"])
+def test_split_batch_rechecks_archive_before_reusing_keys(tmp_path, engine, case):
+    root = tmp_path / "runtime"
+    events, wal, data = _seed(root)
+    tail = _line(_row("status", "2026-10-08T05:19:42.0000000Z"))
+    events.write_bytes(tail)
+    digest = hashlib.sha256(data + tail).hexdigest()
+    pin = f"wd-history-v1-{len(data)}-{len(data + tail)}-{digest}"
+    archive = events.parent / "archive" / f"{digest}.jsonl"
+    archive.parent.mkdir()
+    archive.write_bytes(data)
+    (events.parent / "events.generation.json").write_text(json.dumps({"generation": pin}))
+    other = wal.with_name("bridge-wal-v1-" + "aa" * 16 + ".jsonl")
+    other.write_bytes(data)
+    marker = wal.with_name(f".{wal.name}.pending-recovery-blocked")
+    other_marker = other.with_name(f".{other.name}.pending-recovery-blocked")
+    other_marker.write_bytes(_line(dict(json.loads(marker.read_bytes()), wal_leaf=other.name)))
+
+    code = _isolated_bin(tmp_path)
+    # Count actual archive parses in the isolated copy, never by wall time.
+    replay = code / "Restore-BridgeSpool.ps1"
+    text = replay.read_text(encoding="utf-8")
+    parse, = [line for line in text.splitlines()
+              if "Add-BridgeCanonicalKeysFromBytes -Bytes $prefix -Label 'sealed archive'" in line]
+    count = "Add-Content -LiteralPath (Join-Path $PSScriptRoot 'parses') -Value 1"
+    replay.write_text(text.replace(parse, parse + "\n" + count), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("WD_", "AGENT_BRIDGE_"))}
+    env.update(WD_BRIDGE_EXPECTED_HISTORY=pin, AGENT_BRIDGE_RUNTIME_ROOT=str(root))
+    drain = code / "Drain-AcceptedBridgeQueue.ps1"
+    if case == "malformed":
+        events.write_bytes(tail + data)
+        env["TEST_EVENTS"] = str(events)
+        change = "[IO.File]::AppendAllText($env:TEST_EVENTS, [string][char]123 + [char]10)"
+    elif case == "archive":
+        changed = data.replace(b"historical row", b"Xistorical row")
+        assert changed != data and len(changed) == len(data)
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(changed)
+        env.update(TEST_REPLACEMENT=str(replacement), TEST_ARCHIVE=str(archive))
+        change = "[IO.File]::Replace($env:TEST_REPLACEMENT, $env:TEST_ARCHIVE, $env:TEST_ARCHIVE + '.bak')"
+    if case != "steady":
+        text = drain.read_text(encoding="utf-8")
+        hook = "$detail = $replayOutput -join [Environment]::NewLine"
+        assert text.count(hook) == 1
+        drain.write_text(text.replace(hook, hook + "\n" + change), encoding="utf-8")
+
+    result = subprocess.run(
+        [engine, "-NoProfile", "-NonInteractive", "-File", str(drain),
+         "-BridgeRoot", str(root), "-ReceiptJson"],
+        capture_output=True, text=True, timeout=120, env=env, check=True,
+    )
+    receipt = json.loads(result.stdout)
+    assert receipt["failed"] == int(case != "steady"), receipt
+    assert receipt["drained"] == 2 - int(case != "steady"), receipt
+    if case == "malformed":
+        assert events.read_bytes() == tail + data + b"{\n"
+        assert "malformed JSON at line 3:" in result.stdout
+    else:
+        assert events.read_bytes() == tail
+    assert (code / "parses").read_text().splitlines() == ["1"]
+    if case == "archive":
+        assert archive.read_bytes() == changed
+        assert "sealed history digest mismatch" in result.stdout
+    for leaf, evidence in ((wal, marker), (other, other_marker)):
+        failed = any(r["leaf"] == leaf.name and r["status"] == "failed" for r in receipt["results"])
+        assert leaf.exists() == evidence.exists() == failed

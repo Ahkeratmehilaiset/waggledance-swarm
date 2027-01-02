@@ -1250,6 +1250,7 @@ if (Test-Path -LiteralPath $readyDir -PathType Container) {
     }
 }
 
+$replayCommand = $null
 $replayCodeSha256 = $null
 if (-not $DryRun -and $readyFiles.Count -gt 0) {
     try { $replayCodeSha256 = Get-BridgeQueueReplayCodeSha256 }
@@ -1329,7 +1330,19 @@ foreach ($file in $readyFiles) {
         }
         try {
             $replayOutput = @(
-                & $replayScript -BridgeRoot $BridgeRoot `
+                if ($null -eq $replayCommand) {
+                    $scriptInfo = Get-Command -Name $replayScript -CommandType ExternalScript -ErrorAction Stop
+                    if ($scriptInfo.Parameters.ContainsKey('Factory')) {
+                        $candidate = & $replayScript -Factory
+                        if ($candidate -isnot [System.Management.Automation.FunctionInfo]) {
+                            throw 'invalid replay factory'
+                        }
+                        $replayCommand = $candidate
+                    } else {
+                        $replayCommand = $replayScript
+                    }
+                }
+                & $replayCommand -BridgeRoot $BridgeRoot `
                     -AcceptedWalLeaf $file.Name `
                     -ExpectedWalSha256 $sha256 -DryRun:$DryRun.IsPresent 3>&1
             )

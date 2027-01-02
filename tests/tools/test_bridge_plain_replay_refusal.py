@@ -130,7 +130,7 @@ def check_restore_refusal(root: Path) -> None:
         assert banned not in restore
     assert restore.count(RESTORE_THROW) == 1
     sites = _call_sites(restore)
-    assert sites == [246, 2325, 2652]
+    assert sites == [266, 2380, 2707]
     # The entry call sits on the line before the spool-directory test.
     assert _line(restore, sites[0] + 1).startswith(
         "if (-not (Test-Path -LiteralPath $spoolDir -PathType Container))"

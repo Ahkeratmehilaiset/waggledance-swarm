@@ -328,6 +328,12 @@ $ErrorActionPreference = 'Stop'
 $tokens = $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tokens, [ref]$errors)
 if ($errors) { throw $errors[0] }
+$batch = @($ast.FindAll({
+    param($n)
+    $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-ReplayBatch'
+}, $true))
+if ($batch.Count -ne 1) { throw 'expected one replay entry point' }
+$ast = $batch[0].Body
 $definition = $ast.EndBlock.Statements | Where-Object {
     $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
     $_.Name -eq 'Test-BridgeBytesEqual'
@@ -380,6 +386,12 @@ $ErrorActionPreference = 'Stop'
 $tokens = $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tokens, [ref]$errors)
 if ($errors) { throw $errors[0] }
+$batch = @($ast.FindAll({
+    param($n)
+    $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-ReplayBatch'
+}, $true))
+if ($batch.Count -ne 1) { throw 'expected one replay entry point' }
+$ast = $batch[0].Body
 $names = @('Read-BridgeWalFile', 'Assert-BridgeEventObjectShape',
            'Get-BridgeSha256Hex', 'Invoke-BridgeTransactionalAppend')
 foreach ($node in $ast.EndBlock.Statements) {
@@ -430,6 +442,12 @@ $ErrorActionPreference = 'Stop'
 $tokens = $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tokens, [ref]$errors)
 if ($errors) { throw $errors[0] }
+$batch = @($ast.FindAll({
+    param($n)
+    $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-ReplayBatch'
+}, $true))
+if ($batch.Count -ne 1) { throw 'expected one replay entry point' }
+$ast = $batch[0].Body
 $definition = $ast.EndBlock.Statements | Where-Object {
     $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and
     $_.Name -eq 'Get-BridgeReplayPrefixHash'

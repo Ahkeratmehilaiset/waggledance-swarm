@@ -843,7 +843,14 @@ def _bundle_inputs(bundle, expected_manifest):
     identities = reader._roster(roster)
     parsed_policy = reader._message_policy(policy, None, identities)
     core_sources = reader._BUILD_LANES - reader._WORKER_LANES
-    if parsed_policy['lanes'] not in (core_sources, reader._BUILD_LANES.intersection(identities)):
+    enrolled = reader._WORKER_LANES.intersection(identities)
+    if not enrolled:
+        allowed = core_sources
+    elif enrolled == reader._WORKER_LANES:
+        allowed = reader._BUILD_LANES.intersection(identities)
+    else:
+        raise ValueError('message_scope')
+    if parsed_policy['lanes'] != allowed:
         raise ValueError('message_scope')
     return fleet_bytes, roster_bytes, policy_bytes
 

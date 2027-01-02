@@ -210,8 +210,11 @@ def private_fleet(tmp_path):
         'schema': 'wd.supervised-wake.v1', 'fleet_directory': str(fleet), 'fleet_run_id': fleet.name,
         'log_generation': generation, 'lanes': lanes,
     }
+    # The supervisor forwards its whole environment to each watcher it starts, so a paired
+    # run id of the process that runs the tests would reach these unpaired watchers.
     env = {key: value for key, value in os.environ.items()
-           if not key.upper().startswith(('WD_BRIDGE_', 'AGENT_BRIDGE_')) and key.upper() != 'PSMODULEPATH'}
+           if not key.upper().startswith(('WD_BRIDGE_', 'AGENT_BRIDGE_'))
+           and key.upper() not in ('PSMODULEPATH', 'WD_PAIRED_WAKE_RUN_ID')}
     env.update(
         WD_REBOOT_EXPECTED_MANIFEST_HASH=hashlib.sha256(manifest).hexdigest(),
         WAGGLE_BRIDGE_WAKE_ENABLED='1',
@@ -223,6 +226,14 @@ def private_fleet(tmp_path):
     supervisor = tmp_path / 'private-supervisor.ps1'
     supervisor.write_text(PRIVATE_SUPERVISOR, encoding='ascii')
     return driver, supervisor, context, env
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Requires the Windows PowerShell supervisor boundary')
+def test_private_fleet_does_not_pass_on_an_inherited_paired_run_id(monkeypatch, request):
+    # Setup only, no shell is started. The fixture is requested after the variable is set.
+    monkeypatch.setenv('WD_PAIRED_WAKE_RUN_ID', 'unrelated-launcher-run')
+    env = request.getfixturevalue('private_fleet')[3]
+    assert 'WD_PAIRED_WAKE_RUN_ID' not in {key.upper() for key in env}
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Requires the Windows PowerShell supervisor boundary')

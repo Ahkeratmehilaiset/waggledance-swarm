@@ -4931,7 +4931,7 @@ def test_synthetic_manifest_bound_runtime_accepts_screened_records(synthetic_bun
 @pytest.mark.parametrize(('enrolled', 'extra', 'omit_core', 'accepted'), [
     (False, [], False, True),
     (False, ['grok-build-1', 'gemini-build-1'], False, False),
-    (True, [], False, True),
+    (True, [], False, False),
     (True, ['gemini-build-1', 'grok-build-1'], False, True),
     (True, ['grok-build-1'], False, False),
     (True, ['gemini-build-1'], True, False),
@@ -4992,7 +4992,8 @@ def test_full_runtime_message_sources(synthetic_bundle, enrolled, extra, omit_co
             assert run.stdout.strip() in {
                 'Mind message policy duplicate or invalid item',
                 'Mind message policy lane differs',
-                'Mind full runtime policy requires the three core sources, optionally with both enrolled workers',
+                'Mind enrolled worker package requires all five builder sources',
+                'Mind full runtime policy requires the three core sources',
             }
 
 

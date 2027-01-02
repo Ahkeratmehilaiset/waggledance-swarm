@@ -107,7 +107,7 @@ class Rig:
         self.reads = tmp_path / 'reads.txt'
         self.environment = {key: value for key, value in os.environ.items()
                             if not key.upper().startswith(('WD_BRIDGE_', 'AGENT_BRIDGE_', 'CLAUDE_CODE_'))
-                            and key.upper() != 'PSMODULEPATH'}
+                            and key.upper() not in ('PSMODULEPATH', 'WD_PAIRED_WAKE_RUN_ID')}
         self.environment.update(
             WD_BRIDGE_BUNDLE_ROOT=str(self.bundle),
             WD_BRIDGE_PYTHON_WRAPPER=str(self.wrapper),

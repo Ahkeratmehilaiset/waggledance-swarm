@@ -379,12 +379,65 @@ def _build_fresh(
     )
 
 
+_ROUTE_LIMIT_KEYS = (
+    "negative_basis",
+    "max_results",
+    "result_cap_reached",
+    "more_matches",
+    "candidate_scan",
+)
+
+
+def _without_route_limits(result: dict) -> dict:
+    body = {key: value for key, value in result.items() if key != "mode"}
+    coverage = dict(body["coverage"])
+    for key in _ROUTE_LIMIT_KEYS:
+        assert key in coverage
+        coverage.pop(key)
+    body["coverage"] = coverage
+    return body
+
+
+def _assert_route_limit_semantics(verified: dict, direct_res: dict) -> None:
+    """State what each route's coverage says, including a negative and a capped list."""
+    verified_limits = verified["coverage"]
+    direct_limits = direct_res["coverage"]
+    limit = verified_limits["max_results"]
+    assert limit == direct_limits["max_results"]
+    assert direct_limits["negative_basis"] == "FULL_COVERED_PREFIX_SCAN"
+    assert direct_limits["candidate_scan"] == "NOT_APPLICABLE"
+    assert direct_limits["result_cap_reached"] is (len(direct_res["results"]) >= limit)
+    if len(direct_res["results"]) < limit:
+        assert direct_limits["more_matches"] == "NO"
+        assert direct_limits["result_cap_reached"] is False
+    else:
+        assert direct_limits["more_matches"] in {"YES", "NO"}
+        assert direct_limits["result_cap_reached"] is True
+    if direct_res["status"] == "NOT_FOUND":
+        assert direct_res["results"] == []
+        assert direct_limits["more_matches"] == "NO"
+    assert verified_limits["negative_basis"] == "CANDIDATE_SET_ONLY"
+    assert verified_limits["candidate_scan"] in {"COMPLETE", "INCOMPLETE"}
+    assert verified_limits["result_cap_reached"] is (len(verified["results"]) >= limit)
+    if verified_limits["candidate_scan"] == "COMPLETE" and len(verified["results"]) < limit:
+        assert verified_limits["more_matches"] == "NONE_AMONG_CANDIDATES"
+        assert verified_limits["result_cap_reached"] is False
+    else:
+        assert verified_limits["more_matches"] == "UNKNOWN"
+    if verified["status"] == "NOT_FOUND":
+        assert verified["results"] == []
+        assert verified_limits["candidate_scan"] == "COMPLETE"
+        assert verified_limits["more_matches"] == "NONE_AMONG_CANDIDATES"
+    if len(verified["results"]) >= limit:
+        assert verified_limits["result_cap_reached"] is True
+        assert verified_limits["more_matches"] == "UNKNOWN"
+
+
 def _assert_verified_matches_direct(verified: dict, direct_res: dict) -> None:
     assert verified["mode"] == "verified_candidates"
     assert direct_res["mode"] == "filtered_direct"
-    assert {k: v for k, v in verified.items() if k != "mode"} == {
-        k: v for k, v in direct_res.items() if k != "mode"
-    }
+    assert _without_route_limits(verified) == _without_route_limits(direct_res)
+    _assert_route_limit_semantics(verified, direct_res)
     assert verified["raw_fallback_used"] is False
     assert verified["rco_clearance_inferred"] is False
     assert verified["rco_events_excluded_by_policy"] is True
@@ -854,7 +907,9 @@ def test_prepare_screened_index_rows_enforces_all_gates_before_real_fts_build(tm
     excl_env = _query_index(db_path, "canary_secret_excl.py", anchor, policy)
     assert excl_env["index_state"] == "READY" and excl_env["candidates"] == []
     excl_paired = _query_verified(db_path, "canary_secret_excl.py", log_path, anchor, policy)
-    assert excl_paired["status"] == "NOT_FOUND" and excl_paired["results"] == [] and excl_paired["raw_fallback_used"] is False
+    excl_direct = _search_direct(log_path, "canary_secret_excl.py", anchor, policy)
+    assert excl_paired["status"] == "NOT_FOUND" and excl_direct["status"] == "NOT_FOUND"
+    _assert_verified_matches_direct(excl_paired, excl_direct)
     assert db_path.read_bytes() == raw_db
 
 
@@ -1338,3 +1393,20 @@ def test_unicode_text_that_the_direct_search_does_not_find_returns_no_row(tmp_pa
     direct_res = _search_direct(log_path, query, anchor, policy)
     assert direct_res["status"] == "NOT_FOUND" and direct_res["results"] == []
     _assert_no_false_found(_route_outcome(lambda: _query_verified(db_path, query, log_path, anchor, policy)))
+
+
+def test_negative_and_capped_answers_state_each_route_without_dropping_shared_fields(tmp_path: Path) -> None:
+    events = [_make_event(message=f"beacon report number {index}") for index in range(5)]
+    log_path, db_path, _records, anchor, policy = _setup_join(tmp_path, "beacon-cap", events)
+    direct_hit = _search_direct(log_path, "beacon", anchor, policy)
+    verified_hit = _query_verified(db_path, "beacon", log_path, anchor, policy)
+    assert direct_hit["status"] == verified_hit["status"] == "FOUND"
+    assert len(direct_hit["results"]) == len(verified_hit["results"]) == direct.MAX_SELECTED_ROWS
+    _assert_route_limit_semantics(verified_hit, direct_hit)
+    assert direct_hit["coverage"]["more_matches"] == "YES"
+    assert verified_hit["coverage"]["more_matches"] == "UNKNOWN"
+    assert verified_hit["coverage"]["candidate_scan"] == "COMPLETE"
+    assert verified_hit["coverage"]["negative_basis"] == "CANDIDATE_SET_ONLY"
+    direct_miss = _search_direct(log_path, "zeppelin", anchor, policy)
+    verified_miss = _query_verified(db_path, "zeppelin", log_path, anchor, policy)
+    _assert_verified_matches_direct(verified_miss, direct_miss)

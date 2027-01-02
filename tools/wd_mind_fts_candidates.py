@@ -15,10 +15,23 @@ caller's independent anchor and policy and verifies candidates via
 fallback, automatic rebuild, deletion, or live wiring).
 
 Internal SQLite format is versioned separately in meta.internal_format_version
-(``exact_tier_v2``) alongside the ``exact_token(token, source_row)`` postings
-table. Older unmarked 6-column indices, unknown/unsupported markers, missing or
+(``exact_tier_v5``) alongside the ``exact_token(token, source_row)`` postings
+table. ``exact_tier_v4``, ``exact_tier_v3`` and ``exact_tier_v2`` are refused:
+marker and identifier screening can change while ``policy_sha256`` stays the
+same, so an older file is not a current index and is never migrated in place.
+From ``exact_tier_v5`` on that no longer rests on a hand edit of the constant:
+the stored marker is ``exact_tier_v5:<screening version>``. The screening
+version is an explicit label (``screening_policy_version``): the
+``SCREENING_FORMAT_VERSION`` that the loaded ``wd_mind_filtered_direct`` module
+declares, or, while that module declares none, the ``SCREENING_FORMAT_VERSION``
+of this module. It is read from the module object that screens the rows in this
+process, never from a file on disk, and no file is hashed. The builder writes
+the marker, the query compares it, and the fresh index file name is derived
+from it, so one function keeps the three in step. A file with no screening
+version, an older one or another one answers ``REBUILD_REQUIRED``. Older
+unmarked 6-column indices, unknown or unsupported markers, missing or
 duplicate meta rows, and missing or malformed ``exact_token`` schemas fail
-closed with ``REBUILD_REQUIRED`` (never migrated in place).
+closed with ``REBUILD_REQUIRED`` the same way.
 
 Tiered proposal order (cap 32, unique offsets): both ``exact_token`` and FTS5
 ``cand`` store NFKC-normalized, casefolded text so compatibility forms
@@ -43,6 +56,14 @@ non-BMP characters, or extended combining marks outside ``U+0300..U+036F`` with
 zero surviving verified hits fail closed with ``candidate_scan_incomplete``
 rather than asserting ``NOT_FOUND``.
 
+What an answer of this route establishes is stated in its ``coverage``:
+``negative_basis`` is ``CANDIDATE_SET_ONLY``, so a ``NOT_FOUND`` says that no
+proposed candidate verified and nothing about the source; ``candidate_scan``
+is ``INCOMPLETE`` when more than 32 index matches existed or the query has a
+token the index cannot hold; ``result_cap_reached`` and ``more_matches`` say
+whether the 1..3 row limit may have cut the list. These are fixed tokens and
+bools only. The filtered direct search states ``FULL_COVERED_PREFIX_SCAN``.
+
 Only the building process may withdraw or purge. Use a private, quiescent
 directory. Path checks cannot exclude concurrent replacement by another writer.
 Withdrawal removes ``exact_token``, ``cand``, and ``spans`` (allowing zero
@@ -65,7 +86,12 @@ import unicodedata
 from pathlib import Path
 
 SCHEMA = "wd.mind-candidate-offsets.v1"
-INTERNAL_FORMAT_VERSION = "exact_tier_v2"
+INTERNAL_FORMAT_VERSION = "exact_tier_v5"
+# Version of the screening rules that decide which rows may be indexed. Whoever
+# changes what ``wd_mind_filtered_direct`` screens gives a new value here, or
+# declares ``SCREENING_FORMAT_VERSION`` in that module, which then takes over.
+SCREENING_FORMAT_VERSION = "screening_v1"
+_SCREENING_VERSION_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}\Z")
 _PROPOSAL_LIMIT = 32
 _SQLITE_INT_MAX = (1 << 63) - 1
 _MAX_ROW_BYTES = 65536  # Match the filtered reader's JSONL byte limit.
@@ -315,6 +341,32 @@ def _exact_query_token(text: str) -> str | None:
     return token
 
 
+def screening_policy_version() -> str:
+    """Explicit version label of the screening rules of the loaded module.
+
+    ``policy_sha256`` covers the policy data only; the rules that decide which
+    rows may be indexed are code of ``wd_mind_filtered_direct``. Their version
+    is a declared label, taken from the module object this process screens
+    with: its ``SCREENING_FORMAT_VERSION`` when it declares one, else this
+    module's ``SCREENING_FORMAT_VERSION``. Nothing is read from disk, so the
+    label always belongs to the running code. A declared value that is not a
+    plain label is refused; it never falls back to this module's value.
+    """
+    declared = getattr(_filtered_direct_module(), "SCREENING_FORMAT_VERSION", _UNSET)
+    version = SCREENING_FORMAT_VERSION if declared is _UNSET else declared
+    if type(version) is not str or _SCREENING_VERSION_RE.match(version) is None:
+        raise Refused("screening_version")
+    return version
+
+
+def stored_format_marker() -> str:
+    """The one value the builder stores, the query requires and the file name binds."""
+    version = screening_policy_version()
+    if type(version) is not str or _SCREENING_VERSION_RE.match(version) is None:
+        raise Refused("screening_version")
+    return INTERNAL_FORMAT_VERSION + ":" + version
+
+
 def _has_table(conn: sqlite3.Connection, name: str) -> bool:
     row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -326,7 +378,16 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
 def _inspect_index_format(
     conn: sqlite3.Connection,
 ) -> tuple[bool, tuple[object, ...] | None]:
-    """Validate internal exact_tier_v2 schema and single meta row without migrating."""
+    """Validate internal exact_tier_v5 schema and single meta row without migrating.
+
+    The stored marker must equal ``stored_format_marker()`` of this process, so a
+    file built under another screening version is not a current index. When the
+    current version cannot be determined nothing is accepted.
+    """
+    try:
+        expected_marker = stored_format_marker()
+    except Refused:
+        return False, None
     if not _has_table(conn, "meta"):
         return False, None
     meta_cols = tuple(col[1] for col in conn.execute("PRAGMA table_info(meta)").fetchall())
@@ -348,7 +409,7 @@ def _inspect_index_format(
         or type(stored_policy) is not str
         or type(stored_boundary) is not str
         or schema_name != SCHEMA
-        or fmt_version != INTERNAL_FORMAT_VERSION
+        or fmt_version != expected_marker
     ):
         return False, None
     if not (_has_table(conn, "spans") and _has_table(conn, "cand") and _has_table(conn, "exact_token")):
@@ -431,6 +492,8 @@ def build(
     if type(indexed_end_offset) is not int or not 0 <= indexed_end_offset <= _SQLITE_INT_MAX:
         raise Refused("partial_tail")
     prepared = _prepare(rows, indexed_end_offset)
+    # Before any path is touched: without a screening version nothing is built.
+    format_marker = stored_format_marker()
     target = _check_ancestors(_path(path), "path")
     try:
         if target.is_symlink():
@@ -498,7 +561,7 @@ def build(
                 policy,
                 boundary,
                 SCHEMA,
-                INTERNAL_FORMAT_VERSION,
+                format_marker,
             ),
         )
         for offset, length, text in prepared:
@@ -608,9 +671,13 @@ def fresh_screened_index_path(
         else direct._validate_min_eligible_age(min_eligible_age_seconds)
     )
     eligibility_cutoff_ns = reference_ns - (min_age * direct._NS_PER_SECOND)
+    try:
+        format_marker = stored_format_marker()
+    except Refused:
+        raise direct.FilteredDirectRefused("screening_version_unavailable") from None
     binding = {
         "schema": SCHEMA,
-        "internal_format_version": INTERNAL_FORMAT_VERSION,
+        "internal_format_version": format_marker,
         "source_identity": anchor.source_identity,
         "generation": anchor.generation,
         "boundary_offset": anchor.boundary_offset,

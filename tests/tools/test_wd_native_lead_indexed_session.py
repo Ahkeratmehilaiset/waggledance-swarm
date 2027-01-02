@@ -152,7 +152,9 @@ def _private_runtime(tmp_path):
         key: value
         for key, value in os.environ.items()
         if not key.upper().startswith(("WD_BRIDGE_", "AGENT_BRIDGE_"))
-        and key.upper() != "PSMODULEPATH"
+        # A paired run id of the process that runs the tests is not this fixture's:
+        # the paired cases set their own inside the driver.
+        and key.upper() not in ("PSMODULEPATH", "WD_PAIRED_WAKE_RUN_ID")
     }
     env.update(
         WAGGLE_BRIDGE_WAKE_ENABLED="1",
@@ -161,6 +163,15 @@ def _private_runtime(tmp_path):
         WD_REBOOT_EXPECTED_MANIFEST_HASH=hashlib.sha256(manifest.read_bytes()).hexdigest(),
     )
     return bridge_bin / "Start-AgentBridgeSession.ps1", runtime, env
+
+
+def test_private_runtime_does_not_pass_on_an_inherited_paired_run_id(ps, tmp_path, monkeypatch):
+    # Setup only, no shell is started: the unpaired cases must not inherit the variable.
+    monkeypatch.setenv("WD_PAIRED_WAKE_RUN_ID", "unrelated-launcher-run")
+    _, _, env = _private_runtime(tmp_path)
+    assert "WD_PAIRED_WAKE_RUN_ID" not in {key.upper() for key in env}
+    # The intentional paired cases do not depend on inheritance.
+    assert "$env:WD_PAIRED_WAKE_RUN_ID = $RunId" in DRIVER
 
 
 @pytest.mark.parametrize(

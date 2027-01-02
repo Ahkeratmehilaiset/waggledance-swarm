@@ -217,6 +217,14 @@ def test_native_tools_status_requires_both_process_identities(fleet, case):
                   CommandLine='codex resume 01a0a07b-ca98-71e1-90cb-d588435a2d8d')
     if case == 'wrong_parent': native['ParentProcessId'] = 99
     if case == 'reused_pid': native['CreationDate'] = datetime.now(timezone.utc).isoformat()
+    if case == 'live':
+        journal = Path(fleet['lanes'][-1]['worktree']) / '.codex-audit/wd-turn-loop'
+        journal.mkdir(exist_ok=True)
+        (journal / 'continuity-v1-alert.json').write_text(json.dumps(dict(
+            schema='wd.native-continuity-alert.v1', agent='codex-tools-1',
+            thread_id='00000000-0000-4000-8000-000000000009',
+            observed_at_utc=fleet['started'], status='unknown', error='old',
+        )))
     processes = [wrapper] if case == 'missing_native' else [wrapper, native]
     report = run_status(fleet, lane_processes=processes)
     tools = next(lane for lane in report['lanes'] if lane['agent'] == 'codex-tools-1')
@@ -224,6 +232,9 @@ def test_native_tools_status_requires_both_process_identities(fleet, case):
     assert (tools['runtime']['identity'] == 'matched') is (case == 'live'), tools['runtime']
     if case == 'live':
         assert tools['runtime']['readiness_scope'] == 'native_cli_only'
+        assert tools['continuity_guard']['status'] == 'unknown'
+        assert tools['continuity_guard']['reason'] == 'continuity_thread_mismatch'
+        assert report['summary']['continuity_alerts'] == 0
         assert not tools['runtime']['native_checkpoint']['latest_final_recorded_verified']
 
 
@@ -322,7 +333,20 @@ def test_native_lead_queue_readiness_requires_live_exact_conversation(fleet, cas
     if case == 'reused_pid': native['CreationDate'] = datetime.now(timezone.utc).isoformat()
     if case == 'blocked': ready.update(status='bridge_wake_blocked', error='DateTime parse failed')
     (journal / 'native-terminal.json').write_text(json.dumps(ready))
-    lead = run_status(fleet, lane_processes=[wrapper, native])['lanes'][0]['turn_execution']
+    if case == 'live':
+        (journal / 'continuity-v1-alert.json').write_text(json.dumps(dict(
+            schema='wd.native-continuity-alert.v1', agent='codex-lead-1',
+            thread_id='00000000-0000-4000-8000-000000000009',
+            observed_at_utc=fleet['started'], status='cleared', error='',
+        )))
+    report = run_status(fleet, lane_processes=[wrapper, native])
+    lead = report['lanes'][0]['turn_execution']
+    if case == 'live':
+        guard = report['lanes'][0]['continuity_guard']
+        assert guard['status'] == 'unknown'
+        assert guard['reason'] == 'continuity_thread_mismatch'
+        assert report['summary']['continuity_alerts'] == 0
+        assert guard['observed_at_utc']
     assert lead['external_wake_support'] == ('native_queue_bridge' if case == 'live' else 'native_queue_unverified')
     assert not lead['turn_execution_verified']
     if case == 'blocked':

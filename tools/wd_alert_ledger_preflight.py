@@ -17,6 +17,15 @@ sender wrote the ledger: what is not listed here is not checked.
 ``reset_approved`` is always False, and the only maintenance value is that an
 operator-reviewed procedure is required.
 
+Free slots. ``free_slots`` and ``full`` describe the file: capacity minus the
+entries stored, and whether that is zero. The sender keeps the last slot for
+one closing notice and stores no ordinary alert there: with 255 entries the
+next alert is refused as a full ledger although one slot is free.
+``free_alert_slots`` is therefore the number of further ordinary alerts the
+sender would still store: capacity minus one minus the entries stored, never
+below zero. It is 1 at 254 entries and 0 at 255 and at 256. Like every count
+it is null when the ledger is UNKNOWN.
+
 Keys. The sender answers a repeated alert from its stored entry and gives a
 reopened alert a new key, so it never stores one key twice. A key that occurs
 twice, in entries of any shape, makes the answer UNKNOWN: one alert would
@@ -241,6 +250,7 @@ def alert_ledger_preflight(ledger, overflow=None) -> dict:
         "scope": "offline_alert_ledger_preflight_not_approval",
         "observation_status": "UNKNOWN", "reason": "ledger_not_object",
         "capacity_slots": LEDGER_SLOTS, "used_slots": None, "free_slots": None, "full": None,
+        "free_alert_slots": None,
         "published_alerts": None, "pending_alerts": None, "uncertain_alerts": None,
         "closing_notice": "UNKNOWN", "pending_notices": None, "uncertain_notices": None,
         "current_entries": None, "legacy_entries": None, "older_entries": None,
@@ -285,6 +295,8 @@ def alert_ledger_preflight(ledger, overflow=None) -> dict:
         result.update(
             observation_status="OBSERVED", reason="observed",
             used_slots=used, free_slots=LEDGER_SLOTS - used, full=used >= LEDGER_SLOTS,
+            # The last slot only ever takes the closing notice, never an ordinary alert.
+            free_alert_slots=max(0, LEDGER_SLOTS - 1 - used),
             published_alerts=alerts["published"], pending_alerts=pending_alerts,
             uncertain_alerts=alerts["uncertain"],
             closing_notice="ABSENT" if notice_status is None else notice_status.upper(),

@@ -12,6 +12,9 @@ paths, capture rows, or a partial projection.
 With --alert-ledger-dir and --alert-thread-id the result also carries
 alert_passive_status: counts read from that thread's continuity alert ledger
 without calling its sender. Without those arguments the output is unchanged.
+
+With --mind-local-fts-query as the first argument, and only then, the command
+runs the opt-in local query entry described at _local_fts_cli_entry instead.
 """
 from __future__ import annotations
 
@@ -354,11 +357,15 @@ def _alert_passive_status(*, ledger_dir, thread_id, agent: str, as_of: datetime)
             raise ValueError(reason)
         reason = "ledger_invalid"
         counts = dict.fromkeys(_ALERT_ENTRY_STATES, 0)
+        seen_keys = set()
         for entry in ledger["entries"]:
             if (type(entry) is not dict or type(entry.get("key")) is not str
                     or not _SHA256.fullmatch(entry["key"]) or type(entry.get("status")) is not str
                     or entry["status"] not in counts):
                 raise ValueError(reason)
+            if entry["key"] in seen_keys:
+                raise ValueError(reason)
+            seen_keys.add(entry["key"])
             counts[entry["status"]] += 1
         # A later ledger of another thread in the same folder means the named
         # thread may no longer be the one that alerts: stale, so unknown.
@@ -2334,11 +2341,195 @@ def _alert_display_cli_entry(argv: list[str]) -> int:
         return 2
 
 
+_LOCAL_FTS_FLAG = "--mind-local-fts-query"
+_LOCAL_FTS_ENABLE_ENV = "WD_MIND_LOCAL_FTS_ENABLED"
+_LOCAL_FTS_REQUIRED = frozenset((
+    "--mode", "--source", "--source-identity", "--generation", "--boundary-offset",
+    "--boundary-sha256", "--content-policy", "--content-policy-sha256", "--fleet",
+    "--fleet-sha256", "--reader-scope", "--reference-time-utc", "--query", "--quarantine", "--quarantine-sha256",
+))
+_LOCAL_FTS_OPTIONAL = frozenset(("--index-dir", "--worker-lanes", "--worker-lanes-sha256"))
+_LOCAL_FTS_QUARANTINE_SCHEMA = "wd.mind-local-quarantine.v1"
+_LOCAL_FTS_QUARANTINE_KEYS = ("quarantined_task_ids", "quarantined_event_refs")
+_LOCAL_FTS_QUARANTINE_LIMIT = 64 * 1024
+_LOCAL_FTS_OFFSET = re.compile(r"(?:0|[1-9][0-9]{0,17})\Z")
+_LOCAL_FTS_REASON = re.compile(r"[a-z0-9_]{1,64}\Z")
+_LOCAL_FTS_RESULT_KEYS = frozenset((
+    "schema", "mode", "authority", "sender_authentication", "source_authentication",
+    "raw_fallback_used", "rco_clearance_inferred", "rco_events_excluded_by_policy",
+    "status", "reader_lane", "reader_scope", "policy_sha256", "coverage", "results",
+))
+
+
+class _LocalFtsRefused(ValueError):
+    """Fixed refusal token of the opt-in local query entry."""
+
+
+def _local_fts_cli_entry(argv: list[str]) -> int:
+    """Opt-in local query over one caller-anchored log file, offsets only.
+
+    Requires exact canonical argv: --mind-local-fts-query first, then each valued
+    option once, in any order (no abbreviations, no duplicates, no --opt=val, no
+    extra arguments):
+      --mode direct|fts  --source <file>  --source-identity <id>  --generation <id>
+      --boundary-offset <int>  --boundary-sha256 <hex64>
+      --content-policy <file>  --content-policy-sha256 <hex64>
+      --fleet <file>  --fleet-sha256 <hex64>
+      --reader-scope own|builders_shared  --reference-time-utc <utc>  --query <text>
+      and with --mode fts only: --index-dir <dir>
+      optional pair: --worker-lanes <file>  --worker-lanes-sha256 <hex64>
+      required pair: --quarantine <file>  --quarantine-sha256 <hex64>
+    Also requires WD_MIND_READ_ENABLED=1 and WD_MIND_LOCAL_FTS_ENABLED=1 and the
+    same session identity check against the pinned fleet roster as the default
+    path. Without the flag nothing here runs and the default output is unchanged.
+
+    The work is done only by tools/wd_mind_filtered_direct.py (direct) and
+    tools/wd_mind_fts_candidates.py::query_fresh_verified (fts), with their own
+    defaults: the five-builder source allowlist, RCO exclusion, policy and in-log
+    withdrawals, quarantine, minimum age, secret and personal data screening, the
+    limit of three verified rows, and refusal of the live log name. The content
+    policy is a pinned wd.mind-content-policy.v3 file; reader rights are the
+    module's own default map, none added here. The two worker lanes are in the
+    roster only through the existing pinned worker-lanes file, when it is
+    enabled and gives both the mind_read capability; otherwise they are refused
+    like any unknown identity. The pinned quarantine file (closed keys: schema
+    wd.mind-local-quarantine.v1, quarantined_task_ids, quarantined_event_refs)
+    is required in both modes, so the set is never empty by omission: a caller
+    that means the empty set pins a file with two empty lists. The file can
+    only add exclusions: its two lists go to the module's own quarantine checks
+    and become part of the policy digest, so an index built for another set is
+    refused, never read. The caller supplies the source
+    anchor and the reference time; neither is derived from the wall clock or
+    from an index. The fts mode only reads an index that already exists for
+    exactly this anchor, policy and time: it never builds, rebuilds, withdraws
+    or purges, and it never falls back to the direct scan. Nothing is written
+    and no process is started. Any refusal is one fixed token on stderr.
+    """
+    direct = fts = None
+    try:
+        if (not isinstance(argv, list) or not argv or argv[0] != _LOCAL_FTS_FLAG
+                or len(argv) % 2 != 1 or any(type(item) is not str for item in argv)):
+            raise _LocalFtsRefused("local_fts_args")
+        pairs = list(zip(argv[1::2], argv[2::2]))
+        names = [key for key, _ in pairs]
+        if (len(set(names)) != len(names) or not _LOCAL_FTS_REQUIRED <= set(names)
+                or not set(names) <= _LOCAL_FTS_REQUIRED | _LOCAL_FTS_OPTIONAL):
+            raise _LocalFtsRefused("local_fts_args")
+        args = dict(pairs)
+        if any(not value or value.startswith("-") for value in args.values()):
+            raise _LocalFtsRefused("local_fts_args")
+        mode = args["--mode"]
+        if (mode not in ("direct", "fts") or (mode == "fts") != ("--index-dir" in args)
+                or ("--worker-lanes" in args) != ("--worker-lanes-sha256" in args)
+                or _LOCAL_FTS_OFFSET.match(args["--boundary-offset"]) is None):
+            raise _LocalFtsRefused("local_fts_args")
+        if (os.environ.get("WD_MIND_READ_ENABLED") != "1"
+                or os.environ.get(_LOCAL_FTS_ENABLE_ENV) != "1"):
+            raise _LocalFtsRefused("local_fts_not_enabled")
+        agent = os.environ.get("AGENT_BRIDGE_AGENT")
+        uuid = os.environ.get("AGENT_BRIDGE_AGENT_UUID")
+        try:
+            roster = _fleet_roster(
+                Path(args["--fleet"]), args["--fleet-sha256"].lower(),
+                Path(args["--worker-lanes"]) if "--worker-lanes" in args else None,
+                args["--worker-lanes-sha256"].lower() if "--worker-lanes-sha256" in args else None)
+        except Exception:
+            raise _LocalFtsRefused("session_identity_unmatched") from None
+        if (type(agent) is not str or agent not in roster or not isinstance(uuid, str)
+                or type(roster[agent]) is not str or roster[agent].lower() != uuid.lower()):
+            raise _LocalFtsRefused("session_identity_unmatched")
+        try:
+            from tools import wd_mind_filtered_direct as direct, wd_mind_fts_candidates as fts
+        except ImportError:
+            direct = fts = None
+            raise _LocalFtsRefused("local_fts_import_refused") from None
+        try:
+            policy_raw = _selected_pin_read(Path(args["--content-policy"]),
+                                            args["--content-policy-sha256"].lower(),
+                                            direct.CONTENT_POLICY_V3_MAX_BYTES)
+        except Exception:
+            raise _LocalFtsRefused("content_policy_pin") from None
+        try:
+            quarantine_raw = _selected_pin_read(Path(args["--quarantine"]),
+                                                args["--quarantine-sha256"].lower(),
+                                                _LOCAL_FTS_QUARANTINE_LIMIT)
+        except Exception:
+            raise _LocalFtsRefused("quarantine_pin") from None
+        try:
+            document = json.loads(quarantine_raw.decode("utf-8"),
+                                  object_pairs_hook=_selected_unique_pairs)
+        except Exception:
+            raise _LocalFtsRefused("quarantine_invalid") from None
+        if (type(document) is not dict
+                or set(document) != {"schema", *_LOCAL_FTS_QUARANTINE_KEYS}
+                or document["schema"] != _LOCAL_FTS_QUARANTINE_SCHEMA
+                or any(type(document[key]) is not list
+                       or any(type(item) is not str for item in document[key])
+                       for key in _LOCAL_FTS_QUARANTINE_KEYS)):
+            raise _LocalFtsRefused("quarantine_invalid")
+        quarantine = {key: document[key] for key in _LOCAL_FTS_QUARANTINE_KEYS}
+        # The module validates both lists (form, duplicates) and refuses with its own codes.
+        policy = direct.filtered_direct_policy_from_content_v3(
+            policy_raw,
+            reader_permissions=dict(direct.build_default_five_builder_policy().reader_permissions),
+            quarantined_task_ids=quarantine["quarantined_task_ids"],
+            quarantined_event_refs=quarantine["quarantined_event_refs"])
+        anchor = direct.SourceAnchor(
+            source_identity=args["--source-identity"], generation=args["--generation"],
+            boundary_offset=int(args["--boundary-offset"]),
+            boundary_sha256=args["--boundary-sha256"])
+        if mode == "direct":
+            result = direct.search_filtered_direct(
+                source_path=Path(args["--source"]), anchor=anchor, policy=policy,
+                reader_lane=agent, reader_scope=args["--reader-scope"], query=args["--query"],
+                reference_time_utc=args["--reference-time-utc"])
+        else:
+            result = fts.query_fresh_verified(
+                Path(args["--index-dir"]), args["--query"], source_path=Path(args["--source"]),
+                anchor=anchor, policy=policy, reader_lane=agent,
+                reader_scope=args["--reader-scope"],
+                reference_time_utc=args["--reference-time-utc"])
+        results = result.get("results") if type(result) is dict else None
+        if (type(result) is not dict or set(result) != _LOCAL_FTS_RESULT_KEYS
+                or result["schema"] != direct.SCHEMA_RESULT or result["authority"] != "none"
+                or result["sender_authentication"] != "UNKNOWN"
+                or result["source_authentication"] != "UNKNOWN"
+                or result["raw_fallback_used"] is not False
+                or result["rco_clearance_inferred"] is not False
+                or result["rco_events_excluded_by_policy"] is not True
+                or result["mode"] != ("filtered_direct" if mode == "direct" else "verified_candidates")
+                or result["status"] not in ("FOUND", "NOT_FOUND", "OUT_OF_SCOPE")
+                or result["reader_lane"] != agent or type(results) is not list
+                or len(results) > direct.MAX_SELECTED_ROWS
+                or (result["status"] == "FOUND") != bool(results)):
+            raise _LocalFtsRefused("local_fts_shape")
+        print(json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False))
+        return 0
+    except Exception as exc:
+        reason = None
+        if isinstance(exc, _LocalFtsRefused):
+            reason = str(exc)
+        elif direct is not None and isinstance(exc, direct.FilteredDirectRefused):
+            reason = getattr(exc, "code", None)
+        elif fts is not None and isinstance(exc, fts.Refused):
+            reason = getattr(exc, "reason", None)
+            reason = "index_" + reason if type(reason) is str else None
+        # Never print paths, raw rows, query text or traceback details.
+        if type(reason) is str and _LOCAL_FTS_REASON.match(reason) is not None:
+            print('{"error":"mind_local_fts_refused","reason":"' + reason + '","authority":"none"}',
+                  file=sys.stderr)
+        else:
+            print('{"error":"mind_local_fts_refused","authority":"none"}', file=sys.stderr)
+        return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
     if "--alert-passive-display" in argv:
         return _alert_display_cli_entry(argv)
+    if _LOCAL_FTS_FLAG in argv:
+        return _local_fts_cli_entry(argv)
     if ('--mind-local-candidate-read' in argv or '--mind-local-candidate-read-controlled' in argv
             or '--mind-local-candidate-ask' in argv):
         pin = os.environ.get('WD_REBOOT_EXPECTED_MANIFEST_HASH', '').lower()

@@ -225,24 +225,37 @@ _CREDENTIAL_PATTERNS = (
     re.compile(
         r"(?i)(?<![a-z0-9])(?:password|passwd|pwd|secret|token|api[_-]?key"
         r"|client[_-]?secret|private[_-]?key|access[_-]?key|auth[_-]?token"
-        r"|refresh[_-]?token|salasana|tunnussana|pin[-_ ]?koodi)\s*[:=]\s*\S+"
+        r"|refresh[_-]?token|salasana|tunnussana|pin(?:[-_]|\s+)?koodi)"
+        # "key = value", and also "key is: value" / "key on= value": a colon or an
+        # equals sign after is/on is an assignment for every key word, token and
+        # secret included.
+        r"(?:\s+(?:is|on))?\s*[:=]\s*\S+"
     ),
-    # Natural-language "is"/"on" credential assignments for explicit secret words
-    # (deliberately excluding bare "token" to preserve benign Finnish "token on ...";
-    # bare "secret is/on" requires a credential-like value carrying a digit,
-    # uppercase letter, or symbol so benign Finnish prose "secret on selvä" stays).
+    # Natural-language "is"/"on" credential assignments for explicit secret words.
+    # As in the live reader the value may follow is/on directly ("password is,x").
+    # The ONLY deliberate differences from the live reader's credential rule are:
+    #   1. "token is/on <value>" is kept unless a colon or an equals sign with a
+    #      value follows is/on, to preserve benign Finnish "token on ...";
+    #   2. "secret is/on <value>" is refused only when a colon or an equals sign
+    #      with a value follows is/on, or the value carries a digit, an uppercase
+    #      letter or one of _/+=-, so benign Finnish prose "secret on selvä" stays.
+    # Both also hold when token or secret is the tail of a longer name that the
+    # pattern below does not match from its own start ("my_token on ...",
+    # "xclient_secret on ...").
     re.compile(
         r"(?i)(?<![a-z0-9])(?:password|passwd|pwd|api[_-]?key"
         r"|client[_-]?secret|private[_-]?key|access[_-]?key|auth[_-]?token"
-        r"|refresh[_-]?token|salasana|tunnussana|pin[-_ ]?koodi)\s+(?:is|on)\s+\S+"
+        r"|refresh[_-]?token|salasana|tunnussana|pin(?:[-_]|\s+)?koodi)\s+(?:is|on)\b\s*\S+"
     ),
     re.compile(
-        r"(?<![A-Za-z0-9])[Ss][Ee][Cc][Rr][Ee][Tt]\s+(?:[Ii][Ss]|[Oo][Nn])\s+"
+        r"(?<![A-Za-z0-9])[Ss][Ee][Cc][Rr][Ee][Tt]\s+(?:[Ii][Ss]|[Oo][Nn])\b\s*"
         r"(?=\S*(?:[0-9A-Z_/+=-]))\S+"
     ),
-    re.compile(r"-----BEGIN [A-Z0-9 ]+-----"),
+    # The live reader folds every white-space run to one space before it looks;
+    # here the text is not folded, so white space is matched as a class.
+    re.compile(r"-----BEGIN\s[A-Z0-9\s]*-----"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"),
-    re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"),
+    re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]*@"),
     # Structured recovery/license keys and owner-bound hex secrets (aligned with
     # wd_mind_content_query_readonly._CREDENTIAL[9..10] and _OWNER_HEX).
     re.compile(r"(?i)(?<![a-z0-9])\d{2}(?:-[a-z0-9]{4,7}){5,}(?![a-z0-9-])"),

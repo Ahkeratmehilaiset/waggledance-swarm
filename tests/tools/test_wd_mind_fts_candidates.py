@@ -377,7 +377,7 @@ _DECIDED_SCREENING_FILES = {
     "93ea4027ca08a72749feb9b6727c4771126f3e3143a9abb52d73bfc03f094fd6": "screening_v3",
     "7b991091cd9797d4a12b07cd016d01c2795ddea2266b313a9244ea18b7cf5d76": "screening_v4",
     "84de24bf38f6f4024a96e777a1d93b070bd0b06b81f90cb1d6473bcbab59a195": "screening_v5",
-    "4a225998292ff3c30f742fa0e9d11c44585263af15ec3d90956deb93805ee887": "screening_v6",
+    "066b259aac6ac48bbe70fc13c21feb99db353b85af6a6d23bb57e5741e6f5ea9": "screening_v6",
 }
 
 

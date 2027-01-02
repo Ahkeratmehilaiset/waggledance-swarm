@@ -467,6 +467,33 @@ _SCREENING_V5_CASES = (
     ("iban_hyphen", "FI21-1234-5600-0007-85", "pii_iban"),
 )
 
+# A value that follows is/on directly, with or without a colon or equals sign.
+# The live reader drops each of these as a credential.
+_SCREENING_V5_IS_ON_CASES = (
+    ("isc", "password is: hunter2", "secret"),
+    ("onc", "salasana on: hunter2", "secret"),
+    ("ise", "password is=hunter2", "secret"),
+    ("isp", "passwd is,hunter2", "secret"),
+    ("ond", "tunnussana on-hunter2", "secret"),
+    ("tkc", "token is: abcd1234", "secret"),
+    ("tke", "my_token on= abcd1234", "secret"),
+    ("scc", "secret on: hunter", "secret"),
+    ("scd", "secret is:Hunter2", "secret"),
+    ("pem", "-----BEGIN -----", "secret"),
+    ("pmt", "-----BEGIN\tKEY\u00a0-----", "secret"),
+    ("pin", "pin\u00a0\u00a0koodi: 1234", "secret"),
+)
+_SCREENING_V5_CASES = _SCREENING_V5_CASES + _SCREENING_V5_IS_ON_CASES
+
+# The two written exceptions to the live reader's credential rule stay eligible.
+_SCREENING_V5_KEPT_PROSE = (
+    "Laskettu token on validi ja valmis.",
+    "my_token on kuitattu eilen.",
+    "token is active for the check.",
+    "secret on selv\u00e4, jatketaan.",
+    "secret is known to nobody here.",
+)
+
 _STRUCTURAL_EXTRA_CASES = (
     ("struct_uuid_zw", "probe_uuid_zw", "probe_uuid_zw 12345678-1234-\u200b4123-8123-123456789abc", "pii_uuid"),
     ("struct_win_fwd", "probe_win_fwd", "probe_win_fwd D:/Private/report.txt", "pii_path"),
@@ -501,6 +528,12 @@ def test_structural_privacy_enforces_at_least_legacy_protection_and_keeps_benign
 
     for cid, _, text, expected_reason in _STRUCTURAL_EXTRA_CASES:
         assert direct.screen_text(text) == (False, expected_reason), cid
+
+    for key, sample, _ in _SCREENING_V5_IS_ON_CASES:
+        legacy_action, _legacy_value = reader._classify_with_policy(sample, 4096, legacy_policy)
+        assert legacy_action == "DROP", key
+    for text in _SCREENING_V5_KEPT_PROSE:
+        assert direct.screen_text(text) == (True, "ok"), text
 
     for _, _, text in _FIVE_LANE_BENIGN_CASES:
         assert direct.screen_text(text) == (True, "ok"), text

@@ -296,6 +296,22 @@ def test_fleet_manifest_pins_exact_persistent_generations() -> None:
         else:
             source = REBOOT / relative
         assert source.is_file(), f"bundle source is missing: {relative}"
+    # Launch files the installer always requires are also named in the list the
+    # start-all preflight checks against the deployment manifest.
+    installer = (REBOOT / "Deploy-WdRebootBundle.ps1").read_text(encoding="utf-8-sig")
+    installer_required = installer.split("foreach ($required in @(", 1)[1].split(")) {", 1)[0]
+    for launch_dependency in (
+        "Send-WdContinuityAlert.ps1",
+        "Invoke-WdMindStartupRead.ps1",
+        "Get-WdMindReadConfig.ps1",
+        "start-wd-tools-consumer.ps1",
+        "wd-worker-lanes.json",
+        "WdWorkerLanes.ps1",
+        "start-wd-worker-lane.ps1",
+    ):
+        assert f"'{launch_dependency}'," in installer_required, launch_dependency
+        assert launch_dependency in required_bundle_files, launch_dependency
+    assert len(required_bundle_files) == len({name.lower() for name in required_bundle_files})
     assert (
         "tools-bootstrap/.agent-bridge/bin/BridgeIncrementalReader.ps1"
         in required_bundle_files

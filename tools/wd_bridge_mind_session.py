@@ -358,11 +358,15 @@ def _alert_passive_status(*, ledger_dir, thread_id, agent: str, as_of: datetime)
             raise ValueError(reason)
         reason = "ledger_invalid"
         counts = dict.fromkeys(_ALERT_ENTRY_STATES, 0)
+        seen_keys = set()
         for entry in ledger["entries"]:
             if (type(entry) is not dict or type(entry.get("key")) is not str
                     or not _SHA256.fullmatch(entry["key"]) or type(entry.get("status")) is not str
                     or entry["status"] not in counts):
                 raise ValueError(reason)
+            if entry["key"] in seen_keys:
+                raise ValueError(reason)
+            seen_keys.add(entry["key"])
             counts[entry["status"]] += 1
         # A later ledger of another thread in the same folder means the named
         # thread may no longer be the one that alerts: stale, so unknown.

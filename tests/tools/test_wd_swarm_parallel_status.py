@@ -147,6 +147,13 @@ def test_fresh_canonical_answer_is_separate_from_old_checkpoint(fleet):
     assert lane['health_observation']['task_completion_verified'] is False
 
 
+def _private_monitor_env():
+    # The fixture runs the repository monitor on synthetic data, outside the installed pair.
+    env = os.environ.copy()
+    env.pop("WD_PAIRED_WAKE_RUN_ID", None)
+    return env
+
+
 @pytest.mark.parametrize('case', ['missing', 'legacy', 'filtered', 'wrong_agent', 'invalid',
                                  'drained', 'pending', 'noise', 'partial', 'replaced', 'truncated'])
 def test_wake_sentinel_is_not_pending_work_and_unknown_stays_unknown(fleet, case):
@@ -164,7 +171,7 @@ def test_wake_sentinel_is_not_pending_work_and_unknown_stays_unknown(fleet, case
         result = subprocess.run([fleet['shell'], '-NoProfile', '-NonInteractive', '-Command',
             f"& {quote(ROOT / '.agent-bridge/bin/Monitor-AgentBridge.ps1')} -Agent claude-rco-2 "
             f"-RuntimeRoot {quote(root)} -TargetedOnly -IncludeWakeRequests -Json -MaxIterations 1"],
-            text=True, capture_output=True, timeout=45)
+            env=_private_monitor_env(), text=True, capture_output=True, timeout=45)
         assert result.returncode == 0, result.stdout + result.stderr
         record = json.loads(state.read_text())
         if case == 'legacy': record['metadata'].pop('delivery_scope')
@@ -210,6 +217,14 @@ def test_native_tools_status_requires_both_process_identities(fleet, case):
                   CommandLine='codex resume 01a0a07b-ca98-71e1-90cb-d588435a2d8d')
     if case == 'wrong_parent': native['ParentProcessId'] = 99
     if case == 'reused_pid': native['CreationDate'] = datetime.now(timezone.utc).isoformat()
+    if case == 'live':
+        journal = Path(fleet['lanes'][-1]['worktree']) / '.codex-audit/wd-turn-loop'
+        journal.mkdir(exist_ok=True)
+        (journal / 'continuity-v1-alert.json').write_text(json.dumps(dict(
+            schema='wd.native-continuity-alert.v1', agent='codex-tools-1',
+            thread_id='00000000-0000-4000-8000-000000000009',
+            observed_at_utc=fleet['started'], status='unknown', error='old',
+        )))
     processes = [wrapper] if case == 'missing_native' else [wrapper, native]
     report = run_status(fleet, lane_processes=processes)
     tools = next(lane for lane in report['lanes'] if lane['agent'] == 'codex-tools-1')
@@ -217,6 +232,9 @@ def test_native_tools_status_requires_both_process_identities(fleet, case):
     assert (tools['runtime']['identity'] == 'matched') is (case == 'live'), tools['runtime']
     if case == 'live':
         assert tools['runtime']['readiness_scope'] == 'native_cli_only'
+        assert tools['continuity_guard']['status'] == 'unknown'
+        assert tools['continuity_guard']['reason'] == 'continuity_thread_mismatch'
+        assert report['summary']['continuity_alerts'] == 0
         assert not tools['runtime']['native_checkpoint']['latest_final_recorded_verified']
 
 
@@ -233,7 +251,7 @@ def test_status_resolves_live_monitor_custom_state_without_guessing(fleet, case)
     result = subprocess.run([fleet['shell'], '-NoProfile', '-NonInteractive', '-Command',
         f'& {quote(monitor)} -Agent {agent} -RuntimeRoot {quote(root)} -StatePath {quote(state)} '
         '-TargetedOnly -IncludeWakeRequests -Json -MaxIterations 1'],
-        text=True, capture_output=True, timeout=45)
+        env=_private_monitor_env(), text=True, capture_output=True, timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr
     selected_path = state if case != 'foreign_path' else ROOT / '.codex-audit/foreign-state.json'
     process = dict(Name='powershell.exe', ProcessId=60001, CommandLine=
@@ -315,7 +333,20 @@ def test_native_lead_queue_readiness_requires_live_exact_conversation(fleet, cas
     if case == 'reused_pid': native['CreationDate'] = datetime.now(timezone.utc).isoformat()
     if case == 'blocked': ready.update(status='bridge_wake_blocked', error='DateTime parse failed')
     (journal / 'native-terminal.json').write_text(json.dumps(ready))
-    lead = run_status(fleet, lane_processes=[wrapper, native])['lanes'][0]['turn_execution']
+    if case == 'live':
+        (journal / 'continuity-v1-alert.json').write_text(json.dumps(dict(
+            schema='wd.native-continuity-alert.v1', agent='codex-lead-1',
+            thread_id='00000000-0000-4000-8000-000000000009',
+            observed_at_utc=fleet['started'], status='cleared', error='',
+        )))
+    report = run_status(fleet, lane_processes=[wrapper, native])
+    lead = report['lanes'][0]['turn_execution']
+    if case == 'live':
+        guard = report['lanes'][0]['continuity_guard']
+        assert guard['status'] == 'unknown'
+        assert guard['reason'] == 'continuity_thread_mismatch'
+        assert report['summary']['continuity_alerts'] == 0
+        assert guard['observed_at_utc']
     assert lead['external_wake_support'] == ('native_queue_bridge' if case == 'live' else 'native_queue_unverified')
     assert not lead['turn_execution_verified']
     if case == 'blocked':

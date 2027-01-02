@@ -52,6 +52,7 @@ SCHEMA_POLICY = "wd.mind-filtered-direct-policy.v1"
 SCHEMA_CONTENT_POLICY_V3 = "wd.mind-content-policy.v3"
 SCHEMA_CANDIDATES = "wd.mind-candidate-offsets.v1"
 SCHEMA_RESULT = "wd.mind-filtered-direct-result.v1"
+SCREENING_FORMAT_VERSION = "screening_v7"
 
 CONTENT_POLICY_V3_TASK_SCOPE = "all_tasks"
 CONTENT_POLICY_V3_MAX_BYTES = 65536
@@ -222,17 +223,98 @@ _CREDENTIAL_PATTERNS = (
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}"),
     re.compile(r"(?i)\bauthorization\s*[:=]\s*\S{8,}"),
     re.compile(
-        r"(?i)(?<![a-z0-9_])(?:[a-z0-9]+_)*(?:password|passwd|pwd|secret|api[_-]?key"
+        r"(?i)(?<![a-z0-9])(?:password|passwd|pwd|secret|token|api[_-]?key"
         r"|client[_-]?secret|private[_-]?key|access[_-]?key|auth[_-]?token"
-        r"|refresh[_-]?token|salasana|tunnussana|pin[-_]?koodi)\s*[:=]\s*\S{4,}"
+        r"|refresh[_-]?token|salasana|tunnussana|pin(?:[-_]|\s+)?koodi)"
+        # "key = value", and also "key is: value" / "key on= value": a colon or an
+        # equals sign after is/on is an assignment for every key word, token and
+        # secret included.
+        r"(?:\s+(?:is|on))?\s*[:=]\s*\S+"
     ),
-    re.compile(r"-----BEGIN [A-Z0-9 ]+-----"),
+    # Natural-language "is"/"on" credential assignments for explicit secret words.
+    # As in the live reader the value may follow is/on directly ("password is,x").
+    # The ONLY deliberate differences from the live reader's credential rule are:
+    #   1. "token is/on <value>" is kept unless a colon or an equals sign with a
+    #      value follows is/on, to preserve benign Finnish "token on ...";
+    #   2. "secret is/on <value>" is refused only when a colon or an equals sign
+    #      with a value follows is/on, or the value carries a digit, an uppercase
+    #      letter or one of _/+=-, so benign Finnish prose "secret on selvä" stays.
+    # Both also hold when token or secret is the tail of a longer name that the
+    # pattern below does not match from its own start ("my_token on ...",
+    # "xclient_secret on ...").
+    re.compile(
+        r"(?i)(?<![a-z0-9])(?:password|passwd|pwd|api[_-]?key"
+        r"|client[_-]?secret|private[_-]?key|access[_-]?key|auth[_-]?token"
+        r"|refresh[_-]?token|salasana|tunnussana|pin(?:[-_]|\s+)?koodi)\s+(?:is|on)\b\s*\S+"
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9])[Ss][Ee][Cc][Rr][Ee][Tt]\s+(?:[Ii][Ss]|[Oo][Nn])\b\s*"
+        r"(?=\S*(?:[0-9A-Z_/+=-]))\S+"
+    ),
+    # The live reader folds every white-space run to one space before it looks;
+    # here the text is not folded, so white space is matched as a class.
+    re.compile(r"-----BEGIN\s[A-Z0-9\s]*-----"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"),
-    re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"),
+    re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]*@"),
+    # Structured recovery/license keys and owner-bound hex secrets (aligned with
+    # wd_mind_content_query_readonly._CREDENTIAL[9..10] and _OWNER_HEX).
+    re.compile(r"(?i)(?<![a-z0-9])\d{2}(?:-[a-z0-9]{4,7}){5,}(?![a-z0-9-])"),
+    re.compile(r"(?i)(?<![a-z0-9])(?:[a-z0-9]{5}-){4}[a-z0-9]{5}(?![a-z0-9-])"),
+    re.compile(r"(?i)(?<![a-z0-9])(?:[a-z0-9]+_)*owner\s*[:=]\s*[0-9a-f]{32,}"),
 )
 
-_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.-])")
+_HEX32_RE = re.compile(r"[0-9a-fA-F]{32,}")
+_UUID_MASK_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_ISO_TIME_MASK_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?Z?)?")
+_BASE64_STD_RE = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/]{32,}={0,2}(?![A-Za-z0-9+/_=-])")
+_BASE64_URL_RE = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9_-]{32,}={0,2}(?![A-Za-z0-9+/_=-])")
+
+_EMAIL_RE = re.compile(r"(?<![\w.%+-])[\w.%+-]+@[\w.+-]+")
+_PLAIN_URL_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]*://\S+")
 _USER_HOME_PATH_RE = re.compile(r"(?i)(?:[A-Za-z]:\\Users\\[^\\\s]+|/(?:Users|home)/[^/\s]+)")
+_LOCAL_PATH_PATTERNS = (
+    _USER_HOME_PATH_RE,
+    re.compile(r"(?i)[a-z]:[\\/]"),
+    re.compile(r"(?<![A-Za-z0-9._/-])(?:~[\w.-]*/\S*|/[\w.-]*(?:/[\w.-]+)+/?)"),
+    re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|(?<!\S)(?:~/|/))[^\s]*[ \t]+[A-Z][A-Za-z]+"),
+)
+
+# Structured PII detectors aligned with wd_mind_content_query_readonly.py.
+_CREDIT_CARD_RE = re.compile(r"\b\d{13,19}\b")
+_HETU_RE = re.compile(r"(?<!\d)[0-3]\d[01]\d\d{2}[ ./]*[+\-A-FYXWVU][ ./]*\d{3}[0-9A-Y](?!\d)")
+_Y_TUNNUS_RE = re.compile(r"\b\d{7}-\d\b")
+_PHONE_RE = re.compile(
+    r"(?i)(?:\+\d(?:[\s-]*\d){5,}"
+    r"|(?<!\w)(?:phone|tel(?:ephone)?|puhelin)(?!\w)\s*"
+    r"(?:[:=#]|\bis\b|\bon\b)?\s*\+?\d(?:[\s-]*\d){4,}"
+    r"|\d(?:[\s-]*\d){6,})"
+)
+_PHONE_EXPLICIT_RE = re.compile(
+    r"(?i)(?:\+\d(?:[\s./()-]*\d){5,}"
+    r"|(?<!\w)(?:phone|tel(?:ephone)?|puhelin)(?!\w)\s*"
+    r"(?:[:=#-]|\bis\b|\bon\b)?\s*\+?\d(?:[\s./()-]*\d){4,})"
+)
+_PHONE_FIELD_RE = re.compile(r"(?i)\b(?:phone|tel(?:ephone)?|puhelin)\s*[:=#]")
+_LOCAL_PHONE_RE = re.compile(r"(?<!\d)0(?:[\s_-]*\d){8,}")
+_LOCAL_SEPARATED_PHONE_RE = re.compile(r"(?<!\d)0(?:[\s_./()-]*\d){8,}")
+_TECH_DOTTED_VERSION_RE = re.compile(r"(?i)(?<!\w)(?:v|version\s*[:=]?\s*v?)\d+(?:\.\d+){2,}\b")
+_NUMERIC_IDENTIFIER_RE = re.compile(
+    r"(?i)\b(?:task(?:_id)?|branch(?:_name)?)(?!\w)\s*[:=#]?\s*"
+    r"[A-Za-z][A-Za-z0-9]*(?:[-_/][A-Za-z0-9]+)+\b"
+)
+_DATED_TASK_IDENTIFIER_RE = re.compile(
+    r"(?i)(?<!\w)(?P<prefix>[a-z][a-z0-9]*[-_/](?:[a-z0-9]+[-_/])*)"
+    r"(?P<date>(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))"
+    r"(?P<suffix>[-_/]\d{1,6}(?!\d))?"
+    r"(?=$|[-_/]|\W)"
+)
+_DATED_TASK_DATE_RE = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)"
+)
+_DATED_TASK_MAX_SEPARATORS = 64
+_CI_RUN_RE = re.compile(
+    r"(?i)\b(?:ci\s+)?run\s*(?:(?:id|number)\s*)?[:=#]?\s*(?:[1-9]\d{10,11}|1\d{9})\b"
+)
 _SEALED_STUDY_PATTERNS = (
     re.compile(r"(?i)\bheldout\b"),
     re.compile(r"(?i)\banswer[_-]?key\b"),
@@ -251,7 +333,7 @@ _IBAN_LENGTHS = {
     ).split()
 }
 _IBAN_START_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])([A-Z]{2}\d{2})([A-Za-z0-9]*)(?![A-Za-z0-9_])")
-_IBAN_NEXT_GROUP_RE = re.compile(r"[ -]+([A-Za-z0-9]+)(?![A-Za-z0-9_])")
+_IBAN_NEXT_GROUP_RE = re.compile(r"[\s./-]+([A-Za-z0-9]+)(?![A-Za-z0-9_])")
 
 
 class FilteredDirectRefused(ValueError):
@@ -841,9 +923,9 @@ def _has_valid_iban(text: str) -> bool:
         if len(compact) > expected:
             # Longer contiguous token (e.g., 40/64-char Git SHA) — never truncate.
             continue
-        # Grouped IBAN separated by spaces/hyphens: accumulate group-by-group
-        # and stop immediately at expected country length so trailing prose is
-        # never swallowed.
+        # Grouped IBAN separated by whitespace/dots/slashes/hyphens: accumulate
+        # group-by-group and stop immediately at expected country length so
+        # trailing prose is never swallowed.
         pos = match.end()
         groups: list[str] = []
         while len(compact) < expected:
@@ -865,6 +947,115 @@ def _has_valid_iban(text: str) -> bool:
     return False
 
 
+def _identifier_comparison_text(text: str) -> str:
+    """Fold one side of an identifier comparison the way runtime folds row text.
+
+    Matches ``wd_mind_content_query_readonly._normalize`` followed by
+    ``_normalize_identifier``: drop format characters, apply NFKC, map
+    whitespace to one space, and casefold. Credential, email, path, and IBAN
+    checks keep their own text. Identifier, sealed, and blocked-marker
+    comparisons also use this fold, and still accept a match on the older text.
+    """
+    stripped = "".join(char for char in text if unicodedata.category(char) != "Cf")
+    normalized = unicodedata.normalize("NFKC", stripped)
+    normalized = "".join(char for char in normalized if unicodedata.category(char) != "Cf")
+    spaced = "".join(" " if char.isspace() else char for char in normalized)
+    folded = unicodedata.normalize("NFKC", spaced).casefold()
+    chars: list[str] = []
+    for char in folded:
+        if unicodedata.category(char) == "Cf":
+            continue
+        chars.append(" " if char.isspace() else char)
+    return " ".join("".join(chars).split())
+
+
+def _has_control_or_unassigned_char(text: str) -> bool:
+    """Reject non-whitespace control, surrogate, private-use, or unassigned characters."""
+    try:
+        text.encode("utf-8", "strict")
+    except UnicodeError:
+        return True
+    for ch in text:
+        if not ch.isspace() and unicodedata.category(ch) in ("Cc", "Cs", "Co", "Cn"):
+            return True
+    return False
+
+
+def _has_base64_secret(text: str) -> bool:
+    """Detect high-entropy mixed-case+digit base64 secret runs while preserving SHAs/paths/identifiers."""
+    for match in _BASE64_STD_RE.finditer(text):
+        run = match.group(0)
+        if _HEX32_RE.fullmatch(run):
+            continue
+        if any(c.isdigit() for c in run) and any(c.isupper() for c in run) and any(c.islower() for c in run):
+            return True
+    for match in _BASE64_URL_RE.finditer(text):
+        run = match.group(0)
+        if _HEX32_RE.fullmatch(run):
+            continue
+        if (
+            any(c.isdigit() for c in run)
+            and any(c.isupper() for c in run)
+            and any(c.islower() for c in run)
+            and (run.endswith("=") or (run.count("_") + run.count("-")) <= 3)
+        ):
+            return True
+    return False
+
+
+def _contains_phone(text: str) -> bool:
+    """Trusted phone detector aligned with wd_mind_content_query_readonly._contains_phone."""
+    if _PHONE_EXPLICIT_RE.search(text) or _LOCAL_PHONE_RE.search(text):
+        return True
+    if _LOCAL_SEPARATED_PHONE_RE.search(_TECH_DOTTED_VERSION_RE.sub(" version ", text)):
+        return True
+    for field_match in _PHONE_FIELD_RE.finditer(text):
+        if _PHONE_RE.search(text[field_match.end() :]):
+            return True
+    without_ids = _NUMERIC_IDENTIFIER_RE.sub(" identifier ", text)
+    words_out: list[str] = []
+    for word in without_ids.split():
+        if _DATED_TASK_DATE_RE.search(word) is not None:
+            if sum(word.count(sep) for sep in "-_/") > _DATED_TASK_MAX_SEPARATORS:
+                return True
+            word = _DATED_TASK_IDENTIFIER_RE.sub(
+                lambda m: m.group("prefix") + "date-redacted", word
+            )
+        words_out.append(word)
+    without_ids = " ".join(words_out)
+    without_ids = _CI_RUN_RE.sub(" run identifier ", without_ids)
+    return _PHONE_RE.search(without_ids) is not None
+
+
+def _has_local_path(text: str) -> bool:
+    """Detect local/host filesystem paths while preserving repo-relative paths and SI units."""
+    if "\\" in text:
+        return True
+    return any(pattern.search(text) for pattern in _LOCAL_PATH_PATTERNS)
+
+
+def _has_disallowed_script(normalized: str) -> bool:
+    """Reject non-Latin scripts/digits while explicitly preserving SI micro-sign/mu and emojis."""
+    for ch in normalized:
+        if ch == "\u03bc":  # NFKC(U+00B5 micro sign) and U+03BC Greek small mu for SI units (e.g. µs)
+            continue
+        category = unicodedata.category(ch)
+        if category.startswith("L"):
+            if not unicodedata.name(ch, "").startswith("LATIN"):
+                return True
+        elif category == "Nd" and not ch.isascii():
+            return True
+    return False
+
+
+# The four markers the runtime reader drops wherever they occur in a text, also
+# inside a longer word. They are the shared minimum of every policy: the check
+# does not depend on ``extra_blocked_markers`` or ``block_sealed_markers``, so a
+# policy built without any extras screens them exactly as the pinned session
+# policy does, which lists them itself. They are not part of ``policy_sha256``.
+RUNTIME_SEALED_MARKERS = ("sealed", "gold", "heldout", "judge")
+
+
 def screen_text(
     text: Any,
     *,
@@ -874,6 +1065,9 @@ def screen_text(
 ) -> tuple[bool, str]:
     """Screen message text for real secrets, PII, private markers, and sealed markers.
 
+    The four ``RUNTIME_SEALED_MARKERS`` are always screened, whatever the two
+    marker arguments say; those arguments can only add exclusions.
+
     Intentionally preserves long code/file identifiers (>=16 chars), Finnish
     compound words, micro-signs (``µs``), emojis, Git SHAs, and Finnish prose
     like ``"token on validi"``.
@@ -882,33 +1076,73 @@ def screen_text(
         return False, "invalid_text"
     if not text.strip() or len(text) > MAX_MESSAGE_CHARS or "\x00" in text:
         return False, "text_bounds"
+    if _has_control_or_unassigned_char(text):
+        return False, "text_bounds"
     if _has_private_marker(text):
         return False, "private_marker"
 
     normalized = unicodedata.normalize("NFKC", text)
-    for pattern in _CREDENTIAL_PATTERNS:
-        if pattern.search(text) or pattern.search(normalized):
+    if _has_control_or_unassigned_char(normalized):
+        return False, "text_bounds"
+    comparable = _identifier_comparison_text(text)
+    # Keep case for structured identifiers and keys. Check both surfaces:
+    # stripping format characters can also join a key to an adjacent word.
+    stripped = unicodedata.normalize("NFKC", "".join(c for c in text if unicodedata.category(c) != "Cf"))
+    for surface in dict.fromkeys((normalized, stripped)):
+        for pattern in _CREDENTIAL_PATTERNS:
+            if pattern.search(text) or pattern.search(surface):
+                return False, "secret"
+        if _has_base64_secret(text) or _has_base64_secret(surface):
             return False, "secret"
-    if _EMAIL_RE.search(normalized):
-        return False, "pii_email"
-    if _USER_HOME_PATH_RE.search(normalized):
-        return False, "pii_path"
-    if _has_valid_iban(normalized):
-        return False, "pii_iban"
+        if (
+            _PLAIN_URL_RE.search(text)
+            or _PLAIN_URL_RE.search(surface)
+            or _PLAIN_URL_RE.search(comparable)
+        ):
+            return False, "pii_url"
+        if (
+            _UUID_MASK_RE.search(text)
+            or _UUID_MASK_RE.search(surface)
+            or _UUID_MASK_RE.search(comparable)
+        ):
+            return False, "pii_uuid"
+        if _EMAIL_RE.search(surface):
+            return False, "pii_email"
+        if _has_local_path(text) or _has_local_path(surface) or _has_local_path(comparable):
+            return False, "pii_path"
+        if _has_valid_iban(surface):
+            return False, "pii_iban"
+        non_hex = _HEX32_RE.sub(" ", surface)
+        if _HETU_RE.search(non_hex):
+            return False, "pii_hetu"
+        if _Y_TUNNUS_RE.search(non_hex):
+            return False, "pii_ytunnus"
+        if _CREDIT_CARD_RE.search(non_hex):
+            return False, "pii_credit_card"
+        phone_surface = _ISO_TIME_MASK_RE.sub(" ", _UUID_MASK_RE.sub(" ", non_hex))
+        if _contains_phone(phone_surface):
+            return False, "pii_phone"
+        if _has_disallowed_script(surface):
+            return False, "mixed_script"
 
     folded = normalized.casefold()
     for term in identifier_terms:
-        clean_term = unicodedata.normalize("NFKC", term).strip().casefold()
-        if clean_term and clean_term in folded:
+        clean_term = _identifier_comparison_text(term)
+        if clean_term and clean_term in comparable:
             return False, "pii_identifier"
     if block_sealed_markers:
         for pattern in _SEALED_STUDY_PATTERNS:
-            if pattern.search(normalized):
+            if pattern.search(normalized) or pattern.search(comparable):
                 return False, "sealed_marker"
     for marker in extra_blocked_markers:
-        clean_marker = unicodedata.normalize("NFKC", marker).strip().casefold()
-        if clean_marker and clean_marker in folded:
+        legacy = unicodedata.normalize("NFKC", marker).strip().casefold()
+        folded_marker = _identifier_comparison_text(marker)
+        if (legacy and legacy in folded) or (folded_marker and folded_marker in comparable):
             return False, "blocked_marker"
+    # Shared minimum, after the policy's own markers so their reason is kept.
+    for floor_marker in RUNTIME_SEALED_MARKERS:
+        if floor_marker in folded or floor_marker in comparable:
+            return False, "sealed_marker"
     return True, "ok"
 
 
@@ -1503,6 +1737,51 @@ def prepare_screened_index_rows(
     return prepared
 
 
+# Facts about the limits of one answer, stated inside ``coverage``. Every value
+# is a fixed token, a bool or the caller's own limit: no row text, offset,
+# count of matches or identifier is added by them.
+RESULT_LIMIT_KEYS = ("negative_basis", "max_results", "result_cap_reached", "more_matches", "candidate_scan")
+NEGATIVE_BASIS_FULL_SCAN = "FULL_COVERED_PREFIX_SCAN"
+NEGATIVE_BASIS_CANDIDATES = "CANDIDATE_SET_ONLY"
+LIMITS_NOT_EVALUATED = "NOT_EVALUATED"
+_NEGATIVE_BASIS_TOKENS = frozenset((NEGATIVE_BASIS_FULL_SCAN, NEGATIVE_BASIS_CANDIDATES, LIMITS_NOT_EVALUATED))
+_MORE_MATCHES_TOKENS = frozenset(("YES", "NO", "UNKNOWN", "NONE_AMONG_CANDIDATES", LIMITS_NOT_EVALUATED))
+_CANDIDATE_SCAN_TOKENS = frozenset(("NOT_APPLICABLE", "COMPLETE", "INCOMPLETE", LIMITS_NOT_EVALUATED))
+
+
+def _result_limits(
+    *,
+    negative_basis: str,
+    max_results: int,
+    returned: int,
+    more_matches: str,
+    candidate_scan: str,
+) -> dict[str, Any]:
+    """What an answer does and does not establish, as five ``coverage`` fields.
+
+    ``negative_basis`` says what a ``NOT_FOUND`` rests on. After a scan of every
+    row of the covered prefix it is a negative for that prefix under this
+    policy. After verification of index candidates it only says that none of
+    the proposed candidates verified; it is not a statement about the source.
+    ``result_cap_reached`` and ``more_matches`` say whether the 1..3 row limit
+    cut the list: the full scan knows (``YES`` or ``NO``); the candidate route
+    can only say ``NONE_AMONG_CANDIDATES`` or ``UNKNOWN``. ``candidate_scan``
+    is ``INCOMPLETE`` when the index had more proposals than the envelope
+    carries or the query has a token the index cannot hold.
+    """
+    if (negative_basis not in _NEGATIVE_BASIS_TOKENS or more_matches not in _MORE_MATCHES_TOKENS
+            or candidate_scan not in _CANDIDATE_SCAN_TOKENS
+            or type(max_results) is not int or type(returned) is not int):
+        raise FilteredDirectRefused("result_limits_invalid")
+    return {
+        "negative_basis": negative_basis,
+        "max_results": max_results,
+        "result_cap_reached": returned >= max_results,
+        "more_matches": more_matches,
+        "candidate_scan": candidate_scan,
+    }
+
+
 def search_filtered_direct(
     *,
     source_path: Path,
@@ -1564,6 +1843,9 @@ def search_filtered_direct(
                 "min_eligible_age_seconds": min_age,
                 "indexed_authors": sorted(policy.source_authors),
                 "effective_authors": [],
+                **_result_limits(
+                    negative_basis=LIMITS_NOT_EVALUATED, max_results=limit, returned=0,
+                    more_matches=LIMITS_NOT_EVALUATED, candidate_scan="NOT_APPLICABLE"),
             },
             "results": [],
         }
@@ -1631,6 +1913,11 @@ def search_filtered_direct(
             "min_eligible_age_seconds": min_age,
             "indexed_authors": sorted(policy.source_authors),
             "effective_authors": sorted(effective_authors),
+            # Every eligible matching row of the covered prefix was counted above.
+            **_result_limits(
+                negative_basis=NEGATIVE_BASIS_FULL_SCAN, max_results=limit, returned=len(verified_hits),
+                more_matches="YES" if len(scored_spans) > limit else "NO",
+                candidate_scan="NOT_APPLICABLE"),
         },
         "results": verified_hits,
     }
@@ -1874,6 +2161,9 @@ def verify_candidates(
                 "min_eligible_age_seconds": min_age,
                 "indexed_authors": sorted(policy.source_authors),
                 "effective_authors": [],
+                **_result_limits(
+                    negative_basis=LIMITS_NOT_EVALUATED, max_results=limit, returned=0,
+                    more_matches=LIMITS_NOT_EVALUATED, candidate_scan=LIMITS_NOT_EVALUATED),
             },
             "results": [],
         }
@@ -1892,7 +2182,8 @@ def verify_candidates(
         max_verified=limit,
         token_matchers=token_matchers,
     )
-    if not verified_hits and (scan_truncated or unindexable_query_token):
+    candidates_incomplete = bool(scan_truncated or unindexable_query_token)
+    if not verified_hits and candidates_incomplete:
         raise FilteredDirectRefused("candidate_scan_incomplete")
 
     return {
@@ -1918,6 +2209,13 @@ def verify_candidates(
             "min_eligible_age_seconds": min_age,
             "indexed_authors": sorted(policy.source_authors),
             "effective_authors": sorted(effective_authors),
+            # Only proposed candidates were verified: a NOT_FOUND here is not a
+            # statement about the source, and a cut list is said, never hidden.
+            **_result_limits(
+                negative_basis=NEGATIVE_BASIS_CANDIDATES, max_results=limit, returned=len(verified_hits),
+                more_matches=("NONE_AMONG_CANDIDATES"
+                              if len(verified_hits) < limit and not candidates_incomplete else "UNKNOWN"),
+                candidate_scan="INCOMPLETE" if candidates_incomplete else "COMPLETE"),
         },
         "results": verified_hits,
     }

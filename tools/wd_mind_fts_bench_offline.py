@@ -45,6 +45,10 @@ DEFAULT_ITERATIONS = 3
 MAX_ITERATIONS = 50
 DEFAULT_SEED = 20270101
 QUARANTINED_TASK_ID = "syn-bench-quarantined-task"
+# The four markers the runtime reader drops as plain substrings. The local
+# query entry adds them to every policy it builds, so the bench policy carries
+# them as well; without them the entry refuses the bench index as another policy.
+RUNTIME_SEALED_MARKERS = ("sealed", "gold", "heldout", "judge")
 
 DEFAULT_READER_PERMISSIONS: dict[str, tuple[str, ...]] = {
     lane: ("own", "builders_shared")
@@ -792,6 +796,7 @@ def build_synthetic_corpus(
         reader_permissions=DEFAULT_READER_PERMISSIONS,
         removed_source_refs=removed_refs,
         quarantined_task_ids=(QUARANTINED_TASK_ID,),
+        extra_blocked_markers=RUNTIME_SEALED_MARKERS,
     )
 
     t0 = time.perf_counter()

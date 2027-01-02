@@ -431,7 +431,7 @@ def test_both_default_policies_exclude_the_four_rows_at_build_and_at_read(tmp_pa
         assert [hit["source_offset"] for hit in visible["results"]] == [0], name
 
 
-# --------------------------------------------------------------------------- structural privacy (screening_v5)
+# --------------------------------------------------------------------------- structural privacy (screening_v6)
 
 _STRUCTURAL_CORE_FIVE = (
     ("struct_uuid", "probe_uuid_1", "probe_uuid_1 12345678-1234-4123-8123-123456789abc", "pii_uuid", "12345678-1234"),
@@ -460,6 +460,11 @@ _SCREENING_V5_CASES = (
     ("intl", "+35840\u200b123\u200b4567", "pii_phone"),
     ("bearer", "Bearer abcdefgh\u200bijklmnop", "secret"),
     ("cloud", "AKIAABCD\u200bEFGHIJKLMNOP", "secret"),
+    ("iban_space", "FI21 1234 5600 0007 85", "pii_iban"),
+    ("iban_tab", "FI21\t1234\t5600\t0007\t85", "pii_iban"),
+    ("iban_dot", "FI21.1234.5600.0007.85", "pii_iban"),
+    ("iban_slash", "FI21/1234/5600/0007/85", "pii_iban"),
+    ("iban_hyphen", "FI21-1234-5600-0007-85", "pii_iban"),
 )
 
 _STRUCTURAL_EXTRA_CASES = (
@@ -486,7 +491,7 @@ _FIVE_LANE_BENIGN_CASES = (
 
 
 def test_structural_privacy_enforces_at_least_legacy_protection_and_keeps_benign_text():
-    assert direct.SCREENING_FORMAT_VERSION == "screening_v5"
+    assert direct.SCREENING_FORMAT_VERSION == "screening_v6"
     legacy_policy = reader.IdentifierPolicy(frozenset())
 
     for cid, _, text, expected_reason, raw_fragment in _STRUCTURAL_CORE_FIVE:
@@ -678,14 +683,14 @@ def test_structural_privacy_parity_across_filtered_direct_and_fts_five_lanes_no_
         assert forbidden not in exact_blob, forbidden
 
 
-def test_screening_v5_invalidates_older_screening_formats_and_rebuilds_cleanly(tmp_path: Path):
+def test_screening_v6_invalidates_older_screening_formats_and_rebuilds_cleanly(tmp_path: Path):
     import sqlite3
     import pytest
     from tools import wd_mind_fts_candidates as fts
 
-    assert direct.SCREENING_FORMAT_VERSION == "screening_v5"
-    assert fts.screening_policy_version() == "screening_v5"
-    assert fts.stored_format_marker() == "exact_tier_v5:screening_v5"
+    assert direct.SCREENING_FORMAT_VERSION == "screening_v6"
+    assert fts.screening_policy_version() == "screening_v6"
+    assert fts.stored_format_marker() == "exact_tier_v5:screening_v6"
 
     ref_time = "2027-01-01T12:10:00Z"
     events = [
@@ -720,6 +725,28 @@ def test_screening_v5_invalidates_older_screening_formats_and_rebuilds_cleanly(t
             "to": "fable-5",
             "role": "builder",
             "message": "excluded_v4_uuid 12345678-1234-4123-8123-123456789abc",
+            "payload": {},
+        },
+        {
+            "ts_utc": "2027-01-01T12:00:00Z",
+            "agent": "gemini-build-1",
+            "type": "message",
+            "task_id": "syn-v6-iban-dot",
+            "status": "info",
+            "to": "fable-5",
+            "role": "builder",
+            "message": "excluded_v6_iban_dot FI21.1234.5600.0007.85",
+            "payload": {},
+        },
+        {
+            "ts_utc": "2027-01-01T12:00:00Z",
+            "agent": "grok-build-1",
+            "type": "message",
+            "task_id": "syn-v6-iban-slash",
+            "status": "info",
+            "to": "fable-5",
+            "role": "builder",
+            "message": "excluded_v6_iban_slash FI21/1234/5600/0007/85",
             "payload": {},
         },
     ]
@@ -772,6 +799,7 @@ def test_screening_v5_invalidates_older_screening_formats_and_rebuilds_cleanly(t
         "exact_tier_v5:screening_v2",
         "exact_tier_v5:screening_v3",
         "exact_tier_v5:screening_v4",
+        "exact_tier_v5:screening_v5",
     )
     old_specs = [(m, directory / _expected_name(m)) for m in older_markers]
     assert len({p for _, p in old_specs}) == len(older_markers)
@@ -821,11 +849,11 @@ def test_screening_v5_invalidates_older_screening_formats_and_rebuilds_cleanly(t
         policy=policy,
         reference_time_utc=ref_time,
     )
-    assert rebuilt.name == _expected_name("exact_tier_v5:screening_v5")
+    assert rebuilt.name == _expected_name("exact_tier_v5:screening_v6")
     assert rebuilt not in {p for _, p in old_specs}
     with sqlite3.connect(rebuilt.as_uri() + "?mode=ro", uri=True, timeout=0) as conn:
         assert conn.execute("SELECT internal_format_version FROM meta").fetchone() == (
-            "exact_tier_v5:screening_v5",
+            "exact_tier_v5:screening_v6",
         )
 
     for marker, old_path in old_specs:
@@ -844,7 +872,7 @@ def test_screening_v5_invalidates_older_screening_formats_and_rebuilds_cleanly(t
     )
     assert found["status"] == "FOUND" and [h["source_offset"] for h in found["results"]] == [0]
 
-    for probe in ("excluded_v4_url", "excluded_v4_uuid"):
+    for probe in ("excluded_v4_url", "excluded_v4_uuid", "excluded_v6_iban_dot", "excluded_v6_iban_slash"):
         gone = fts.query_fresh_verified(
             directory,
             probe,

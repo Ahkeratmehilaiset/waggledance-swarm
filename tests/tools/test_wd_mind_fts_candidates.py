@@ -377,6 +377,7 @@ _DECIDED_SCREENING_FILES = {
     "93ea4027ca08a72749feb9b6727c4771126f3e3143a9abb52d73bfc03f094fd6": "screening_v3",
     "7b991091cd9797d4a12b07cd016d01c2795ddea2266b313a9244ea18b7cf5d76": "screening_v4",
     "84de24bf38f6f4024a96e777a1d93b070bd0b06b81f90cb1d6473bcbab59a195": "screening_v5",
+    "4a225998292ff3c30f742fa0e9d11c44585263af15ec3d90956deb93805ee887": "screening_v6",
 }
 
 
@@ -528,14 +529,14 @@ def test_unknown_screening_version_accepts_nothing_and_builds_nothing(tmp_path: 
             fts.stored_format_marker()
 
 
-def test_screening_v5_rebuild_refuses_and_preserves_every_previous_index(
+def test_screening_v6_rebuild_refuses_and_preserves_every_previous_index(
     tmp_path: Path,
 ) -> None:
-    assert direct.SCREENING_FORMAT_VERSION == "screening_v5"
-    assert fts.screening_policy_version() == "screening_v5"
-    assert fts.stored_format_marker() == "exact_tier_v5:screening_v5"
-    # No two recorded module files share a version unless a person decided so; v4 is not reused for v5.
-    assert sorted(_DECIDED_SCREENING_FILES.values()) == ["screening_v1", "screening_v2", "screening_v3", "screening_v4", "screening_v5"]
+    assert direct.SCREENING_FORMAT_VERSION == "screening_v6"
+    assert fts.screening_policy_version() == "screening_v6"
+    assert fts.stored_format_marker() == "exact_tier_v5:screening_v6"
+    # No two recorded module files share a version unless a person decided so; v5 is not reused for v6.
+    assert sorted(_DECIDED_SCREENING_FILES.values()) == ["screening_v1", "screening_v2", "screening_v3", "screening_v4", "screening_v5", "screening_v6"]
 
     events = [
         _event("codex-lead-1", "jatkuvuustarkistin token on validi 12 \u00b5s"),
@@ -543,6 +544,8 @@ def test_screening_v5_rebuild_refuses_and_preserves_every_previous_index(
         # Kept by screening v2, dropped by the shared minimum of screening v3.
         _event("gemini-build-1", "excluded_v3_probe was prejudged early"),
         _event("gemini-build-1", "excluded_v4_probe https://example.invalid/path"),
+        _event("gemini-build-1", "excluded_v5_probe user@example.invalid."),
+        _event("gemini-build-1", "excluded_v6_probe FI21.1234.5600.0007.85"),
     ]
     log_path = tmp_path / "syn.jsonl"
     records = _write_log(log_path, events)
@@ -573,8 +576,12 @@ def test_screening_v5_rebuild_refuses_and_preserves_every_previous_index(
             "exact_tier_v5:screening_v4",
             directory / _path_name(anchor, policy, "exact_tier_v5:screening_v4"),
         ),
+        (
+            "exact_tier_v5:screening_v5",
+            directory / _path_name(anchor, policy, "exact_tier_v5:screening_v5"),
+        ),
     )
-    assert len({old_path for _, old_path in old_specs}) == 5
+    assert len({old_path for _, old_path in old_specs}) == 6
     old_digests: dict[Path, str] = {}
     for marker, old_path in old_specs:
         fts.build(
@@ -617,20 +624,20 @@ def test_screening_v5_rebuild_refuses_and_preserves_every_previous_index(
         policy=policy,
         reference_time_utc=_REF,
     )
-    assert rebuilt.name == _path_name(anchor, policy, "exact_tier_v5:screening_v5")
+    assert rebuilt.name == _path_name(anchor, policy, "exact_tier_v5:screening_v6")
     assert rebuilt.is_file()
     assert rebuilt not in {old_path for _, old_path in old_specs}
     with sqlite3.connect(rebuilt.as_uri() + "?mode=ro", uri=True, timeout=0) as conn:
         stored = conn.execute("SELECT internal_format_version FROM meta").fetchone()
-    assert stored == ("exact_tier_v5:screening_v5",)
+    assert stored == ("exact_tier_v5:screening_v6",)
 
-    # Old v4, screening_v1 through screening_v3 files remain untouched on disk and still refuse queries.
+    # Old v4, screening_v1 through screening_v5 files remain untouched on disk and still refuse queries.
     for marker, old_path in old_specs:
         assert old_path.is_file(), marker
         assert hashlib.sha256(old_path.read_bytes()).hexdigest() == old_digests[old_path], marker
         assert _query(old_path, "jatkuvuustarkistin", anchor, policy)["index_state"] == "REBUILD_REQUIRED"
 
-    # Fresh v5:screening_v5 index answers benign rows and excludes the rows screened since prior versions.
+    # Fresh v5:screening_v6 index answers benign rows and excludes the rows screened since prior versions.
     found = fts.query_fresh_verified(
         directory,
         "jatkuvuustarkistin",
@@ -645,7 +652,7 @@ def test_screening_v5_rebuild_refuses_and_preserves_every_previous_index(
     assert len(found["results"]) == 1
     assert found["results"][0]["source_offset"] == records[0]["source_offset"]
 
-    for probe in ("excluded_v2_probe", "excluded_v3_probe", "excluded_v4_probe"):
+    for probe in ("excluded_v2_probe", "excluded_v3_probe", "excluded_v4_probe", "excluded_v5_probe", "excluded_v6_probe"):
         excluded = fts.query_fresh_verified(
             directory,
             probe,

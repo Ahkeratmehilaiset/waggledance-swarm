@@ -52,7 +52,7 @@ SCHEMA_POLICY = "wd.mind-filtered-direct-policy.v1"
 SCHEMA_CONTENT_POLICY_V3 = "wd.mind-content-policy.v3"
 SCHEMA_CANDIDATES = "wd.mind-candidate-offsets.v1"
 SCHEMA_RESULT = "wd.mind-filtered-direct-result.v1"
-SCREENING_FORMAT_VERSION = "screening_v5"
+SCREENING_FORMAT_VERSION = "screening_v6"
 
 CONTENT_POLICY_V3_TASK_SCOPE = "all_tasks"
 CONTENT_POLICY_V3_MAX_BYTES = 65536
@@ -320,7 +320,7 @@ _IBAN_LENGTHS = {
     ).split()
 }
 _IBAN_START_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])([A-Z]{2}\d{2})([A-Za-z0-9]*)(?![A-Za-z0-9_])")
-_IBAN_NEXT_GROUP_RE = re.compile(r"[ -]+([A-Za-z0-9]+)(?![A-Za-z0-9_])")
+_IBAN_NEXT_GROUP_RE = re.compile(r"[\s./-]+([A-Za-z0-9]+)(?![A-Za-z0-9_])")
 
 
 class FilteredDirectRefused(ValueError):
@@ -910,9 +910,9 @@ def _has_valid_iban(text: str) -> bool:
         if len(compact) > expected:
             # Longer contiguous token (e.g., 40/64-char Git SHA) — never truncate.
             continue
-        # Grouped IBAN separated by spaces/hyphens: accumulate group-by-group
-        # and stop immediately at expected country length so trailing prose is
-        # never swallowed.
+        # Grouped IBAN separated by whitespace/dots/slashes/hyphens: accumulate
+        # group-by-group and stop immediately at expected country length so
+        # trailing prose is never swallowed.
         pos = match.end()
         groups: list[str] = []
         while len(compact) < expected:
